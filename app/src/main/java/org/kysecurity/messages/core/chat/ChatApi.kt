@@ -79,6 +79,7 @@ interface ChatServerClient {
     fun createChannel(name: String, topic: String = "", isPrivate: Boolean = false, memberIds: List<String> = emptyList()): RoomSummary
     fun getOrCreateDm(targetUserId: String): RoomSummary
     fun listMessages(roomId: String, beforeSeq: Long = 0L, afterSeq: Long = 0L, limit: Int = 50): MessagePage
+    fun getMessage(roomId: String, messageId: String): WireMessage
     fun sendMessage(
         roomId: String,
         ciphertextEnvelope: String,
@@ -197,6 +198,13 @@ class HttpChatServerClient(
             out += parseMessage(obj, roomId)
         }
         return MessagePage(messages = out, hasMore = json.optBoolean("has_more", false))
+    }
+
+    override fun getMessage(roomId: String, messageId: String): WireMessage {
+        val json = callObject("GET", "/api/v1/rooms/${enc(roomId)}/messages/${enc(messageId)}", null)
+        val msg = json.optJSONObject("message")
+            ?: throw AuthApiException(0, "Server returned invalid message payload.")
+        return parseMessage(msg, roomId)
     }
 
     override fun sendMessage(

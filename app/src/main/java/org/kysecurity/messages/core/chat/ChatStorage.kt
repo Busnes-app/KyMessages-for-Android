@@ -28,6 +28,7 @@ data class CachedMessage(
     val restoredFromBackup: Boolean = false,
     val filesJson: String? = null,
     val serverAttachmentIds: List<String> = emptyList(),
+    val rawEnvelope: String? = null,
 ) {
     fun attachments(): List<FileAttachmentDescriptor> {
         val raw = filesJson ?: return emptyList()
@@ -52,6 +53,7 @@ class ChatSnapshot(
     val rooms: MutableMap<String, RoomSummary> = LinkedHashMap(),
     val messagesByRoom: MutableMap<String, MutableMap<String, CachedMessage>> = LinkedHashMap(),
     val hasMoreByRoom: MutableMap<String, Boolean> = LinkedHashMap(),
+    val syncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
 ) {
     fun toJsonString(): String {
         val roomsObj = JSONObject()
@@ -90,7 +92,8 @@ class ChatSnapshot(
                         .put("authenticated", m.authenticated)
                         .put("restored", m.restoredFromBackup)
                         .put("files_json", m.filesJson ?: JSONObject.NULL)
-                        .put("server_att_ids", JSONArray(m.serverAttachmentIds)),
+                        .put("server_att_ids", JSONArray(m.serverAttachmentIds))
+                        .put("raw_envelope", m.rawEnvelope ?: JSONObject.NULL),
                 )
             }
             msgsObj.put(roomId, arr)
@@ -99,11 +102,16 @@ class ChatSnapshot(
         for ((roomId, more) in hasMoreByRoom) {
             hasMoreObj.put(roomId, more)
         }
+        val syncedSeqObj = JSONObject()
+        for ((roomId, seq) in syncedSeqByRoom) {
+            syncedSeqObj.put(roomId, seq)
+        }
         return JSONObject()
             .put("v", 1)
             .put("rooms", roomsObj)
             .put("messages", msgsObj)
             .put("has_more", hasMoreObj)
+            .put("synced_seq", syncedSeqObj)
             .toString()
     }
 
@@ -165,6 +173,7 @@ class ChatSnapshot(
                             restoredFromBackup = m.optBoolean("restored", false),
                             filesJson = if (m.isNull("files_json")) null else m.optString("files_json"),
                             serverAttachmentIds = attIds,
+                            rawEnvelope = if (m.isNull("raw_envelope")) null else m.optString("raw_envelope"),
                         )
                     }
                     snap.messagesByRoom[roomId] = map
@@ -175,6 +184,13 @@ class ChatSnapshot(
                 while (keys.hasNext()) {
                     val roomId = keys.next()
                     snap.hasMoreByRoom[roomId] = obj.optBoolean(roomId, false)
+                }
+            }
+            root.optJSONObject("synced_seq")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val roomId = keys.next()
+                    snap.syncedSeqByRoom[roomId] = obj.optLong(roomId, 0L)
                 }
             }
             return snap

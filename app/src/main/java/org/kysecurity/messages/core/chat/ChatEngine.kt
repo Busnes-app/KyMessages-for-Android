@@ -75,6 +75,7 @@ class ChatEngine(
             val activeIds = boot.rooms.map { it.id }.toSet()
             snap.messagesByRoom.keys.retainAll(activeIds)
             snap.hasMoreByRoom.keys.retainAll(activeIds)
+            snap.syncedSeqByRoom.keys.retainAll(activeIds)
         }
         return boot.rooms
     }
@@ -126,19 +127,24 @@ class ChatEngine(
         syncRoomPage(roomId, limit).messages
 
     /**
-     * Pulls new messages for [roomId] and reports whether older pages remain on the server.
-     * When the room already has cached messages, catches up forward via `afterSeq` so no gap
-     * is left between previously cached messages and the latest page.
+     * Pulls new messages for [roomId], reconciles edits/deletions for already-cached messages,
+     * retries any `WAITING_FOR_KEY` messages after draining newly delivered room keys, and
+     * reports whether older pages remain on the server.
+     *
+     * Uses `syncedSeqByRoom[roomId]` (the last contiguous server-sync sequence, kept separate
+     * from locally sent messages) so local sends before catch-up never skip incoming messages.
      */
     fun syncRoomPage(roomId: String, limit: Int = 50): RoomSyncPage {
         runCatching { crypto.receiveToDevice() }
-        val prevLatestSeq = withCacheRead { snap ->
-            snap.messagesByRoom[roomId]?.values?.maxOfOrNull { it.seq } ?: 0L
+        val (prevSyncedSeq, existingCached) = withCacheRead { snap ->
+            val synced = snap.syncedSeqByRoom[roomId] ?: 0L
+            val existing = snap.messagesByRoom[roomId]?.values?.toList().orEmpty()
+            synced to existing
         }
         val fetched = ArrayList<WireMessage>()
         var initialHasMore: Boolean? = null
-        if (prevLatestSeq > 0L) {
-            var cursor = prevLatestSeq
+        if (prevSyncedSeq > 0L) {
+            var cursor = prevSyncedSeq
             for (pageIndex in 0 until MAX_CATCHUP_PAGES) {
                 val page = chatApi.listMessages(roomId = roomId, afterSeq = cursor, limit = limit)
                 val matched = page.messages.filter { it.roomId == roomId }
@@ -153,20 +159,76 @@ class ChatEngine(
             fetched += page.messages.filter { it.roomId == roomId }
             initialHasMore = page.hasMore
         }
-        val decrypted = fetched.map { it.id to openWireMessage(roomId, it) }
+        val updates = LinkedHashMap<String, CachedMessage>()
+        for (w in fetched) {
+            updates[w.id] = openWireMessage(roomId, w)
+        }
+
+        // Reconcile edits/deletes for previously cached non-deleted messages not already refreshed.
+        val toReconcile = existingCached.filter { it.state != DecryptState.DELETED && it.id !in updates }
+        if (toReconcile.isNotEmpty()) {
+            val stateById = LinkedHashMap<String, MessageFreshness>()
+            var stateFetchOk = true
+            for (chunk in toReconcile.chunked(STATE_BATCH_SIZE)) {
+                val batch = runCatching { chatApi.messageStates(chunk.map { it.id }) }.getOrNull()
+                if (batch == null) {
+                    stateFetchOk = false
+                    break
+                }
+                for (entry in batch) {
+                    stateById[entry.id] = entry
+                }
+            }
+            if (stateFetchOk) {
+                for (cached in toReconcile) {
+                    val fresh = stateById[cached.id]
+                    if (fresh == null || fresh.deleted || fresh.roomId != roomId) {
+                        updates[cached.id] = cached.copy(
+                            body = "",
+                            replyToId = null,
+                            state = DecryptState.DELETED,
+                            filesJson = null,
+                            rawEnvelope = null,
+                        )
+                    } else if (fresh.editedAtMs != null && fresh.editedAtMs != cached.editedAtMs) {
+                        val refetched = runCatching { chatApi.getMessage(roomId, cached.id) }.getOrNull()
+                        if (refetched != null && refetched.roomId == roomId && refetched.id == cached.id) {
+                            updates[cached.id] = openWireMessage(roomId, refetched)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Retry decryption for any cached WAITING_FOR_KEY messages whose envelope was retained.
+        for (cached in existingCached) {
+            if (cached.id in updates) continue
+            if (cached.state != DecryptState.WAITING_FOR_KEY) continue
+            val rawEnv = cached.rawEnvelope ?: continue
+            val retried = retryWaitingMessage(roomId, cached, rawEnv)
+            if (retried != null) {
+                updates[cached.id] = retried
+            }
+        }
+
+        val fetchedMaxSeq = fetched.maxOfOrNull { it.seq } ?: 0L
         val (merged, hasMore) = withCacheWrite { snap ->
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
-            for ((id, cached) in decrypted) {
+            for ((id, cached) in updates) {
                 map[id] = cached
             }
             if (initialHasMore != null) {
                 snap.hasMoreByRoom[roomId] = initialHasMore
             }
+            val currentSynced = snap.syncedSeqByRoom[roomId] ?: 0L
+            if (fetchedMaxSeq > currentSynced) {
+                snap.syncedSeqByRoom[roomId] = fetchedMaxSeq
+            }
             val oldest = map.values.minOfOrNull { it.seq } ?: 0L
             val moreOlder = snap.hasMoreByRoom[roomId] ?: (oldest > 1L)
             map.values.sortedBy { it.seq } to moreOlder
         }
-        fetched.maxOfOrNull { it.seq }?.takeIf { it > 0L }?.let { maxSeq ->
+        fetchedMaxSeq.takeIf { it > 0L }?.let { maxSeq ->
             runCatching { chatApi.markRead(roomId, maxSeq) }
         }
         return RoomSyncPage(messages = merged, hasMore = hasMore)
@@ -432,6 +494,8 @@ class ChatEngine(
                 editedAtMs = w.editedAtMs,
                 state = DecryptState.WAITING_FOR_KEY,
                 errorReason = "Waiting for decryption key.",
+                serverAttachmentIds = w.attachmentIds,
+                rawEnvelope = w.body,
             )
             is DecryptedMessageResult.Failed -> CachedMessage(
                 id = w.id,
@@ -449,7 +513,31 @@ class ChatEngine(
         }
     }
 
+    private fun retryWaitingMessage(roomId: String, cached: CachedMessage, rawEnvelope: String): CachedMessage? {
+        return when (val dec = crypto.decryptRoomMessage(SealedRoomMessage(cached.id, roomId, cached.senderId, rawEnvelope))) {
+            is DecryptedMessageResult.Decrypted -> cached.copy(
+                body = dec.inner.body,
+                replyToId = dec.inner.replyToId,
+                state = DecryptState.DECRYPTED,
+                errorReason = null,
+                authenticated = dec.authenticated,
+                restoredFromBackup = dec.restoredFromBackup,
+                filesJson = dec.inner.filesJson,
+                rawEnvelope = null,
+            )
+            is DecryptedMessageResult.WaitingForKey -> null
+            is DecryptedMessageResult.Failed -> cached.copy(
+                body = "",
+                replyToId = null,
+                state = DecryptState.FAILED,
+                errorReason = dec.reason,
+                rawEnvelope = null,
+            )
+        }
+    }
+
     private companion object {
         const val MAX_CATCHUP_PAGES = 20
+        const val STATE_BATCH_SIZE = 100
     }
 }
