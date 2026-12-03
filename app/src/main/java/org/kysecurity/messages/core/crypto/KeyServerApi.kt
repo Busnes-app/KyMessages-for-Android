@@ -234,7 +234,7 @@ class HttpKeyServerClient(
 
     override fun queryKeys(userIds: List<String>): KeyQueryBatch {
         val body = JSONObject().put("user_ids", JSONArray(userIds))
-        val json = callObject("POST", "/api/v1/keys/query", body.toString())
+        val json = callObject("POST", "/api/v1/keys/query", body.toString(), maxBytes = QUERY_KEYS_MAX_BYTES)
         val tenantId = json.optString("tenant_id", "")
         val devicesOut = LinkedHashMap<String, List<DeviceKeyRecord>>()
         val devicesObj = json.optJSONObject("devices")
@@ -301,7 +301,7 @@ class HttpKeyServerClient(
         for ((uid, did) in devices) {
             arr.put(JSONObject().put("user_id", uid).put("device_id", did))
         }
-        val json = callObject("POST", "/api/v1/keys/claim", JSONObject().put("devices", arr).toString())
+        val json = callObject("POST", "/api/v1/keys/claim", JSONObject().put("devices", arr).toString(), maxBytes = CLAIM_KEYS_MAX_BYTES)
         val keysArr = json.optJSONArray("keys") ?: return emptyList()
         val out = ArrayList<ClaimedOneTimeKey>(keysArr.length())
         for (i in 0 until keysArr.length()) {
@@ -336,7 +336,7 @@ class HttpKeyServerClient(
     override fun fetchToDevice(deviceId: String, after: Long): List<InboundToDeviceMessage> {
         val q = StringBuilder("/api/v1/to-device?device_id=").append(enc(deviceId))
         if (after > 0L) q.append("&after=").append(after)
-        val json = callObject("GET", q.toString(), null)
+        val json = callObject("GET", q.toString(), null, maxBytes = TO_DEVICE_MAX_BYTES)
         val arr = json.optJSONArray("messages") ?: return emptyList()
         val out = ArrayList<InboundToDeviceMessage>(arr.length())
         for (i in 0 until arr.length()) {
@@ -367,7 +367,7 @@ class HttpKeyServerClient(
     }
 
     override fun getMaster(): GetMasterResponse {
-        val json = callObject("GET", "/api/v1/keys/master", null)
+        val json = callObject("GET", "/api/v1/keys/master", null, maxBytes = MASTER_MAX_BYTES)
         val tenantId = json.optString("tenant_id", "")
         val masterObj = json.optJSONObject("master")
         val master = masterObj?.let { m ->
@@ -678,4 +678,11 @@ class HttpKeyServerClient(
     }
 
     private fun enc(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
+
+    companion object {
+        private const val QUERY_KEYS_MAX_BYTES = 8 * 1024 * 1024
+        private const val TO_DEVICE_MAX_BYTES = 4 * 1024 * 1024
+        private const val CLAIM_KEYS_MAX_BYTES = 2 * 1024 * 1024
+        private const val MASTER_MAX_BYTES = 2 * 1024 * 1024
+    }
 }

@@ -1411,7 +1411,7 @@ class CryptoEngine private constructor(
 
     private fun queryInBatches(userIds: List<String>): List<KeyQueryBatch> {
         val out = ArrayList<KeyQueryBatch>()
-        for (chunk in userIds.chunked(BATCH_SIZE)) {
+        for (chunk in userIds.chunked(KEY_QUERY_BATCH_SIZE)) {
             out += server.queryKeys(chunk)
         }
         return out
@@ -1803,6 +1803,7 @@ class CryptoEngine private constructor(
         const val ROOM_KEY_TYPE_V2 = "kymessages.room_key.v2"
         const val ROTATE_AFTER_MESSAGES = 100L
         const val ROTATE_AFTER_MS = 7L * 24L * 60L * 60L * 1000L
+        private const val KEY_QUERY_BATCH_SIZE = 25
         private const val BATCH_SIZE = 100
         private const val MAILBOX_PAGE = 100
         private const val BACKUP_BATCH = 100
