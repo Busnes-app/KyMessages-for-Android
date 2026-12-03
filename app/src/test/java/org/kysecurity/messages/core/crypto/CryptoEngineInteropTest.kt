@@ -47,6 +47,7 @@ class CryptoEngineInteropTest {
 
         val observedToDeviceTypes = ArrayList<String>()
         var failSignDeviceCount = 0
+        var failDeleteDeviceCount = 0
         var forceReserveEpoch: Long? = null
 
         fun clearClaimableKeys(userId: String, deviceId: String) {
@@ -173,6 +174,10 @@ class CryptoEngineInteropTest {
             }
 
             override fun deleteDevice(deviceId: String) {
+                if (failDeleteDeviceCount > 0) {
+                    failDeleteDeviceCount--
+                    throw RuntimeException("Simulated deleteDevice failure")
+                }
                 devices[userId]?.remove(deviceId)
             }
 
@@ -769,5 +774,58 @@ class CryptoEngineInteropTest {
         } finally {
             server.forceReserveEpoch = null
         }
+    }
+
+    @Test
+    fun qrVerificationResumesAfterTransientFailureWithoutReConsumingPairing() {
+        val server = FakeKeyServer()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val setup = alice1.setupIdentity()
+
+        val alice2Storage = InMemoryCryptoStorage()
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), alice2Storage)
+        val offer = alice1.offerQrVerification()
+        val join = alice2.joinQrVerification(offer.qrText)
+        val peer = alice1.pollQrVerification(offer)!!
+        alice1.approveQrVerification(offer, peer)
+
+        // Fail enlistment right after consumePairing succeeds.
+        server.failSignDeviceCount = 1
+        try {
+            alice2.pollAndFinishQrVerification(join)
+            fail("Expected simulated enlistment failure")
+        } catch (_: RuntimeException) {
+            // expected
+        }
+        // Transferred seeds must remain persisted; retrying finishes without re-consuming pairing.
+        assertNotNull(alice2Storage.load().pendingQrAdoption)
+        val finished = alice2.pollAndFinishQrVerification(join)
+        assertNotNull(finished)
+        assertEquals(setup.fingerprintHex, finished!!.fingerprintHex)
+        assertEquals(null, alice2Storage.load().pendingQrAdoption)
+        assertEquals(IdentityState.VERIFIED, alice2.identityStatus().state)
+    }
+
+    @Test
+    fun deleteDevicePreservesLocalStateWhenServerRequestFails() {
+        val server = FakeKeyServer()
+        val aliceStorage = InMemoryCryptoStorage()
+        val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
+        val setup = alice.setupIdentity()
+
+        server.failDeleteDeviceCount = 1
+        try {
+            alice.deleteDeviceAndClear()
+            fail("Expected simulated deleteDevice failure")
+        } catch (_: RuntimeException) {
+            // expected
+        }
+        // Local identity and keys must survive failed remote deletion.
+        assertEquals(setup.fingerprintHex, aliceStorage.load().localIdentity?.fingerprintHex)
+
+        // Subsequent successful deletion clears local storage cleanly.
+        alice.deleteDeviceAndClear()
+        assertEquals(null, aliceStorage.load().localIdentity)
+        assertEquals("", aliceStorage.load().deviceId)
     }
 }

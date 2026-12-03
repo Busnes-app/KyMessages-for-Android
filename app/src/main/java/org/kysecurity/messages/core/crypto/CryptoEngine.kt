@@ -410,27 +410,57 @@ class CryptoEngine private constructor(
 
     fun pollAndFinishQrVerification(join: QrVerificationJoin): RestoreResult? = lock.withLock {
         val pairingId = E2eeId.encodeBase64Url(join.qr.pairingId)
-        val st = server.getPairing(pairingId)
-        if (!st.sealed) return null
-        val consumed = server.consumePairing(pairingId, deviceId)
-        val rawKeys = E2eeId.openTransfer(
-            ephemeral = join.ephemeralPrivateKey,
-            secret = join.qr.secret,
-            pairingId = pairingId,
-            verifiedDevice = consumed.initiatorDevice,
-            newDevice = deviceId,
-            sealed = E2eeId.decodeBase64(consumed.sealed),
-        )
-        val (masterSeed, backupSeed) = E2eeId.decodeTransferKeys(rawKeys)
+        val expectedFp = E2eeId.toHex(join.qr.fingerprint)
+        val snap = storage.load()
+        val pending = snap.pendingQrAdoption?.takeIf {
+            it.pairingId == pairingId && it.expectedFingerprintHex == expectedFp
+        } ?: run {
+            val st = server.getPairing(pairingId)
+            if (!st.sealed) return null
+            val consumed = server.consumePairing(pairingId, deviceId)
+            val rawKeys = E2eeId.openTransfer(
+                ephemeral = join.ephemeralPrivateKey,
+                secret = join.qr.secret,
+                pairingId = pairingId,
+                verifiedDevice = consumed.initiatorDevice,
+                newDevice = deviceId,
+                sealed = E2eeId.decodeBase64(consumed.sealed),
+            )
+            val (masterSeed, backupSeed) = E2eeId.decodeTransferKeys(rawKeys)
+            // Persist the transferred seeds immediately after consuming the single-use pairing so
+            // any transient failure in getMaster, enlistment, or backup restore can resume cleanly.
+            PendingQrAdoption(
+                pairingId = pairingId,
+                expectedFingerprintHex = expectedFp,
+                masterSeedBase64 = E2eeId.encodeBase64(masterSeed),
+                backupSeedBase64 = E2eeId.encodeBase64(backupSeed),
+            ).also {
+                snap.pendingQrAdoption = it
+                storage.save(snap)
+            }
+        }
+        finishPendingQrAdoptionLocked(pending)
+    }
+
+    fun resumePendingQrAdoption(): RestoreResult? = lock.withLock {
+        val pending = storage.load().pendingQrAdoption ?: return null
+        finishPendingQrAdoptionLocked(pending)
+    }
+
+    private fun finishPendingQrAdoptionLocked(pending: PendingQrAdoption): RestoreResult {
         val remote = server.getMaster()
         val m = remote.master ?: throw IdentityMismatchException("Server has no master identity for pairing.")
-        adoptIdentityAndRestore(
+        val result = adoptIdentityAndRestore(
             tenantId = remote.tenantId,
             remoteMaster = m,
-            masterSeed = masterSeed,
-            backupSeed = backupSeed,
-            expectedFingerprintHex = E2eeId.toHex(join.qr.fingerprint),
+            masterSeed = E2eeId.decodeBase64(pending.masterSeedBase64),
+            backupSeed = E2eeId.decodeBase64(pending.backupSeedBase64),
+            expectedFingerprintHex = pending.expectedFingerprintHex,
         )
+        val updated = storage.load()
+        updated.pendingQrAdoption = null
+        storage.save(updated)
+        return result
     }
 
     private fun adoptIdentityAndRestore(
@@ -1358,11 +1388,13 @@ class CryptoEngine private constructor(
     }
 
     fun deleteDeviceAndClear() = lock.withLock {
-        try {
-            server.deleteDevice(deviceId)
-        } finally {
-            storage.clear()
-        }
+        server.deleteDevice(deviceId)
+        storage.clear()
+    }
+
+    /** Explicitly wipes local crypto storage without contacting the server. */
+    fun clearLocalState() = lock.withLock {
+        storage.clear()
     }
 
     private fun queryInBatches(userIds: List<String>): List<KeyQueryBatch> {

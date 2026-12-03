@@ -57,6 +57,17 @@ data class PendingIdentitySetup(
     val recoverySecretBase64: String,
 )
 
+/**
+ * Recoverable transferred QR verification seeds persisted immediately after consuming the
+ * single-use server pairing, cleared once identity adoption and backup restore succeed.
+ */
+data class PendingQrAdoption(
+    val pairingId: String,
+    val expectedFingerprintHex: String,
+    val masterSeedBase64: String,
+    val backupSeedBase64: String,
+)
+
 data class ContactPinRecord(
     val fingerprint: String,
     val n: Long = 1L,
@@ -78,6 +89,7 @@ class CryptoSnapshot(
     var xwingPublicBase64: String = "",
     var localIdentity: LocalMasterIdentity? = null,
     var pendingIdentitySetup: PendingIdentitySetup? = null,
+    var pendingQrAdoption: PendingQrAdoption? = null,
     val olmSessions: MutableMap<String, OlmSessionEntry> = LinkedHashMap(),
     val outboundSessions: MutableMap<String, OutboundRoomSession> = LinkedHashMap(),
     val inboundSessions: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
@@ -123,6 +135,16 @@ class CryptoSnapshot(
                     .put("master_seed", p.masterSeedBase64)
                     .put("backup_seed", p.backupSeedBase64)
                     .put("recovery_secret", p.recoverySecretBase64),
+            )
+        }
+        pendingQrAdoption?.let { q ->
+            root.put(
+                "pending_qr_adoption",
+                JSONObject()
+                    .put("pairing_id", q.pairingId)
+                    .put("expected_fp", q.expectedFingerprintHex)
+                    .put("master_seed", q.masterSeedBase64)
+                    .put("backup_seed", q.backupSeedBase64),
             )
         }
 
@@ -261,6 +283,14 @@ class CryptoSnapshot(
                     masterSeedBase64 = p.optString("master_seed", ""),
                     backupSeedBase64 = p.optString("backup_seed", ""),
                     recoverySecretBase64 = p.optString("recovery_secret", ""),
+                )
+            }
+            root.optJSONObject("pending_qr_adoption")?.let { q ->
+                snap.pendingQrAdoption = PendingQrAdoption(
+                    pairingId = q.optString("pairing_id", ""),
+                    expectedFingerprintHex = q.optString("expected_fp", ""),
+                    masterSeedBase64 = q.optString("master_seed", ""),
+                    backupSeedBase64 = q.optString("backup_seed", ""),
                 )
             }
             root.optJSONObject("olm_sessions")?.let { obj ->
