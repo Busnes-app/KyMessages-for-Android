@@ -308,8 +308,16 @@ class CryptoEngine private constructor(
             pinsCounter = 0L,
         )
         // Persist local identity immediately after putMaster so seeds survive any enlistment failure.
+        val previousLocal = snap.localIdentity
         snap.localIdentity = local
         snap.trustState.pinnedMasters[userId] = fp
+        if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
+            for ((k, rec) in snap.inboundSessions) {
+                if (rec.verified && !rec.fromBackup) {
+                    snap.backupQueue += k
+                }
+            }
+        }
         storage.save(snap)
 
         crossSignAndEnlistSelf(snap, local, masterPriv)
@@ -539,8 +547,16 @@ class CryptoEngine private constructor(
         )
 
         crossSignAndEnlistSelf(snap, local, masterPriv)
+        val previousLocal = snap.localIdentity
         snap.localIdentity = local.copy(pinsCounter = syncedCounter)
         snap.trustState.pinnedMasters[userId] = fp
+        if (previousLocal == null || previousLocal.version != local.version || previousLocal.fingerprintHex != fp) {
+            for ((k, rec) in snap.inboundSessions) {
+                if (rec.verified && !rec.fromBackup) {
+                    snap.backupQueue += k
+                }
+            }
+        }
 
         // Restore key backup pages.
         var restored = 0

@@ -920,4 +920,37 @@ class CryptoEngineInteropTest {
         assertTrue(dec is DecryptedMessageResult.Decrypted)
         assertFalse("Superseded device session must not be marked authenticated", (dec as DecryptedMessageResult.Decrypted).authenticated)
     }
+
+    @Test
+    fun resetIdentityRequeuesVerifiedInboundSessionsForBackupAndRecovery() {
+        val server = FakeKeyServer()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val setup1 = alice1.setupIdentity()
+
+        val envBeforeReset = alice1.encryptRoomMessage(
+            roomId = "rm_reset",
+            memberUserIds = listOf("usr_alice"),
+            inner = RoomMessageInner("rm_reset", "text", "history before identity reset"),
+        )
+        assertEquals(1, alice1.flushBackup())
+
+        // Reset identity to v2 (server clears old v1 backup on putMaster).
+        val setup2 = alice1.setupIdentity(reset = true)
+        assertEquals(setup1.version + 1L, setup2.version)
+        assertNotEquals(setup1.fingerprintHex, setup2.fingerprintHex)
+
+        // Eligible verified sessions must be requeued so flushBackup uploads them under v2.
+        assertEquals(1, alice1.flushBackup())
+
+        // A new device recovered with v2's recovery key must decrypt pre-reset history.
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val restored = alice2.restoreWithRecoveryKey(setup2.recoveryKey)
+        assertEquals(setup2.fingerprintHex, restored.fingerprintHex)
+        assertEquals(1, restored.restoredSessions)
+
+        val dec = alice2.decryptRoomMessage(SealedRoomMessage("m_hist", "rm_reset", "usr_alice", envBeforeReset))
+        assertTrue(dec is DecryptedMessageResult.Decrypted)
+        assertEquals("history before identity reset", (dec as DecryptedMessageResult.Decrypted).inner.body)
+        assertTrue(dec.restoredFromBackup)
+    }
 }
