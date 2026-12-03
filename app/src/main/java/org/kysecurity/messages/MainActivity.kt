@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
 
     private var pendingUploadTarget: Pair<String, String?>? = null
     private var pendingDownloadDescriptor: FileAttachmentDescriptor? = null
+    private var pendingDownloadAttachmentId: String? = null
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
         val contents = result.contents
@@ -64,9 +65,28 @@ class MainActivity : ComponentActivity() {
 
     private val saveAttachmentLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val desc = pendingDownloadDescriptor
+        val attachmentId = pendingDownloadAttachmentId
         pendingDownloadDescriptor = null
-        if (uri == null || desc == null) return@registerForActivityResult
-        downloadAndSaveAttachment(uri, desc)
+        pendingDownloadAttachmentId = null
+        if (uri == null) return@registerForActivityResult
+        if (desc != null) {
+            downloadAndSaveAttachment(uri, desc)
+        } else if (!attachmentId.isNullOrBlank()) {
+            downloadAndSaveAttachmentById(uri, attachmentId)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_QR_TARGET, qrTarget.name)
+        pendingUploadTarget?.let { (roomId, replyToId) ->
+            outState.putString(STATE_PENDING_UPLOAD_ROOM, roomId)
+            outState.putString(STATE_PENDING_UPLOAD_REPLY, replyToId)
+        }
+        // Persist only the opaque attachment ID (never the per-file AES key) across recreation.
+        (pendingDownloadAttachmentId ?: pendingDownloadDescriptor?.blob?.attachmentId)?.let { id ->
+            outState.putString(STATE_PENDING_DOWNLOAD_ATTACHMENT_ID, id)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -76,6 +96,17 @@ class MainActivity : ComponentActivity() {
         window.setHideOverlayWindows(true)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        savedInstanceState?.let { state ->
+            state.getString(STATE_QR_TARGET)?.let { raw ->
+                qrTarget = QrTarget.entries.firstOrNull { it.name == raw } ?: QrTarget.SIGN_IN_PAIRING
+            }
+            val uploadRoom = state.getString(STATE_PENDING_UPLOAD_ROOM)
+            if (!uploadRoom.isNullOrBlank()) {
+                pendingUploadTarget = uploadRoom to state.getString(STATE_PENDING_UPLOAD_REPLY)
+            }
+            pendingDownloadAttachmentId = state.getString(STATE_PENDING_DOWNLOAD_ATTACHMENT_ID)
+        }
 
         val app = application as KyMessagesApp
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
@@ -175,6 +206,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onDownloadAttachment = { descriptor ->
                                     pendingDownloadDescriptor = descriptor
+                                    pendingDownloadAttachmentId = descriptor.blob.attachmentId
                                     saveAttachmentLauncher.launch(descriptor.name.ifBlank { "attachment" })
                                 },
                             )
@@ -210,6 +242,26 @@ class MainActivity : ComponentActivity() {
                     Toast.LENGTH_LONG,
                 ).show()
             }
+        }
+    }
+
+    private fun downloadAndSaveAttachmentById(uri: Uri, attachmentId: String) {
+        val app = application as KyMessagesApp
+        val active = app.signInController.account.value ?: return
+        val engine = app.chatEngineFor(active)
+        lifecycleScope.launch {
+            val descriptor = withContext(Dispatchers.IO) {
+                engine.findAttachmentDescriptor(attachmentId)
+            }
+            if (descriptor == null) {
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.chat_attachment_download_failed),
+                    Toast.LENGTH_LONG,
+                ).show()
+                return@launch
+            }
+            downloadAndSaveAttachment(uri, descriptor)
         }
     }
 
@@ -295,5 +347,12 @@ class MainActivity : ComponentActivity() {
         } catch (_: ActivityNotFoundException) {
             false
         }
+    }
+
+    private companion object {
+        const val STATE_QR_TARGET = "qr_target"
+        const val STATE_PENDING_UPLOAD_ROOM = "pending_upload_room"
+        const val STATE_PENDING_UPLOAD_REPLY = "pending_upload_reply"
+        const val STATE_PENDING_DOWNLOAD_ATTACHMENT_ID = "pending_download_attachment_id"
     }
 }

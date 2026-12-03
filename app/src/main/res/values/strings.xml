@@ -62,6 +62,7 @@
     <string name="chat_send">Send</string>
     <string name="chat_reply">Reply</string>
     <string name="chat_delete">Delete</string>
+    <string name="chat_load_older">Load older messages</string>
     <string name="chat_encrypted_verified">End-to-end encrypted and verified</string>
     <string name="chat_message_deleted">Message deleted</string>
     <string name="chat_waiting_key">Waiting for decryption key…</string>

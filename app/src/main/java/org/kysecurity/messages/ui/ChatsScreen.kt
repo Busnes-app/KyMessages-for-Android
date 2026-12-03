@@ -309,7 +309,9 @@ private fun RoomConversationScreen(
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var messages by remember { mutableStateOf(chatEngine.cachedMessages(roomId)) }
+    var messages by remember(roomId) { mutableStateOf(chatEngine.cachedMessages(roomId)) }
+    var hasMore by remember(roomId) { mutableStateOf(false) }
+    var loadingOlder by remember(roomId) { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     var replyTo by remember { mutableStateOf<CachedMessage?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -320,11 +322,30 @@ private fun RoomConversationScreen(
         error = null
         scope.launch {
             try {
-                messages = withContext(Dispatchers.IO) { chatEngine.syncRoom(roomId) }
+                val page = withContext(Dispatchers.IO) { chatEngine.syncRoomPage(roomId) }
+                messages = page.messages
+                hasMore = page.hasMore
             } catch (e: Exception) {
                 error = e.message ?: "Could not load messages."
             } finally {
                 busy = false
+            }
+        }
+    }
+
+    fun loadOlder() {
+        if (loadingOlder || !hasMore) return
+        loadingOlder = true
+        error = null
+        scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) { chatEngine.loadOlderMessages(roomId) }
+                messages = page.messages
+                hasMore = page.hasMore
+            } catch (e: Exception) {
+                error = e.message ?: "Could not load older messages."
+            } finally {
+                loadingOlder = false
             }
         }
     }
@@ -374,6 +395,17 @@ private fun RoomConversationScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item { Spacer(modifier = Modifier.height(6.dp)) }
+                if (hasMore) {
+                    item(key = "load_older") {
+                        OutlinedButton(
+                            onClick = { loadOlder() },
+                            enabled = !loadingOlder && !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.chat_load_older))
+                        }
+                    }
+                }
                 items(messages, key = { it.id }) { msg ->
                     val parent = msg.replyToId?.let { rid -> messages.firstOrNull { it.id == rid } }
                     MessageBubble(

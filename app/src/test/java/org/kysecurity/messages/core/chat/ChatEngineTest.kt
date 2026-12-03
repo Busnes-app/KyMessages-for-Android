@@ -1,0 +1,385 @@
+package org.kysecurity.messages.core.chat
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.kysecurity.messages.core.crypto.BackupEntryPayload
+import org.kysecurity.messages.core.crypto.BackupPageResponse
+import org.kysecurity.messages.core.crypto.BackupPutResponse
+import org.kysecurity.messages.core.crypto.ClaimedOneTimeKey
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.DeviceKeyRecord
+import org.kysecurity.messages.core.crypto.GetMasterResponse
+import org.kysecurity.messages.core.crypto.InboundToDeviceMessage
+import org.kysecurity.messages.core.crypto.InMemoryCryptoStorage
+import org.kysecurity.messages.core.crypto.KeyQueryBatch
+import org.kysecurity.messages.core.crypto.KeyServerClient
+import org.kysecurity.messages.core.crypto.KeyUploadRequest
+import org.kysecurity.messages.core.crypto.KeyUploadResponse
+import org.kysecurity.messages.core.crypto.MasterKeyRecord
+import org.kysecurity.messages.core.crypto.OutboundToDeviceMessage
+import org.kysecurity.messages.core.crypto.PairingConsumeResponse
+import org.kysecurity.messages.core.crypto.PairingStartResponse
+import org.kysecurity.messages.core.crypto.PairingStateResponse
+import org.kysecurity.messages.core.crypto.ReserveDeviceListResponse
+import org.kysecurity.messages.core.crypto.ServerMasterIdentity
+import org.kysecurity.messages.core.crypto.SignedDeviceList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class ChatEngineTest {
+
+    private class StubKeyServer : KeyServerClient {
+        private var master: ServerMasterIdentity? = null
+        private val devices = LinkedHashMap<String, DeviceKeyRecord>()
+
+        override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
+            request.deviceKeys?.let { dk ->
+                val prev = devices[request.deviceId]
+                devices[request.deviceId] = DeviceKeyRecord(
+                    deviceId = request.deviceId,
+                    curve25519 = dk.curve25519,
+                    ed25519 = dk.ed25519,
+                    signature = dk.signature,
+                    masterSignature = prev?.masterSignature.orEmpty(),
+                    xwingKey = prev?.xwingKey.orEmpty(),
+                )
+            }
+            return KeyUploadResponse(
+                oneTimeKeyCount = request.oneTimeKeys.size,
+                hasFallbackKey = request.fallbackKey != null,
+            )
+        }
+
+        override fun queryKeys(userIds: List<String>): KeyQueryBatch {
+            val m = master
+            val masters = if (m != null && "usr_alice" in userIds) {
+                mapOf(
+                    "usr_alice" to MasterKeyRecord(
+                        version = m.version,
+                        masterKey = m.masterKey,
+                        selfSignature = m.selfSignature,
+                        deviceList = m.deviceList,
+                    ),
+                )
+            } else {
+                emptyMap()
+            }
+            val devs = if ("usr_alice" in userIds) mapOf("usr_alice" to devices.values.toList()) else emptyMap()
+            return KeyQueryBatch(tenantId = "tenant_test", devices = devs, masterKeys = masters)
+        }
+
+        override fun claimKeys(devices: List<Pair<String, String>>): List<ClaimedOneTimeKey> = emptyList()
+        override fun sendToDevice(deviceId: String, messages: List<OutboundToDeviceMessage>) = Unit
+        override fun fetchToDevice(deviceId: String, after: Long): List<InboundToDeviceMessage> = emptyList()
+        override fun ackToDevice(deviceId: String, ids: List<Long>) = Unit
+        override fun deleteDevice(deviceId: String) {
+            devices.remove(deviceId)
+        }
+
+        override fun getMaster(): GetMasterResponse = GetMasterResponse(tenantId = "tenant_test", master = master)
+        override fun putMaster(
+            expectedVersion: Long,
+            masterKey: String,
+            selfSignature: String,
+            backupPublicKey: String,
+            backupSignature: String,
+            wrappedMasterKey: String,
+            wrappedBackupKey: String,
+        ): Long {
+            val next = expectedVersion + 1
+            master = ServerMasterIdentity(
+                version = next,
+                masterKey = masterKey,
+                selfSignature = selfSignature,
+                deviceList = null,
+                backupPublicKey = backupPublicKey,
+                backupSignature = backupSignature,
+                backupGeneration = 0L,
+                wrappedMasterKey = wrappedMasterKey,
+                wrappedBackupKey = wrappedBackupKey,
+                pinsCounter = 0L,
+                pinsSealed = "",
+            )
+            return next
+        }
+
+        override fun putPins(version: Long, expectedCounter: Long, sealed: String, signature: String): Long {
+            val next = expectedCounter + 1
+            master = master?.copy(pinsCounter = next, pinsSealed = sealed)
+            return next
+        }
+
+        override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
+            devices[deviceId]?.let { prev ->
+                devices[deviceId] = prev.copy(
+                    masterSignature = signature,
+                    xwingKey = xwingKey ?: prev.xwingKey,
+                )
+            }
+        }
+
+        override fun reserveDeviceList(
+            version: Long,
+            expectedEpoch: Long,
+            digest: String,
+            signature: String,
+        ): ReserveDeviceListResponse = ReserveDeviceListResponse(epoch = expectedEpoch + 1, expiresInMs = 30_000L)
+
+        override fun putDeviceList(
+            version: Long,
+            expectedEpoch: Long,
+            epoch: Long,
+            deviceIds: List<String>,
+            signature: String,
+        ): Long {
+            master = master?.copy(deviceList = SignedDeviceList(epoch = epoch, deviceIds = deviceIds, signature = signature))
+            return epoch
+        }
+
+        override fun getBackup(
+            version: Long,
+            afterRoom: String,
+            afterSender: String,
+            afterSession: String,
+        ): BackupPageResponse = BackupPageResponse(version = version, generation = 0L, sessions = emptyList(), more = false)
+
+        override fun putBackup(
+            version: Long,
+            generation: Long,
+            sessions: List<BackupEntryPayload>,
+            signature: String,
+        ): BackupPutResponse = BackupPutResponse(stored = sessions.size, kept = 0, full = false, refused = emptyList())
+
+        override fun deleteBackup(version: Long): Long = 0L
+        override fun startPairing(deviceId: String): PairingStartResponse = throw UnsupportedOperationException()
+        override fun getPairing(pairingId: String): PairingStateResponse = throw UnsupportedOperationException()
+        override fun joinPairing(pairingId: String, deviceId: String, ephemeralKey: String) =
+            throw UnsupportedOperationException()
+
+        override fun sealPairing(pairingId: String, deviceId: String, sealed: String) =
+            throw UnsupportedOperationException()
+
+        override fun consumePairing(pairingId: String, deviceId: String): PairingConsumeResponse =
+            throw UnsupportedOperationException()
+
+        override fun deletePairing(pairingId: String, unsealedOnly: Boolean) = Unit
+    }
+
+    private class FakeChatServer : ChatServerClient {
+        val rooms = LinkedHashMap<String, RoomSummary>()
+        val roomMembers = LinkedHashMap<String, List<String>>()
+        val messagesByRoom = LinkedHashMap<String, MutableList<WireMessage>>()
+        val attachments = LinkedHashMap<String, ByteArray>()
+        private val seqCounter = AtomicInteger(0)
+        private val attCounter = AtomicInteger(0)
+
+        override fun bootstrap(): BootstrapPayload = BootstrapPayload(
+            rooms = rooms.values.toList(),
+            attachmentsAvailable = true,
+            maxUploadBytes = 25L * 1024 * 1024,
+        )
+
+        override fun listUsers(): List<DirectoryUser> = emptyList()
+
+        override fun listRooms(): List<RoomSummary> = rooms.values.toList()
+
+        override fun createChannel(
+            name: String,
+            topic: String,
+            isPrivate: Boolean,
+            memberIds: List<String>,
+        ): RoomSummary {
+            val id = "rm_${rooms.size + 1}"
+            val summary = RoomSummary(
+                id = id,
+                kind = "channel",
+                name = name,
+                topic = topic,
+                isPrivate = isPrivate,
+                lastSeq = 0L,
+                lastReadSeq = 0L,
+                unreadCount = 0,
+                closed = false,
+            )
+            rooms[id] = summary
+            roomMembers[id] = (memberIds + "usr_alice").distinct()
+            return summary
+        }
+
+        override fun getOrCreateDm(targetUserId: String): RoomSummary =
+            createChannel("dm-$targetUserId", memberIds = listOf(targetUserId))
+
+        override fun getRoom(roomId: String): RoomDetail = RoomDetail(
+            room = rooms.getValue(roomId),
+            memberIds = roomMembers[roomId] ?: listOf("usr_alice"),
+        )
+
+        override fun listMessages(roomId: String, beforeSeq: Long, afterSeq: Long, limit: Int): MessagePage {
+            val all = messagesByRoom[roomId].orEmpty().sortedBy { it.seq }
+            val filtered = all.filter { m ->
+                (beforeSeq <= 0L || m.seq < beforeSeq) && (afterSeq <= 0L || m.seq > afterSeq)
+            }
+            val hasMore = filtered.size > limit
+            val page = if (hasMore) filtered.takeLast(limit) else filtered
+            return MessagePage(messages = page, hasMore = hasMore)
+        }
+
+        override fun sendMessage(
+            roomId: String,
+            ciphertextEnvelope: String,
+            replyToId: String?,
+            idempotencyKey: String?,
+            attachmentIds: List<String>,
+        ): WireMessage {
+            val seq = seqCounter.incrementAndGet().toLong()
+            val msg = WireMessage(
+                id = "msg_$seq",
+                roomId = roomId,
+                seq = seq,
+                senderId = "usr_alice",
+                senderName = "Alice",
+                encoding = "e2ee_room_v1",
+                body = ciphertextEnvelope,
+                replyToId = replyToId,
+                createdAtMs = 1_700_000_000_000L + seq * 1000L,
+                editedAtMs = null,
+                deleted = false,
+                attachmentIds = attachmentIds,
+                reactions = emptyList(),
+            )
+            messagesByRoom.getOrPut(roomId) { ArrayList() }.add(msg)
+            return msg
+        }
+
+        override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage =
+            throw UnsupportedOperationException()
+
+        override fun deleteMessage(roomId: String, messageId: String) = Unit
+
+        override fun addReaction(roomId: String, messageId: String, emoji: String) = Unit
+
+        override fun removeReaction(roomId: String, messageId: String, emoji: String) = Unit
+
+        override fun markRead(roomId: String, lastReadSeq: Long) = Unit
+
+        override fun messageStates(ids: List<String>): List<MessageFreshness> {
+            val all = messagesByRoom.values.flatten().associateBy { it.id }
+            return ids.mapNotNull { id ->
+                all[id]?.let { m ->
+                    MessageFreshness(id = m.id, roomId = m.roomId, editedAtMs = m.editedAtMs, deleted = m.deleted)
+                }
+            }
+        }
+
+        override fun uploadEncryptedAttachment(roomId: String, ciphertext: ByteArray): String {
+            val id = "att_${attCounter.incrementAndGet()}"
+            attachments[id] = ciphertext
+            return id
+        }
+
+        override fun downloadAttachment(attachmentId: String, maxBytes: Int): ByteArray =
+            attachments.getValue(attachmentId)
+    }
+
+    @Test
+    fun syncRoomPageAndLoadOlderMessagesPaginateWithBeforeSeqAndFeedSearch() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("history")
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        for (i in 1..7) {
+            val text = if (i == 1) "ancient needle alpha" else "message number $i"
+            writer.sendTextMessage(room.id, text)
+        }
+
+        // Fresh reader cache with page size 3: latest page returns seq 5, 6, 7 with hasMore = true.
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        val firstPage = reader.syncRoomPage(room.id, limit = 3)
+        assertTrue(firstPage.hasMore)
+        assertEquals(listOf(5L, 6L, 7L), firstPage.messages.map { it.seq })
+        assertTrue(reader.searchOnDevice("ancient needle").isEmpty())
+
+        // Second page fetches seq 2, 3, 4 (beforeSeq = 5) with hasMore = true.
+        val secondPage = reader.loadOlderMessages(room.id, limit = 3)
+        assertTrue(secondPage.hasMore)
+        assertEquals(listOf(2L, 3L, 4L, 5L, 6L, 7L), secondPage.messages.map { it.seq })
+
+        // Final page fetches seq 1 (beforeSeq = 2) with hasMore = false, making it searchable.
+        val thirdPage = reader.loadOlderMessages(room.id, limit = 3)
+        assertFalse(thirdPage.hasMore)
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L, 6L, 7L), thirdPage.messages.map { it.seq })
+        val hits = reader.searchOnDevice("ancient needle")
+        assertEquals(1, hits.size)
+        assertEquals("ancient needle alpha", hits[0].message.body)
+    }
+
+    @Test
+    fun concurrentCacheUpdatesSerializeReadModifyWriteTransactions() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("concurrent")
+
+        val baseStorage = InMemoryChatStorage()
+        val slowStorage = object : ChatStorage {
+            override fun load(): ChatSnapshot {
+                Thread.sleep(15)
+                return baseStorage.load()
+            }
+
+            override fun save(snapshot: ChatSnapshot) {
+                Thread.sleep(15)
+                baseStorage.save(snapshot)
+            }
+
+            override fun clear() = baseStorage.clear()
+        }
+        val engine = ChatEngine("usr_alice", chatApi, crypto, slowStorage)
+        engine.syncBootstrap()
+
+        // Seed an initial message on server that syncRoomPage will pull concurrently with an upload.
+        val seeder = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val existing = seeder.sendTextMessage(room.id, "from server refresh")
+
+        val startLatch = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val f1 = pool.submit<List<CachedMessage>> {
+                startLatch.await(5, TimeUnit.SECONDS)
+                engine.syncRoom(room.id)
+            }
+            val f2 = pool.submit<CachedMessage> {
+                startLatch.await(5, TimeUnit.SECONDS)
+                engine.sendEncryptedAttachment(
+                    roomId = room.id,
+                    filename = "report.txt",
+                    mimeType = "text/plain",
+                    plaintextBytes = "secret attachment body".toByteArray(),
+                    caption = "uploaded concurrently",
+                )
+            }
+            startLatch.countDown()
+            f1.get(15, TimeUnit.SECONDS)
+            val uploaded = f2.get(15, TimeUnit.SECONDS)
+
+            val cachedIds = engine.cachedMessages(room.id).map { it.id }.toSet()
+            assertTrue("Server-synced message must survive concurrent upload save", existing.id in cachedIds)
+            assertTrue("Uploaded attachment message must survive concurrent sync save", uploaded.id in cachedIds)
+
+            val attId = uploaded.attachments().single().blob.attachmentId
+            val recovered = engine.findAttachmentDescriptor(attId)
+            assertNotNull("findAttachmentDescriptor must recover cached attachment by ID", recovered)
+            assertEquals("report.txt", recovered!!.name)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+}
