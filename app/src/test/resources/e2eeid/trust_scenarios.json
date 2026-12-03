@@ -1,0 +1,98 @@
+{
+  "about": "Trust scenarios (E2EE spec §8) run through both clients: test_kybot.py Scenarios (kybot.py) and web/src/crypto/trustScenarios.test.ts (engine.ts). Each side builds the scenario by name and must report exactly expect. Members a_dana (devices d1, d2; in the pq_ scenarios both have X-Wing keys, E7, unless d1 is legacy; in the pq_bot_ scenarios the recipient is a bot of Dana's whose devices her list vouches for with their X-Wing keys, kymessages.bot-devices.v2), the sender, a bot of Dana's in a later lookup batch behind 99 filler members.",
+  "scenarios": [
+    {
+      "name": "removal_seen_late",
+      "says": "The batch naming Dana shows her old list (d1, d2); the later batch with her bot shows her newer list without d2. d2 gets no room key.",
+      "expect": {
+        "d1_gets_key": true,
+        "d2_gets_key": false
+      }
+    },
+    {
+      "name": "stale_list_in_later_batch",
+      "says": "The batch naming Dana shows her newer list (d1 only); the later batch with her bot shows the older one (d1, d2). The older list counts for nothing and blocks nothing: d1 gets the room key, d2 does not.",
+      "expect": {
+        "d1_gets_key": true,
+        "d2_gets_key": false
+      }
+    },
+    {
+      "name": "identity_conflict_across_batches",
+      "says": "Dana is pinned. The batch naming her shows her pinned key; the later batch with her bot shows another key. Dana is blocked: nothing goes to her devices or her bot.",
+      "expect": {
+        "d1_gets_key": false,
+        "bot_gets_key": false
+      }
+    },
+    {
+      "name": "delisted_fresh_mail",
+      "says": "Dana removes d2 from her list (its row and cross-signature stay). d2 then tries to send a room key: the server refuses it and nobody reads it.",
+      "expect": {
+        "sent": false,
+        "readable": false
+      }
+    },
+    {
+      "name": "delisted_delayed_mail",
+      "says": "d2 sends a room key while listed; Dana removes d2 before the recipient reads its mail. The key is still read (owner decision 28 Nov 2026: a removed device's earlier mail stays deliverable).",
+      "expect": {
+        "sent": true,
+        "readable": true
+      }
+    },
+    {
+      "name": "pq_key_stripped",
+      "says": "Dana's d1 is cross-signed with its X-Wing key (kymessages.device.v3). The server lists d1 without the key. d1 gets no room key; d2 does.",
+      "expect": {
+        "d1_gets_key": false,
+        "d2_gets_key": true
+      }
+    },
+    {
+      "name": "pq_key_swapped",
+      "says": "The server lists another X-Wing key for d1 under its v3 cross-signature. d1 gets no room key; d2 does.",
+      "expect": {
+        "d1_gets_key": false,
+        "d2_gets_key": true
+      }
+    },
+    {
+      "name": "pq_downgrade_after_seen",
+      "says": "The sender saw d1 with its X-Wing key. The server then lists d1 with an older v2 cross-signature and no key. d1 gets no room key (no downgrade); d2 does.",
+      "expect": {
+        "d1_gets_key": false,
+        "d2_gets_key": true
+      }
+    },
+    {
+      "name": "pq_legacy_device",
+      "says": "d1 is from before E7: a v2 cross-signature and no X-Wing key, never seen with one. It still gets the room key, over Olm only (the transition).",
+      "expect": {
+        "d1_gets_key": true,
+        "d2_gets_key": true
+      }
+    },
+    {
+      "name": "pq_bot_key_stripped",
+      "says": "Dana vouched for her bot's device with its X-Wing key (kymessages.bot-devices.v2). The server lists her signed bot list with the key removed. The bot gets no room key.",
+      "expect": {
+        "bot_gets_key": false
+      }
+    },
+    {
+      "name": "pq_bot_downgrade_after_seen",
+      "says": "The sender saw the bot's device with its X-Wing key. Dana then signs a newer bot list without the key (a client from before E7). The bot gets no room key (no downgrade).",
+      "expect": {
+        "bot_gets_key": false
+      }
+    },
+    {
+      "name": "pq_bot_legacy",
+      "says": "Dana's bot list is from before E7: kymessages.bot-devices.v1, no X-Wing keys, never seen with one. The bot still gets the room key, over Olm only (the transition).",
+      "expect": {
+        "bot_gets_key": true
+      }
+    }
+  ]
+}

@@ -14,7 +14,12 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 
 ## Local Contracts
 
-- **Core isolation:** `app/src/main/java/org/kysecurity/messages/core/` has zero `android.*`, `androidx.*`, or `com.google.*` imports so every protocol, TLS, and crypto contract runs in fast JVM tests.
+- **Core isolation:** `app/src/main/java/org/kysecurity/messages/core/` (including `core/crypto/`) has zero `android.*`, `androidx.*`, or `com.google.*` imports so every protocol, TLS, and crypto contract runs in fast JVM tests.
+- **E2EE crypto core (`core/crypto/`, `native/kymessages-crypto/`):**
+  - Native Olm/Megolm runs through the pinned Rust JNI crate `native/kymessages-crypto` (`vodozemac = "=0.11.2"`, Rust `1.99.0`), built via `./scripts/build-vodozemac.sh --host|--android|--all`. Never commit compiled `.so` files.
+  - Post-quantum E3/E7 (`XWing` HPKE KEM `0x647A`, `HybridSig` `mldsa65+ed25519`, `E2eeId`, `TrustEvaluator`, `CryptoEngine`) uses BouncyCastle `1.87` and matches `KyMessages-Native/internal/e2eeid/testdata/vectors.json` (77 vectors) and `trust_scenarios.json` (12 scenarios).
+  - Device E2EE state and vodozemac pickle keys are sealed on disk by `storage/AndroidCryptoStorage.kt` via `KeystoreCipher`.
+  - Keep `VodozemacNative` and its `native <methods>` in `app/proguard-rules.pro`.
 - **UI rules:**
   - Account footer shows display name/username and role on the left, with Settings and Sign out as icon buttons on the right (never the visible text `"Sign out"`).
   - Account, Phones & apps, and Appearance live inside Settings, never as top-level navigation items.
@@ -32,7 +37,13 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 
 ## Verification
 
-- Unit tests, lint, and exported-component gate across all three flavors:
+- Rust vodozemac JNI tests and host/Android `.so` builds:
+  ```bash
+  (cd native/kymessages-crypto && cargo test --locked)
+  ./scripts/build-vodozemac.sh --host
+  ./scripts/build-vodozemac.sh --android
+  ```
+- Unit tests (including 77 `e2eeid` vectors, 12 `trust_scenarios.json` cases, and Olm/Megolm/QR/backup interop), lint, and exported-component gate across all three flavors:
   ```bash
   ./gradlew \
     testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
@@ -40,8 +51,10 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
     checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
     checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
   ```
+- Optional real-server E2EE interop test (with `PUSH_RELAY_URL=` and `APNS_RELAY_URL=` empty):
+  `KYMESSAGES_SERVER_BIN=/path/to/kymessages-server ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.crypto.RealKyMessagesServerCryptoTest'`
 - Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'`
-- Unsigned release assembly & Play-Services / cert-fixture checks: `./gradlew :app:assembleRelease`
+- Unsigned release assembly & Play-Services / cert-fixture / JNI ABI checks: `./gradlew :app:assembleRelease`
 
 ## Child DOX Index
 

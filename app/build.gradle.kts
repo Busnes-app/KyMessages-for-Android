@@ -157,8 +157,12 @@ android {
         unitTests.isIncludeAndroidResources = false
         unitTests.all {
             it.useJUnitPlatform()
-            // Jazzer attaches its instrumentation agent at run time.
-            it.jvmArgs("-XX:+EnableDynamicAgentLoading")
+            // Jazzer attaches its instrumentation agent and vodozemac loads its host JNI .so at run time.
+            it.jvmArgs("-XX:+EnableDynamicAgentLoading", "--enable-native-access=ALL-UNNAMED")
+            val hostLib = layout.buildDirectory.file("vodozemac-host/libkymessages_crypto.so").get().asFile
+            if (hostLib.exists()) {
+                it.systemProperty("kymessages.crypto.lib", hostLib.absolutePath)
+            }
         }
     }
 }

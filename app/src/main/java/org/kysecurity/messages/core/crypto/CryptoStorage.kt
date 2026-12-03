@@ -1,0 +1,482 @@
+package org.kysecurity.messages.core.crypto
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.SecureRandom
+
+data class DevicePin(
+    val curve25519: String,
+    val ed25519: String,
+)
+
+data class OlmSessionEntry(
+    val pickle: String,
+    val usedAtMs: Long,
+)
+
+data class OutboundRoomSession(
+    val pickle: String,
+    val createdAtMs: Long,
+    /** `"userId\ndeviceId"` -> `"curve25519"` or `"curve25519+pq"`. */
+    val shared: MutableMap<String, String> = LinkedHashMap(),
+)
+
+data class InboundRoomSession(
+    val pickle: String,
+    val roomId: String,
+    val senderUser: String,
+    val senderDevice: String,
+    val senderKey: String,
+    val firstIndex: Long,
+    val verified: Boolean,
+    val fromBackup: Boolean = false,
+)
+
+data class LocalMasterIdentity(
+    val tenantId: String,
+    val version: Long,
+    val masterKeyBase64: String,
+    val fingerprintHex: String,
+    val masterSeedBase64: String,
+    val backupPublicKeyBase64: String,
+    val backupSeedBase64: String,
+    val backupGeneration: Long,
+    val pinsCounter: Long = 0L,
+)
+
+/**
+ * Recoverable in-progress identity setup persisted before `putMaster` and cleared once
+ * cross-signing and device-list enlistment succeed, preventing identity or recovery-key loss
+ * if enlistment fails transiently.
+ */
+data class PendingIdentitySetup(
+    val tenantId: String,
+    val expectedVersion: Long,
+    val masterSeedBase64: String,
+    val backupSeedBase64: String,
+    val recoverySecretBase64: String,
+)
+
+/**
+ * Recoverable transferred QR verification seeds persisted immediately after consuming the
+ * single-use server pairing, cleared once identity adoption and backup restore succeed.
+ */
+data class PendingQrAdoption(
+    val pairingId: String,
+    val expectedFingerprintHex: String,
+    val masterSeedBase64: String,
+    val backupSeedBase64: String,
+)
+
+data class ContactPinRecord(
+    val fingerprint: String,
+    val n: Long = 1L,
+    val accepted: Boolean = false,
+    val prev: String? = null,
+)
+
+/**
+ * Atomic on-disk E2EE state for one `(origin, userId)` account.
+ * Persisted encrypted at rest under Android Keystore AES-256-GCM; all vodozemac sessions
+ * are additionally pickled with a random 32-byte [pickleKey].
+ */
+class CryptoSnapshot(
+    var deviceId: String = "",
+    var registered: Boolean = false,
+    var fallbackGenerated: Boolean = false,
+    var accountPickle: String = "",
+    var xwingSeedBase64: String = "",
+    var xwingPublicBase64: String = "",
+    var localIdentity: LocalMasterIdentity? = null,
+    var pendingIdentitySetup: PendingIdentitySetup? = null,
+    var pendingQrAdoption: PendingQrAdoption? = null,
+    val olmSessions: MutableMap<String, OlmSessionEntry> = LinkedHashMap(),
+    val outboundSessions: MutableMap<String, OutboundRoomSession> = LinkedHashMap(),
+    val inboundSessions: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
+    val backupCovers: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
+    val backupQueue: MutableSet<String> = LinkedHashSet(),
+    val seenIndices: MutableMap<String, String> = LinkedHashMap(),
+    val devicePins: MutableMap<String, DevicePin> = LinkedHashMap(),
+    val pinRecords: MutableMap<String, ContactPinRecord> = LinkedHashMap(),
+    val pinsMarks: MutableMap<String, Long> = LinkedHashMap(),
+    val trustState: TrustState = TrustState(),
+) {
+    fun toJsonString(): String {
+        val root = JSONObject()
+            .put("v", 1)
+            .put("device_id", deviceId)
+            .put("registered", registered)
+            .put("fallback_generated", fallbackGenerated)
+            .put("account_pickle", accountPickle)
+            .put("xwing_seed", xwingSeedBase64)
+            .put("xwing_public", xwingPublicBase64)
+
+        localIdentity?.let { id ->
+            root.put(
+                "local_identity",
+                JSONObject()
+                    .put("tenant_id", id.tenantId)
+                    .put("version", id.version)
+                    .put("master_key", id.masterKeyBase64)
+                    .put("fingerprint", id.fingerprintHex)
+                    .put("master_seed", id.masterSeedBase64)
+                    .put("backup_pub", id.backupPublicKeyBase64)
+                    .put("backup_seed", id.backupSeedBase64)
+                    .put("backup_gen", id.backupGeneration)
+                    .put("pins_counter", id.pinsCounter),
+            )
+        }
+        pendingIdentitySetup?.let { p ->
+            root.put(
+                "pending_setup",
+                JSONObject()
+                    .put("tenant_id", p.tenantId)
+                    .put("expected_version", p.expectedVersion)
+                    .put("master_seed", p.masterSeedBase64)
+                    .put("backup_seed", p.backupSeedBase64)
+                    .put("recovery_secret", p.recoverySecretBase64),
+            )
+        }
+        pendingQrAdoption?.let { q ->
+            root.put(
+                "pending_qr_adoption",
+                JSONObject()
+                    .put("pairing_id", q.pairingId)
+                    .put("expected_fp", q.expectedFingerprintHex)
+                    .put("master_seed", q.masterSeedBase64)
+                    .put("backup_seed", q.backupSeedBase64),
+            )
+        }
+
+        root.put(
+            "olm_sessions",
+            JSONObject().apply {
+                for ((k, v) in olmSessions) {
+                    put(k, JSONObject().put("pickle", v.pickle).put("used", v.usedAtMs))
+                }
+            },
+        )
+        root.put(
+            "outbound_sessions",
+            JSONObject().apply {
+                for ((roomId, out) in outboundSessions) {
+                    put(
+                        roomId,
+                        JSONObject()
+                            .put("pickle", out.pickle)
+                            .put("created_at", out.createdAtMs)
+                            .put("shared", JSONObject(out.shared)),
+                    )
+                }
+            },
+        )
+        root.put("inbound_sessions", encodeInboundMap(inboundSessions))
+        root.put("backup_covers", encodeInboundMap(backupCovers))
+        root.put("backup_queue", JSONArray(backupQueue.toList()))
+        root.put("seen_indices", JSONObject(seenIndices))
+        root.put(
+            "device_pins",
+            JSONObject().apply {
+                for ((k, p) in devicePins) {
+                    put(k, JSONObject().put("c", p.curve25519).put("e", p.ed25519))
+                }
+            },
+        )
+        root.put(
+            "pin_records",
+            JSONObject().apply {
+                for ((k, r) in pinRecords) {
+                    val obj = JSONObject()
+                        .put("fingerprint", r.fingerprint)
+                        .put("n", r.n)
+                        .put("accepted", r.accepted)
+                    if (!r.prev.isNullOrEmpty()) obj.put("prev", r.prev)
+                    put(k, obj)
+                }
+            },
+        )
+        root.put(
+            "pins_marks",
+            JSONObject().apply {
+                for ((k, v) in pinsMarks) put(k, v)
+            },
+        )
+        root.put(
+            "trust",
+            JSONObject()
+                .put("pinned_masters", JSONObject(trustState.pinnedMasters))
+                .put(
+                    "pending_changes",
+                    JSONObject().apply {
+                        for ((k, c) in trustState.pendingChanges) {
+                            put(
+                                k,
+                                JSONObject()
+                                    .put("user_id", c.userId)
+                                    .put("pinned", c.pinnedFingerprint)
+                                    .put("candidate", c.candidateFingerprint),
+                            )
+                        }
+                    },
+                )
+                .put("list_marks", encodeMarks(trustState.listMarks))
+                .put("bot_owners", JSONObject(trustState.botOwners))
+                .put("bot_list_marks", encodeMarks(trustState.botListMarks))
+                .put("pq_keys", JSONObject(trustState.pqKeys)),
+        )
+        return root.toString()
+    }
+
+    private fun encodeInboundMap(map: Map<String, InboundRoomSession>): JSONObject =
+        JSONObject().apply {
+            for ((k, v) in map) {
+                put(
+                    k,
+                    JSONObject()
+                        .put("pickle", v.pickle)
+                        .put("room_id", v.roomId)
+                        .put("sender_user", v.senderUser)
+                        .put("sender_device", v.senderDevice)
+                        .put("sender_key", v.senderKey)
+                        .put("first_index", v.firstIndex)
+                        .put("verified", v.verified)
+                        .put("from_backup", v.fromBackup),
+                )
+            }
+        }
+
+    private fun encodeMarks(map: Map<String, ListHighWaterMark>): JSONObject =
+        JSONObject().apply {
+            for ((k, m) in map) {
+                put(k, JSONObject().put("epoch", m.epoch).put("digest", m.digest).put("forked", m.forked))
+            }
+        }
+
+    companion object {
+        fun fromJsonString(text: String): CryptoSnapshot {
+            val root = JSONObject(text)
+            val snap = CryptoSnapshot(
+                deviceId = root.optString("device_id", ""),
+                registered = root.optBoolean("registered", false),
+                fallbackGenerated = root.optBoolean("fallback_generated", false),
+                accountPickle = root.optString("account_pickle", ""),
+                xwingSeedBase64 = root.optString("xwing_seed", ""),
+                xwingPublicBase64 = root.optString("xwing_public", ""),
+            )
+            root.optJSONObject("local_identity")?.let { id ->
+                snap.localIdentity = LocalMasterIdentity(
+                    tenantId = id.optString("tenant_id", ""),
+                    version = id.optLong("version", 0L),
+                    masterKeyBase64 = id.optString("master_key", ""),
+                    fingerprintHex = id.optString("fingerprint", ""),
+                    masterSeedBase64 = id.optString("master_seed", ""),
+                    backupPublicKeyBase64 = id.optString("backup_pub", ""),
+                    backupSeedBase64 = id.optString("backup_seed", ""),
+                    backupGeneration = id.optLong("backup_gen", 0L),
+                    pinsCounter = id.optLong("pins_counter", 0L),
+                )
+            }
+            root.optJSONObject("pending_setup")?.let { p ->
+                snap.pendingIdentitySetup = PendingIdentitySetup(
+                    tenantId = p.optString("tenant_id", ""),
+                    expectedVersion = p.optLong("expected_version", 0L),
+                    masterSeedBase64 = p.optString("master_seed", ""),
+                    backupSeedBase64 = p.optString("backup_seed", ""),
+                    recoverySecretBase64 = p.optString("recovery_secret", ""),
+                )
+            }
+            root.optJSONObject("pending_qr_adoption")?.let { q ->
+                snap.pendingQrAdoption = PendingQrAdoption(
+                    pairingId = q.optString("pairing_id", ""),
+                    expectedFingerprintHex = q.optString("expected_fp", ""),
+                    masterSeedBase64 = q.optString("master_seed", ""),
+                    backupSeedBase64 = q.optString("backup_seed", ""),
+                )
+            }
+            root.optJSONObject("olm_sessions")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optJSONObject(k) ?: continue
+                    snap.olmSessions[k] = OlmSessionEntry(v.optString("pickle", ""), v.optLong("used", 0L))
+                }
+            }
+            root.optJSONObject("outbound_sessions")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val roomId = keys.next()
+                    val v = obj.optJSONObject(roomId) ?: continue
+                    val sharedMap = LinkedHashMap<String, String>()
+                    v.optJSONObject("shared")?.let { s ->
+                        val sk = s.keys()
+                        while (sk.hasNext()) {
+                            val key = sk.next()
+                            sharedMap[key] = s.optString(key, "")
+                        }
+                    }
+                    snap.outboundSessions[roomId] = OutboundRoomSession(
+                        pickle = v.optString("pickle", ""),
+                        createdAtMs = v.optLong("created_at", 0L),
+                        shared = sharedMap,
+                    )
+                }
+            }
+            decodeInboundMap(root.optJSONObject("inbound_sessions"), snap.inboundSessions)
+            decodeInboundMap(root.optJSONObject("backup_covers"), snap.backupCovers)
+            root.optJSONArray("backup_queue")?.let { arr ->
+                for (i in 0 until arr.length()) snap.backupQueue += arr.optString(i, "")
+            }
+            root.optJSONObject("seen_indices")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    snap.seenIndices[k] = obj.optString(k, "")
+                }
+            }
+            root.optJSONObject("device_pins")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val p = obj.optJSONObject(k) ?: continue
+                    snap.devicePins[k] = DevicePin(p.optString("c", ""), p.optString("e", ""))
+                }
+            }
+            root.optJSONObject("pin_records")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val r = obj.optJSONObject(k) ?: continue
+                    val fp = r.optString("fingerprint", "")
+                    val n = r.optLong("n", 0L)
+                    if (fp.isNotEmpty() && n >= 1L) {
+                        snap.pinRecords[k] = ContactPinRecord(
+                            fingerprint = fp,
+                            n = n,
+                            accepted = r.optBoolean("accepted", false),
+                            prev = r.optString("prev", "").takeIf { it.isNotEmpty() },
+                        )
+                    }
+                }
+            }
+            root.optJSONObject("pins_marks")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    snap.pinsMarks[k] = obj.optLong(k, 0L)
+                }
+            }
+            root.optJSONObject("trust")?.let { t ->
+                copyStringMap(t.optJSONObject("pinned_masters"), snap.trustState.pinnedMasters)
+                t.optJSONObject("pending_changes")?.let { pc ->
+                    val keys = pc.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val item = pc.optJSONObject(k) ?: continue
+                        snap.trustState.pendingChanges[k] = PendingIdentityChange(
+                            userId = item.optString("user_id", k),
+                            pinnedFingerprint = item.optString("pinned", ""),
+                            candidateFingerprint = item.optString("candidate", ""),
+                        )
+                    }
+                }
+                decodeMarks(t.optJSONObject("list_marks"), snap.trustState.listMarks)
+                copyStringMap(t.optJSONObject("bot_owners"), snap.trustState.botOwners)
+                decodeMarks(t.optJSONObject("bot_list_marks"), snap.trustState.botListMarks)
+                copyStringMap(t.optJSONObject("pq_keys"), snap.trustState.pqKeys)
+            }
+            return snap
+        }
+
+        private fun decodeInboundMap(obj: JSONObject?, dst: MutableMap<String, InboundRoomSession>) {
+            if (obj == null) return
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optJSONObject(k) ?: continue
+                dst[k] = InboundRoomSession(
+                    pickle = v.optString("pickle", ""),
+                    roomId = v.optString("room_id", ""),
+                    senderUser = v.optString("sender_user", ""),
+                    senderDevice = v.optString("sender_device", ""),
+                    senderKey = v.optString("sender_key", ""),
+                    firstIndex = v.optLong("first_index", 0L),
+                    verified = v.optBoolean("verified", false),
+                    fromBackup = v.optBoolean("from_backup", false),
+                )
+            }
+        }
+
+        private fun decodeMarks(obj: JSONObject?, dst: MutableMap<String, ListHighWaterMark>) {
+            if (obj == null) return
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optJSONObject(k) ?: continue
+                dst[k] = ListHighWaterMark(
+                    epoch = v.optLong("epoch", 0L),
+                    digest = v.optString("digest", ""),
+                    forked = v.optBoolean("forked", false),
+                )
+            }
+        }
+
+        private fun copyStringMap(obj: JSONObject?, dst: MutableMap<String, String>) {
+            if (obj == null) return
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                dst[k] = obj.optString(k, "")
+            }
+        }
+    }
+}
+
+interface CryptoStorage {
+    fun pickleKey(): ByteArray
+    fun load(): CryptoSnapshot
+    fun save(snapshot: CryptoSnapshot)
+    fun seenOwner(slot: String): String?
+    fun recordSeenOwner(slot: String, messageId: String)
+    fun clear()
+}
+
+/** Pure JVM in-memory storage used by unit and interop tests. */
+class InMemoryCryptoStorage(
+    private val key: ByteArray = ByteArray(32).also { DEFAULT_RANDOM.nextBytes(it) },
+) : CryptoStorage {
+    private var serialized: String? = null
+    private val seen = LinkedHashMap<String, String>()
+    var loadCount: Int = 0
+        private set
+    var saveCount: Int = 0
+        private set
+
+    override fun pickleKey(): ByteArray = key.clone()
+
+    override fun load(): CryptoSnapshot {
+        loadCount++
+        return serialized?.let(CryptoSnapshot::fromJsonString) ?: CryptoSnapshot()
+    }
+
+    override fun save(snapshot: CryptoSnapshot) {
+        serialized = snapshot.toJsonString()
+        saveCount++
+    }
+
+    override fun seenOwner(slot: String): String? = seen[slot]
+
+    override fun recordSeenOwner(slot: String, messageId: String) {
+        if (slot !in seen) {
+            seen[slot] = messageId
+        }
+    }
+
+    override fun clear() {
+        serialized = null
+        seen.clear()
+    }
+
+    companion object {
+        private val DEFAULT_RANDOM = SecureRandom()
+    }
+}

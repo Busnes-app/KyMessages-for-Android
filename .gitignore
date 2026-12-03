@@ -2,6 +2,9 @@
 .idea/
 .claude/
 local.properties
+# Generated Rust / JNI native artifacts (built from source in CI; never committed).
+/native/kymessages-crypto/target/
+/app/src/main/jniLibs/
 *.iml
 build/
 app/build/
