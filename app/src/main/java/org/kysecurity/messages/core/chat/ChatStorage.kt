@@ -51,6 +51,7 @@ data class CachedMessage(
 class ChatSnapshot(
     val rooms: MutableMap<String, RoomSummary> = LinkedHashMap(),
     val messagesByRoom: MutableMap<String, MutableMap<String, CachedMessage>> = LinkedHashMap(),
+    val hasMoreByRoom: MutableMap<String, Boolean> = LinkedHashMap(),
 ) {
     fun toJsonString(): String {
         val roomsObj = JSONObject()
@@ -94,10 +95,15 @@ class ChatSnapshot(
             }
             msgsObj.put(roomId, arr)
         }
+        val hasMoreObj = JSONObject()
+        for ((roomId, more) in hasMoreByRoom) {
+            hasMoreObj.put(roomId, more)
+        }
         return JSONObject()
             .put("v", 1)
             .put("rooms", roomsObj)
             .put("messages", msgsObj)
+            .put("has_more", hasMoreObj)
             .toString()
     }
 
@@ -162,6 +168,13 @@ class ChatSnapshot(
                         )
                     }
                     snap.messagesByRoom[roomId] = map
+                }
+            }
+            root.optJSONObject("has_more")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val roomId = keys.next()
+                    snap.hasMoreByRoom[roomId] = obj.optBoolean(roomId, false)
                 }
             }
             return snap

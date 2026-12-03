@@ -39,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -89,6 +90,15 @@ fun ChatsTabContent(
     var error by remember { mutableStateOf<String?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var directory by remember { mutableStateOf<List<DirectoryUser>>(emptyList()) }
+
+    DisposableEffect(chatEngine) {
+        val unsubscribe = chatEngine.addCacheListener {
+            scope.launch {
+                rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
+            }
+        }
+        onDispose { unsubscribe() }
+    }
 
     fun refresh() {
         busy = true
@@ -348,6 +358,15 @@ private fun RoomConversationScreen(
                 loadingOlder = false
             }
         }
+    }
+
+    DisposableEffect(chatEngine, roomId) {
+        val unsubscribe = chatEngine.addCacheListener {
+            scope.launch {
+                messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
+            }
+        }
+        onDispose { unsubscribe() }
     }
 
     LaunchedEffect(roomId) { sync() }

@@ -1,7 +1,9 @@
 package org.kysecurity.messages
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +15,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -45,6 +48,23 @@ class MainActivity : ComponentActivity() {
     private var pendingUploadTarget: Pair<String, String?>? = null
     private var pendingDownloadDescriptor: FileAttachmentDescriptor? = null
     private var pendingDownloadAttachmentId: String? = null
+    private var notificationPermissionRequested = false
+
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) return@registerForActivityResult
+            val app = application as KyMessagesApp
+            val active = app.signInController.account.value ?: return@registerForActivityResult
+            val engine = app.chatEngineFor(active)
+            lifecycleScope.launch {
+                val unread = withContext(Dispatchers.IO) {
+                    runCatching { engine.cachedRooms().sumOf { it.unreadCount } }.getOrDefault(0)
+                }
+                if (unread > 0) {
+                    app.messageNotifier.showUnreadSummary(unread)
+                }
+            }
+        }
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
         val contents = result.contents
@@ -87,6 +107,7 @@ class MainActivity : ComponentActivity() {
         (pendingDownloadAttachmentId ?: pendingDownloadDescriptor?.blob?.attachmentId)?.let { id ->
             outState.putString(STATE_PENDING_DOWNLOAD_ATTACHMENT_ID, id)
         }
+        outState.putBoolean(STATE_NOTIFICATION_PERM_REQUESTED, notificationPermissionRequested)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -106,6 +127,7 @@ class MainActivity : ComponentActivity() {
                 pendingUploadTarget = uploadRoom to state.getString(STATE_PENDING_UPLOAD_REPLY)
             }
             pendingDownloadAttachmentId = state.getString(STATE_PENDING_DOWNLOAD_ATTACHMENT_ID)
+            notificationPermissionRequested = state.getBoolean(STATE_NOTIFICATION_PERM_REQUESTED, false)
         }
 
         val app = application as KyMessagesApp
@@ -158,6 +180,16 @@ class MainActivity : ComponentActivity() {
                             app.chatEngineFor(active)
                         }
                         LaunchedEffect(chatEngine) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !notificationPermissionRequested &&
+                                ContextCompat.checkSelfPermission(
+                                    this@MainActivity,
+                                    Manifest.permission.POST_NOTIFICATIONS,
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                notificationPermissionRequested = true
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
                             withContext(Dispatchers.IO) {
                                 runCatching { chatEngine.crypto.publishKeys() }
                                 runCatching {
@@ -354,5 +386,6 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_UPLOAD_ROOM = "pending_upload_room"
         const val STATE_PENDING_UPLOAD_REPLY = "pending_upload_reply"
         const val STATE_PENDING_DOWNLOAD_ATTACHMENT_ID = "pending_download_attachment_id"
+        const val STATE_NOTIFICATION_PERM_REQUESTED = "notification_perm_requested"
     }
 }

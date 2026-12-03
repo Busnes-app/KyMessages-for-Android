@@ -227,7 +227,11 @@ class ChatEngineTest {
                 (beforeSeq <= 0L || m.seq < beforeSeq) && (afterSeq <= 0L || m.seq > afterSeq)
             }
             val hasMore = filtered.size > limit
-            val page = if (hasMore) filtered.takeLast(limit) else filtered
+            val page = when {
+                !hasMore -> filtered
+                afterSeq > 0L -> filtered.take(limit)
+                else -> filtered.takeLast(limit)
+            }
             return MessagePage(messages = page, hasMore = hasMore)
         }
 
@@ -457,5 +461,58 @@ class ChatEngineTest {
             engine.sendTextMessage(roomA.id, "should reject wrong room")
         }
         assertTrue(engine.cachedMessages(roomA.id).isEmpty())
+    }
+
+    @Test
+    fun syncRoomPageCatchesUpAcrossMultiplePagesWithoutGaps() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("catchup")
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        for (i in 1..3) {
+            writer.sendTextMessage(room.id, "initial $i")
+        }
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        val initial = reader.syncRoomPage(room.id, limit = 3)
+        assertFalse(initial.hasMore)
+        assertEquals(listOf(1L, 2L, 3L), initial.messages.map { it.seq })
+
+        // More than one page (7 messages > limit=3) arrives before the next sync.
+        for (i in 4..10) {
+            writer.sendTextMessage(room.id, "later $i")
+        }
+
+        val caughtUp = reader.syncRoomPage(room.id, limit = 3)
+        assertFalse(caughtUp.hasMore)
+        assertEquals((1L..10L).toList(), caughtUp.messages.map { it.seq })
+    }
+
+    @Test
+    fun cacheListenerFiresWhenAttachmentUploadCommits() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("observer")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        engine.syncBootstrap()
+
+        val notifications = AtomicInteger(0)
+        val unsubscribe = engine.addCacheListener { notifications.incrementAndGet() }
+        try {
+            val uploaded = engine.sendEncryptedAttachment(
+                roomId = room.id,
+                filename = "doc.txt",
+                mimeType = "text/plain",
+                plaintextBytes = "hello".toByteArray(),
+            )
+            assertTrue("Cache listener must fire after attachment upload", notifications.get() >= 1)
+            assertTrue(engine.cachedMessages(room.id).any { it.id == uploaded.id })
+        } finally {
+            unsubscribe()
+        }
     }
 }
