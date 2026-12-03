@@ -49,6 +49,10 @@ class ChatEngine(
     private val bootstrapGeneration = AtomicLong(0L)
     private var lastCommittedBootstrapGen = 0L
     private val reconcileOlderCursorByRoom = ConcurrentHashMap<String, Int>()
+    private val roomSyncLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+    private fun roomSyncLock(roomId: String): ReentrantLock =
+        roomSyncLocks.computeIfAbsent(roomId) { ReentrantLock() }
 
     /**
      * Marks this engine instance closed under [cacheLock] so any in-flight blocking operation
@@ -151,7 +155,8 @@ class ChatEngine(
                 if (snap.hasMoreByRoom.keys.retainAll(activeIds)) dirty = true
                 if (snap.syncedSeqByRoom.keys.retainAll(activeIds)) dirty = true
                 if (snap.oldestSyncedSeqByRoom.keys.retainAll(activeIds)) dirty = true
-                if (snap.dmPeerByRoom.keys.retainAll(activeIds)) dirty = true
+                // Keep dmPeerByRoom trust pins intact across bootstrap refreshes so a compromised
+                // server cannot clear an established DM binding by omitting and re-adding a room.
                 reconcileOlderCursorByRoom.keys.retainAll(activeIds)
                 if (dirty) {
                     try {
@@ -244,7 +249,7 @@ class ChatEngine(
      * Uses `syncedSeqByRoom[roomId]` (the last contiguous server-sync sequence, kept separate
      * from locally sent messages) so local sends before catch-up never skip incoming messages.
      */
-    fun syncRoomPage(roomId: String, limit: Int = 50): RoomSyncPage {
+    fun syncRoomPage(roomId: String, limit: Int = 50): RoomSyncPage = roomSyncLock(roomId).withLock {
         runCatching { crypto.receiveToDevice() }
         val (prevSyncedSeq, existingCached) = withCacheRead { snap ->
             val synced = snap.syncedSeqByRoom[roomId] ?: 0L
@@ -297,7 +302,8 @@ class ChatEngine(
             if (stateFetchOk) {
                 for (cached in toReconcile) {
                     val fresh = stateById[cached.id]
-                    if (fresh == null || fresh.deleted || fresh.roomId != roomId) {
+                    if (fresh == null || fresh.deleted || (fresh.roomId.isNotEmpty() && fresh.roomId != roomId)) {
+                        locallyDeletedMessages += deletedKey(roomId, cached.id)
                         updates[cached.id] = cached.copy(
                             body = "",
                             replyToId = null,
@@ -402,7 +408,7 @@ class ChatEngine(
                 }
             }
         }
-        return RoomSyncPage(messages = writeResult.messages, hasMore = writeResult.hasMore)
+        RoomSyncPage(messages = writeResult.messages, hasMore = writeResult.hasMore)
     }
 
     /**
@@ -410,43 +416,44 @@ class ChatEngine(
      * fetched-page boundary (or an explicit [beforeSeq] override), decrypts, and merges into the
      * local cache.
      */
-    fun loadOlderMessages(roomId: String, limit: Int = 50, beforeSeq: Long? = null): RoomSyncPage {
-        val cursor = beforeSeq ?: withCacheRead { snap ->
-            snap.oldestSyncedSeqByRoom[roomId]?.takeIf { it > 0L }
-                ?: snap.messagesByRoom[roomId]?.values?.minOfOrNull { it.seq }
-        }
-        if (cursor == null || cursor <= 1L) {
-            val existing = withCacheWrite { snap ->
-                snap.hasMoreByRoom[roomId] = false
-                snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
+    fun loadOlderMessages(roomId: String, limit: Int = 50, beforeSeq: Long? = null): RoomSyncPage =
+        roomSyncLock(roomId).withLock {
+            val cursor = beforeSeq ?: withCacheRead { snap ->
+                snap.oldestSyncedSeqByRoom[roomId]?.takeIf { it > 0L }
+                    ?: snap.messagesByRoom[roomId]?.values?.minOfOrNull { it.seq }
             }
-            return RoomSyncPage(messages = existing, hasMore = false)
-        }
-        runCatching { crypto.receiveToDevice() }
-        val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
-        val matched = page.messages.filter { it.roomId == roomId }
-        val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
-        val oldestFetched = matched.minOfOrNull { it.seq }
-        val merged = withCacheWrite { snap ->
-            val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
-            for ((id, cached) in decrypted) {
-                applyCachedUpdate(roomId, map, id, cached)
+            if (cursor == null || cursor <= 1L) {
+                val existing = withCacheWrite { snap ->
+                    snap.hasMoreByRoom[roomId] = false
+                    snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
+                }
+                return@withLock RoomSyncPage(messages = existing, hasMore = false)
             }
-            if (oldestFetched != null) {
-                val prevOldest = snap.oldestSyncedSeqByRoom[roomId]
-                if (beforeSeq == null || prevOldest == null || prevOldest <= 0L || beforeSeq == prevOldest) {
-                    snap.oldestSyncedSeqByRoom[roomId] = if (prevOldest == null || prevOldest <= 0L) {
-                        oldestFetched
-                    } else {
-                        minOf(prevOldest, oldestFetched)
+            runCatching { crypto.receiveToDevice() }
+            val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
+            val matched = page.messages.filter { it.roomId == roomId }
+            val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
+            val oldestFetched = matched.minOfOrNull { it.seq }
+            val merged = withCacheWrite { snap ->
+                val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
+                for ((id, cached) in decrypted) {
+                    applyCachedUpdate(roomId, map, id, cached)
+                }
+                if (oldestFetched != null) {
+                    val prevOldest = snap.oldestSyncedSeqByRoom[roomId]
+                    if (beforeSeq == null || prevOldest == null || prevOldest <= 0L || beforeSeq == prevOldest) {
+                        snap.oldestSyncedSeqByRoom[roomId] = if (prevOldest == null || prevOldest <= 0L) {
+                            oldestFetched
+                        } else {
+                            minOf(prevOldest, oldestFetched)
+                        }
                     }
                 }
+                snap.hasMoreByRoom[roomId] = page.hasMore
+                map.values.sortedBy { it.seq }
             }
-            snap.hasMoreByRoom[roomId] = page.hasMore
-            map.values.sortedBy { it.seq }
+            RoomSyncPage(messages = merged, hasMore = page.hasMore)
         }
-        return RoomSyncPage(messages = merged, hasMore = page.hasMore)
-    }
 
     fun sendTextMessage(
         roomId: String,
@@ -662,10 +669,13 @@ class ChatEngine(
         val stale = local.filter { it.message.id !in validIds }
         if (stale.isNotEmpty()) {
             val refreshed = LinkedHashMap<Pair<String, String>, CachedMessage>()
+            val tombstoned = ArrayList<SearchHit>()
             val removed = ArrayList<SearchHit>()
             for (hit in stale) {
                 val fresh = stateById[hit.message.id]
-                if (fresh == null || fresh.deleted || fresh.roomId != hit.roomId) {
+                if (fresh != null && fresh.deleted && (fresh.roomId.isEmpty() || fresh.roomId == hit.roomId)) {
+                    tombstoned += hit
+                } else if (fresh == null || (fresh.roomId.isNotEmpty() && fresh.roomId != hit.roomId)) {
                     removed += hit
                 } else if (fresh.editedAtMs != null && fresh.editedAtMs != hit.message.editedAtMs) {
                     // Retain edited messages in the timeline by refetching instead of deleting them.
@@ -675,11 +685,30 @@ class ChatEngine(
                     }
                 }
             }
-            if (removed.isNotEmpty() || refreshed.isNotEmpty()) {
+            if (tombstoned.isNotEmpty() || removed.isNotEmpty() || refreshed.isNotEmpty()) {
+                for (hit in tombstoned) {
+                    locallyDeletedMessages += deletedKey(hit.roomId, hit.message.id)
+                }
+                for (hit in removed) {
+                    locallyDeletedMessages += deletedKey(hit.roomId, hit.message.id)
+                }
                 val changed = cacheLock.withLock {
                     if (closed.get()) return@withLock false
                     val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
                     var dirty = false
+                    for (hit in tombstoned) {
+                        val current = snap.messagesByRoom[hit.roomId]?.get(hit.message.id)
+                        if (current != null && current.state != DecryptState.DELETED) {
+                            snap.messagesByRoom[hit.roomId]!![hit.message.id] = current.copy(
+                                body = "",
+                                replyToId = null,
+                                state = DecryptState.DELETED,
+                                filesJson = null,
+                                rawEnvelope = null,
+                            )
+                            dirty = true
+                        }
+                    }
                     for (hit in removed) {
                         val current = snap.messagesByRoom[hit.roomId]?.get(hit.message.id)
                         if (current != null && current.editedAtMs == hit.message.editedAtMs) {
