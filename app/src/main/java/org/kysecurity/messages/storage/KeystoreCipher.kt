@@ -1,0 +1,86 @@
+package org.kysecurity.messages.storage
+
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
+import java.nio.ByteBuffer
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Seals small secrets under a hardware-backed AES-256-GCM key in the Android Keystore.
+ * Requests StrongBox when available and falls back to the platform TEE otherwise.
+ */
+class KeystoreCipher(private val alias: String) {
+    fun seal(plaintext: ByteArray, aad: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        cipher.updateAAD(aad)
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext)
+        return ByteBuffer.allocate(1 + iv.size + ciphertext.size)
+            .put(iv.size.toByte())
+            .put(iv)
+            .put(ciphertext)
+            .array()
+    }
+
+    fun open(sealed: ByteArray, aad: ByteArray): ByteArray {
+        require(sealed.size > 1 + IV_BYTES + TAG_BYTES) { "Sealed blob truncated" }
+        val ivLen = sealed[0].toInt() and 0xFF
+        require(ivLen == IV_BYTES && sealed.size > 1 + ivLen + TAG_BYTES) { "Invalid IV length" }
+        val iv = sealed.copyOfRange(1, 1 + ivLen)
+        val ciphertext = sealed.copyOfRange(1 + ivLen, sealed.size)
+        val key = existingKey() ?: error("Keystore key missing")
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, iv))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(ciphertext)
+    }
+
+    fun deleteKey() {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        if (ks.containsAlias(alias)) ks.deleteEntry(alias)
+    }
+
+    private fun existingKey(): SecretKey? {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        return ks.getKey(alias, null) as? SecretKey
+    }
+
+    private fun getOrCreateKey(): SecretKey {
+        existingKey()?.let { return it }
+        return try {
+            generateKey(strongBox = true)
+        } catch (_: StrongBoxUnavailableException) {
+            generateKey(strongBox = false)
+        }
+    }
+
+    private fun generateKey(strongBox: Boolean): SecretKey {
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .setIsStrongBoxBacked(strongBox)
+            .build()
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER).run {
+            init(spec)
+            generateKey()
+        }
+    }
+
+    companion object {
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val IV_BYTES = 12
+        private const val TAG_BYTES = 16
+    }
+}

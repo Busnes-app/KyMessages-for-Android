@@ -1,0 +1,7 @@
+KyMessages is the native Android client for self-hosted KyMessages servers.
+
+- End-to-end encrypted team channels, direct messages, files, and calls.
+- Sign in through your server's KyIdentity single sign-on or pair a device by QR code.
+- Credentials and encryption keys are sealed on the device in Android Keystore.
+- On-device search only; notifications never carry plaintext message previews.
+- No Google Play Services, no analytics, and no third-party tracking SDKs.

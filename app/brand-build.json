@@ -1,0 +1,151 @@
+{
+  "suite": "Ky",
+  "defaultTheme": "system",
+  "strings": {
+    "operatorLine": "Built on Ky Technologies.",
+    "technologyLine": "Built on Ky Technologies.",
+    "encryptedMailSubject": "[Encrypted] Email Sent by KyPost"
+  },
+  "products": {
+    "kypost": {
+      "title": "KyPost",
+      "manifest": {
+        "name": "KyPost",
+        "short_name": "KyPost"
+      },
+      "native": {
+        "name": "KyPost",
+        "launcherLabel": "KyPost"
+      },
+      "store": {
+        "title": "KyPost"
+      }
+    },
+    "kydrive": {
+      "title": "KyDrive",
+      "manifest": {
+        "name": "KyDrive",
+        "short_name": "KyDrive"
+      },
+      "native": {
+        "name": "KyDrive",
+        "launcherLabel": "KyDrive"
+      },
+      "store": {
+        "title": "KyDrive"
+      }
+    },
+    "kycalendar": {
+      "title": "KyCalendar",
+      "manifest": {
+        "name": "KyCalendar",
+        "short_name": "KyCalendar"
+      },
+      "native": {
+        "name": "KyCalendar",
+        "launcherLabel": "KyCalendar"
+      },
+      "store": {
+        "title": "KyCalendar"
+      }
+    },
+    "kynotes": {
+      "title": "KyNotes",
+      "manifest": {
+        "name": "KyNotes",
+        "short_name": "KyNotes"
+      },
+      "native": {
+        "name": "KyNotes",
+        "launcherLabel": "KyNotes"
+      },
+      "store": {
+        "title": "KyNotes"
+      }
+    },
+    "kymessage": {
+      "title": "KyMessages",
+      "manifest": {
+        "name": "KyMessages",
+        "short_name": "KyMessages"
+      },
+      "native": {
+        "name": "KyMessages",
+        "launcherLabel": "KyMessages"
+      },
+      "store": {
+        "title": "KyMessages"
+      }
+    },
+    "kyvault": {
+      "title": "KyVault",
+      "manifest": {
+        "name": "KyVault",
+        "short_name": "KyVault"
+      },
+      "native": {
+        "name": "KyVault",
+        "launcherLabel": "KyVault"
+      },
+      "store": {
+        "title": "KyVault"
+      }
+    },
+    "kyidentity": {
+      "title": "KyIdentity",
+      "manifest": {
+        "name": "KyIdentity",
+        "short_name": "KyIdentity"
+      },
+      "native": {
+        "name": "KyIdentity",
+        "launcherLabel": "KyIdentity"
+      },
+      "store": {
+        "title": "KyIdentity"
+      }
+    },
+    "kyverify": {
+      "title": "KyVerify",
+      "manifest": {
+        "name": "KyVerify",
+        "short_name": "KyVerify"
+      },
+      "native": {
+        "name": "KyVerify",
+        "launcherLabel": "KyVerify"
+      },
+      "store": {
+        "title": "KyVerify"
+      }
+    },
+    "kyauth": {
+      "title": "KyAuth",
+      "manifest": {
+        "name": "KyAuth",
+        "short_name": "KyAuth"
+      },
+      "native": {
+        "name": "KyAuth",
+        "launcherLabel": "KyAuth"
+      },
+      "store": {
+        "title": "KyAuth"
+      }
+    },
+    "kyvault-extension": {
+      "title": "KyVault",
+      "manifest": {
+        "name": "KyVault",
+        "short_name": "KyVault"
+      },
+      "native": {
+        "name": "KyVault",
+        "launcherLabel": "KyVault"
+      },
+      "store": {
+        "title": "KyVault"
+      }
+    }
+  }
+}

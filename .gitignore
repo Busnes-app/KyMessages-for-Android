@@ -1,0 +1,14 @@
+.gradle/
+.idea/
+.claude/
+local.properties
+*.iml
+build/
+app/build/
+app/.cifuzz-corpus/
+captures/
+*.hprof
+*.jks
+*.keystore
+keystore.properties
+.DS_Store
