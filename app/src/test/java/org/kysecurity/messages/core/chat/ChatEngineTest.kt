@@ -907,4 +907,84 @@ class ChatEngineTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    fun syncBootstrapDoesNotEvictRoomCreatedConcurrently() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val fetchedLatch = CountDownLatch(1)
+        val releaseBootstrapLatch = CountDownLatch(1)
+        var pauseNextBootstrap = false
+        val chatApi = object : FakeChatServer() {
+            override fun bootstrap(): BootstrapPayload {
+                val payload = super.bootstrap()
+                if (pauseNextBootstrap) {
+                    pauseNextBootstrap = false
+                    fetchedLatch.countDown()
+                    assertTrue("Timed out waiting for concurrent createChannel", releaseBootstrapLatch.await(5, TimeUnit.SECONDS))
+                }
+                return payload
+            }
+        }
+        val existingRoom = chatApi.createChannel("general")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        pauseNextBootstrap = true
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val bootFuture = executor.submit<List<RoomSummary>> { engine.syncBootstrap() }
+            assertTrue("Bootstrap did not reach fetch pause", fetchedLatch.await(5, TimeUnit.SECONDS))
+
+            // Create a new channel and send a message while the older bootstrap response is in flight.
+            val created = engine.createChannel("brand-new")
+            val sent = engine.sendTextMessage(created.id, "first message")
+            releaseBootstrapLatch.countDown()
+
+            val returnedRooms = bootFuture.get(5, TimeUnit.SECONDS)
+            assertTrue(returnedRooms.any { it.id == existingRoom.id })
+            assertTrue(returnedRooms.any { it.id == created.id })
+            assertTrue(engine.cachedRooms().any { it.id == created.id })
+            assertEquals(listOf(sent.id), engine.cachedMessages(created.id).map { it.id })
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun syncRoomPageBoundsReconciliationBatchSizeAndRotatesOlderHistory() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val stateBatches = ArrayList<List<String>>()
+        val chatApi = object : FakeChatServer() {
+            override fun messageStates(ids: List<String>): List<MessageFreshness> {
+                stateBatches += ids
+                return super.messageStates(ids)
+            }
+        }
+        val room = chatApi.createChannel("large-history")
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Populate 140 messages (> MAX_RECONCILE_PER_SYNC = 100) and load all into local cache.
+        val allMsgs = (1..140).map { i -> remote.sendTextMessage(room.id, "msg-$i") }
+        local.syncRoomPage(room.id, limit = 50)
+        local.loadOlderMessages(room.id, limit = 50)
+        local.loadOlderMessages(room.id, limit = 50)
+        assertEquals(140, local.cachedMessages(room.id).size)
+
+        // Delete the very oldest message (msg-1) remotely and clear recorded state batches.
+        remote.deleteMessage(room.id, allMsgs.first().id)
+        stateBatches.clear()
+
+        // First sync reconciles at most MAX_RECONCILE_PER_SYNC (100) IDs: 50 newest + 50 older.
+        local.syncRoomPage(room.id, limit = 50)
+        assertEquals(1, stateBatches.size)
+        assertEquals(ChatEngine.MAX_RECONCILE_PER_SYNC, stateBatches.single().size)
+
+        // Second sync rotates through the remaining older slice and reconciles msg-1 as DELETED.
+        local.syncRoomPage(room.id, limit = 50)
+        assertEquals(2, stateBatches.size)
+        assertEquals(ChatEngine.MAX_RECONCILE_PER_SYNC, stateBatches[1].size)
+        assertEquals(DecryptState.DELETED, local.cachedMessages(room.id).first { it.id == allMsgs.first().id }.state)
+    }
 }

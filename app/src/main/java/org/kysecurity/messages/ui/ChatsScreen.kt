@@ -407,14 +407,18 @@ private fun RoomConversationScreen(
     DisposableEffect(chatEngine, roomId) {
         val unsubscribe = chatEngine.addCacheListener {
             scope.launch {
-                messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
+                val page = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
+                messages = page.messages
+                hasMore = page.hasMore
             }
         }
         onDispose { unsubscribe() }
     }
 
     LaunchedEffect(roomId) {
-        messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
+        val cached = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
+        messages = cached.messages
+        hasMore = cached.hasMore
         sync()
     }
 

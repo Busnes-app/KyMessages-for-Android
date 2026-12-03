@@ -11,6 +11,7 @@ import org.kysecurity.messages.core.crypto.SealedRoomMessage
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -41,6 +42,9 @@ class ChatEngine(
     private var cachedSnapshot: ChatSnapshot? = null
     private val cacheListeners = CopyOnWriteArrayList<() -> Unit>()
     private val locallyDeletedMessages = ConcurrentHashMap.newKeySet<String>()
+    private val roomMutationVersion = AtomicLong(0L)
+    private val localRoomCreations = ConcurrentHashMap<String, Long>()
+    private val reconcileOlderCursorByRoom = ConcurrentHashMap<String, Int>()
 
     /**
      * Registers a listener invoked after any committed local cache update (sync, send, upload,
@@ -78,20 +82,33 @@ class ChatEngine(
     fun syncBootstrap(): List<RoomSummary> {
         // Drain any pending to-device room keys before updating room summaries.
         runCatching { crypto.receiveToDevice() }
+        val startedAtVersion = roomMutationVersion.get()
         val boot = chatApi.bootstrap()
-        withCacheWrite { snap ->
+        return withCacheWrite { snap ->
+            val preservedRooms = LinkedHashMap<String, RoomSummary>()
+            for ((roomId, createdVersion) in localRoomCreations.entries) {
+                if (createdVersion > startedAtVersion) {
+                    snap.rooms[roomId]?.let { preservedRooms[roomId] = it }
+                }
+            }
             snap.rooms.clear()
             for (r in boot.rooms) {
                 snap.rooms[r.id] = r
+                localRoomCreations.remove(r.id)
             }
-            // Drop cached messages for rooms the user is no longer in.
-            val activeIds = boot.rooms.map { it.id }.toSet()
+            for ((roomId, room) in preservedRooms) {
+                snap.rooms.putIfAbsent(roomId, room)
+            }
+            // Drop cached messages for rooms the user is no longer in, while preserving any room
+            // created locally after this bootstrap request began.
+            val activeIds = snap.rooms.keys.toSet()
             snap.messagesByRoom.keys.retainAll(activeIds)
             snap.hasMoreByRoom.keys.retainAll(activeIds)
             snap.syncedSeqByRoom.keys.retainAll(activeIds)
             snap.oldestSyncedSeqByRoom.keys.retainAll(activeIds)
+            reconcileOlderCursorByRoom.keys.retainAll(activeIds)
+            snap.rooms.values.toList()
         }
-        return boot.rooms
     }
 
     fun listDirectoryUsers(): List<DirectoryUser> = chatApi.listUsers()
@@ -99,6 +116,7 @@ class ChatEngine(
     fun createChannel(name: String, topic: String = "", isPrivate: Boolean = false, memberIds: List<String> = emptyList()): RoomSummary {
         val created = chatApi.createChannel(name, topic, isPrivate, memberIds)
         withCacheWrite { snap ->
+            localRoomCreations[created.id] = roomMutationVersion.incrementAndGet()
             snap.rooms[created.id] = created
         }
         return created
@@ -107,6 +125,7 @@ class ChatEngine(
     fun startDm(targetUserId: String): RoomSummary {
         val dm = chatApi.getOrCreateDm(targetUserId)
         withCacheWrite { snap ->
+            localRoomCreations[dm.id] = roomMutationVersion.incrementAndGet()
             snap.rooms[dm.id] = dm
         }
         return dm
@@ -116,6 +135,14 @@ class ChatEngine(
 
     fun cachedMessages(roomId: String): List<CachedMessage> = withCacheRead { snap ->
         snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
+    }
+
+    fun cachedRoomPage(roomId: String): RoomSyncPage = withCacheRead { snap ->
+        val msgs = snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
+        val oldestBoundary = snap.oldestSyncedSeqByRoom[roomId]
+            ?: (msgs.firstOrNull()?.seq ?: 0L)
+        val moreOlder = snap.hasMoreByRoom[roomId] ?: (oldestBoundary > 1L)
+        RoomSyncPage(messages = msgs, hasMore = moreOlder)
     }
 
     /**
@@ -178,8 +205,13 @@ class ChatEngine(
             updates[w.id] = openWireMessage(roomId, w)
         }
 
-        // Reconcile edits/deletes for previously cached non-deleted messages not already refreshed.
-        val toReconcile = existingCached.filter { it.state != DecryptState.DELETED && it.id !in updates }
+        // Reconcile edits/deletes for a bounded subset of previously cached non-deleted messages
+        // (newest window plus a rotating slice of older history) so foreground polling stays O(1)
+        // regardless of how much older history has been loaded.
+        val allCandidates = existingCached
+            .filter { it.state != DecryptState.DELETED && it.id !in updates }
+            .sortedByDescending { it.seq }
+        val toReconcile = selectBoundedReconcileSlice(roomId, allCandidates)
         if (toReconcile.isNotEmpty()) {
             val stateById = LinkedHashMap<String, MessageFreshness>()
             var stateFetchOk = true
@@ -540,6 +572,26 @@ class ChatEngine(
 
     private fun deletedKey(roomId: String, messageId: String): String = "$roomId\n$messageId"
 
+    private fun selectBoundedReconcileSlice(
+        roomId: String,
+        descendingCandidates: List<CachedMessage>,
+    ): List<CachedMessage> {
+        if (descendingCandidates.size <= MAX_RECONCILE_PER_SYNC) {
+            reconcileOlderCursorByRoom.remove(roomId)
+            return descendingCandidates
+        }
+        val recent = descendingCandidates.take(RECENT_RECONCILE_WINDOW)
+        val older = descendingCandidates.drop(RECENT_RECONCILE_WINDOW)
+        val olderBudget = MAX_RECONCILE_PER_SYNC - recent.size
+        val start = (reconcileOlderCursorByRoom[roomId] ?: 0) % older.size
+        val olderSlice = ArrayList<CachedMessage>(olderBudget)
+        for (i in 0 until minOf(olderBudget, older.size)) {
+            olderSlice += older[(start + i) % older.size]
+        }
+        reconcileOlderCursorByRoom[roomId] = (start + olderSlice.size) % older.size
+        return recent + olderSlice
+    }
+
     /**
      * Merges [incoming] into [map] without letting an older concurrent fetch resurrect a deleted
      * message or revert a newer edit.
@@ -683,6 +735,8 @@ class ChatEngine(
     companion object {
         private const val MAX_CATCHUP_PAGES = 20
         private const val STATE_BATCH_SIZE = 100
+        internal const val MAX_RECONCILE_PER_SYNC = 100
+        private const val RECENT_RECONCILE_WINDOW = 50
 
         /**
          * Memory-safe cap for in-memory attachment encryption, upload, download, and decryption on
