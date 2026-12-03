@@ -12,6 +12,7 @@ import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.LoginOutcome
 import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.SignedInSession
+import org.kysecurity.messages.core.VerifiedPairing
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -47,6 +48,9 @@ class SignInController(
 
     private val _pendingMfa = MutableStateFlow<PendingMfa?>(null)
     val pendingMfa: StateFlow<PendingMfa?> = _pendingMfa.asStateFlow()
+
+    @Volatile
+    private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null
 
     fun clearError() {
         _error.value = null
@@ -122,7 +126,14 @@ class SignInController(
         _error.value = null
         scope.launch(ioDispatcher) {
             try {
-                val session = authApi.redeemPairing(payload, deviceName)
+                // Reuse the already-issued session token if /api/auth/me failed on a prior attempt
+                // so a single-use pairing secret is never lost to a transient profile fetch error.
+                val cached = pendingPairing?.takeIf { it.first == payload }?.second
+                val verified = cached ?: authApi.verifyPairing(payload, deviceName).also {
+                    pendingPairing = payload to it
+                }
+                val session = authApi.completePairing(verified)
+                pendingPairing = null
                 commitSession(session)
             } catch (e: Exception) {
                 _error.value = e.message ?: "Device pairing failed."
@@ -138,6 +149,7 @@ class SignInController(
         _account.value = null
         _awaitingSsoPair.value = false
         _pendingMfa.value = null
+        pendingPairing = null
         _error.value = null
         if (previous != null && previous.sessionToken.isNotEmpty()) {
             scope.launch(ioDispatcher) {

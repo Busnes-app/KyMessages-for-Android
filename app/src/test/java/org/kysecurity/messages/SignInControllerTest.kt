@@ -21,22 +21,39 @@ import org.kysecurity.messages.storage.StoredAccount
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 class SignInControllerTest {
     private lateinit var server: HttpServer
     private lateinit var origin: String
     private lateinit var scope: CoroutineScope
+    private val verifyCalls = AtomicInteger(0)
+    private val failMeCallsRemaining = AtomicInteger(0)
 
     @Before
     fun setUp() {
+        verifyCalls.set(0)
+        failMeCallsRemaining.set(0)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/api/devices/pair/verify") { ex ->
-            val body = """{"paired":true,"session_token":"tok-pair-1","device_name":"TestPhone"}""".toByteArray(StandardCharsets.UTF_8)
-            ex.sendResponseHeaders(200, body.size.toLong())
+            val call = verifyCalls.incrementAndGet()
+            val (code, text) = if (call == 1) {
+                200 to """{"paired":true,"session_token":"tok-pair-1","device_name":"TestPhone"}"""
+            } else {
+                400 to """{"error":"pairing secret already consumed"}"""
+            }
+            val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(code, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/auth/me") { ex ->
+            if (failMeCallsRemaining.getAndDecrement() > 0) {
+                val err = """{"error":"temporary outage"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(503, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
             val body = JSONObject()
                 .put("authenticated", true)
                 .put("user", JSONObject().put("id", "u-1").put("username", "alice").put("display_name", "Alice").put("role", "user"))
@@ -94,5 +111,37 @@ class SignInControllerTest {
         assertNull(controller.account.value)
         assertNull(persisted)
         assertTrue(events.contains("cleared"))
+    }
+
+    @Test
+    fun retainsVerifiedPairingTokenWhenProfileFetchFailsSoRetryDoesNotReRedeemSecret() {
+        failMeCallsRemaining.set(1)
+        var persisted: StoredAccount? = null
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+
+        val payload = PairPayload(
+            origin = origin,
+            secret = "0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        // First attempt consumes the single-use secret, then fails on /api/auth/me.
+        controller.pairDevice(payload, deviceName = "TestPhone")
+        assertNull(controller.account.value)
+        assertNotNull(controller.error.value)
+        assertEquals(1, verifyCalls.get())
+
+        // Retry completes profile fetch using the retained token without calling /verify again.
+        controller.pairDevice(payload, deviceName = "TestPhone")
+        assertEquals(1, verifyCalls.get())
+        assertNull(controller.error.value)
+        assertNotNull(controller.account.value)
+        assertEquals("tok-pair-1", controller.account.value!!.sessionToken)
+        assertEquals("Alice", controller.account.value!!.displayName)
     }
 }

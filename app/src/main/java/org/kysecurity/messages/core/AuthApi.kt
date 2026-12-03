@@ -39,6 +39,13 @@ data class SignedInSession(
     val user: AccountProfile,
 )
 
+data class VerifiedPairing(
+    val origin: String,
+    val pin: String?,
+    val sessionToken: String,
+    val deviceName: String,
+)
+
 sealed class LoginOutcome {
     data class Authenticated(val session: SignedInSession) : LoginOutcome()
     data class MfaRequired(val origin: String, val pin: String?, val mfaToken: String) : LoginOutcome()
@@ -137,7 +144,7 @@ class AuthApi(
             ?: throw AuthApiException(resp.code, "Server returned an unsafe SSO redirect URL")
     }
 
-    fun redeemPairing(payload: PairPayload, deviceName: String = "Android"): SignedInSession {
+    fun verifyPairing(payload: PairPayload, deviceName: String = "Android"): VerifiedPairing {
         val validOrigin = requireOrigin(payload.origin)
         val cleanName = deviceName.trim().ifEmpty { "Android" }.take(128)
         val body = JSONObject()
@@ -163,16 +170,28 @@ class AuthApi(
             throw AuthApiException(resp.code, "Server did not issue a session token")
         }
         val assignedName = json.optString("device_name", cleanName).ifBlank { cleanName }
-        val profile = fetchMe(validOrigin, token, payload.pin)
-        return SignedInSession(
+        return VerifiedPairing(
             origin = validOrigin,
             pin = payload.pin,
             sessionToken = token,
             deviceName = assignedName,
+        )
+    }
+
+    fun completePairing(verified: VerifiedPairing): SignedInSession {
+        val profile = fetchMe(verified.origin, verified.sessionToken, verified.pin)
+        return SignedInSession(
+            origin = verified.origin,
+            pin = verified.pin,
+            sessionToken = verified.sessionToken,
+            deviceName = verified.deviceName,
             paired = true,
             user = profile,
         )
     }
+
+    fun redeemPairing(payload: PairPayload, deviceName: String = "Android"): SignedInSession =
+        completePairing(verifyPairing(payload, deviceName))
 
     fun loginWithPassword(
         origin: String,
