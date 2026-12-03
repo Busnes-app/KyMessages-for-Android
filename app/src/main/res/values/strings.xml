@@ -89,6 +89,9 @@
     <string name="e2ee_comparison_code">Confirmation code</string>
     <string name="e2ee_qr_check_button">Check verification status</string>
     <string name="e2ee_qr_confirm_button">Codes match — approve</string>
+    <string name="e2ee_qr_code_description">Device verification QR code</string>
+    <string name="e2ee_qr_copy_button">Copy verification code</string>
+    <string name="e2ee_qr_copied">Verification code copied.</string>
     <string name="e2ee_identity_changes_heading">Contact key changes</string>
     <string name="e2ee_identity_changed_for">Encryption key changed for %1$s</string>
     <string name="e2ee_fingerprint_previous">Previous</string>

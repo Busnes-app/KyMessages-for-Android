@@ -72,21 +72,8 @@ fun ChatsTabContent(
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
-    if (selectedRoomId != null) {
-        val room = chatEngine.cachedRooms().firstOrNull { it.id == selectedRoomId }
-        RoomConversationScreen(
-            chatEngine = chatEngine,
-            roomId = selectedRoomId,
-            roomName = room?.name ?: selectedRoomId,
-            onBack = { onSelectRoom(null) },
-            onRequestPickAttachment = { replyId -> onRequestPickAttachment(selectedRoomId, replyId) },
-            onDownloadAttachment = onDownloadAttachment,
-        )
-        return
-    }
-
     val scope = rememberCoroutineScope()
-    var rooms by remember { mutableStateOf(chatEngine.cachedRooms()) }
+    var rooms by remember(chatEngine) { mutableStateOf<List<RoomSummary>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -115,7 +102,23 @@ fun ChatsTabContent(
         }
     }
 
-    LaunchedEffect(chatEngine) { refresh() }
+    LaunchedEffect(chatEngine) {
+        rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
+        refresh()
+    }
+
+    if (selectedRoomId != null) {
+        val room = rooms.firstOrNull { it.id == selectedRoomId }
+        RoomConversationScreen(
+            chatEngine = chatEngine,
+            roomId = selectedRoomId,
+            roomName = room?.name ?: selectedRoomId,
+            onBack = { onSelectRoom(null) },
+            onRequestPickAttachment = { replyId -> onRequestPickAttachment(selectedRoomId, replyId) },
+            onDownloadAttachment = onDownloadAttachment,
+        )
+        return
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -196,7 +199,7 @@ fun ChatsTabContent(
                 scope.launch {
                     try {
                         val created = withContext(Dispatchers.IO) { chatEngine.createChannel(name) }
-                        rooms = chatEngine.cachedRooms()
+                        rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
                         onSelectRoom(created.id)
                     } catch (e: Exception) {
                         error = e.message ?: "Could not create channel."
@@ -208,7 +211,7 @@ fun ChatsTabContent(
                 scope.launch {
                     try {
                         val dm = withContext(Dispatchers.IO) { chatEngine.startDm(userId) }
-                        rooms = chatEngine.cachedRooms()
+                        rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
                         onSelectRoom(dm.id)
                     } catch (e: Exception) {
                         error = e.message ?: "Could not start direct message."
@@ -345,7 +348,7 @@ private fun RoomConversationScreen(
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var messages by remember(roomId) { mutableStateOf(chatEngine.cachedMessages(roomId)) }
+    var messages by remember(roomId) { mutableStateOf<List<CachedMessage>>(emptyList()) }
     var hasMore by remember(roomId) { mutableStateOf(false) }
     var loadingOlder by remember(roomId) { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
@@ -395,7 +398,10 @@ private fun RoomConversationScreen(
         onDispose { unsubscribe() }
     }
 
-    LaunchedEffect(roomId) { sync() }
+    LaunchedEffect(roomId) {
+        messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
+        sync()
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -462,7 +468,7 @@ private fun RoomConversationScreen(
                             scope.launch {
                                 try {
                                     withContext(Dispatchers.IO) { chatEngine.deleteMessage(roomId, msg.id) }
-                                    messages = chatEngine.cachedMessages(roomId)
+                                    messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
                                 } catch (e: Exception) {
                                     error = e.message ?: "Could not delete message."
                                 }
@@ -526,7 +532,7 @@ private fun RoomConversationScreen(
                                 }
                                 draft = ""
                                 replyTo = null
-                                messages = chatEngine.cachedMessages(roomId)
+                                messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
                             } catch (e: Exception) {
                                 error = e.message ?: "Could not send message."
                             } finally {

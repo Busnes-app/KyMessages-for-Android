@@ -1,9 +1,21 @@
 package org.kysecurity.messages.ui
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Build
+import android.os.PersistableBundle
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -17,12 +29,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -324,11 +343,44 @@ fun EncryptionSettingsCard(
                             Text(stringResource(R.string.e2ee_verify_other_button))
                         }
                     } else {
-                        Text(
-                            text = offer.qrText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        val context = LocalContext.current
+                        val qrBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = offer.qrText) {
+                            value = withContext(Dispatchers.Default) {
+                                renderQrBitmap(offer.qrText)?.asImageBitmap()
+                            }
+                        }
+                        qrBitmap?.let { bmp ->
+                            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Surface(
+                                    color = androidx.compose.ui.graphics.Color.White,
+                                    shape = MaterialTheme.shapes.medium,
+                                ) {
+                                    Image(
+                                        bitmap = bmp,
+                                        contentDescription = stringResource(R.string.e2ee_qr_code_description),
+                                        modifier = Modifier.padding(12.dp).size(220.dp),
+                                    )
+                                }
+                            }
+                        }
+                        SelectionContainer {
+                            Text(
+                                text = offer.qrText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        val qrCopiedMessage = stringResource(R.string.e2ee_qr_copied)
+                        OutlinedButton(
+                            onClick = {
+                                copySensitiveText(context, "Verification code", offer.qrText)
+                                message = qrCopiedMessage
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.e2ee_qr_copy_button))
+                        }
                         val peer = activePeer
                         if (peer == null) {
                             OutlinedButton(
@@ -454,4 +506,27 @@ fun EncryptionSettingsCard(
             }
         }
     }
+}
+
+private fun renderQrBitmap(text: String, sizePx: Int = 512): Bitmap? = runCatching {
+    val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, sizePx, sizePx)
+    val w = matrix.width
+    val h = matrix.height
+    val pixels = IntArray(w * h) { idx ->
+        if (matrix.get(idx % w, idx / w)) Color.BLACK else Color.WHITE
+    }
+    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+        setPixels(pixels, 0, w, 0, 0, w, h)
+    }
+}.getOrNull()
+
+private fun copySensitiveText(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    val clip = ClipData.newPlainText(label, text)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    cm.setPrimaryClip(clip)
 }

@@ -30,6 +30,7 @@ class ChatEngine(
     private val storage: ChatStorage,
 ) {
     private val cacheLock = ReentrantLock()
+    private var cachedSnapshot: ChatSnapshot? = null
     private val cacheListeners = CopyOnWriteArrayList<() -> Unit>()
 
     /**
@@ -48,14 +49,17 @@ class ChatEngine(
     }
 
     private fun <T> withCacheRead(block: (ChatSnapshot) -> T): T = cacheLock.withLock {
-        block(storage.load())
+        val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
+        block(snap)
     }
 
     private fun <T> withCacheWrite(block: (ChatSnapshot) -> T): T {
         val result = cacheLock.withLock {
+            cachedSnapshot = null
             val snap = storage.load()
             val out = block(snap)
             storage.save(snap)
+            cachedSnapshot = snap
             out
         }
         notifyCacheListeners()
@@ -375,6 +379,7 @@ class ChatEngine(
     fun deleteMessage(roomId: String, messageId: String) {
         chatApi.deleteMessage(roomId, messageId)
         val changed = cacheLock.withLock {
+            cachedSnapshot = null
             val snap = storage.load()
             val existing = snap.messagesByRoom[roomId]?.get(messageId)
             if (existing != null) {
@@ -382,10 +387,13 @@ class ChatEngine(
                     body = "",
                     state = DecryptState.DELETED,
                     filesJson = null,
+                    rawEnvelope = null,
                 )
                 storage.save(snap)
+                cachedSnapshot = snap
                 true
             } else {
+                cachedSnapshot = snap
                 false
             }
         }
@@ -421,6 +429,7 @@ class ChatEngine(
             }
             if (removed.isNotEmpty() || refreshed.isNotEmpty()) {
                 val changed = cacheLock.withLock {
+                    cachedSnapshot = null
                     val snap = storage.load()
                     var dirty = false
                     for (hit in removed) {
@@ -435,6 +444,7 @@ class ChatEngine(
                         dirty = true
                     }
                     if (dirty) storage.save(snap)
+                    cachedSnapshot = snap
                     dirty
                 }
                 if (changed) notifyCacheListeners()
