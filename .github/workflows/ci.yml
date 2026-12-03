@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit-and-lint:
+    name: unit tests and lint
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+      # Never add --write-verification-metadata here: CI must fail on an unrecorded artifact.
+      - name: unit tests, lint, exported-component gate
+        run: >-
+          ./gradlew
+          testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest
+          lintPlayDebug lintGithubDebug lintFdroidDebug
+          checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug
+          checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+      - name: dependency verification metadata is unchanged
+        run: git diff --exit-code -- gradle/verification-metadata.xml
+      - name: unit test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/
+          if-no-files-found: ignore
+
+  fuzz:
+    name: fuzz PairPayload.parse
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          cache-read-only: true
+      - name: fuzz PairPayload.parse
+        env:
+          JAZZER_FUZZ: '1'
+        run: ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'
+      - name: keep a finding
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash
+          path: app/src/test/resources/org/kysecurity/messages/core/PairPayloadFuzzTestInputs/
+          if-no-files-found: ignore
+
+  release-build:
+    name: release build (unsigned)
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          cache-read-only: true
+      - name: assemble release
+        run: ./gradlew :app:assembleRelease
+      - name: no Google Play Services or Firebase code
+        run: |
+          set -euo pipefail
+          for flavor in play github fdroid; do
+            mapping="app/build/outputs/mapping/${flavor}Release/mapping.txt"
+            test -f "$mapping"
+            if grep -qE '^com\.google\.(firebase|android\.gms|mlkit)\.' "$mapping"; then
+              echo "The ${flavor} release build contains proprietary Google code; F-Droid will refuse it." >&2
+              exit 1
+            fi
+          done
+      - name: no certificate test fixtures in release APK
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          apks = list(Path('app/build/outputs/apk').glob('*/release/*.apk'))
+          assert len(apks) == 3, f'expected 3 release APKs, got {apks}'
+          bad_ext = ('.pem', '.key', '.crt', '.p12', '.jks')
+          for apk in apks:
+              with ZipFile(apk) as zf:
+                  bad = [n for n in zf.namelist() if n.lower().endswith(bad_ext)]
+                  assert not bad, f'{apk} contains certificate fixtures: {bad}'
+          PY

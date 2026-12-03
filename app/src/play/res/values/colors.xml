@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Krotri Heather Light, from ky-ui src/tokens.css & src/themes.js (Play flavor). Keep identical. -->
+<resources>
+    <color name="bg">#f3f4f7</color>
+    <color name="panel">#ffffff</color>
+    <color name="ink">#4c5061</color>
+    <color name="ink_strong">#1b1e2b</color>
+    <color name="accent">#5b4482</color>
+    <color name="on_accent">#ffffff</color>
+    <color name="accent_soft">#ece8f5</color>
+    <color name="line">#c8cbd6</color>
+    <color name="danger">#a8174e</color>
+    <color name="icon_bg">#1e212b</color>
+</resources>

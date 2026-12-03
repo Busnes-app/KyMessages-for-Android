@@ -1,0 +1,553 @@
+package org.kysecurity.messages.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.kysecurity.messages.BuildConfig
+import org.kysecurity.messages.PendingMfa
+import org.kysecurity.messages.R
+import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.PairPayload
+import org.kysecurity.messages.core.ServerSettings
+import org.kysecurity.messages.core.SignInMode
+import org.kysecurity.messages.core.SignInRouteKind
+
+private enum class SignInTab { HOSTED, SELF_HOSTED, PAIR }
+
+@Composable
+fun SignInScreen(
+    authApi: AuthApi,
+    signInBusy: Boolean,
+    signInError: String?,
+    awaitingSsoPair: Boolean,
+    pendingMfa: PendingMfa?,
+    pendingScannedPayload: String?,
+    onClearScannedPayload: () -> Unit,
+    onClearSignInError: () -> Unit,
+    onCancelMfa: () -> Unit,
+    onRequestScanQr: () -> Unit,
+    onOpenBrowserUrl: (String) -> Boolean,
+    onBrowserSsoOpened: () -> Unit,
+    onPasswordSignIn: (origin: String, username: String, password: CharArray) -> Unit,
+    onSubmitMfa: (code: String, isRecoveryCode: Boolean) -> Unit,
+    onPairDevice: (PairPayload) -> Unit,
+) {
+    val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
+    var selectedTab by rememberSaveable { mutableStateOf(defaultTab) }
+    var serverUrl by rememberSaveable {
+        mutableStateOf(if (BuildConfig.DEFAULT_HOSTED) AuthApi.HOSTED_ORIGIN else "")
+    }
+    var email by rememberSaveable { mutableStateOf("") }
+    var username by rememberSaveable { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var mfaCode by remember { mutableStateOf("") }
+    var useRecoveryCode by rememberSaveable { mutableStateOf(false) }
+    var discoveredSettings by remember { mutableStateOf<ServerSettings?>(null) }
+    var detectedRoute by remember { mutableStateOf<SignInRouteKind?>(null) }
+    var pairPayloadText by rememberSaveable { mutableStateOf("") }
+    var localBusy by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+    val busy = localBusy || signInBusy
+    val errorMessage = localError ?: signInError
+    val noBrowserError = stringResource(R.string.signin_no_browser)
+    val scope = rememberCoroutineScope()
+
+    fun clearErrors() {
+        localError = null
+        onClearSignInError()
+    }
+
+    LaunchedEffect(pendingScannedPayload) {
+        if (pendingScannedPayload != null) {
+            pairPayloadText = pendingScannedPayload
+            selectedTab = SignInTab.PAIR
+            onClearScannedPayload()
+        }
+    }
+
+    LaunchedEffect(pendingMfa) {
+        if (pendingMfa == null) {
+            mfaCode = ""
+        }
+    }
+
+    Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Text(
+                    text = BuildConfig.BRAND_NAME,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = stringResource(R.string.signin_subtitle),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val tabs = listOf(
+                        SignInTab.HOSTED to stringResource(R.string.signin_tab_hosted),
+                        SignInTab.SELF_HOSTED to stringResource(R.string.signin_tab_self_hosted),
+                        SignInTab.PAIR to stringResource(R.string.signin_tab_pair),
+                    )
+                    tabs.forEachIndexed { idx, (tab, label) ->
+                        SegmentedButton(
+                            selected = selectedTab == tab,
+                            onClick = {
+                                selectedTab = tab
+                                clearErrors()
+                                if (tab == SignInTab.HOSTED) {
+                                    serverUrl = AuthApi.HOSTED_ORIGIN
+                                    discoveredSettings = null
+                                    detectedRoute = null
+                                    onCancelMfa()
+                                }
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(idx, tabs.size),
+                            label = { Text(label, maxLines = 1) },
+                        )
+                    }
+                }
+
+                if (errorMessage != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                        shape = MaterialTheme.shapes.medium,
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        )
+                    }
+                }
+
+                if (awaitingSsoPair) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = MaterialTheme.shapes.medium,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.signin_sso_pair_step),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        )
+                    }
+                }
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        when (selectedTab) {
+                            SignInTab.HOSTED -> {
+                                Text(
+                                    text = stringResource(R.string.signin_hosted_body, BuildConfig.ACCOUNT_BRAND_NAME),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Button(
+                                    onClick = {
+                                        clearErrors()
+                                        val ssoUrl = authApi.hostedSsoUrl(AuthApi.HOSTED_ORIGIN)
+                                        if (onOpenBrowserUrl(ssoUrl)) {
+                                            onBrowserSsoOpened()
+                                            selectedTab = SignInTab.PAIR
+                                        } else {
+                                            localError = noBrowserError
+                                        }
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.signin_open_sso))
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        clearErrors()
+                                        selectedTab = SignInTab.PAIR
+                                        onRequestScanQr()
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+                                    Spacer(modifier = Modifier.widthIn(min = 8.dp))
+                                    Text(stringResource(R.string.signin_scan_qr))
+                                }
+                            }
+
+                            SignInTab.SELF_HOSTED -> {
+                                if (pendingMfa != null) {
+                                    Text(
+                                        text = stringResource(R.string.signin_mfa_title),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    OutlinedTextField(
+                                        value = mfaCode,
+                                        onValueChange = { mfaCode = it },
+                                        label = {
+                                            Text(
+                                                stringResource(
+                                                    if (useRecoveryCode) {
+                                                        R.string.signin_mfa_recovery_label
+                                                    } else {
+                                                        R.string.signin_mfa_totp_label
+                                                    },
+                                                ),
+                                            )
+                                        },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = if (useRecoveryCode) KeyboardType.Text else KeyboardType.Number,
+                                        ),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Button(
+                                        onClick = {
+                                            clearErrors()
+                                            val code = mfaCode
+                                            mfaCode = ""
+                                            onSubmitMfa(code, useRecoveryCode)
+                                        },
+                                        enabled = !busy && mfaCode.isNotBlank(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.signin_mfa_verify))
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            useRecoveryCode = !useRecoveryCode
+                                            mfaCode = ""
+                                        },
+                                        enabled = !busy,
+                                    ) {
+                                        Text(
+                                            stringResource(
+                                                if (useRecoveryCode) {
+                                                    R.string.signin_mfa_use_totp
+                                                } else {
+                                                    R.string.signin_mfa_use_recovery
+                                                },
+                                            ),
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            mfaCode = ""
+                                            onCancelMfa()
+                                        },
+                                        enabled = !busy,
+                                    ) {
+                                        Text(stringResource(R.string.signin_back))
+                                    }
+                                } else {
+                                    OutlinedTextField(
+                                        value = serverUrl,
+                                        onValueChange = {
+                                            serverUrl = it
+                                            discoveredSettings = null
+                                            detectedRoute = null
+                                        },
+                                        label = { Text(stringResource(R.string.signin_server_label)) },
+                                        placeholder = { Text(stringResource(R.string.signin_server_placeholder)) },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+
+                                    val settings = discoveredSettings
+                                    if (settings == null) {
+                                        Button(
+                                            onClick = {
+                                                val origin = PairPayload.parseOrigin(serverUrl)
+                                                if (origin == null) {
+                                                    localError = "Enter a valid HTTPS server URL."
+                                                    return@Button
+                                                }
+                                                clearErrors()
+                                                localBusy = true
+                                                scope.launch {
+                                                    try {
+                                                        val loaded = withContext(Dispatchers.IO) {
+                                                            authApi.fetchSettings(origin)
+                                                        }
+                                                        discoveredSettings = loaded
+                                                        if (loaded.signInMode == SignInMode.PASSWORD) {
+                                                            detectedRoute = SignInRouteKind.PASSWORD
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        localError = e.message ?: "Could not reach server."
+                                                    } finally {
+                                                        localBusy = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !busy && serverUrl.isNotBlank(),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(stringResource(R.string.signin_continue))
+                                        }
+                                    } else if (settings.signInMode == SignInMode.HOSTED) {
+                                        Text(
+                                            text = stringResource(R.string.signin_hosted_body, BuildConfig.ACCOUNT_BRAND_NAME),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Button(
+                                            onClick = {
+                                                clearErrors()
+                                                val ssoUrl = authApi.hostedSsoUrl(settings.origin)
+                                                if (onOpenBrowserUrl(ssoUrl)) {
+                                                    onBrowserSsoOpened()
+                                                    selectedTab = SignInTab.PAIR
+                                                } else {
+                                                    localError = noBrowserError
+                                                }
+                                            },
+                                            enabled = !busy,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(stringResource(R.string.signin_open_sso))
+                                        }
+                                    } else if (settings.signInMode == SignInMode.EMAIL && detectedRoute == null) {
+                                        OutlinedTextField(
+                                            value = email,
+                                            onValueChange = {
+                                                email = it
+                                                detectedRoute = null
+                                            },
+                                            label = { Text(stringResource(R.string.signin_email_label)) },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        Button(
+                                            onClick = {
+                                                clearErrors()
+                                                localBusy = true
+                                                scope.launch {
+                                                    try {
+                                                        val route = withContext(Dispatchers.IO) {
+                                                            authApi.resolveSignInRoute(settings.origin, email)
+                                                        }
+                                                        detectedRoute = route
+                                                        if (route == SignInRouteKind.PASSWORD && username.isBlank()) {
+                                                            username = email.trim()
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        localError = e.message ?: "Could not check sign-in method."
+                                                    } finally {
+                                                        localBusy = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !busy && email.isNotBlank(),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(stringResource(R.string.signin_continue))
+                                        }
+                                    } else if (detectedRoute == SignInRouteKind.SSO) {
+                                        Button(
+                                            onClick = {
+                                                clearErrors()
+                                                localBusy = true
+                                                scope.launch {
+                                                    try {
+                                                        val authUrl = withContext(Dispatchers.IO) {
+                                                            authApi.startEmailSso(settings.origin, email)
+                                                        }
+                                                        if (onOpenBrowserUrl(authUrl)) {
+                                                            onBrowserSsoOpened()
+                                                            selectedTab = SignInTab.PAIR
+                                                        } else {
+                                                            localError = noBrowserError
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        localError = e.message ?: "Could not start SSO sign-in."
+                                                    } finally {
+                                                        localBusy = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !busy,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(stringResource(R.string.signin_open_sso))
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                detectedRoute = SignInRouteKind.PASSWORD
+                                                if (username.isBlank()) username = email.trim()
+                                            },
+                                            enabled = !busy,
+                                        ) {
+                                            Text(stringResource(R.string.signin_back))
+                                        }
+                                    } else {
+                                        OutlinedTextField(
+                                            value = username,
+                                            onValueChange = { username = it },
+                                            label = { Text(stringResource(R.string.signin_username_label)) },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        OutlinedTextField(
+                                            value = password,
+                                            onValueChange = { password = it },
+                                            label = { Text(stringResource(R.string.signin_password_label)) },
+                                            singleLine = true,
+                                            visualTransformation = PasswordVisualTransformation(),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        Button(
+                                            onClick = {
+                                                clearErrors()
+                                                val chars = password.toCharArray()
+                                                password = ""
+                                                onPasswordSignIn(settings.origin, username, chars)
+                                            },
+                                            enabled = !busy && username.isNotBlank() && password.isNotEmpty(),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(stringResource(R.string.signin_action))
+                                        }
+                                        if (settings.ssoEnabled) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    clearErrors()
+                                                    val ssoUrl = authApi.hostedSsoUrl(settings.origin)
+                                                    if (onOpenBrowserUrl(ssoUrl)) {
+                                                        onBrowserSsoOpened()
+                                                        selectedTab = SignInTab.PAIR
+                                                    } else {
+                                                        localError = noBrowserError
+                                                    }
+                                                },
+                                                enabled = !busy,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Text(stringResource(R.string.signin_open_sso))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            SignInTab.PAIR -> {
+                                OutlinedButton(
+                                    onClick = {
+                                        clearErrors()
+                                        onRequestScanQr()
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+                                    Spacer(modifier = Modifier.widthIn(min = 8.dp))
+                                    Text(stringResource(R.string.signin_scan_qr))
+                                }
+                                OutlinedTextField(
+                                    value = pairPayloadText,
+                                    onValueChange = { pairPayloadText = it },
+                                    label = { Text(stringResource(R.string.signin_pair_payload_label)) },
+                                    placeholder = { Text(stringResource(R.string.signin_pair_payload_placeholder)) },
+                                    minLines = 2,
+                                    maxLines = 4,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    onClick = {
+                                        val parsed = PairPayload.parse(pairPayloadText)
+                                        if (parsed == null) {
+                                            localError = "Enter a valid HTTPS pairing QR payload or kymessages://pair link."
+                                            return@Button
+                                        }
+                                        clearErrors()
+                                        onPairDevice(parsed)
+                                    },
+                                    enabled = !busy && pairPayloadText.isNotBlank(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.signin_pair_button))
+                                }
+                            }
+                        }
+
+                        if (busy) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            CircularProgressIndicator(modifier = Modifier.align(Alignment.CenterHorizontally))
+                        }
+                    }
+                }
+
+                Text(
+                    text = BuildConfig.OPERATOR_LINE,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}

@@ -1,0 +1,129 @@
+package org.kysecurity.messages
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class SourceRulesTest {
+    private val sources = File("src/main/java").walkTopDown().filter { it.extension == "kt" }.toList()
+    private val manifest = File("src/main/AndroidManifest.xml").readText()
+
+    @Test
+    fun productNamesComeFromBrandConfigs() {
+        val strings = Regex("""<string name="(\w+)"[^>]*>([^<]*)<""")
+            .findAll(File("src/main/res/values/strings.xml").readText())
+            .associate { it.groupValues[1] to it.groupValues[2] }
+        val hardcodedBrand = strings.filterValues {
+            Regex("""\b(KyMessages|Krotri|KyIdentity|Zentri)\b""").containsMatchIn(it) ||
+                Regex("""trade name""", RegexOption.IGNORE_CASE).containsMatchIn(it)
+        }
+        assertEquals(emptyMap<String, String>(), hardcodedBrand)
+        val generated = setOf("brand_name", "app_name", "operator_line", "account_brand_name")
+        assertTrue("Generated brand strings must not be in strings.xml", strings.keys.none { it in generated })
+
+        val kyJson = JSONObject(File("brand-build.json").readText())
+        val kyMsg = kyJson.getJSONObject("products").getJSONObject("kymessage").getJSONObject("native")
+        assertEquals("KyMessages", kyMsg.getString("name"))
+        assertEquals("KyMessages", kyMsg.getString("launcherLabel"))
+        assertEquals("Built on Ky Technologies.", kyJson.getJSONObject("strings").getString("operatorLine"))
+
+        val krotriJson = JSONObject(File("brand-build-krotri.json").readText())
+        val krotriMsg = krotriJson.getJSONObject("products").getJSONObject("kymessage").getJSONObject("native")
+        assertEquals("Krotri Chat", krotriMsg.getString("name"))
+        assertEquals("Chat", krotriMsg.getString("launcherLabel"))
+        assertEquals(
+            "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+            krotriJson.getJSONObject("strings").getString("operatorLine"),
+        )
+        assertEquals("heather-pair", krotriJson.getString("defaultTheme"))
+        assertFalse(File("brand-build-krotri.json").readText().contains("trade name", ignoreCase = true))
+    }
+
+    @Test
+    fun activeFlavorBrandConfigMatchesProfile() {
+        if (BuildConfig.BRAND_PROFILE == "krotri") {
+            assertEquals("Krotri Chat", BuildConfig.BRAND_NAME)
+            assertEquals("Krotri Account", BuildConfig.ACCOUNT_BRAND_NAME)
+            assertEquals("heather-pair", BuildConfig.DEFAULT_THEME_PAIR)
+            assertEquals(
+                "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+                BuildConfig.OPERATOR_LINE,
+            )
+        } else {
+            assertEquals("ky", BuildConfig.BRAND_PROFILE)
+            assertEquals("KyMessages", BuildConfig.BRAND_NAME)
+            assertEquals("KyIdentity", BuildConfig.ACCOUNT_BRAND_NAME)
+            assertEquals("busnes-pair", BuildConfig.DEFAULT_THEME_PAIR)
+            assertEquals("Built on Ky Technologies.", BuildConfig.OPERATOR_LINE)
+        }
+    }
+
+    @Test
+    fun coreHasNoAndroidImports() {
+        val core = sources.filter { it.path.contains("/core/") }
+        assertTrue(core.isNotEmpty())
+        val offenders = core.filter {
+            Regex("""^import (android|androidx|com\.google)\.""", RegexOption.MULTILINE)
+                .containsMatchIn(it.readText())
+        }
+        assertEquals(emptyList<File>(), offenders)
+    }
+
+    @Test
+    fun onlyDeviceTlsConstructsAuthApiAndOnlyAuthApiOpensConnections() {
+        val makers = sources.filter { Regex("""\bAuthApi\(""").containsMatchIn(it.readText()) }.map { it.name }.sorted()
+        assertEquals(listOf("AuthApi.kt", "DeviceTls.kt"), makers)
+        val openers = sources.filter { it.readText().contains("openConnection(") }.map { it.name }
+        assertEquals(listOf("AuthApi.kt"), openers)
+    }
+
+    @Test
+    fun noTestCertificateCanShip() {
+        val keys = File("src/main").walkTopDown()
+            .filter { it.extension in setOf("pem", "key", "crt", "p12", "jks") }
+            .toList()
+        assertEquals(emptyList<File>(), keys)
+    }
+
+    @Test
+    fun manifestKeepsDataOnTheDevice() {
+        for (attr in listOf(
+            """android:allowBackup="false"""",
+            """android:fullBackupContent="false"""",
+            """android:dataExtractionRules="@xml/data_extraction_rules"""",
+            """android:networkSecurityConfig="@xml/network_security_config"""",
+            """android:usesCleartextTraffic="false"""",
+        )) {
+            assertTrue("manifest lacks $attr", manifest.contains(attr))
+        }
+    }
+
+    @Test
+    fun onlySystemCasAreTrusted() {
+        val config = File("src/main/res/xml/network_security_config.xml").readText()
+            .replace(Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL), "")
+        assertTrue(config.contains("""cleartextTrafficPermitted="false""""))
+        assertEquals(
+            listOf("system"),
+            Regex("""<certificates src="(\w+)"""").findAll(config).map { it.groupValues[1] }.toList(),
+        )
+        assertTrue("no per-domain overrides", !config.contains("<domain-config"))
+    }
+
+    @Test
+    fun backupAndTransferExcludeEveryDomain() {
+        val rules = File("src/main/res/xml/data_extraction_rules.xml").readText()
+        val domains = listOf(
+            "root", "database", "sharedpref", "file", "external",
+            "device_root", "device_database", "device_sharedpref", "device_file",
+        )
+        for (section in listOf("cloud-backup", "device-transfer")) {
+            val body = Regex("<$section>(.*?)</$section>", RegexOption.DOT_MATCHES_ALL).find(rules)!!.groupValues[1]
+            for (d in domains) assertTrue("$section misses $d", body.contains("""<exclude domain="$d" path="." />"""))
+            assertTrue("$section must not include anything", !body.contains("<include"))
+        }
+    }
+}

@@ -1,0 +1,24 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+Please report security issues privately through GitHub Security Advisories for `Busnes-app/KyMessages-for-Android` rather than opening a public issue. Include reproduction steps, affected build flavor (`play`, `github`, or `fdroid`), and Android version.
+
+## Security Model & Trust Boundary
+
+KyMessages for Android is an end-to-end encrypted client for `KyMessages-Native`.
+
+### What the server cannot see
+- **Hosted account passwords:** Hosted Krotri accounts authenticate through KyIdentity in the system browser (OIDC with PKCE / OPAQUE) and pair via short-lived QR secrets; neither this app nor the KyMessages server handles hosted passwords.
+- **Message, attachment, and call content (PR 2+):** Rooms use vodozemac Olm/Megolm with post-quantum X-Wing room-key sealing (`kymessages.room_key.v2`) and hybrid `ML-DSA-65 + Ed25519` identity signatures; attachments use client-side A256GCM-STREAM v1; search runs only on the device; push notifications carry no plaintext previews.
+
+### What the server can still do
+- **Availability and metadata:** The server sees room membership, room names/topics, sender/recipient device IDs, timestamps, ciphertext sizes, reactions, call start/end/participants, and device public keys. It can refuse requests, withhold updates, or drop/delay delivery (mitigated by client-side device-list high-water marks, TOFU pinning, and rollback/fork detection).
+- **SSO / OIDC initiation:** Browser-based OIDC sign-in runs in the system browser against the server's configured KyIdentity issuer; the app validates that server-provided redirect URLs use HTTPS without userinfo and never uses an embedded WebView.
+
+### Device-side protections
+- **Android Keystore:** Stored session tokens and device keys are sealed with AES-256-GCM in the Android Keystore (StrongBox when available, TEE otherwise).
+- **No backups or screenshots:** `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` excludes every cloud-backup and device-transfer domain, and activities set `FLAG_SECURE` and `setHideOverlayWindows(true)`.
+- **Transport security:** HTTPS only with `usesCleartextTraffic="false"`, system CAs only (`network_security_config.xml`), certificate strength floor (`RSA >= 2048`, `EC >= 256`, `SHA-2+` signatures), optional leaf-certificate SHA-256 pinning on pairing links, and HTTP redirects disabled.
+- **Minimal attack surface:** Exported Android components are gated in CI by `checkExportedComponents<Variant>` to `MainActivity` (launcher) only.
+- **Supply chain:** Gradle dependency verification (`gradle/verification-metadata.xml`), pinned GitHub Actions SHAs, CodeQL, and OpenSSF Scorecard.
