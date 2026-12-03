@@ -155,7 +155,6 @@ fun SignInScreen(
                                 selectedTab = tab
                                 clearErrors()
                                 if (tab == SignInTab.HOSTED) {
-                                    selfHosted = selfHosted.onServerUrlChanged(AuthApi.HOSTED_ORIGIN)
                                     onCancelMfa()
                                 }
                             },

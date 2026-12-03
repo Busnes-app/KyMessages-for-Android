@@ -100,7 +100,7 @@ fun SettingsScreen(
                 )
                 if (account.userId.isNotBlank()) {
                     KeyValueRow(
-                        label = stringResource(R.string.settings_device_id),
+                        label = stringResource(R.string.settings_user_id),
                         value = account.userId,
                     )
                 }
