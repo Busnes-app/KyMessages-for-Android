@@ -29,11 +29,13 @@ class SignInControllerTest {
     private lateinit var scope: CoroutineScope
     private val verifyCalls = AtomicInteger(0)
     private val failMeCallsRemaining = AtomicInteger(0)
+    private val unauthMeCallsRemaining = AtomicInteger(0)
 
     @Before
     fun setUp() {
         verifyCalls.set(0)
         failMeCallsRemaining.set(0)
+        unauthMeCallsRemaining.set(0)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/api/devices/pair/verify") { ex ->
@@ -48,6 +50,12 @@ class SignInControllerTest {
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/auth/me") { ex ->
+            if (unauthMeCallsRemaining.getAndDecrement() > 0) {
+                val err = """{"authenticated":false,"error":"session expired"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(401, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
             if (failMeCallsRemaining.getAndDecrement() > 0) {
                 val err = """{"error":"temporary outage"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(503, err.size.toLong())
@@ -180,5 +188,62 @@ class SignInControllerTest {
         assertNotNull(controller.account.value)
         assertEquals("tok-pair-1", controller.account.value!!.sessionToken)
         assertEquals(controller.account.value, persisted)
+    }
+
+    @Test
+    fun clearsRestoredSessionWhenServerReportsUnauthenticated() {
+        unauthMeCallsRemaining.set(1)
+        var persisted: StoredAccount? = StoredAccount(
+            origin = origin,
+            pin = null,
+            authMode = AuthMode.PAIRED_DEVICE,
+            userId = "u-1",
+            username = "alice",
+            displayName = "Alice",
+            role = "user",
+            orgId = "",
+            sessionToken = "expired-tok",
+            deviceName = "TestPhone",
+        )
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+
+        assertNull(controller.account.value)
+        assertNull(persisted)
+    }
+
+    @Test
+    fun preservesRestoredSessionOnTransientServerFailure() {
+        failMeCallsRemaining.set(1)
+        val stored = StoredAccount(
+            origin = origin,
+            pin = null,
+            authMode = AuthMode.PAIRED_DEVICE,
+            userId = "u-1",
+            username = "alice",
+            displayName = "Alice",
+            role = "user",
+            orgId = "",
+            sessionToken = "valid-tok",
+            deviceName = "TestPhone",
+        )
+        var persisted: StoredAccount? = stored
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+
+        assertEquals(stored, controller.account.value)
+        assertEquals(stored, persisted)
     }
 }

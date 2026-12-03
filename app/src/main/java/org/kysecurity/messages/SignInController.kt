@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.LoginOutcome
 import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.SignedInSession
@@ -51,6 +52,49 @@ class SignInController(
 
     @Volatile
     private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null
+
+    init {
+        if (_account.value != null) {
+            validateRestoredSession()
+        }
+    }
+
+    /**
+     * Validates a restored session asynchronously against `/api/auth/me`.
+     * Explicitly unauthenticated responses (401/403 or `authenticated=false`) clear the stale
+     * session and return the UI to sign-in; transient network or 5xx failures preserve it.
+     */
+    fun validateRestoredSession() {
+        val restored = _account.value ?: return
+        if (restored.sessionToken.isBlank()) {
+            runCatching { clearSession() }
+            _account.value = null
+            return
+        }
+        scope.launch(ioDispatcher) {
+            try {
+                val profile = authApi.fetchMe(restored.origin, restored.sessionToken, restored.pin)
+                val refreshed = restored.copy(
+                    userId = profile.id,
+                    username = profile.username,
+                    displayName = profile.displayName,
+                    role = profile.role,
+                    orgId = profile.orgId,
+                )
+                if (_account.value == restored && refreshed != restored) {
+                    runCatching { saveSession(refreshed) }
+                    _account.value = refreshed
+                }
+            } catch (e: AuthApiException) {
+                if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
+                    runCatching { clearSession() }
+                    _account.value = null
+                }
+            } catch (_: Exception) {
+                // Preserve restored session on offline or transient server errors.
+            }
+        }
+    }
 
     fun clearError() {
         _error.value = null
