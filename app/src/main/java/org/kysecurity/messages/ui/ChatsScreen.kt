@@ -58,6 +58,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.R
@@ -66,6 +68,7 @@ import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.DecryptState
 import org.kysecurity.messages.core.chat.DirectoryUser
+import org.kysecurity.messages.core.chat.ReadAckResult
 import org.kysecurity.messages.core.chat.RoomSummary
 import org.kysecurity.messages.core.chat.SenderIdentityFormat
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
@@ -398,8 +401,14 @@ private fun RoomConversationScreen(
     LaunchedEffect(chatEngine, roomId, latestDisplayedSeq, lifecycleOwner) {
         if (latestDisplayedSeq <= 0L) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            withContext(Dispatchers.IO) {
-                runCatching { chatEngine.markRoomReadUpToSynced(roomId, maxSeq = latestDisplayedSeq) }
+            var retryDelayMs = 2_000L
+            while (isActive) {
+                val outcome = withContext(Dispatchers.IO) {
+                    chatEngine.acknowledgeRoomReadUpToSynced(roomId, maxSeq = latestDisplayedSeq)
+                }
+                if (outcome != ReadAckResult.FAILED) break
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2L).coerceAtMost(30_000L)
             }
         }
     }

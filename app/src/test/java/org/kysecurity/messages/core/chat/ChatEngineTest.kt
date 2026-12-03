@@ -1647,8 +1647,24 @@ class ChatEngineTest {
         assertEquals(m1.seq, reader.cachedRooms().single { it.id == room.id }.lastReadSeq)
 
         // Acknowledging up to m2 (or higher) caps at syncedSeq (m2.seq) and clears unreadCount.
-        assertTrue(reader.markRoomReadUpToSynced(room.id, maxSeq = m2.seq + 50L))
-        assertEquals(listOf(room.id to m1.seq, room.id to m2.seq), chatApi.markReadCalls)
+        chatApi.markReadFailuresRemaining = 1
+        assertEquals(
+            ReadAckResult.FAILED,
+            reader.acknowledgeRoomReadUpToSynced(room.id, maxSeq = m2.seq + 50L),
+        )
+        assertEquals(2, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+        assertEquals(
+            ReadAckResult.ACKNOWLEDGED,
+            reader.acknowledgeRoomReadUpToSynced(room.id, maxSeq = m2.seq + 50L),
+        )
+        assertEquals(
+            listOf(room.id to m1.seq, room.id to m2.seq, room.id to m2.seq),
+            chatApi.markReadCalls,
+        )
         assertEquals(0, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+        assertEquals(
+            ReadAckResult.UP_TO_DATE,
+            reader.acknowledgeRoomReadUpToSynced(room.id, maxSeq = m2.seq),
+        )
     }
 }

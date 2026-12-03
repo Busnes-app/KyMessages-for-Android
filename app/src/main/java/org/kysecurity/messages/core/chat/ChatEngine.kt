@@ -21,6 +21,12 @@ data class RoomSyncPage(
     val hasMore: Boolean,
 )
 
+enum class ReadAckResult {
+    UP_TO_DATE,
+    ACKNOWLEDGED,
+    FAILED,
+}
+
 private data class SyncWriteResult(
     val messages: List<CachedMessage>,
     val hasMore: Boolean,
@@ -404,7 +410,16 @@ class ChatEngine(
      * invoke this only while the conversation remains visible so navigating away or backgrounding
      * mid-sync never clears unread messages that were not displayed.
      */
-    fun markRoomReadUpToSynced(roomId: String, maxSeq: Long? = null): Boolean {
+    fun markRoomReadUpToSynced(roomId: String, maxSeq: Long? = null): Boolean =
+        acknowledgeRoomReadUpToSynced(roomId, maxSeq) == ReadAckResult.ACKNOWLEDGED
+
+    /**
+     * Acknowledges read progress for [roomId] up to `min(maxSeq, syncedSeqByRoom[roomId])`
+     * without syncing new messages, distinguishing already up-to-date state ([ReadAckResult.UP_TO_DATE]),
+     * a committed server acknowledgement ([ReadAckResult.ACKNOWLEDGED]), and a transient failure
+     * ([ReadAckResult.FAILED]) so visible screens can retry with backoff.
+     */
+    fun acknowledgeRoomReadUpToSynced(roomId: String, maxSeq: Long? = null): ReadAckResult {
         val (syncedSeq, roomSummary) = withCacheRead { snap ->
             (snap.syncedSeqByRoom[roomId] ?: 0L) to snap.rooms[roomId]
         }
@@ -422,41 +437,40 @@ class ChatEngine(
         targetReadSeq: Long,
         roomSummary: RoomSummary?,
         force: Boolean,
-    ): Boolean {
+    ): ReadAckResult {
         val needsMarkRead = targetReadSeq > 0L && (
             force ||
                 roomSummary == null ||
                 roomSummary.unreadCount > 0 ||
                 targetReadSeq > roomSummary.lastReadSeq
             )
-        if (!needsMarkRead) return false
+        if (!needsMarkRead) return ReadAckResult.UP_TO_DATE
         val marked = runCatching {
             chatApi.markRead(roomId, targetReadSeq)
             true
         }.getOrDefault(false)
-        if (marked) {
-            withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
-                val room = snap.rooms[roomId]
-                if (room == null) {
-                    Unit to false
+        if (!marked) return ReadAckResult.FAILED
+        withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
+            val room = snap.rooms[roomId]
+            if (room == null) {
+                Unit to false
+            } else {
+                val nextLastSeq = maxOf(room.lastSeq, targetReadSeq)
+                val nextLastRead = maxOf(room.lastReadSeq, targetReadSeq)
+                val updated = room.copy(
+                    lastSeq = nextLastSeq,
+                    lastReadSeq = nextLastRead,
+                    unreadCount = if (nextLastRead >= nextLastSeq) 0 else room.unreadCount,
+                )
+                if (updated != room) {
+                    snap.rooms[roomId] = updated
+                    Unit to true
                 } else {
-                    val nextLastSeq = maxOf(room.lastSeq, targetReadSeq)
-                    val nextLastRead = maxOf(room.lastReadSeq, targetReadSeq)
-                    val updated = room.copy(
-                        lastSeq = nextLastSeq,
-                        lastReadSeq = nextLastRead,
-                        unreadCount = if (nextLastRead >= nextLastSeq) 0 else room.unreadCount,
-                    )
-                    if (updated != room) {
-                        snap.rooms[roomId] = updated
-                        Unit to true
-                    } else {
-                        Unit to false
-                    }
+                    Unit to false
                 }
             }
         }
-        return marked
+        return ReadAckResult.ACKNOWLEDGED
     }
 
     /**
