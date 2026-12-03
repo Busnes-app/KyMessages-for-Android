@@ -509,6 +509,7 @@ private fun RoomConversationScreen(
                                 composerDraft.copy(
                                     replyToId = msg.id,
                                     replyToSenderName = msg.senderName,
+                                    pendingRef = null,
                                 ),
                             )
                         },
@@ -547,7 +548,13 @@ private fun RoomConversationScreen(
                     )
                     IconButton(
                         onClick = {
-                            onUpdateDraft(composerDraft.copy(replyToId = null, replyToSenderName = null))
+                            onUpdateDraft(
+                                composerDraft.copy(
+                                    replyToId = null,
+                                    replyToSenderName = null,
+                                    pendingRef = null,
+                                ),
+                            )
                         },
                     ) {
                         Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_cancel))
@@ -569,7 +576,7 @@ private fun RoomConversationScreen(
                 }
                 OutlinedTextField(
                     value = composerDraft.text,
-                    onValueChange = { onUpdateDraft(composerDraft.copy(text = it)) },
+                    onValueChange = { onUpdateDraft(composerDraft.copy(text = it, pendingRef = null)) },
                     enabled = !composerDisabled,
                     placeholder = { Text(stringResource(R.string.chat_message_placeholder)) },
                     modifier = Modifier.weight(1f),

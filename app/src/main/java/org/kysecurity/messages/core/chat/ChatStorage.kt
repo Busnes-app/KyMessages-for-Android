@@ -55,6 +55,7 @@ class ChatSnapshot(
     val hasMoreByRoom: MutableMap<String, Boolean> = LinkedHashMap(),
     val syncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
     val oldestSyncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
+    val dmPeerByRoom: MutableMap<String, String> = LinkedHashMap(),
 ) {
     fun metadataToJsonString(): String {
         val roomsObj = JSONObject()
@@ -85,6 +86,10 @@ class ChatSnapshot(
         for ((roomId, seq) in oldestSyncedSeqByRoom) {
             oldestSyncedSeqObj.put(roomId, seq)
         }
+        val dmPeersObj = JSONObject()
+        for ((roomId, peerId) in dmPeerByRoom) {
+            dmPeersObj.put(roomId, peerId)
+        }
         val roomMessageIds = JSONArray()
         for (roomId in messagesByRoom.keys.sorted()) {
             roomMessageIds.put(roomId)
@@ -95,6 +100,7 @@ class ChatSnapshot(
             .put("has_more", hasMoreObj)
             .put("synced_seq", syncedSeqObj)
             .put("oldest_synced_seq", oldestSyncedSeqObj)
+            .put("dm_peers", dmPeersObj)
             .put("message_rooms", roomMessageIds)
             .toString()
     }
@@ -145,6 +151,10 @@ class ChatSnapshot(
         for ((roomId, seq) in oldestSyncedSeqByRoom) {
             oldestSyncedSeqObj.put(roomId, seq)
         }
+        val dmPeersObj = JSONObject()
+        for ((roomId, peerId) in dmPeerByRoom) {
+            dmPeersObj.put(roomId, peerId)
+        }
         return JSONObject()
             .put("v", 1)
             .put("rooms", roomsObj)
@@ -152,6 +162,7 @@ class ChatSnapshot(
             .put("has_more", hasMoreObj)
             .put("synced_seq", syncedSeqObj)
             .put("oldest_synced_seq", oldestSyncedSeqObj)
+            .put("dm_peers", dmPeersObj)
             .toString()
     }
 
@@ -269,6 +280,16 @@ class ChatSnapshot(
                 while (keys.hasNext()) {
                     val roomId = keys.next()
                     snap.oldestSyncedSeqByRoom[roomId] = obj.optLong(roomId, 0L)
+                }
+            }
+            root.optJSONObject("dm_peers")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val roomId = keys.next()
+                    val peerId = obj.optString(roomId, "")
+                    if (peerId.isNotEmpty()) {
+                        snap.dmPeerByRoom[roomId] = peerId
+                    }
                 }
             }
         }

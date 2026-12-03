@@ -179,6 +179,7 @@ class ChatEngineTest {
         val attachments = LinkedHashMap<String, ByteArray>()
         var markReadFailuresRemaining = 0
         val markReadCalls = ArrayList<Pair<String, Long>>()
+        val sentIdempotencyKeys = ArrayList<String?>()
         private val seqCounter = AtomicInteger(0)
         private val attCounter = AtomicInteger(0)
 
@@ -215,8 +216,23 @@ class ChatEngineTest {
             return summary
         }
 
-        override fun getOrCreateDm(targetUserId: String): RoomSummary =
-            createChannel("dm-$targetUserId", memberIds = listOf(targetUserId))
+        override fun getOrCreateDm(targetUserId: String): RoomSummary {
+            val id = "dm_${rooms.size + 1}"
+            val summary = RoomSummary(
+                id = id,
+                kind = "dm",
+                name = "dm-$targetUserId",
+                topic = "",
+                isPrivate = true,
+                lastSeq = 0L,
+                lastReadSeq = 0L,
+                unreadCount = 0,
+                closed = false,
+            )
+            rooms[id] = summary
+            roomMembers[id] = listOf("usr_alice", targetUserId).distinct()
+            return summary
+        }
 
         override fun getRoom(roomId: String): RoomDetail = RoomDetail(
             room = rooms.getValue(roomId),
@@ -247,6 +263,7 @@ class ChatEngineTest {
             idempotencyKey: String?,
             attachmentIds: List<String>,
         ): WireMessage {
+            sentIdempotencyKeys += idempotencyKey
             val seq = seqCounter.incrementAndGet().toLong()
             val msg = WireMessage(
                 id = "msg_$seq",
@@ -1214,6 +1231,7 @@ class ChatEngineTest {
                 forked = false,
             )
             snapBeforeDelayed.trustState.listMarks[highWaterKey] = elevatedMark
+            snapBeforeDelayed.trustState.pinnedMasters["usr_bob"] = "b".repeat(64)
             sharedStorage.save(snapBeforeDelayed)
 
             // Release oldCrypto's delayed uploadKeys(); its closed fence must abort before saving.
@@ -1221,14 +1239,94 @@ class ChatEngineTest {
             val err = delayedPublish.get(5, TimeUnit.SECONDS)
             assertTrue("Expected closed fence exception, got $err", err is IllegalStateException)
 
-            // Persisted outbound ratchet and device-list high-water mark must remain intact.
+            // Persisted outbound ratchet, contact pins, and device-list high-water mark must remain intact.
             val snapAfter = sharedStorage.load()
             assertEquals(elevatedMark, snapAfter.trustState.listMarks[highWaterKey])
+            assertEquals("b".repeat(64), snapAfter.trustState.pinnedMasters["usr_bob"])
             assertEquals(outboundBefore, snapAfter.outboundSessions[room.id])
             assertEquals("ratchet-step-1", msg1.body)
             assertEquals("ratchet-step-2", msg2.body)
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun dmMembershipMismatchBlocksTextAttachmentAndEditBeforeKeyDistribution() {
+        val queriedUsers = ArrayList<List<String>>()
+        val keyServer = object : StubKeyServer() {
+            override fun queryKeys(userIds: List<String>): KeyQueryBatch {
+                queriedUsers += userIds
+                return super.queryKeys(userIds)
+            }
+        }
+        val crypto = CryptoEngine.open("usr_alice", keyServer, InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Start a DM bound to usr_bob and send one legitimate message while membership matches.
+        val dm = engine.startDm("usr_bob")
+        val original = engine.sendTextMessage(dm.id, "legit dm message")
+
+        // Compromised server tries three membership attacks: extra member, swapped peer, and kind downgrade.
+        val attacks: List<Pair<String, () -> Unit>> = listOf(
+            "injected-extra-member" to {
+                chatApi.rooms[dm.id] = chatApi.rooms.getValue(dm.id).copy(kind = "dm")
+                chatApi.roomMembers[dm.id] = listOf("usr_alice", "usr_bob", "usr_mallory")
+            },
+            "swapped-peer" to {
+                chatApi.rooms[dm.id] = chatApi.rooms.getValue(dm.id).copy(kind = "dm")
+                chatApi.roomMembers[dm.id] = listOf("usr_alice", "usr_mallory")
+            },
+            "downgraded-to-channel" to {
+                chatApi.rooms[dm.id] = chatApi.rooms.getValue(dm.id).copy(kind = "channel")
+                chatApi.roomMembers[dm.id] = listOf("usr_alice", "usr_bob", "usr_mallory")
+            },
+        )
+        for ((label, tamper) in attacks) {
+            tamper()
+            queriedUsers.clear()
+            chatApi.attachments.clear()
+
+            assertThrows("Text send must fail for $label", IllegalStateException::class.java) {
+                engine.sendTextMessage(dm.id, "should not distribute keys")
+            }
+            assertThrows("Attachment send must fail for $label", IllegalStateException::class.java) {
+                engine.sendEncryptedAttachment(dm.id, "secret.txt", "text/plain", "secret".toByteArray())
+            }
+            assertThrows("Edit must fail for $label", IllegalStateException::class.java) {
+                engine.editMessage(dm.id, original.id, "edited text")
+            }
+            assertTrue("No key queries allowed before DM membership check for $label", queriedUsers.isEmpty())
+            assertTrue("No attachment upload allowed before DM membership check for $label", chatApi.attachments.isEmpty())
+        }
+    }
+
+    @Test
+    fun sendTextMessageAndAttachmentReuseCallerIdempotencyKeyAcrossRetries() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("idempotency")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        engine.sendTextMessage(room.id, "retryable text", idempotencyKey = "ref-text-1")
+        engine.sendTextMessage(room.id, "retryable text", idempotencyKey = "ref-text-1")
+        engine.sendEncryptedAttachment(
+            roomId = room.id,
+            filename = "doc.txt",
+            mimeType = "text/plain",
+            plaintextBytes = "abc".toByteArray(),
+            idempotencyKey = "ref-att-1",
+        )
+        engine.sendEncryptedAttachment(
+            roomId = room.id,
+            filename = "doc.txt",
+            mimeType = "text/plain",
+            plaintextBytes = "abc".toByteArray(),
+            idempotencyKey = "ref-att-1",
+        )
+        assertEquals(listOf("ref-text-1", "ref-text-1", "ref-att-1", "ref-att-1"), chatApi.sentIdempotencyKeys)
     }
 }

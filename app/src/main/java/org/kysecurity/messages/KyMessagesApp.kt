@@ -33,6 +33,7 @@ import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
 import java.io.ByteArrayOutputStream
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 
@@ -40,6 +41,7 @@ data class RoomComposerDraft(
     val text: String = "",
     val replyToId: String? = null,
     val replyToSenderName: String? = null,
+    val pendingRef: String? = null,
 )
 
 data class PendingQrVerification(
@@ -118,6 +120,7 @@ class KyMessagesApp : Application() {
     private val _sendingRoomIds = MutableStateFlow<Set<String>>(emptySet())
     val sendingRoomIds: StateFlow<Set<String>> = _sendingRoomIds.asStateFlow()
     private val inFlightRoomSends = HashMap<String, Deferred<CachedMessage>>()
+    private val pendingAttachmentRefs = HashMap<String, String>()
 
     fun updateRoomDraft(roomId: String, draft: RoomComposerDraft) {
         _roomDrafts.update { current ->
@@ -145,8 +148,9 @@ class KyMessagesApp : Application() {
 
     /**
      * Sends a room text message on [appScope], deduplicating concurrent submissions for the same
-     * room and clearing the matching draft on completion even if the calling UI coroutine is
-     * cancelled by rotation or navigation mid-send.
+     * room, preserving the submission's idempotency key across ambiguous retryable failures, and
+     * clearing the matching draft on completion even if the calling UI coroutine is cancelled by
+     * rotation or navigation mid-send.
      */
     suspend fun sendRoomTextMessage(
         engine: ChatEngine,
@@ -159,9 +163,16 @@ class KyMessagesApp : Application() {
             if (existing != null && existing.isActive) {
                 existing
             } else {
+                val draftNow = _roomDrafts.value[roomId]
+                val ref = draftNow?.takeIf {
+                    it.text.trim() == text && it.replyToId == replyToId && !it.pendingRef.isNullOrBlank()
+                }?.pendingRef ?: UUID.randomUUID().toString()
+                if (draftNow != null && draftNow.text.trim() == text && draftNow.replyToId == replyToId && draftNow.pendingRef != ref) {
+                    updateRoomDraft(roomId, draftNow.copy(pendingRef = ref))
+                }
                 _sendingRoomIds.update { it + roomId }
                 appScope.async {
-                    val sent = engine.sendTextMessage(roomId, text, replyToId)
+                    val sent = engine.sendTextMessage(roomId, text, replyToId, idempotencyKey = ref)
                     synchronized(this@KyMessagesApp) {
                         if (cachedChatEngine === engine) {
                             _roomDrafts.update { current ->
@@ -171,7 +182,11 @@ class KyMessagesApp : Application() {
                                     existingDraft.text.trim() == text && existingDraft.replyToId == replyToId ->
                                         next.remove(roomId)
                                     existingDraft.replyToId == replyToId -> {
-                                        val updated = existingDraft.copy(replyToId = null, replyToSenderName = null)
+                                        val updated = existingDraft.copy(
+                                            replyToId = null,
+                                            replyToSenderName = null,
+                                            pendingRef = null,
+                                        )
                                         if (updated.text.isEmpty()) next.remove(roomId) else next[roomId] = updated
                                     }
                                 }
@@ -199,7 +214,8 @@ class KyMessagesApp : Application() {
     /**
      * Reads, encrypts, and uploads an attachment on [appScope], sharing [inFlightRoomSends] and
      * [sendingRoomIds] so activity recreation mid-upload keeps the composer disabled, prevents
-     * duplicate retries, and clears the matching reply target upon completion.
+     * duplicate retries (preserving the submission idempotency key across retries), and clears
+     * the matching reply target upon completion.
      */
     suspend fun sendRoomAttachment(
         engine: ChatEngine,
@@ -212,6 +228,8 @@ class KyMessagesApp : Application() {
             if (existing != null && existing.isActive) {
                 existing
             } else {
+                val attKey = "$roomId\n$uri\n${replyToId.orEmpty()}"
+                val ref = pendingAttachmentRefs.getOrPut(attKey) { UUID.randomUUID().toString() }
                 _sendingRoomIds.update { it + roomId }
                 appScope.async {
                     val (name, mime) = resolveDisplayMeta(uri)
@@ -226,8 +244,10 @@ class KyMessagesApp : Application() {
                         mimeType = mime,
                         plaintextBytes = plaintext,
                         replyToId = replyToId,
+                        idempotencyKey = ref,
                     )
                     synchronized(this@KyMessagesApp) {
+                        pendingAttachmentRefs.remove(attKey)
                         if (cachedChatEngine === engine) {
                             clearRoomReplyTarget(roomId, replyToId)
                         }
@@ -390,12 +410,14 @@ class KyMessagesApp : Application() {
         if (existing != null && cachedKey == key) return existing
         if (cachedKey != null && cachedKey != key) {
             existing?.close()
-            inFlightRoomSends.values.forEach { it.cancel() }
+            val jobsToCancel = inFlightRoomSends.values.toList()
             inFlightRoomSends.clear()
+            pendingAttachmentRefs.clear()
             _sendingRoomIds.value = emptySet()
             _pendingRecoveryKey.value = null
             _roomDrafts.value = emptyMap()
             _pendingQrVerification.value = PendingQrVerification()
+            jobsToCancel.forEach { it.cancel() }
         }
 
         val accountLockKey = "${account.origin}\n${account.userId}"
@@ -427,11 +449,13 @@ class KyMessagesApp : Application() {
         cachedChatEngine?.close()
         cachedKey = null
         cachedChatEngine = null
-        inFlightRoomSends.values.forEach { it.cancel() }
+        val jobsToCancel = inFlightRoomSends.values.toList()
         inFlightRoomSends.clear()
+        pendingAttachmentRefs.clear()
         _sendingRoomIds.value = emptySet()
         _pendingRecoveryKey.value = null
         _roomDrafts.value = emptyMap()
         _pendingQrVerification.value = PendingQrVerification()
+        jobsToCancel.forEach { it.cancel() }
     }
 }

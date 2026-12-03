@@ -151,6 +151,7 @@ class ChatEngine(
                 if (snap.hasMoreByRoom.keys.retainAll(activeIds)) dirty = true
                 if (snap.syncedSeqByRoom.keys.retainAll(activeIds)) dirty = true
                 if (snap.oldestSyncedSeqByRoom.keys.retainAll(activeIds)) dirty = true
+                if (snap.dmPeerByRoom.keys.retainAll(activeIds)) dirty = true
                 reconcileOlderCursorByRoom.keys.retainAll(activeIds)
                 if (dirty) {
                     try {
@@ -180,10 +181,21 @@ class ChatEngine(
     }
 
     fun startDm(targetUserId: String): RoomSummary {
+        require(targetUserId.isNotBlank()) { "Target user ID cannot be empty." }
         val dm = chatApi.getOrCreateDm(targetUserId)
+        if (dm.kind != "dm") {
+            throw IllegalStateException("Server returned non-DM room (${dm.kind}) for DM with $targetUserId.")
+        }
         withCacheWrite { snap ->
+            val existingPeer = snap.dmPeerByRoom[dm.id]
+            if (existingPeer != null && existingPeer != targetUserId) {
+                throw IllegalStateException(
+                    "Server mapped DM for $targetUserId to room ${dm.id} already bound to $existingPeer.",
+                )
+            }
             localRoomCreations[dm.id] = roomMutationVersion.incrementAndGet()
             snap.rooms[dm.id] = dm
+            snap.dmPeerByRoom[dm.id] = targetUserId
         }
         return dm
     }
@@ -436,12 +448,16 @@ class ChatEngine(
         return RoomSyncPage(messages = merged, hasMore = page.hasMore)
     }
 
-    fun sendTextMessage(roomId: String, body: String, replyToId: String? = null): CachedMessage {
+    fun sendTextMessage(
+        roomId: String,
+        body: String,
+        replyToId: String? = null,
+        idempotencyKey: String = UUID.randomUUID().toString(),
+    ): CachedMessage {
         val clean = body.trim()
         require(clean.isNotEmpty()) { "Message cannot be empty." }
-        val detail = chatApi.getRoom(roomId)
-        val members = detail.memberIds.ifEmpty { listOf(userId) }
-        val ref = UUID.randomUUID().toString()
+        val members = resolveVerifiedMembers(roomId)
+        val ref = idempotencyKey.ifBlank { UUID.randomUUID().toString() }
         val inner = RoomMessageInner(
             roomId = roomId,
             type = if (replyToId != null) "reply" else "text",
@@ -474,11 +490,13 @@ class ChatEngine(
         plaintextBytes: ByteArray,
         caption: String = "",
         replyToId: String? = null,
+        idempotencyKey: String = UUID.randomUUID().toString(),
     ): CachedMessage {
         val uploadLimit = minOf(AttachmentCipher.maxPlaintextBytes(), MAX_IN_MEMORY_ATTACHMENT_BYTES)
         require(plaintextBytes.size <= uploadLimit) {
             "Attachment exceeds the ${uploadLimit / (1024 * 1024)} MiB in-memory upload limit."
         }
+        val members = resolveVerifiedMembers(roomId)
         val (ciphertext, rawBlob) = AttachmentCipher.encryptBlob(plaintextBytes, AttachmentBlobKind.FILE)
         val attachmentId = chatApi.uploadEncryptedAttachment(roomId, ciphertext)
         val fileDesc = FileAttachmentDescriptor(
@@ -487,9 +505,7 @@ class ChatEngine(
             mimeType = AttachmentCipher.cleanMime(mimeType),
         )
         val filesJson = JSONArray().put(fileDesc.toJson()).toString()
-        val detail = chatApi.getRoom(roomId)
-        val members = detail.memberIds.ifEmpty { listOf(userId) }
-        val ref = UUID.randomUUID().toString()
+        val ref = idempotencyKey.ifBlank { UUID.randomUUID().toString() }
         val inner = RoomMessageInner(
             roomId = roomId,
             type = "attachment",
@@ -537,8 +553,7 @@ class ChatEngine(
                 .getOrNull()
                 ?.takeIf { it.roomId == roomId && it.id == messageId }
                 ?.let { openWireMessage(roomId, it) }
-        val detail = chatApi.getRoom(roomId)
-        val members = detail.memberIds.ifEmpty { listOf(userId) }
+        val members = resolveVerifiedMembers(roomId)
         val inner = RoomMessageInner(
             roomId = roomId,
             type = "edit",
@@ -558,6 +573,49 @@ class ChatEngine(
             applyCachedUpdate(roomId, map, wire.id, cached)
         }
         return cached
+    }
+
+    /**
+     * Resolves encryption recipients for [roomId] and enforces DM peer binding so a compromised
+     * server cannot inject an additional recipient or swap the peer before room-key distribution.
+     */
+    private fun resolveVerifiedMembers(roomId: String): List<String> {
+        val detail = chatApi.getRoom(roomId)
+        if (detail.room.id != roomId) {
+            throw IllegalStateException("Server returned room ${detail.room.id}, expected $roomId.")
+        }
+        val members = detail.memberIds.ifEmpty { listOf(userId) }.distinct()
+        val (cachedRoom, pinnedDmPeer) = withCacheRead { snap ->
+            snap.rooms[roomId] to snap.dmPeerByRoom[roomId]
+        }
+        val isDm = detail.room.kind == "dm" || cachedRoom?.kind == "dm" || pinnedDmPeer != null
+        if (!isDm) {
+            return members
+        }
+        if (pinnedDmPeer != null) {
+            val expected = setOf(userId, pinnedDmPeer)
+            if (detail.room.kind != "dm" || members.toSet() != expected) {
+                throw IllegalStateException(
+                    "DM membership mismatch for room $roomId: expected $expected, server reported ${members.toSet()}.",
+                )
+            }
+            return members
+        }
+        if (userId !in members || members.size > 2) {
+            throw IllegalStateException(
+                "Invalid DM membership for room $roomId: server reported ${members.toSet()}.",
+            )
+        }
+        val inferredPeer = members.firstOrNull { it != userId } ?: userId
+        withConditionalCacheWrite { snap ->
+            if (snap.dmPeerByRoom[roomId] == null) {
+                snap.dmPeerByRoom[roomId] = inferredPeer
+                Unit to true
+            } else {
+                Unit to false
+            }
+        }
+        return members
     }
 
     fun deleteMessage(roomId: String, messageId: String) {
