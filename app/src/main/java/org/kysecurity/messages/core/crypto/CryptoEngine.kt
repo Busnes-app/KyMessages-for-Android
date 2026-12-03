@@ -313,7 +313,12 @@ class CryptoEngine private constructor(
         snap.trustState.pinnedMasters[userId] = fp
         if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
             for ((k, rec) in snap.inboundSessions) {
-                if (rec.verified && !rec.fromBackup) {
+                if (rec.verified) {
+                    snap.backupQueue += k
+                }
+            }
+            for ((k, rec) in snap.backupCovers) {
+                if (rec.verified) {
                     snap.backupQueue += k
                 }
             }
@@ -1045,8 +1050,15 @@ class CryptoEngine private constructor(
             val sealedBlobs = ArrayList<ByteArray>()
             val keysInChunk = ArrayList<String>()
             for (k in chunk) {
-                val rec = snap.inboundSessions[k]
-                if (rec == null || !rec.verified || rec.fromBackup) {
+                val primary = snap.inboundSessions[k]?.takeIf { it.verified }
+                val cover = snap.backupCovers[k]?.takeIf { it.verified }
+                val rec = when {
+                    primary != null && cover != null -> if (cover.firstIndex < primary.firstIndex) cover else primary
+                    primary != null -> primary
+                    cover != null -> cover
+                    else -> null
+                }
+                if (rec == null) {
                     snap.backupQueue.remove(k)
                     continue
                 }

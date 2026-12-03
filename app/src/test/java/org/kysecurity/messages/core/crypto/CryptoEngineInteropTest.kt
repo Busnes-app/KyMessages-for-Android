@@ -952,5 +952,21 @@ class CryptoEngineInteropTest {
         assertTrue(dec is DecryptedMessageResult.Decrypted)
         assertEquals("history before identity reset", (dec as DecryptedMessageResult.Decrypted).inner.body)
         assertTrue(dec.restoredFromBackup)
+        assertFalse(dec.authenticated)
+
+        // Resetting again FROM the recovered device (alice2, which holds only backup-derived sessions)
+        // must preserve and re-upload that history under v3 without elevating its auth status.
+        val setup3 = alice2.setupIdentity(reset = true)
+        assertEquals(setup2.version + 1L, setup3.version)
+        assertEquals(1, alice2.flushBackup())
+
+        val alice3 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val restored3 = alice3.restoreWithRecoveryKey(setup3.recoveryKey)
+        assertEquals(1, restored3.restoredSessions)
+        val dec3 = alice3.decryptRoomMessage(SealedRoomMessage("m_hist", "rm_reset", "usr_alice", envBeforeReset))
+        assertTrue(dec3 is DecryptedMessageResult.Decrypted)
+        assertEquals("history before identity reset", (dec3 as DecryptedMessageResult.Decrypted).inner.body)
+        assertTrue(dec3.restoredFromBackup)
+        assertFalse(dec3.authenticated)
     }
 }
