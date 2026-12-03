@@ -45,6 +45,19 @@ data class LocalMasterIdentity(
 )
 
 /**
+ * Recoverable in-progress identity setup persisted before `putMaster` and cleared once
+ * cross-signing and device-list enlistment succeed, preventing identity or recovery-key loss
+ * if enlistment fails transiently.
+ */
+data class PendingIdentitySetup(
+    val tenantId: String,
+    val expectedVersion: Long,
+    val masterSeedBase64: String,
+    val backupSeedBase64: String,
+    val recoverySecretBase64: String,
+)
+
+/**
  * Atomic on-disk E2EE state for one `(origin, userId)` account.
  * Persisted encrypted at rest under Android Keystore AES-256-GCM; all vodozemac sessions
  * are additionally pickled with a random 32-byte [pickleKey].
@@ -57,6 +70,7 @@ class CryptoSnapshot(
     var xwingSeedBase64: String = "",
     var xwingPublicBase64: String = "",
     var localIdentity: LocalMasterIdentity? = null,
+    var pendingIdentitySetup: PendingIdentitySetup? = null,
     val olmSessions: MutableMap<String, OlmSessionEntry> = LinkedHashMap(),
     val outboundSessions: MutableMap<String, OutboundRoomSession> = LinkedHashMap(),
     val inboundSessions: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
@@ -89,6 +103,17 @@ class CryptoSnapshot(
                     .put("backup_seed", id.backupSeedBase64)
                     .put("backup_gen", id.backupGeneration)
                     .put("pins_counter", id.pinsCounter),
+            )
+        }
+        pendingIdentitySetup?.let { p ->
+            root.put(
+                "pending_setup",
+                JSONObject()
+                    .put("tenant_id", p.tenantId)
+                    .put("expected_version", p.expectedVersion)
+                    .put("master_seed", p.masterSeedBase64)
+                    .put("backup_seed", p.backupSeedBase64)
+                    .put("recovery_secret", p.recoverySecretBase64),
             )
         }
 
@@ -199,6 +224,15 @@ class CryptoSnapshot(
                     backupSeedBase64 = id.optString("backup_seed", ""),
                     backupGeneration = id.optLong("backup_gen", 0L),
                     pinsCounter = id.optLong("pins_counter", 0L),
+                )
+            }
+            root.optJSONObject("pending_setup")?.let { p ->
+                snap.pendingIdentitySetup = PendingIdentitySetup(
+                    tenantId = p.optString("tenant_id", ""),
+                    expectedVersion = p.optLong("expected_version", 0L),
+                    masterSeedBase64 = p.optString("master_seed", ""),
+                    backupSeedBase64 = p.optString("backup_seed", ""),
+                    recoverySecretBase64 = p.optString("recovery_secret", ""),
                 )
             }
             root.optJSONObject("olm_sessions")?.let { obj ->

@@ -12,6 +12,10 @@ class NotVerifiedException(
 
 class IdentityMismatchException(message: String) : Exception(message)
 
+class MissingRecipientKeysException(
+    val missingDevices: List<Pair<String, String>>,
+) : Exception("Could not claim one-time or fallback keys for ${missingDevices.size} recipient device(s).")
+
 enum class IdentityState {
     NO_IDENTITY,
     UNVERIFIED,
@@ -223,44 +227,73 @@ class CryptoEngine private constructor(
     fun setupIdentity(reset: Boolean = false): SetupIdentityResult = lock.withLock {
         val snap = storage.load()
         val remote = server.getMaster()
-        val expectedVersion = if (reset) {
-            remote.master?.version ?: 0L
-        } else {
-            if (remote.master != null) {
-                throw KeyServerConflictException("An encryption identity already exists; verify this device or pass reset=true.")
-            }
-            0L
-        }
         val tenantId = remote.tenantId
-        val nextVersion = expectedVersion + 1L
+        val remoteMaster = remote.master
 
-        val masterPriv = HybridSig.generate()
+        // Check if we are resuming a pending setup whose master key already landed on the server
+        // (or whose putMaster had not completed yet) so seeds and recovery key are never lost.
+        val existingPending = snap.pendingIdentitySetup?.takeIf { it.tenantId == tenantId }
+        val pendingMatchesRemote = existingPending != null && remoteMaster != null &&
+            run {
+                val pubB64 = E2eeId.encodeBase64(E2eeId.masterFromSeed(E2eeId.decodeBase64(existingPending.masterSeedBase64)).publicKey.bytes)
+                pubB64 == remoteMaster.masterKey && remoteMaster.version == existingPending.expectedVersion + 1L
+            }
+
+        val (pending, alreadyPublishedVersion) = if (pendingMatchesRemote) {
+            existingPending to remoteMaster.version
+        } else {
+            val expectedVersion = if (reset) {
+                remoteMaster?.version ?: 0L
+            } else {
+                if (remoteMaster != null) {
+                    throw KeyServerConflictException("An encryption identity already exists; verify this device or pass reset=true.")
+                }
+                0L
+            }
+            val reused = existingPending?.takeIf { it.expectedVersion == expectedVersion }
+            val chosen = reused ?: PendingIdentitySetup(
+                tenantId = tenantId,
+                expectedVersion = expectedVersion,
+                masterSeedBase64 = E2eeId.encodeBase64(E2eeId.masterSeed(HybridSig.generate())),
+                backupSeedBase64 = E2eeId.encodeBase64(XWing.generate().seed),
+                recoverySecretBase64 = E2eeId.encodeBase64(E2eeId.newSecret()),
+            ).also {
+                // Persist before calling putMaster so a failure during publish or enlistment can resume cleanly.
+                snap.pendingIdentitySetup = it
+                storage.save(snap)
+            }
+            chosen to null
+        }
+
+        val masterSeed = E2eeId.decodeBase64(pending.masterSeedBase64)
+        val masterPriv = E2eeId.masterFromSeed(masterSeed)
         val masterPub = masterPriv.publicKey
-        val masterSeed = E2eeId.masterSeed(masterPriv)
         val masterKeyB64 = E2eeId.encodeBase64(masterPub.bytes)
-        val selfSig = masterPriv.sign(E2eeId.DOMAIN_MASTER, E2eeId.masterSelfMessage(tenantId, userId, masterPub))
-
-        val backupPriv = XWing.generate()
+        val backupSeed = E2eeId.decodeBase64(pending.backupSeedBase64)
+        val backupPriv = XWing.fromSeed(backupSeed)
         val backupPubBytes = backupPriv.publicKey.bytes
         val backupPubB64 = E2eeId.encodeBase64(backupPubBytes)
-        val backupSig = masterPriv.sign(
-            E2eeId.DOMAIN_BACKUP_KEY,
-            E2eeId.backupKeyMessage(tenantId, userId, nextVersion, backupPubBytes),
-        )
+        val recoverySecret = E2eeId.decodeBase64(pending.recoverySecretBase64)
 
-        val recoverySecret = E2eeId.newSecret()
-        val wrappedMaster = E2eeId.wrapRecovery(recoverySecret, "master-key", tenantId, userId, masterSeed)
-        val wrappedBackup = E2eeId.wrapRecovery(recoverySecret, "backup-key", tenantId, userId, backupPriv.seed)
-
-        val version = server.putMaster(
-            expectedVersion = expectedVersion,
-            masterKey = masterKeyB64,
-            selfSignature = E2eeId.encodeBase64(selfSig),
-            backupPublicKey = backupPubB64,
-            backupSignature = E2eeId.encodeBase64(backupSig),
-            wrappedMasterKey = E2eeId.encodeBase64(wrappedMaster),
-            wrappedBackupKey = E2eeId.encodeBase64(wrappedBackup),
-        )
+        val version = alreadyPublishedVersion ?: run {
+            val nextVersion = pending.expectedVersion + 1L
+            val selfSig = masterPriv.sign(E2eeId.DOMAIN_MASTER, E2eeId.masterSelfMessage(tenantId, userId, masterPub))
+            val backupSig = masterPriv.sign(
+                E2eeId.DOMAIN_BACKUP_KEY,
+                E2eeId.backupKeyMessage(tenantId, userId, nextVersion, backupPubBytes),
+            )
+            val wrappedMaster = E2eeId.wrapRecovery(recoverySecret, "master-key", tenantId, userId, masterSeed)
+            val wrappedBackup = E2eeId.wrapRecovery(recoverySecret, "backup-key", tenantId, userId, backupSeed)
+            server.putMaster(
+                expectedVersion = pending.expectedVersion,
+                masterKey = masterKeyB64,
+                selfSignature = E2eeId.encodeBase64(selfSig),
+                backupPublicKey = backupPubB64,
+                backupSignature = E2eeId.encodeBase64(backupSig),
+                wrappedMasterKey = E2eeId.encodeBase64(wrappedMaster),
+                wrappedBackupKey = E2eeId.encodeBase64(wrappedBackup),
+            )
+        }
 
         val fp = E2eeId.fingerprintHex(masterPub)
         val local = LocalMasterIdentity(
@@ -268,15 +301,20 @@ class CryptoEngine private constructor(
             version = version,
             masterKeyBase64 = masterKeyB64,
             fingerprintHex = fp,
-            masterSeedBase64 = E2eeId.encodeBase64(masterSeed),
+            masterSeedBase64 = pending.masterSeedBase64,
             backupPublicKeyBase64 = backupPubB64,
-            backupSeedBase64 = E2eeId.encodeBase64(backupPriv.seed),
+            backupSeedBase64 = pending.backupSeedBase64,
             backupGeneration = 0L,
             pinsCounter = 0L,
         )
-        crossSignAndEnlistSelf(snap, local, masterPriv)
+        // Persist local identity immediately after putMaster so seeds survive any enlistment failure.
         snap.localIdentity = local
         snap.trustState.pinnedMasters[userId] = fp
+        storage.save(snap)
+
+        crossSignAndEnlistSelf(snap, local, masterPriv)
+        // Clear pending setup only after enlistment completes and recovery key is ready to return.
+        snap.pendingIdentitySetup = null
         storage.save(snap)
 
         SetupIdentityResult(
@@ -469,7 +507,7 @@ class CryptoEngine private constructor(
                         snap.backupCovers[key] = opened
                         restored++
                     }
-                } else if (!existing.verified && opened.firstIndex < existing.firstIndex) {
+                } else if ((!existing.verified || existing.fromBackup) && opened.firstIndex < existing.firstIndex) {
                     snap.inboundSessions[key] = opened
                     restored++
                 }
@@ -677,6 +715,7 @@ class CryptoEngine private constructor(
 
         var out = snap.outboundSessions[roomId]
         var session = out?.let { VodozemacGroupSession.fromPickle(it.pickle, pickleKey) }
+        var newOwnInbound: Pair<String, InboundRoomSession>? = null
         try {
             if (out == null || session == null || mustRotate(out, session, memberSet, targets)) {
                 session?.close()
@@ -685,7 +724,7 @@ class CryptoEngine private constructor(
                 val own = VodozemacInboundGroupSession.fromSessionKey(session.sessionKey)
                 try {
                     val k = inboundKey(curve25519, session.sessionId)
-                    snap.inboundSessions[k] = InboundRoomSession(
+                    newOwnInbound = k to InboundRoomSession(
                         pickle = own.pickle(pickleKey),
                         roomId = roomId,
                         senderUser = userId,
@@ -695,7 +734,6 @@ class CryptoEngine private constructor(
                         verified = true,
                         fromBackup = false,
                     )
-                    snap.backupQueue += k
                 } finally {
                     own.close()
                 }
@@ -722,6 +760,10 @@ class CryptoEngine private constructor(
                 .toString()
 
             val ciphertext = session.encrypt(innerJson)
+            newOwnInbound?.let { (k, rec) ->
+                snap.inboundSessions[k] = rec
+                snap.backupQueue += k
+            }
             out = out.copy(pickle = session.pickle(pickleKey))
             snap.outboundSessions[roomId] = out
             storage.save(snap)
@@ -935,6 +977,12 @@ class CryptoEngine private constructor(
         targets: List<TrustedTarget>,
     ): List<TrustedTarget> {
         openOlmSessions(snap, targets)
+        // Fail before encrypting or ratcheting if any trusted recipient lacks a claimable OTK/fallback key,
+        // so we never send messages that a required recipient can never recover.
+        val missing = targets.filter { t -> snap.olmSessions.keys.none { it.startsWith("olm:${t.curve25519}:") } }
+        if (missing.isNotEmpty()) {
+            throw MissingRecipientKeysException(missing.map { it.userId to it.deviceId })
+        }
         val sessionKey = session.sessionKey
         val messages = ArrayList<OutboundToDeviceMessage>()
         val sent = ArrayList<TrustedTarget>()

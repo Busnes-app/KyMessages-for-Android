@@ -46,6 +46,14 @@ class CryptoEngineInteropTest {
         private val pairings = LinkedHashMap<String, StoredPairing>()
 
         val observedToDeviceTypes = ArrayList<String>()
+        var failSignDeviceCount = 0
+
+        fun clearClaimableKeys(userId: String, deviceId: String) {
+            devices[userId]?.get(deviceId)?.let { sd ->
+                sd.otks.clear()
+                sd.fallback = null
+            }
+        }
 
         fun clientFor(userId: String): KeyServerClient = object : KeyServerClient {
             override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
@@ -203,6 +211,10 @@ class CryptoEngineInteropTest {
             }
 
             override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
+                if (failSignDeviceCount > 0) {
+                    failSignDeviceCount--
+                    throw RuntimeException("Simulated transient enlistment failure")
+                }
                 val m = masters[userId] ?: throw KeyServerConflictException("No master")
                 if (m.version != version) throw KeyServerConflictException("Version mismatch")
                 val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
@@ -497,5 +509,90 @@ class CryptoEngineInteropTest {
         }
         val env100 = alice.encryptRoomMessage("rm_rot", listOf("usr_alice"), RoomMessageInner("rm_rot", "text", "m100"))
         assertNotEquals("Expected rotation at 100th message", firstSid, JSONObject(env100).getString("session_id"))
+    }
+
+    @Test
+    fun setupIdentityResumesAfterEnlistmentFailureWithoutLosingRecoveryKey() {
+        val server = FakeKeyServer()
+        server.failSignDeviceCount = 1
+        val storage = InMemoryCryptoStorage()
+        val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), storage)
+
+        try {
+            alice.setupIdentity()
+            fail("Expected simulated enlistment failure")
+        } catch (_: RuntimeException) {
+            // expected
+        }
+        // Seeds and pending setup must survive on disk; retrying completes enlistment and returns recovery key.
+        assertNotNull(storage.load().pendingIdentitySetup)
+        val setup = alice.setupIdentity()
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+        assertEquals(null, storage.load().pendingIdentitySetup)
+
+        // Returned recovery key must actually restore another device!
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val restored = alice2.restoreWithRecoveryKey(setup.recoveryKey)
+        assertEquals(setup.fingerprintHex, restored.fingerprintHex)
+    }
+
+    @Test
+    fun encryptRefusesWhenRequiredRecipientHasNoClaimableKeys() {
+        val server = FakeKeyServer()
+        val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        alice.setupIdentity()
+        bob.setupIdentity()
+
+        server.clearClaimableKeys("usr_bob", bob.deviceId)
+        try {
+            alice.encryptRoomMessage("rm_nokey", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_nokey", "text", "must not drop"))
+            fail("Expected MissingRecipientKeysException")
+        } catch (e: MissingRecipientKeysException) {
+            assertEquals(listOf("usr_bob" to bob.deviceId), e.missingDevices)
+        }
+
+        // Once Bob republishes keys, retry succeeds and Bob decrypts the very first message (index 0).
+        bob.publishKeys()
+        val env = alice.encryptRoomMessage("rm_nokey", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_nokey", "text", "delivered cleanly"))
+        assertTrue(bob.receiveToDevice().isNotEmpty())
+        val dec = bob.decryptRoomMessage(SealedRoomMessage("m0", "rm_nokey", "usr_alice", env))
+        assertTrue(dec is DecryptedMessageResult.Decrypted)
+        assertEquals("delivered cleanly", (dec as DecryptedMessageResult.Decrypted).inner.body)
+    }
+
+    @Test
+    fun backupRestoreReplacesOlderBackupPrimaryWithEarlierIndexCopy() {
+        val server = FakeKeyServer()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val setup = alice1.setupIdentity()
+
+        // Alice1 sends index 0 and index 1 in the same session.
+        val env0 = alice1.encryptRoomMessage("rm_hist", listOf("usr_alice"), RoomMessageInner("rm_hist", "text", "earliest message"))
+        val env1 = alice1.encryptRoomMessage("rm_hist", listOf("usr_alice"), RoomMessageInner("rm_hist", "text", "later message"))
+
+        // Simulate a device that only received the session starting at index 1 backing it up first.
+        val aliceLate = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        aliceLate.restoreWithRecoveryKey(setup.recoveryKey)
+        val env2 = alice1.encryptRoomMessage("rm_hist", listOf("usr_alice"), RoomMessageInner("rm_hist", "text", "index 2"))
+        assertTrue(aliceLate.receiveToDevice().isNotEmpty())
+        assertTrue(aliceLate.flushBackup() >= 1)
+
+        // Alice3 restores when backup only covers index >= 2: cannot read env0 yet.
+        val alice3 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        alice3.restoreWithRecoveryKey(setup.recoveryKey)
+        assertTrue(alice3.decryptRoomMessage(SealedRoomMessage("m2", "rm_hist", "usr_alice", env2)) is DecryptedMessageResult.Decrypted)
+        assertTrue(alice3.decryptRoomMessage(SealedRoomMessage("m0", "rm_hist", "usr_alice", env0)) is DecryptedMessageResult.Failed)
+
+        // Now Alice1 uploads its index-0 copy to backup -> Alice3 restores again and can read env0 and env1!
+        assertTrue(alice1.flushBackup() >= 1)
+        val reRestored = alice3.restoreWithRecoveryKey(setup.recoveryKey)
+        assertTrue("Expected earlier backup entry to replace backup-derived primary", reRestored.restoredSessions >= 1)
+        val dec0 = alice3.decryptRoomMessage(SealedRoomMessage("m0", "rm_hist", "usr_alice", env0))
+        assertTrue(dec0 is DecryptedMessageResult.Decrypted)
+        assertEquals("earliest message", (dec0 as DecryptedMessageResult.Decrypted).inner.body)
+        val dec1 = alice3.decryptRoomMessage(SealedRoomMessage("m1", "rm_hist", "usr_alice", env1))
+        assertTrue(dec1 is DecryptedMessageResult.Decrypted)
+        assertEquals("later message", (dec1 as DecryptedMessageResult.Decrypted).inner.body)
     }
 }
