@@ -3,6 +3,7 @@ package org.kysecurity.messages.core.crypto
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -108,27 +109,50 @@ class CryptoEngine private constructor(
     private val pickleKey: ByteArray,
     private val clockMs: () -> Long,
     initialSnapshot: CryptoSnapshot,
+    private val storageLock: ReentrantLock = ReentrantLock(),
 ) {
     private val lock = ReentrantLock()
+    private val closed = AtomicBoolean(false)
     private var cachedSnapshot: CryptoSnapshot? = initialSnapshot
 
-    private fun readSnapshotLocked(): CryptoSnapshot =
-        cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
+    /**
+     * Marks this engine closed under [storageLock] so any delayed or in-flight operation on a
+     * retired instance cannot overwrite newer persisted crypto state (ratchets, pins, or
+     * device-list high-water marks) created by a replacement engine for the same account.
+     */
+    fun close() {
+        storageLock.withLock {
+            closed.set(true)
+            cachedSnapshot = null
+        }
+    }
 
-    private fun loadMutableSnapshotLocked(): CryptoSnapshot {
+    private fun readSnapshotLocked(): CryptoSnapshot = storageLock.withLock {
+        if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
+        cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
+    }
+
+    private fun loadMutableSnapshotLocked(): CryptoSnapshot = storageLock.withLock {
+        if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
         cachedSnapshot = null
-        return storage.load()
+        storage.load()
     }
 
     private fun saveSnapshotLocked(snap: CryptoSnapshot) {
-        cachedSnapshot = null
-        storage.save(snap)
-        cachedSnapshot = snap
+        storageLock.withLock {
+            if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
+            cachedSnapshot = null
+            storage.save(snap)
+            cachedSnapshot = snap
+        }
     }
 
     private fun clearSnapshotLocked() {
-        cachedSnapshot = null
-        storage.clear()
+        storageLock.withLock {
+            if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
+            cachedSnapshot = null
+            storage.clear()
+        }
     }
 
     fun publishKeys(): Int = lock.withLock {
@@ -1407,12 +1431,20 @@ class CryptoEngine private constructor(
         }
 
         val seenSlot = "$senderKey\n$sessionId\n${decrypted.messageIndex}"
-        val existingOwner = storage.seenOwner(seenSlot) ?: snap.seenIndices[seenSlot]
-        if (existingOwner != null && existingOwner != message.id) {
-            return DecryptedMessageResult.Failed("This message is a replay of another message.")
+        val replayDetected = storageLock.withLock {
+            if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
+            val existingOwner = storage.seenOwner(seenSlot) ?: snap.seenIndices[seenSlot]
+            if (existingOwner != null && existingOwner != message.id) {
+                true
+            } else {
+                if (existingOwner == null) {
+                    storage.recordSeenOwner(seenSlot, message.id)
+                }
+                false
+            }
         }
-        if (existingOwner == null) {
-            storage.recordSeenOwner(seenSlot, message.id)
+        if (replayDetected) {
+            return DecryptedMessageResult.Failed("This message is a replay of another message.")
         }
 
         DecryptedMessageResult.Decrypted(
@@ -1917,30 +1949,34 @@ class CryptoEngine private constructor(
             storage: CryptoStorage,
             publish: Boolean = true,
             clockMs: () -> Long = { System.currentTimeMillis() },
+            storageLock: ReentrantLock = ReentrantLock(),
         ): CryptoEngine {
-            val pickleKey = storage.pickleKey()
-            val snap = storage.load()
-            var changed = false
-            if (snap.deviceId.isEmpty() || snap.accountPickle.isEmpty()) {
-                val idBytes = ByteArray(16).also { random.nextBytes(it) }
-                snap.deviceId = E2eeId.encodeBase64Url(idBytes)
-                snap.registered = false
-                snap.fallbackGenerated = false
-                val fresh = VodozemacAccount.create()
-                try {
-                    snap.accountPickle = fresh.pickle(pickleKey)
-                } finally {
-                    fresh.close()
+            val (pickleKey, snap) = storageLock.withLock {
+                val pk = storage.pickleKey()
+                val loaded = storage.load()
+                var changed = false
+                if (loaded.deviceId.isEmpty() || loaded.accountPickle.isEmpty()) {
+                    val idBytes = ByteArray(16).also { random.nextBytes(it) }
+                    loaded.deviceId = E2eeId.encodeBase64Url(idBytes)
+                    loaded.registered = false
+                    loaded.fallbackGenerated = false
+                    val fresh = VodozemacAccount.create()
+                    try {
+                        loaded.accountPickle = fresh.pickle(pk)
+                    } finally {
+                        fresh.close()
+                    }
+                    changed = true
                 }
-                changed = true
+                if (loaded.xwingSeedBase64.isEmpty() || loaded.xwingPublicBase64.isEmpty()) {
+                    val xw = XWing.generate()
+                    loaded.xwingSeedBase64 = E2eeId.encodeBase64(xw.seed)
+                    loaded.xwingPublicBase64 = E2eeId.encodeBase64(xw.publicKey.bytes)
+                    changed = true
+                }
+                if (changed) storage.save(loaded)
+                pk to loaded
             }
-            if (snap.xwingSeedBase64.isEmpty() || snap.xwingPublicBase64.isEmpty()) {
-                val xw = XWing.generate()
-                snap.xwingSeedBase64 = E2eeId.encodeBase64(xw.seed)
-                snap.xwingPublicBase64 = E2eeId.encodeBase64(xw.publicKey.bytes)
-                changed = true
-            }
-            if (changed) storage.save(snap)
 
             val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
             val (curve, ed) = try {
@@ -1959,6 +1995,7 @@ class CryptoEngine private constructor(
                 pickleKey = pickleKey,
                 clockMs = clockMs,
                 initialSnapshot = snap,
+                storageLock = storageLock,
             )
             if (publish) {
                 engine.publishKeys()

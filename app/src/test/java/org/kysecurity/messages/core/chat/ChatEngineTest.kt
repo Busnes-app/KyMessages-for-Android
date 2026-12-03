@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class ChatEngineTest {
 
-    private class StubKeyServer : KeyServerClient {
+    private open class StubKeyServer : KeyServerClient {
         private var master: ServerMasterIdentity? = null
         private val devices = LinkedHashMap<String, DeviceKeyRecord>()
 
@@ -1046,8 +1046,11 @@ class ChatEngineTest {
 
     @Test
     fun closedEngineDoesNotWriteOverNewEngineSharingAccountStorageLock() {
-        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
-        crypto.setupIdentity()
+        val keyServer = StubKeyServer()
+        val cryptoStorage = InMemoryCryptoStorage()
+        val cryptoLock = java.util.concurrent.locks.ReentrantLock()
+        val oldCrypto = CryptoEngine.open("usr_alice", keyServer, cryptoStorage, publish = true, storageLock = cryptoLock)
+        oldCrypto.setupIdentity()
         val sendStarted = CountDownLatch(1)
         val releaseSend = CountDownLatch(1)
         val sharedStorage = InMemoryChatStorage()
@@ -1071,7 +1074,7 @@ class ChatEngineTest {
             }
         }
         val room = chatApi.createChannel("teardown-race")
-        val oldEngine = ChatEngine("usr_alice", chatApi, crypto, sharedStorage, sharedLock)
+        val oldEngine = ChatEngine("usr_alice", chatApi, oldCrypto, sharedStorage, sharedLock)
         oldEngine.syncBootstrap()
 
         val executor = Executors.newSingleThreadExecutor()
@@ -1083,12 +1086,13 @@ class ChatEngineTest {
 
             // Simulate sign-out tearing down oldEngine and sign-in creating newEngine for the same account.
             oldEngine.close()
-            val newEngine = ChatEngine("usr_alice", chatApi, crypto, sharedStorage, sharedLock)
+            val newCrypto = CryptoEngine.open("usr_alice", keyServer, cryptoStorage, publish = false, storageLock = cryptoLock)
+            val newEngine = ChatEngine("usr_alice", chatApi, newCrypto, sharedStorage, sharedLock)
             val newMsg = newEngine.sendTextMessage(room.id, "from new engine")
 
             // Release the old engine's blocked HTTP send; its closed fence must prevent cache writes.
             releaseSend.countDown()
-            inFlightSend.get(5, TimeUnit.SECONDS)
+            runCatching { inFlightSend.get(5, TimeUnit.SECONDS) }
 
             val cachedIds = newEngine.cachedMessages(room.id).map { it.id }
             assertEquals(listOf(newMsg.id), cachedIds)
@@ -1137,5 +1141,94 @@ class ChatEngineTest {
         }
         assertEquals(loadsAfterInitial, loads.get())
         assertEquals(savesAfterInitial, saves.get())
+    }
+
+    @Test
+    fun retiredCryptoEngineDelayedPublishKeysDoesNotOverwriteNewerRatchetOrDeviceListEpoch() {
+        val sharedStorage = InMemoryCryptoStorage()
+        val sharedCryptoLock = java.util.concurrent.locks.ReentrantLock()
+        val uploadEntered = CountDownLatch(1)
+        val releaseUpload = CountDownLatch(1)
+        val keyServer = object : StubKeyServer() {
+            var pauseNextUpload = false
+            override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
+                if (pauseNextUpload) {
+                    pauseNextUpload = false
+                    uploadEntered.countDown()
+                    assertTrue(releaseUpload.await(5, TimeUnit.SECONDS))
+                }
+                return super.uploadKeys(request)
+            }
+        }
+
+        // Open initial crypto engine, publish keys, and establish verified identity.
+        val oldCrypto = CryptoEngine.open(
+            userId = "usr_alice",
+            server = keyServer,
+            storage = sharedStorage,
+            publish = true,
+            storageLock = sharedCryptoLock,
+        )
+        oldCrypto.setupIdentity()
+
+        // Start a slow publishKeys() on oldCrypto and pause inside server.uploadKeys().
+        keyServer.pauseNextUpload = true
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val delayedPublish = executor.submit<Throwable?> {
+                try {
+                    oldCrypto.publishKeys()
+                    null
+                } catch (t: Throwable) {
+                    t
+                }
+            }
+            assertTrue("publishKeys did not reach upload pause", uploadEntered.await(5, TimeUnit.SECONDS))
+
+            // Simulate sign-out retiring oldCrypto and same-account sign-in opening newCrypto.
+            oldCrypto.close()
+            val newCrypto = CryptoEngine.open(
+                userId = "usr_alice",
+                server = keyServer,
+                storage = sharedStorage,
+                publish = false,
+                storageLock = sharedCryptoLock,
+            )
+
+            // Advance persisted ratchet state & device-list high-water mark via newCrypto.
+            val chatApi = FakeChatServer()
+            val room = chatApi.createChannel("crypto-fence")
+            val newChat = ChatEngine("usr_alice", chatApi, newCrypto, InMemoryChatStorage())
+            val msg1 = newChat.sendTextMessage(room.id, "ratchet-step-1")
+            val msg2 = newChat.sendTextMessage(room.id, "ratchet-step-2")
+            val snapBeforeDelayed = sharedStorage.load()
+            val outboundBefore = snapBeforeDelayed.outboundSessions[room.id]
+            assertNotNull(outboundBefore)
+            // Bump persisted device-list epoch to simulate a newer revocation epoch on newCrypto.
+            val elevatedEpoch = 42L
+            val highWaterKey = snapBeforeDelayed.trustState.listMarks.keys.firstOrNull()
+                ?: "tenant_test\nusr_alice"
+            val elevatedMark = org.kysecurity.messages.core.crypto.ListHighWaterMark(
+                epoch = elevatedEpoch,
+                digest = "a".repeat(64),
+                forked = false,
+            )
+            snapBeforeDelayed.trustState.listMarks[highWaterKey] = elevatedMark
+            sharedStorage.save(snapBeforeDelayed)
+
+            // Release oldCrypto's delayed uploadKeys(); its closed fence must abort before saving.
+            releaseUpload.countDown()
+            val err = delayedPublish.get(5, TimeUnit.SECONDS)
+            assertTrue("Expected closed fence exception, got $err", err is IllegalStateException)
+
+            // Persisted outbound ratchet and device-list high-water mark must remain intact.
+            val snapAfter = sharedStorage.load()
+            assertEquals(elevatedMark, snapAfter.trustState.listMarks[highWaterKey])
+            assertEquals(outboundBefore, snapAfter.outboundSessions[room.id])
+            assertEquals("ratchet-step-1", msg1.body)
+            assertEquals("ratchet-step-2", msg2.body)
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

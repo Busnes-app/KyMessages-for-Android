@@ -44,12 +44,29 @@ class AndroidChatStorage(
             return try {
                 val (snap, roomIds) = ChatSnapshot.fromMetadataJsonString(metaRaw)
                 lastMetaDigest = sha256Hex(metaRaw)
+                var droppedRoom = false
                 for (roomId in roomIds) {
-                    val roomRaw = readSealed(roomFile(roomId), roomAad(roomId)) ?: continue
-                    runCatching {
-                        snap.messagesByRoom[roomId] = ChatSnapshot.parseRoomMessages(roomId, roomRaw)
-                        lastRoomDigestById[roomId] = sha256Hex(roomRaw)
+                    val roomRaw = readSealed(roomFile(roomId), roomAad(roomId))
+                    val parsed = if (roomRaw != null) {
+                        runCatching { ChatSnapshot.parseRoomMessages(roomId, roomRaw) }.getOrNull()
+                    } else {
+                        null
                     }
+                    if (parsed != null && roomRaw != null) {
+                        snap.messagesByRoom[roomId] = parsed
+                        lastRoomDigestById[roomId] = sha256Hex(roomRaw)
+                    } else {
+                        // Clear sync and pagination cursors for any room whose message file could
+                        // not be loaded so normal sync rebuilds its missing history.
+                        snap.messagesByRoom.remove(roomId)
+                        snap.hasMoreByRoom.remove(roomId)
+                        snap.syncedSeqByRoom.remove(roomId)
+                        snap.oldestSyncedSeqByRoom.remove(roomId)
+                        droppedRoom = true
+                    }
+                }
+                if (droppedRoom) {
+                    lastMetaDigest = null
                 }
                 snap
             } catch (_: Exception) {

@@ -63,6 +63,7 @@ class KyMessagesApp : Application() {
     private var cachedKey: String? = null
     private var cachedChatEngine: ChatEngine? = null
     private val accountCacheLocks = ConcurrentHashMap<String, ReentrantLock>()
+    private val accountCryptoLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var inFlightIdentitySetup: Pair<CryptoEngine, Deferred<SetupIdentityResult>>? = null
 
@@ -397,6 +398,9 @@ class KyMessagesApp : Application() {
             _pendingQrVerification.value = PendingQrVerification()
         }
 
+        val accountLockKey = "${account.origin}\n${account.userId}"
+        val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
+        val sharedCryptoLock = accountCryptoLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
         val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
         val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
         val crypto = CryptoEngine.open(
@@ -404,9 +408,8 @@ class KyMessagesApp : Application() {
             server = keyServer,
             storage = AndroidCryptoStorage(this, account.origin, account.userId),
             publish = false,
+            storageLock = sharedCryptoLock,
         )
-        val accountLockKey = "${account.origin}\n${account.userId}"
-        val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
         val engine = ChatEngine(
             userId = account.userId,
             chatApi = chatApi,

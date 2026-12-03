@@ -1,5 +1,6 @@
 package org.kysecurity.messages.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -363,6 +364,7 @@ private fun RoomConversationScreen(
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    BackHandler(onBack = onBack)
     var messages by remember(roomId) { mutableStateOf<List<CachedMessage>>(emptyList()) }
     var hasMore by remember(roomId) { mutableStateOf(false) }
     var loadingOlder by remember(roomId) { mutableStateOf(false) }

@@ -55,6 +55,7 @@ class ChatEngine(
      * still running after account teardown or sign-out can no longer write to [storage].
      */
     fun close() {
+        crypto.close()
         cacheLock.withLock {
             closed.set(true)
             cachedSnapshot = null
