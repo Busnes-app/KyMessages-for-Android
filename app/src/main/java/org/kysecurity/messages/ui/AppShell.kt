@@ -61,6 +61,7 @@ fun AppShell(
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
+    onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     railOnRight: Boolean,
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
@@ -93,6 +94,7 @@ fun AppShell(
                                 },
                                 roomDrafts = roomDrafts,
                                 onUpdateRoomDraft = onUpdateRoomDraft,
+                                onSendTextMessage = onSendTextMessage,
                                 onRequestPickAttachment = onRequestPickAttachment,
                                 onDownloadAttachment = onDownloadAttachment,
                             )
@@ -152,6 +154,7 @@ fun AppShell(
                         },
                         roomDrafts = roomDrafts,
                         onUpdateRoomDraft = onUpdateRoomDraft,
+                        onSendTextMessage = onSendTextMessage,
                         onRequestPickAttachment = onRequestPickAttachment,
                         onDownloadAttachment = onDownloadAttachment,
                     )
@@ -208,6 +211,7 @@ private fun DestinationContent(
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
+    onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
@@ -218,6 +222,7 @@ private fun DestinationContent(
             onSelectRoom = onSelectRoom,
             roomDrafts = roomDrafts,
             onUpdateRoomDraft = onUpdateRoomDraft,
+            onSendTextMessage = onSendTextMessage,
             onRequestPickAttachment = onRequestPickAttachment,
             onDownloadAttachment = onDownloadAttachment,
         )

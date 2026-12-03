@@ -22,13 +22,18 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.core.chat.ChatEngine
@@ -185,6 +190,8 @@ class MainActivity : ComponentActivity() {
                         }
                         val pendingRecoveryKey by app.pendingRecoveryKey.collectAsState()
                         val roomDrafts by app.roomDrafts.collectAsState()
+                        val pendingQrVerification by app.pendingQrVerification.collectAsState()
+                        val currentSelectedRoomId by rememberUpdatedState(selectedRoomId)
                         DisposableEffect(chatEngine) {
                             var refreshJob: Job? = null
                             val unsubscribe = chatEngine.addCacheListener {
@@ -218,10 +225,21 @@ class MainActivity : ComponentActivity() {
                             }
                             withContext(Dispatchers.IO) {
                                 runCatching { chatEngine.crypto.publishKeys() }
-                                runCatching {
-                                    val rooms = chatEngine.syncBootstrap()
-                                    val unread = rooms.sumOf { it.unreadCount.coerceAtLeast(0) }
-                                    app.messageNotifier.showUnreadSummary(unread)
+                            }
+                            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                                while (isActive) {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val rooms = chatEngine.syncBootstrap()
+                                            val unread = rooms.sumOf { it.unreadCount.coerceAtLeast(0) }
+                                            app.messageNotifier.showUnreadSummary(unread)
+                                        }
+                                        val activeRoom = currentSelectedRoomId
+                                        if (activeRoom != null) {
+                                            runCatching { chatEngine.syncRoomPage(activeRoom) }
+                                        }
+                                    }
+                                    delay(FOREGROUND_REFRESH_INTERVAL_MS)
                                 }
                             }
                         }
@@ -234,6 +252,17 @@ class MainActivity : ComponentActivity() {
                                 pendingRecoveryKey = pendingRecoveryKey,
                                 onSetupIdentity = { app.setupIdentity(chatEngine.crypto) },
                                 onAcknowledgeRecoveryKey = { app.clearPendingRecoveryKey() },
+                                pendingQrVerification = pendingQrVerification,
+                                onStartQrOffer = { app.startQrVerificationOffer(chatEngine.crypto) },
+                                onPollQrPeer = { offer -> app.pollQrVerificationPeer(chatEngine.crypto, offer) },
+                                onApproveQrPeer = { offer, peer ->
+                                    app.approveQrVerification(chatEngine.crypto, offer, peer)
+                                },
+                                onJoinQrVerification = { raw -> app.joinQrVerification(chatEngine.crypto, raw) },
+                                onPollFinishQrJoin = { join ->
+                                    app.pollAndFinishQrVerification(chatEngine.crypto, join)
+                                },
+                                onCancelQrVerification = { app.cancelQrVerification(chatEngine.crypto) },
                                 scannedQrText = scannedE2eeQr,
                                 onClearScannedQr = { scannedE2eeQr = null },
                                 onRequestScanQr = { launchQrScanner(QrTarget.E2EE_VERIFY) },
@@ -257,6 +286,9 @@ class MainActivity : ComponentActivity() {
                                 onSelectRoom = { selectedRoomId = it },
                                 roomDrafts = roomDrafts,
                                 onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(rid, draft) },
+                                onSendTextMessage = { rid, text, replyId ->
+                                    app.sendRoomTextMessage(chatEngine, rid, text, replyId)
+                                },
                                 railOnRight = railOnRight,
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = {
@@ -439,5 +471,6 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_UPLOAD_REPLY = "pending_upload_reply"
         const val STATE_PENDING_DOWNLOAD_ATTACHMENT_ID = "pending_download_attachment_id"
         const val STATE_NOTIFICATION_PERM_REQUESTED = "notification_perm_requested"
+        const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }
 }

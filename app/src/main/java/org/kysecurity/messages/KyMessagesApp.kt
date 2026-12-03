@@ -9,11 +9,19 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.HttpChatServerClient
 import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.E2eeId
 import org.kysecurity.messages.core.crypto.HttpKeyServerClient
+import org.kysecurity.messages.core.crypto.QrVerificationJoin
+import org.kysecurity.messages.core.crypto.QrVerificationOffer
+import org.kysecurity.messages.core.crypto.QrVerificationPeer
+import org.kysecurity.messages.core.crypto.RestoreResult
 import org.kysecurity.messages.core.crypto.SetupIdentityResult
 import org.kysecurity.messages.notifications.MessageNotifier
 import org.kysecurity.messages.storage.AndroidChatStorage
@@ -26,6 +34,12 @@ data class RoomComposerDraft(
     val text: String = "",
     val replyToId: String? = null,
     val replyToSenderName: String? = null,
+)
+
+data class PendingQrVerification(
+    val offer: QrVerificationOffer? = null,
+    val peer: QrVerificationPeer? = null,
+    val join: QrVerificationJoin? = null,
 )
 
 class KyMessagesApp : Application() {
@@ -92,20 +106,137 @@ class KyMessagesApp : Application() {
     val roomDrafts: StateFlow<Map<String, RoomComposerDraft>> = _roomDrafts.asStateFlow()
 
     fun updateRoomDraft(roomId: String, draft: RoomComposerDraft) {
-        val next = _roomDrafts.value.toMutableMap()
-        if (draft.text.isEmpty() && draft.replyToId == null) {
-            next.remove(roomId)
-        } else {
-            next[roomId] = draft
+        _roomDrafts.update { current ->
+            val next = current.toMutableMap()
+            if (draft.text.isEmpty() && draft.replyToId == null) {
+                next.remove(roomId)
+            } else {
+                next[roomId] = draft
+            }
+            next
         }
-        _roomDrafts.value = next
     }
 
     fun clearRoomReplyTarget(roomId: String, replyToId: String?) {
         if (replyToId == null) return
-        val current = _roomDrafts.value[roomId] ?: return
-        if (current.replyToId == replyToId) {
-            updateRoomDraft(roomId, current.copy(replyToId = null, replyToSenderName = null))
+        _roomDrafts.update { current ->
+            val existing = current[roomId] ?: return@update current
+            if (existing.replyToId != replyToId) return@update current
+            val updated = existing.copy(replyToId = null, replyToSenderName = null)
+            val next = current.toMutableMap()
+            if (updated.text.isEmpty()) next.remove(roomId) else next[roomId] = updated
+            next
+        }
+    }
+
+    /**
+     * Sends a room text message on [appScope] and clears the matching draft on completion even if
+     * the calling UI coroutine is cancelled by rotation or navigation mid-send.
+     */
+    suspend fun sendRoomTextMessage(
+        engine: ChatEngine,
+        roomId: String,
+        text: String,
+        replyToId: String?,
+    ): CachedMessage = appScope.async {
+        val sent = engine.sendTextMessage(roomId, text, replyToId)
+        synchronized(this@KyMessagesApp) {
+            if (cachedChatEngine === engine) {
+                _roomDrafts.update { current ->
+                    val existing = current[roomId] ?: return@update current
+                    val next = current.toMutableMap()
+                    when {
+                        existing.text.trim() == text && existing.replyToId == replyToId -> next.remove(roomId)
+                        existing.replyToId == replyToId -> {
+                            val updated = existing.copy(replyToId = null, replyToSenderName = null)
+                            if (updated.text.isEmpty()) next.remove(roomId) else next[roomId] = updated
+                        }
+                    }
+                    next
+                }
+            }
+        }
+        sent
+    }.await()
+
+    // Process-scoped, in-memory-only holder for an in-progress QR device verification exchange so
+    // rotation or leaving Settings never drops the offer/peer/join state needed to finish it.
+    private val _pendingQrVerification = MutableStateFlow(PendingQrVerification())
+    val pendingQrVerification: StateFlow<PendingQrVerification> = _pendingQrVerification.asStateFlow()
+
+    suspend fun startQrVerificationOffer(crypto: CryptoEngine): QrVerificationOffer = appScope.async {
+        val offer = crypto.offerQrVerification()
+        synchronized(this@KyMessagesApp) {
+            if (cachedChatEngine?.crypto === crypto) {
+                _pendingQrVerification.value = PendingQrVerification(offer = offer)
+            }
+        }
+        offer
+    }.await()
+
+    suspend fun pollQrVerificationPeer(crypto: CryptoEngine, offer: QrVerificationOffer): QrVerificationPeer? =
+        appScope.async {
+            val peer = crypto.pollQrVerification(offer)
+            if (peer != null) {
+                synchronized(this@KyMessagesApp) {
+                    if (cachedChatEngine?.crypto === crypto && _pendingQrVerification.value.offer?.pairingId == offer.pairingId) {
+                        _pendingQrVerification.update { it.copy(peer = peer) }
+                    }
+                }
+            }
+            peer
+        }.await()
+
+    suspend fun approveQrVerification(
+        crypto: CryptoEngine,
+        offer: QrVerificationOffer,
+        peer: QrVerificationPeer,
+    ) = appScope.async {
+        crypto.approveQrVerification(offer, peer)
+        synchronized(this@KyMessagesApp) {
+            if (cachedChatEngine?.crypto === crypto && _pendingQrVerification.value.offer?.pairingId == offer.pairingId) {
+                _pendingQrVerification.value = PendingQrVerification()
+            }
+        }
+    }.await()
+
+    suspend fun joinQrVerification(crypto: CryptoEngine, qrText: String): QrVerificationJoin = appScope.async {
+        val join = crypto.joinQrVerification(qrText)
+        synchronized(this@KyMessagesApp) {
+            if (cachedChatEngine?.crypto === crypto) {
+                _pendingQrVerification.value = PendingQrVerification(join = join)
+            }
+        }
+        join
+    }.await()
+
+    suspend fun pollAndFinishQrVerification(
+        crypto: CryptoEngine,
+        join: QrVerificationJoin,
+    ): RestoreResult? = appScope.async {
+        val res = crypto.pollAndFinishQrVerification(join)
+        if (res != null) {
+            synchronized(this@KyMessagesApp) {
+                if (cachedChatEngine?.crypto === crypto) {
+                    _pendingQrVerification.value = PendingQrVerification()
+                }
+            }
+        }
+        res
+    }.await()
+
+    fun cancelQrVerification(crypto: CryptoEngine) {
+        val prev = synchronized(this) {
+            val snapshot = _pendingQrVerification.value
+            _pendingQrVerification.value = PendingQrVerification()
+            snapshot
+        }
+        val pairingId = prev.offer?.pairingId
+            ?: prev.join?.let { E2eeId.encodeBase64Url(it.qr.pairingId) }
+        if (!pairingId.isNullOrBlank()) {
+            appScope.launch {
+                runCatching { crypto.cancelQrVerification(pairingId, unsealedOnly = false) }
+            }
         }
     }
 
@@ -138,6 +269,7 @@ class KyMessagesApp : Application() {
         if (cachedKey != null && cachedKey != key) {
             _pendingRecoveryKey.value = null
             _roomDrafts.value = emptyMap()
+            _pendingQrVerification.value = PendingQrVerification()
         }
 
         val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
@@ -165,5 +297,6 @@ class KyMessagesApp : Application() {
         cachedChatEngine = null
         _pendingRecoveryKey.value = null
         _roomDrafts.value = emptyMap()
+        _pendingQrVerification.value = PendingQrVerification()
     }
 }

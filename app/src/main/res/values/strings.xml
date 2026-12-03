@@ -91,6 +91,7 @@
     <string name="e2ee_comparison_code">Confirmation code</string>
     <string name="e2ee_qr_check_button">Check verification status</string>
     <string name="e2ee_qr_confirm_button">Codes match — approve</string>
+    <string name="e2ee_qr_cancel_button">Cancel verification</string>
     <string name="e2ee_qr_code_description">Device verification QR code</string>
     <string name="e2ee_qr_copy_button">Copy verification code</string>
     <string name="e2ee_qr_copied">Verification code copied.</string>

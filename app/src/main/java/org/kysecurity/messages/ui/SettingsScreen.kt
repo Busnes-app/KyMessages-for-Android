@@ -27,8 +27,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.kysecurity.messages.BuildConfig
+import org.kysecurity.messages.PendingQrVerification
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.QrVerificationJoin
+import org.kysecurity.messages.core.crypto.QrVerificationOffer
+import org.kysecurity.messages.core.crypto.QrVerificationPeer
+import org.kysecurity.messages.core.crypto.RestoreResult
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -46,6 +51,13 @@ fun SettingsScreen(
     pendingRecoveryKey: String?,
     onSetupIdentity: suspend () -> Unit,
     onAcknowledgeRecoveryKey: () -> Unit,
+    pendingQrVerification: PendingQrVerification,
+    onStartQrOffer: suspend () -> QrVerificationOffer,
+    onPollQrPeer: suspend (QrVerificationOffer) -> QrVerificationPeer?,
+    onApproveQrPeer: suspend (QrVerificationOffer, QrVerificationPeer) -> Unit,
+    onJoinQrVerification: suspend (String) -> QrVerificationJoin,
+    onPollFinishQrJoin: suspend (QrVerificationJoin) -> RestoreResult?,
+    onCancelQrVerification: () -> Unit,
     scannedQrText: String?,
     onClearScannedQr: () -> Unit,
     onRequestScanQr: () -> Unit,
@@ -119,6 +131,13 @@ fun SettingsScreen(
                 pendingRecoveryKey = pendingRecoveryKey,
                 onSetupIdentity = onSetupIdentity,
                 onAcknowledgeRecoveryKey = onAcknowledgeRecoveryKey,
+                pendingQrVerification = pendingQrVerification,
+                onStartQrOffer = onStartQrOffer,
+                onPollQrPeer = onPollQrPeer,
+                onApproveQrPeer = onApproveQrPeer,
+                onJoinQrVerification = onJoinQrVerification,
+                onPollFinishQrJoin = onPollFinishQrJoin,
+                onCancelQrVerification = onCancelQrVerification,
                 onRequestScanQr = onRequestScanQr,
                 scannedQrText = scannedQrText,
                 onClearScannedQr = onClearScannedQr,

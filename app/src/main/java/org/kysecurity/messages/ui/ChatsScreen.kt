@@ -72,6 +72,7 @@ fun ChatsTabContent(
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
+    onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
@@ -118,6 +119,7 @@ fun ChatsTabContent(
             roomName = room?.name ?: selectedRoomId,
             composerDraft = roomDrafts[selectedRoomId] ?: RoomComposerDraft(),
             onUpdateDraft = { next -> onUpdateRoomDraft(selectedRoomId, next) },
+            onSendTextMessage = { text, replyId -> onSendTextMessage(selectedRoomId, text, replyId) },
             onBack = { onSelectRoom(null) },
             onRequestPickAttachment = { replyId -> onRequestPickAttachment(selectedRoomId, replyId) },
             onDownloadAttachment = onDownloadAttachment,
@@ -350,6 +352,7 @@ private fun RoomConversationScreen(
     roomName: String,
     composerDraft: RoomComposerDraft,
     onUpdateDraft: (RoomComposerDraft) -> Unit,
+    onSendTextMessage: suspend (text: String, replyToId: String?) -> Unit,
     onBack: () -> Unit,
     onRequestPickAttachment: (replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
@@ -547,10 +550,7 @@ private fun RoomConversationScreen(
                         error = null
                         scope.launch {
                             try {
-                                withContext(Dispatchers.IO) {
-                                    chatEngine.sendTextMessage(roomId, text, currentReplyId)
-                                }
-                                onUpdateDraft(RoomComposerDraft())
+                                onSendTextMessage(text, currentReplyId)
                                 messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
                             } catch (e: Exception) {
                                 error = e.message ?: "Could not send message."

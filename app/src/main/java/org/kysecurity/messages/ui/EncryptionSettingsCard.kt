@@ -45,6 +45,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.kysecurity.messages.PendingQrVerification
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.IdentityState
@@ -52,6 +53,7 @@ import org.kysecurity.messages.core.crypto.IdentityStatusSnapshot
 import org.kysecurity.messages.core.crypto.QrVerificationJoin
 import org.kysecurity.messages.core.crypto.QrVerificationOffer
 import org.kysecurity.messages.core.crypto.QrVerificationPeer
+import org.kysecurity.messages.core.crypto.RestoreResult
 
 @Composable
 fun EncryptionSettingsCard(
@@ -59,6 +61,13 @@ fun EncryptionSettingsCard(
     pendingRecoveryKey: String?,
     onSetupIdentity: suspend () -> Unit,
     onAcknowledgeRecoveryKey: () -> Unit,
+    pendingQrVerification: PendingQrVerification,
+    onStartQrOffer: suspend () -> QrVerificationOffer,
+    onPollQrPeer: suspend (QrVerificationOffer) -> QrVerificationPeer?,
+    onApproveQrPeer: suspend (QrVerificationOffer, QrVerificationPeer) -> Unit,
+    onJoinQrVerification: suspend (String) -> QrVerificationJoin,
+    onPollFinishQrJoin: suspend (QrVerificationJoin) -> RestoreResult?,
+    onCancelQrVerification: () -> Unit,
     onRequestScanQr: () -> Unit,
     scannedQrText: String?,
     onClearScannedQr: () -> Unit,
@@ -71,9 +80,9 @@ fun EncryptionSettingsCard(
     var error by remember { mutableStateOf<String?>(null) }
     var recoveryInput by remember { mutableStateOf("") }
     var qrInput by remember { mutableStateOf("") }
-    var activeOffer by remember { mutableStateOf<QrVerificationOffer?>(null) }
-    var activePeer by remember { mutableStateOf<QrVerificationPeer?>(null) }
-    var activeJoin by remember { mutableStateOf<QrVerificationJoin?>(null) }
+    val activeOffer = pendingQrVerification.offer
+    val activePeer = pendingQrVerification.peer
+    val activeJoin = pendingQrVerification.join
 
     fun refresh() {
         busy = true
@@ -282,7 +291,7 @@ fun EncryptionSettingsCard(
                                 val raw = qrInput
                                 scope.launch {
                                     try {
-                                        activeJoin = withContext(Dispatchers.IO) { crypto.joinQrVerification(raw) }
+                                        onJoinQrVerification(raw)
                                     } catch (e: Exception) {
                                         error = e.message ?: "Could not join verification."
                                     } finally {
@@ -297,7 +306,7 @@ fun EncryptionSettingsCard(
                         }
                     } else {
                         Text(
-                            text = "${stringResource(R.string.e2ee_comparison_code)}: ${activeJoin!!.comparisonCode}",
+                            text = "${stringResource(R.string.e2ee_comparison_code)}: ${activeJoin.comparisonCode}",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -305,14 +314,12 @@ fun EncryptionSettingsCard(
                             onClick = {
                                 busy = true
                                 error = null
-                                val join = activeJoin!!
                                 scope.launch {
                                     try {
-                                        val res = withContext(Dispatchers.IO) { crypto.pollAndFinishQrVerification(join) }
+                                        val res = onPollFinishQrJoin(activeJoin)
                                         if (res == null) {
                                             message = "Waiting for your other device to confirm."
                                         } else {
-                                            activeJoin = null
                                             qrInput = ""
                                             message = "Device verified (${res.restoredSessions} sessions restored)."
                                             status = withContext(Dispatchers.IO) { crypto.identityStatus() }
@@ -329,6 +336,17 @@ fun EncryptionSettingsCard(
                         ) {
                             Text(stringResource(R.string.e2ee_qr_check_button))
                         }
+                        TextButton(
+                            onClick = {
+                                onCancelQrVerification()
+                                message = null
+                                error = null
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.e2ee_qr_cancel_button))
+                        }
                     }
                 }
 
@@ -342,8 +360,7 @@ fun EncryptionSettingsCard(
                                 message = null
                                 scope.launch {
                                     try {
-                                        activeOffer = withContext(Dispatchers.IO) { crypto.offerQrVerification() }
-                                        activePeer = null
+                                        onStartQrOffer()
                                     } catch (e: Exception) {
                                         error = e.message ?: "Could not start verification."
                                     } finally {
@@ -402,8 +419,8 @@ fun EncryptionSettingsCard(
                                     error = null
                                     scope.launch {
                                         try {
-                                            activePeer = withContext(Dispatchers.IO) { crypto.pollQrVerification(offer) }
-                                            if (activePeer == null) {
+                                            val found = onPollQrPeer(offer)
+                                            if (found == null) {
                                                 message = "Waiting for the new device to scan this code."
                                             }
                                         } catch (e: Exception) {
@@ -430,9 +447,7 @@ fun EncryptionSettingsCard(
                                     error = null
                                     scope.launch {
                                         try {
-                                            withContext(Dispatchers.IO) { crypto.approveQrVerification(offer, peer) }
-                                            activeOffer = null
-                                            activePeer = null
+                                            onApproveQrPeer(offer, peer)
                                             message = "Verification approved."
                                         } catch (e: Exception) {
                                             error = e.message ?: "Could not approve verification."
@@ -446,6 +461,17 @@ fun EncryptionSettingsCard(
                             ) {
                                 Text(stringResource(R.string.e2ee_qr_confirm_button))
                             }
+                        }
+                        TextButton(
+                            onClick = {
+                                onCancelQrVerification()
+                                message = null
+                                error = null
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.e2ee_qr_cancel_button))
                         }
                     }
                 }
