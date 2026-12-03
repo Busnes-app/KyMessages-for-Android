@@ -312,16 +312,7 @@ class CryptoEngine private constructor(
         snap.localIdentity = local
         snap.trustState.pinnedMasters[userId] = fp
         if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
-            for ((k, rec) in snap.inboundSessions) {
-                if (rec.verified) {
-                    snap.backupQueue += k
-                }
-            }
-            for ((k, rec) in snap.backupCovers) {
-                if (rec.verified) {
-                    snap.backupQueue += k
-                }
-            }
+            requeueVerifiedHistoryForBackup(snap)
         }
         storage.save(snap)
 
@@ -556,11 +547,7 @@ class CryptoEngine private constructor(
         snap.localIdentity = local.copy(pinsCounter = syncedCounter)
         snap.trustState.pinnedMasters[userId] = fp
         if (previousLocal == null || previousLocal.version != local.version || previousLocal.fingerprintHex != fp) {
-            for ((k, rec) in snap.inboundSessions) {
-                if (rec.verified && !rec.fromBackup) {
-                    snap.backupQueue += k
-                }
-            }
+            requeueVerifiedHistoryForBackup(snap)
         }
 
         // Restore key backup pages.
@@ -596,6 +583,19 @@ class CryptoEngine private constructor(
         }
         storage.save(snap)
         return RestoreResult(fingerprintHex = fp, version = local.version, restoredSessions = restored)
+    }
+
+    private fun requeueVerifiedHistoryForBackup(snap: CryptoSnapshot) {
+        for ((k, rec) in snap.inboundSessions) {
+            if (rec.verified) {
+                snap.backupQueue += k
+            }
+        }
+        for ((k, rec) in snap.backupCovers) {
+            if (rec.verified) {
+                snap.backupQueue += k
+            }
+        }
     }
 
     fun syncPins() = lock.withLock {
