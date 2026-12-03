@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report security issues privately through GitHub Security Advisories for `Busnes-app/KyMessages-for-Android` rather than opening a public issue. Include reproduction steps, affected build flavor (`play`, `github`, or `fdroid`), and Android version.
+Please report security issues privately through [GitHub’s private vulnerability reporting form](https://github.com/Busnes-app/KyMessages-for-Android/security/advisories/new) rather than opening a public issue. Include reproduction steps, affected build flavor (`play`, `github`, or `fdroid`), and Android version.
 
 ## Security Model & Trust Boundary
 
