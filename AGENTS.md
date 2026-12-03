@@ -20,6 +20,7 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
   - Account, Phones & apps, and Appearance live inside Settings, never as top-level navigation items.
   - Wide foldables (`>= 600.dp`) place the `NavigationRail` on the right by default, with a Left/Right switch in Settings → Appearance.
 - **Security contracts:**
+  - Private vulnerability reporting stays enabled in GitHub; `SECURITY.md` owns the linked reporting form.
   - `allowBackup="false"`, `fullBackupContent="false"`, `dataExtractionRules` excluding all cloud-backup and device-transfer domains, `usesCleartextTraffic="false"`, system CAs only (`network_security_config.xml`).
   - `FLAG_SECURE` and `setHideOverlayWindows(true)` on every activity (screenshots permitted only in debug builds compiled with `-PallowScreenshots=true`).
   - All production HTTP traffic passes through `DeviceTls.authApi()` (`CertFloor`: RSA >= 2048, EC >= 256, SHA-2+ signatures including RSASSA-PSS parameter checks; optional leaf-cert SHA-256 pin; redirects disabled).
