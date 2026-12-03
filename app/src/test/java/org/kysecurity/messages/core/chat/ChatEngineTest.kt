@@ -1532,4 +1532,68 @@ class ChatEngineTest {
         assertEquals(0, metadataSaves.get())
         assertEquals(listOf(setOf(roomB.id), setOf(roomB.id), setOf(roomB.id)), roomSaves)
     }
+
+    @Test
+    fun delayedSendResponsesDoNotOverwriteDeletionTombstone() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val baseApi = FakeChatServer()
+        val room = baseApi.createChannel("delayed-send")
+
+        var releaseResponse: CountDownLatch? = null
+        var sendRecorded: CountDownLatch? = null
+        val gatingApi = object : ChatServerClient by baseApi {
+            override fun sendMessage(
+                roomId: String,
+                ciphertextEnvelope: String,
+                replyToId: String?,
+                idempotencyKey: String?,
+                attachmentIds: List<String>,
+            ): WireMessage {
+                val wire = baseApi.sendMessage(roomId, ciphertextEnvelope, replyToId, idempotencyKey, attachmentIds)
+                sendRecorded?.countDown()
+                releaseResponse?.let { assertTrue(it.await(5, TimeUnit.SECONDS)) }
+                return wire
+            }
+        }
+
+        val engine = ChatEngine("usr_alice", gatingApi, crypto, InMemoryChatStorage())
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            // 1) Delayed text send response arrives after sync + delete.
+            val textSent = CountDownLatch(1)
+            val textRelease = CountDownLatch(1)
+            sendRecorded = textSent
+            releaseResponse = textRelease
+            val textFuture = pool.submit<CachedMessage> { engine.sendTextMessage(room.id, "ephemeral text") }
+            assertTrue(textSent.await(5, TimeUnit.SECONDS))
+            val textMsg = engine.syncRoomPage(room.id).messages.single()
+            engine.deleteMessage(room.id, textMsg.id)
+            textRelease.countDown()
+            textFuture.get(5, TimeUnit.SECONDS)
+            val cachedText = engine.cachedMessages(room.id).single { it.id == textMsg.id }
+            assertEquals(DecryptState.DELETED, cachedText.state)
+            assertEquals("", cachedText.body)
+
+            // 2) Delayed attachment send response arrives after sync + delete.
+            val attSent = CountDownLatch(1)
+            val attRelease = CountDownLatch(1)
+            sendRecorded = attSent
+            releaseResponse = attRelease
+            val attFuture = pool.submit<CachedMessage> {
+                engine.sendEncryptedAttachment(room.id, "secret.txt", "text/plain", "secret".toByteArray(), caption = "cap")
+            }
+            assertTrue(attSent.await(5, TimeUnit.SECONDS))
+            val attMsg = engine.syncRoomPage(room.id).messages.single { it.id != textMsg.id }
+            engine.deleteMessage(room.id, attMsg.id)
+            attRelease.countDown()
+            attFuture.get(5, TimeUnit.SECONDS)
+            val cachedAtt = engine.cachedMessages(room.id).single { it.id == attMsg.id }
+            assertEquals(DecryptState.DELETED, cachedAtt.state)
+            assertEquals("", cachedAtt.body)
+            assertNull(cachedAtt.filesJson)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 }

@@ -494,8 +494,9 @@ class ChatEngine(
             throw IllegalStateException("Server returned a message for room ${wire.roomId}, expected $roomId.")
         }
         val cached = openWireMessage(roomId, wire)
-        withCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
-            snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }[wire.id] = cached
+        withConditionalCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
+            val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
+            Unit to applyCachedUpdate(roomId, map, wire.id, cached)
         }
         runCatching { crypto.flushBackup() }
         return cached
@@ -544,8 +545,9 @@ class ChatEngine(
             throw IllegalStateException("Server returned a message for room ${wire.roomId}, expected $roomId.")
         }
         val cached = openWireMessage(roomId, wire)
-        withCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
-            snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }[wire.id] = cached
+        withConditionalCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
+            val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
+            Unit to applyCachedUpdate(roomId, map, wire.id, cached)
         }
         runCatching { crypto.flushBackup() }
         return cached

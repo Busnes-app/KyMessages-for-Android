@@ -15,21 +15,31 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -53,6 +63,12 @@ import org.kysecurity.messages.ui.TopDestination
 
 class MainActivity : ComponentActivity() {
     private enum class QrTarget { SIGN_IN_PAIRING, E2EE_VERIFY }
+
+    private sealed interface EngineLoadState {
+        data object Loading : EngineLoadState
+        data class Ready(val engine: ChatEngine) : EngineLoadState
+        data class Failed(val message: String?) : EngineLoadState
+    }
 
     private var qrTarget = QrTarget.SIGN_IN_PAIRING
     private var scannedPairPayload by mutableStateOf<String?>(null)
@@ -192,23 +208,34 @@ class MainActivity : ComponentActivity() {
                     )
 
                     else -> {
-                        val loadedEngine by produceState<ChatEngine?>(
-                            initialValue = app.peekChatEngine(active),
-                            key1 = active.origin,
-                            key2 = active.userId,
-                            key3 = active.sessionToken,
+                        var engineInitAttempt by remember(active.origin, active.userId, active.sessionToken) {
+                            mutableIntStateOf(0)
+                        }
+                        val engineState by produceState<EngineLoadState>(
+                            initialValue = app.peekChatEngine(active)
+                                ?.let { EngineLoadState.Ready(it) }
+                                ?: EngineLoadState.Loading,
+                            key1 = Triple(active.origin, active.userId, active.sessionToken),
+                            key2 = engineInitAttempt,
                         ) {
                             val cached = app.peekChatEngine(active)
                             if (cached != null) {
-                                value = cached
+                                value = EngineLoadState.Ready(cached)
                             } else {
-                                value = null
-                                value = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+                                value = EngineLoadState.Loading
+                                value = try {
+                                    EngineLoadState.Ready(
+                                        withContext(Dispatchers.IO) { app.chatEngineFor(active) },
+                                    )
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (err: Exception) {
+                                    EngineLoadState.Failed(err.message)
+                                }
                             }
                         }
-                        val chatEngine = loadedEngine
-                        if (chatEngine == null) {
-                            Surface(modifier = Modifier.fillMaxSize()) {
+                        when (val state = engineState) {
+                            EngineLoadState.Loading -> Surface(modifier = Modifier.fillMaxSize()) {
                                 Box(
                                     modifier = Modifier.fillMaxSize(),
                                     contentAlignment = Alignment.Center,
@@ -216,7 +243,29 @@ class MainActivity : ComponentActivity() {
                                     CircularProgressIndicator()
                                 }
                             }
-                        } else {
+
+                            is EngineLoadState.Failed -> Surface(modifier = Modifier.fillMaxSize()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(24.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Text(
+                                        text = state.message?.takeIf { it.isNotBlank() }
+                                            ?: stringResource(R.string.chat_engine_init_failed),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    Button(onClick = { engineInitAttempt += 1 }) {
+                                        Text(stringResource(R.string.chat_engine_retry))
+                                    }
+                                }
+                            }
+
+                            is EngineLoadState.Ready -> {
+                        val chatEngine = state.engine
                         val pendingRecoveryKey by app.pendingRecoveryKey.collectAsState()
                         val roomDrafts by app.roomDrafts.collectAsState()
                         val sendingRoomIds by app.sendingRoomIds.collectAsState()
@@ -357,6 +406,7 @@ class MainActivity : ComponentActivity() {
                                 },
                             )
                         }
+                            }
                         }
                     }
                 }
@@ -388,7 +438,9 @@ class MainActivity : ComponentActivity() {
         val active = app.signInController.account.value ?: return
         lifecycleScope.launch {
             val descriptor = withContext(Dispatchers.IO) {
-                app.chatEngineFor(active).findAttachmentDescriptor(attachmentId)
+                runCatching {
+                    app.chatEngineFor(active).findAttachmentDescriptor(attachmentId)
+                }.getOrNull()
             }
             if (descriptor == null) {
                 Toast.makeText(
