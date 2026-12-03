@@ -54,6 +54,7 @@ class ChatSnapshot(
     val messagesByRoom: MutableMap<String, MutableMap<String, CachedMessage>> = LinkedHashMap(),
     val hasMoreByRoom: MutableMap<String, Boolean> = LinkedHashMap(),
     val syncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
+    val oldestSyncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
 ) {
     fun toJsonString(): String {
         val roomsObj = JSONObject()
@@ -106,12 +107,17 @@ class ChatSnapshot(
         for ((roomId, seq) in syncedSeqByRoom) {
             syncedSeqObj.put(roomId, seq)
         }
+        val oldestSyncedSeqObj = JSONObject()
+        for ((roomId, seq) in oldestSyncedSeqByRoom) {
+            oldestSyncedSeqObj.put(roomId, seq)
+        }
         return JSONObject()
             .put("v", 1)
             .put("rooms", roomsObj)
             .put("messages", msgsObj)
             .put("has_more", hasMoreObj)
             .put("synced_seq", syncedSeqObj)
+            .put("oldest_synced_seq", oldestSyncedSeqObj)
             .toString()
     }
 
@@ -191,6 +197,13 @@ class ChatSnapshot(
                 while (keys.hasNext()) {
                     val roomId = keys.next()
                     snap.syncedSeqByRoom[roomId] = obj.optLong(roomId, 0L)
+                }
+            }
+            root.optJSONObject("oldest_synced_seq")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val roomId = keys.next()
+                    snap.oldestSyncedSeqByRoom[roomId] = obj.optLong(roomId, 0L)
                 }
             }
             return snap

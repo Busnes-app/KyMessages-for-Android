@@ -790,4 +790,76 @@ class ChatEngineTest {
         }
         assertEquals(0, downloads.get())
     }
+
+    @Test
+    fun loadOlderMessagesUsesOldestSyncedBoundaryWhenLocalSendPrecededFirstSync() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("history-boundary")
+
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Local client sends seq 1 before ever syncing the room.
+        local.sendTextMessage(room.id, "local-1")
+        // Remote peer sends seqs 2..10 while local has not yet synced.
+        for (i in 2..10) {
+            remote.sendTextMessage(room.id, "remote-$i")
+        }
+
+        // First sync with page size 4 fetches latest 4 messages (7..10) alongside cached seq 1.
+        val first = local.syncRoomPage(room.id, limit = 4)
+        assertTrue(first.hasMore)
+        assertEquals(listOf(1L, 7L, 8L, 9L, 10L), first.messages.map { it.seq })
+
+        // loadOlderMessages must paginate from oldest synced seq (7), NOT min cached seq (1).
+        val older1 = local.loadOlderMessages(room.id, limit = 4)
+        assertTrue(older1.hasMore)
+        assertEquals(listOf(1L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L), older1.messages.map { it.seq })
+
+        val older2 = local.loadOlderMessages(room.id, limit = 4)
+        assertFalse(older2.hasMore)
+        assertEquals((1L..10L).toList(), older2.messages.map { it.seq })
+    }
+
+    @Test
+    fun syncRoomPageBoundsMarkReadToContiguousSyncedSeqWhenCatchupHitsPageCap() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("bounded-read")
+
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Establish initial syncedSeq = 1.
+        remote.sendTextMessage(room.id, "msg-1")
+        local.syncBootstrap()
+        local.syncRoomPage(room.id, limit = 2)
+        assertEquals(1L, chatApi.markReadCalls.last().second)
+
+        // 45 incoming messages (seqs 2..46) exceed MAX_CATCHUP_PAGES (20) * limit (2) = 40.
+        for (i in 2..46) {
+            remote.sendTextMessage(room.id, "msg-$i")
+        }
+        // Local client also sends seq 47, which is cached locally past the unsynced gap.
+        local.sendTextMessage(room.id, "local-47")
+        chatApi.rooms[room.id] = chatApi.rooms.getValue(room.id).copy(lastSeq = 47L, lastReadSeq = 1L, unreadCount = 46)
+        local.syncBootstrap()
+
+        // First catch-up fetches seqs 2..41 (40 messages); markRead must stop at 41, never 47.
+        local.syncRoomPage(room.id, limit = 2)
+        assertEquals(41L, chatApi.markReadCalls.last().second)
+        val midRoom = local.cachedRooms().single { it.id == room.id }
+        assertEquals(41L, midRoom.lastReadSeq)
+        assertTrue(midRoom.unreadCount > 0)
+
+        // Next sync fetches remaining seqs 42..47 and advances markRead to 47.
+        local.syncRoomPage(room.id, limit = 2)
+        assertEquals(47L, chatApi.markReadCalls.last().second)
+        val finalRoom = local.cachedRooms().single { it.id == room.id }
+        assertEquals(47L, finalRoom.lastReadSeq)
+        assertEquals(0, finalRoom.unreadCount)
+    }
 }
