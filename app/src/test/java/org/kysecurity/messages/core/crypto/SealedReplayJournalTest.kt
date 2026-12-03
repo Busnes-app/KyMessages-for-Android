@@ -118,4 +118,51 @@ class SealedReplayJournalTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun retryAfterFailedPartialAppendOnSameInstanceRepairsAndPersists() {
+        val dir = Files.createTempDirectory("replay-journal-test").toFile()
+        try {
+            val file = File(dir, "seen.log")
+            val (seal, open) = testCodec(ByteArray(32) { (it + 19).toByte() })
+
+            var failOnce = true
+            val flakyJournal = SealedReplayJournal(
+                file = file,
+                seal = seal,
+                open = open,
+                appendBytes = { target, data ->
+                    if (failOnce && target.exists() && target.length() > 0L) {
+                        failOnce = false
+                        FileOutputStream(target, true).use { fos ->
+                            fos.write(data, 0, minOf(12, data.size))
+                            fos.flush()
+                        }
+                        throw IOException("Simulated ENOSPC mid-append")
+                    }
+                    FileOutputStream(target, true).use { fos ->
+                        fos.write(data)
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                },
+            )
+
+            flakyJournal.record("sender\nsess1\n0", "msg-0")
+            assertThrows(IOException::class.java) {
+                flakyJournal.record("sender\nsess1\n1", "msg-1")
+            }
+
+            // Retry on the same journal instance must repair/truncate the partial write and persist cleanly.
+            flakyJournal.record("sender\nsess1\n1", "msg-1")
+            assertEquals("msg-1", flakyJournal.ownerOf("sender\nsess1\n1"))
+
+            // Reopen from disk to prove both records survived intact.
+            val reopened = SealedReplayJournal(file, seal, open)
+            assertEquals("msg-0", reopened.ownerOf("sender\nsess1\n0"))
+            assertEquals("msg-1", reopened.ownerOf("sender\nsess1\n1"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

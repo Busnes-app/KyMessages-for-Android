@@ -21,6 +21,13 @@ class SealedReplayJournal(
     private val file: File,
     private val seal: (ByteArray) -> ByteArray,
     private val open: (ByteArray) -> ByteArray,
+    private val appendBytes: (File, ByteArray) -> Unit = { target, data ->
+        FileOutputStream(target, true).use { fos ->
+            fos.write(data)
+            fos.flush()
+            fos.fd.sync()
+        }
+    },
 ) {
     private var cache: MutableMap<String, String>? = null
 
@@ -36,15 +43,36 @@ class SealedReplayJournal(
             .put("m", messageId)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        val encodedLine = try {
-            Base64.getEncoder().encodeToString(seal(linePlain)) + "\n"
+        val encodedBytes = try {
+            (Base64.getEncoder().encodeToString(seal(linePlain)) + "\n").toByteArray(StandardCharsets.US_ASCII)
         } finally {
             linePlain.fill(0)
         }
-        FileOutputStream(file, true).use { fos ->
-            fos.write(encodedLine.toByteArray(StandardCharsets.US_ASCII))
-            fos.flush()
-            fos.fd.sync()
+        val preAppendLength = if (file.exists()) file.length() else 0L
+        try {
+            appendBytes(file, encodedBytes)
+        } catch (e: IOException) {
+            cache = null
+            runCatching {
+                if (file.exists() && file.length() > preAppendLength) {
+                    RandomAccessFile(file, "rw").use { raf ->
+                        raf.setLength(preAppendLength)
+                        raf.fd.sync()
+                    }
+                }
+            }
+            throw e
+        } catch (e: RuntimeException) {
+            cache = null
+            runCatching {
+                if (file.exists() && file.length() > preAppendLength) {
+                    RandomAccessFile(file, "rw").use { raf ->
+                        raf.setLength(preAppendLength)
+                        raf.fd.sync()
+                    }
+                }
+            }
+            throw e
         }
         map[slot] = messageId
     }
