@@ -56,6 +56,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.R
+import org.kysecurity.messages.RoomComposerDraft
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.DecryptState
@@ -69,6 +70,8 @@ fun ChatsTabContent(
     chatEngine: ChatEngine,
     selectedRoomId: String?,
     onSelectRoom: (String?) -> Unit,
+    roomDrafts: Map<String, RoomComposerDraft>,
+    onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
@@ -113,6 +116,8 @@ fun ChatsTabContent(
             chatEngine = chatEngine,
             roomId = selectedRoomId,
             roomName = room?.name ?: selectedRoomId,
+            composerDraft = roomDrafts[selectedRoomId] ?: RoomComposerDraft(),
+            onUpdateDraft = { next -> onUpdateRoomDraft(selectedRoomId, next) },
             onBack = { onSelectRoom(null) },
             onRequestPickAttachment = { replyId -> onRequestPickAttachment(selectedRoomId, replyId) },
             onDownloadAttachment = onDownloadAttachment,
@@ -343,6 +348,8 @@ private fun RoomConversationScreen(
     chatEngine: ChatEngine,
     roomId: String,
     roomName: String,
+    composerDraft: RoomComposerDraft,
+    onUpdateDraft: (RoomComposerDraft) -> Unit,
     onBack: () -> Unit,
     onRequestPickAttachment: (replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
@@ -351,8 +358,6 @@ private fun RoomConversationScreen(
     var messages by remember(roomId) { mutableStateOf<List<CachedMessage>>(emptyList()) }
     var hasMore by remember(roomId) { mutableStateOf(false) }
     var loadingOlder by remember(roomId) { mutableStateOf(false) }
-    var draft by remember { mutableStateOf("") }
-    var replyTo by remember { mutableStateOf<CachedMessage?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -463,7 +468,14 @@ private fun RoomConversationScreen(
                         message = msg,
                         parentMessage = parent,
                         isMine = msg.senderId == chatEngine.userId,
-                        onReply = { replyTo = msg },
+                        onReply = {
+                            onUpdateDraft(
+                                composerDraft.copy(
+                                    replyToId = msg.id,
+                                    replyToSenderName = msg.senderName,
+                                ),
+                            )
+                        },
                         onDelete = {
                             scope.launch {
                                 try {
@@ -482,18 +494,26 @@ private fun RoomConversationScreen(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
-            if (replyTo != null) {
+            val replyId = composerDraft.replyToId
+            if (replyId != null) {
+                val replySender = composerDraft.replyToSenderName
+                    ?: messages.firstOrNull { it.id == replyId }?.senderName
+                    ?: ""
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "${stringResource(R.string.chat_replying_to)} ${replyTo!!.senderName}",
+                        text = "${stringResource(R.string.chat_replying_to)} $replySender".trim(),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = { replyTo = null }) {
+                    IconButton(
+                        onClick = {
+                            onUpdateDraft(composerDraft.copy(replyToId = null, replyToSenderName = null))
+                        },
+                    ) {
                         Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_cancel))
                     }
                 }
@@ -505,14 +525,14 @@ private fun RoomConversationScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 IconButton(
-                    onClick = { onRequestPickAttachment(replyTo?.id) },
+                    onClick = { onRequestPickAttachment(composerDraft.replyToId) },
                     enabled = !busy,
                 ) {
                     Icon(Icons.Rounded.AttachFile, contentDescription = stringResource(R.string.chat_attach_file))
                 }
                 OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
+                    value = composerDraft.text,
+                    onValueChange = { onUpdateDraft(composerDraft.copy(text = it)) },
                     enabled = !busy,
                     placeholder = { Text(stringResource(R.string.chat_message_placeholder)) },
                     modifier = Modifier.weight(1f),
@@ -520,18 +540,17 @@ private fun RoomConversationScreen(
                 )
                 IconButton(
                     onClick = {
-                        val text = draft.trim()
+                        val text = composerDraft.text.trim()
                         if (text.isEmpty()) return@IconButton
-                        val replyId = replyTo?.id
+                        val currentReplyId = composerDraft.replyToId
                         busy = true
                         error = null
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) {
-                                    chatEngine.sendTextMessage(roomId, text, replyId)
+                                    chatEngine.sendTextMessage(roomId, text, currentReplyId)
                                 }
-                                draft = ""
-                                replyTo = null
+                                onUpdateDraft(RoomComposerDraft())
                                 messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
                             } catch (e: Exception) {
                                 error = e.message ?: "Could not send message."
@@ -540,7 +559,7 @@ private fun RoomConversationScreen(
                             }
                         }
                     },
-                    enabled = !busy && draft.isNotBlank(),
+                    enabled = !busy && composerDraft.text.isNotBlank(),
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.chat_send))
                 }

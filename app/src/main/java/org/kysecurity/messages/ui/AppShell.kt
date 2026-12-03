@@ -31,16 +31,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.kysecurity.messages.R
+import org.kysecurity.messages.RoomComposerDraft
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.storage.StoredAccount
@@ -60,14 +57,16 @@ fun AppShell(
     chatEngine: ChatEngine,
     destination: TopDestination,
     onSelectDestination: (TopDestination) -> Unit,
+    selectedRoomId: String?,
+    onSelectRoom: (String?) -> Unit,
+    roomDrafts: Map<String, RoomComposerDraft>,
+    onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     railOnRight: Boolean,
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
-    var selectedRoomId by rememberSaveable { mutableStateOf<String?>(null) }
-
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
         if (wide) {
@@ -89,9 +88,11 @@ fun AppShell(
                                 chatEngine = chatEngine,
                                 selectedRoomId = selectedRoomId,
                                 onSelectRoom = {
-                                    selectedRoomId = it
+                                    onSelectRoom(it)
                                     if (it != null) onSelectDestination(TopDestination.CHATS)
                                 },
+                                roomDrafts = roomDrafts,
+                                onUpdateRoomDraft = onUpdateRoomDraft,
                                 onRequestPickAttachment = onRequestPickAttachment,
                                 onDownloadAttachment = onDownloadAttachment,
                             )
@@ -146,9 +147,11 @@ fun AppShell(
                         chatEngine = chatEngine,
                         selectedRoomId = selectedRoomId,
                         onSelectRoom = {
-                            selectedRoomId = it
+                            onSelectRoom(it)
                             if (it != null) onSelectDestination(TopDestination.CHATS)
                         },
+                        roomDrafts = roomDrafts,
+                        onUpdateRoomDraft = onUpdateRoomDraft,
                         onRequestPickAttachment = onRequestPickAttachment,
                         onDownloadAttachment = onDownloadAttachment,
                     )
@@ -203,6 +206,8 @@ private fun DestinationContent(
     chatEngine: ChatEngine,
     selectedRoomId: String?,
     onSelectRoom: (String?) -> Unit,
+    roomDrafts: Map<String, RoomComposerDraft>,
+    onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
@@ -211,6 +216,8 @@ private fun DestinationContent(
             chatEngine = chatEngine,
             selectedRoomId = selectedRoomId,
             onSelectRoom = onSelectRoom,
+            roomDrafts = roomDrafts,
+            onUpdateRoomDraft = onUpdateRoomDraft,
             onRequestPickAttachment = onRequestPickAttachment,
             onDownloadAttachment = onDownloadAttachment,
         )

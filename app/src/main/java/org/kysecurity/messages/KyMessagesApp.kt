@@ -22,6 +22,12 @@ import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
 
+data class RoomComposerDraft(
+    val text: String = "",
+    val replyToId: String? = null,
+    val replyToSenderName: String? = null,
+)
+
 class KyMessagesApp : Application() {
     lateinit var sessionStore: SessionStore
         private set
@@ -79,6 +85,30 @@ class KyMessagesApp : Application() {
         return deferred.await()
     }
 
+    // Process-scoped, in-memory-only holder for per-room message drafts and reply targets so
+    // rotation or temporarily opening Settings never discards unsent user input (never persisted
+    // to savedInstanceState or disk; cleared on account switch or sign-out).
+    private val _roomDrafts = MutableStateFlow<Map<String, RoomComposerDraft>>(emptyMap())
+    val roomDrafts: StateFlow<Map<String, RoomComposerDraft>> = _roomDrafts.asStateFlow()
+
+    fun updateRoomDraft(roomId: String, draft: RoomComposerDraft) {
+        val next = _roomDrafts.value.toMutableMap()
+        if (draft.text.isEmpty() && draft.replyToId == null) {
+            next.remove(roomId)
+        } else {
+            next[roomId] = draft
+        }
+        _roomDrafts.value = next
+    }
+
+    fun clearRoomReplyTarget(roomId: String, replyToId: String?) {
+        if (replyToId == null) return
+        val current = _roomDrafts.value[roomId] ?: return
+        if (current.replyToId == replyToId) {
+            updateRoomDraft(roomId, current.copy(replyToId = null, replyToSenderName = null))
+        }
+    }
+
     fun clearPendingRecoveryKey() {
         _pendingRecoveryKey.value = null
     }
@@ -107,6 +137,7 @@ class KyMessagesApp : Application() {
         if (existing != null && cachedKey == key) return existing
         if (cachedKey != null && cachedKey != key) {
             _pendingRecoveryKey.value = null
+            _roomDrafts.value = emptyMap()
         }
 
         val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
@@ -133,5 +164,6 @@ class KyMessagesApp : Application() {
         cachedKey = null
         cachedChatEngine = null
         _pendingRecoveryKey.value = null
+        _roomDrafts.value = emptyMap()
     }
 }

@@ -141,6 +141,7 @@ class MainActivity : ComponentActivity() {
             KyMessagesTheme(selection = themeSelection) {
                 var showSettings by rememberSaveable { mutableStateOf(false) }
                 var destination by rememberSaveable { mutableStateOf(TopDestination.CHATS) }
+                var selectedRoomId by rememberSaveable { mutableStateOf<String?>(null) }
                 val active = app.signInController.account.collectAsState().value
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
@@ -183,6 +184,7 @@ class MainActivity : ComponentActivity() {
                             app.chatEngineFor(active)
                         }
                         val pendingRecoveryKey by app.pendingRecoveryKey.collectAsState()
+                        val roomDrafts by app.roomDrafts.collectAsState()
                         DisposableEffect(chatEngine) {
                             var refreshJob: Job? = null
                             val unsubscribe = chatEngine.addCacheListener {
@@ -251,11 +253,16 @@ class MainActivity : ComponentActivity() {
                                 chatEngine = chatEngine,
                                 destination = destination,
                                 onSelectDestination = { destination = it },
+                                selectedRoomId = selectedRoomId,
+                                onSelectRoom = { selectedRoomId = it },
+                                roomDrafts = roomDrafts,
+                                onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(rid, draft) },
                                 railOnRight = railOnRight,
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = {
                                     showSettings = false
                                     destination = TopDestination.CHATS
+                                    selectedRoomId = null
                                     app.messageNotifier.showUnreadSummary(0)
                                     app.signInController.signOut()
                                 },
@@ -310,7 +317,9 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-            result.onFailure { err ->
+            result.onSuccess {
+                app.clearRoomReplyTarget(roomId, replyToId)
+            }.onFailure { err ->
                 Toast.makeText(
                     this@MainActivity,
                     err.message ?: getString(R.string.chat_attachment_upload_failed),

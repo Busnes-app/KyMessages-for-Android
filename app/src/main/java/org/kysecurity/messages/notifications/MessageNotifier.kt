@@ -21,6 +21,7 @@ import org.kysecurity.messages.R
  */
 class MessageNotifier(private val context: Context) {
     private val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private var lastShownUnreadCount: Int = 0
 
     fun ensureChannel() {
         val channel = NotificationChannel(
@@ -33,9 +34,17 @@ class MessageNotifier(private val context: Context) {
         manager.createNotificationChannel(channel)
     }
 
+    @Synchronized
     fun showUnreadSummary(unreadCount: Int) {
         if (unreadCount <= 0) {
+            if (lastShownUnreadCount != 0) {
+                lastShownUnreadCount = 0
+            }
             manager.cancel(NOTIFICATION_ID)
+            return
+        }
+        val previous = lastShownUnreadCount
+        if (unreadCount == previous) {
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -66,9 +75,11 @@ class MessageNotifier(private val context: Context) {
             .setContentText(body)
             .setContentIntent(contentIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setOnlyAlertOnce(unreadCount <= previous)
             .setAutoCancel(true)
             .build()
         manager.notify(NOTIFICATION_ID, notification)
+        lastShownUnreadCount = unreadCount
     }
 
     companion object {

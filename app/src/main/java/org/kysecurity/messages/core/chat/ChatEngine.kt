@@ -9,6 +9,7 @@ import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.core.crypto.RoomMessageInner
 import org.kysecurity.messages.core.crypto.SealedRoomMessage
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -39,6 +40,7 @@ class ChatEngine(
     private val cacheLock = ReentrantLock()
     private var cachedSnapshot: ChatSnapshot? = null
     private val cacheListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val locallyDeletedMessages = ConcurrentHashMap.newKeySet<String>()
 
     /**
      * Registers a listener invoked after any committed local cache update (sync, send, upload,
@@ -228,7 +230,7 @@ class ChatEngine(
         val writeResult = withCacheWrite { snap ->
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             for ((id, cached) in updates) {
-                map[id] = cached
+                applyCachedUpdate(roomId, map, id, cached)
             }
             if (initialHasMore != null) {
                 snap.hasMoreByRoom[roomId] = initialHasMore
@@ -304,7 +306,7 @@ class ChatEngine(
         val merged = withCacheWrite { snap ->
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             for ((id, cached) in decrypted) {
-                map[id] = cached
+                applyCachedUpdate(roomId, map, id, cached)
             }
             if (oldestFetched != null) {
                 val prevOldest = snap.oldestSyncedSeqByRoom[roomId]
@@ -440,13 +442,15 @@ class ChatEngine(
         }
         val cached = openWireMessage(roomId, wire)
         withCacheWrite { snap ->
-            snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }[wire.id] = cached
+            val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
+            applyCachedUpdate(roomId, map, wire.id, cached)
         }
         return cached
     }
 
     fun deleteMessage(roomId: String, messageId: String) {
         chatApi.deleteMessage(roomId, messageId)
+        locallyDeletedMessages += deletedKey(roomId, messageId)
         val changed = cacheLock.withLock {
             cachedSnapshot = null
             val snap = storage.load()
@@ -454,6 +458,7 @@ class ChatEngine(
             if (existing != null) {
                 snap.messagesByRoom[roomId]!![messageId] = existing.copy(
                     body = "",
+                    replyToId = null,
                     state = DecryptState.DELETED,
                     filesJson = null,
                     rawEnvelope = null,
@@ -509,8 +514,10 @@ class ChatEngine(
                         }
                     }
                     for ((key, updated) in refreshed) {
-                        snap.messagesByRoom.getOrPut(key.first) { LinkedHashMap() }[key.second] = updated
-                        dirty = true
+                        val map = snap.messagesByRoom.getOrPut(key.first) { LinkedHashMap() }
+                        if (applyCachedUpdate(key.first, map, key.second, updated)) {
+                            dirty = true
+                        }
                     }
                     if (dirty) storage.save(snap)
                     cachedSnapshot = snap
@@ -529,6 +536,44 @@ class ChatEngine(
     fun pollUnreadNotificationCount(): Int {
         val rooms = chatApi.listRooms()
         return rooms.sumOf { it.unreadCount.coerceAtLeast(0) }
+    }
+
+    private fun deletedKey(roomId: String, messageId: String): String = "$roomId\n$messageId"
+
+    /**
+     * Merges [incoming] into [map] without letting an older concurrent fetch resurrect a deleted
+     * message or revert a newer edit.
+     */
+    private fun applyCachedUpdate(
+        roomId: String,
+        map: MutableMap<String, CachedMessage>,
+        id: String,
+        incoming: CachedMessage,
+    ): Boolean {
+        val existing = map[id]
+        if (existing?.state == DecryptState.DELETED) return false
+        if (deletedKey(roomId, id) in locallyDeletedMessages && incoming.state != DecryptState.DELETED) {
+            if (existing == null) {
+                map[id] = incoming.copy(
+                    body = "",
+                    replyToId = null,
+                    state = DecryptState.DELETED,
+                    filesJson = null,
+                    rawEnvelope = null,
+                )
+                return true
+            }
+            return false
+        }
+        if (existing != null && incoming.state != DecryptState.DELETED) {
+            val existingEdited = existing.editedAtMs
+            val incomingEdited = incoming.editedAtMs
+            if (existingEdited != null && (incomingEdited == null || incomingEdited < existingEdited)) {
+                return false
+            }
+        }
+        map[id] = incoming
+        return true
     }
 
     private fun openWireMessage(expectedRoomId: String, w: WireMessage): CachedMessage {

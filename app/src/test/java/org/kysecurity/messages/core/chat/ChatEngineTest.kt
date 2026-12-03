@@ -862,4 +862,49 @@ class ChatEngineTest {
         assertEquals(47L, finalRoom.lastReadSeq)
         assertEquals(0, finalRoom.unreadCount)
     }
+
+    @Test
+    fun syncRoomPageDoesNotResurrectMessageDeletedConcurrentlyBeforeMerge() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val fetchedLatch = CountDownLatch(1)
+        val releaseMergeLatch = CountDownLatch(1)
+        var pauseNextSync = false
+        val chatApi = object : FakeChatServer() {
+            override fun listMessages(roomId: String, beforeSeq: Long, afterSeq: Long, limit: Int): MessagePage {
+                val page = super.listMessages(roomId, beforeSeq, afterSeq, limit)
+                if (pauseNextSync) {
+                    pauseNextSync = false
+                    fetchedLatch.countDown()
+                    assertTrue("Timed out waiting for concurrent delete", releaseMergeLatch.await(5, TimeUnit.SECONDS))
+                }
+                return page
+            }
+        }
+        val room = chatApi.createChannel("concurrent-delete")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val msg = engine.sendTextMessage(room.id, "ephemeral secret")
+        // Pause the first sync right after listMessages returns the pre-delete wire message.
+        pauseNextSync = true
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val syncFuture = executor.submit<RoomSyncPage> { engine.syncRoomPage(room.id) }
+            assertTrue("Sync did not reach fetch pause", fetchedLatch.await(5, TimeUnit.SECONDS))
+
+            // Delete the message concurrently before syncRoomPage acquires cacheLock to commit.
+            engine.deleteMessage(room.id, msg.id)
+            releaseMergeLatch.countDown()
+
+            val page = syncFuture.get(5, TimeUnit.SECONDS)
+            val afterSync = page.messages.single { it.id == msg.id }
+            assertEquals(DecryptState.DELETED, afterSync.state)
+            assertEquals("", afterSync.body)
+            val cached = engine.cachedMessages(room.id).single { it.id == msg.id }
+            assertEquals(DecryptState.DELETED, cached.state)
+            assertEquals("", cached.body)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
 }
