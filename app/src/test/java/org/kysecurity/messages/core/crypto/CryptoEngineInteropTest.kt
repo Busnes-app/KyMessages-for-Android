@@ -828,4 +828,47 @@ class CryptoEngineInteropTest {
         assertEquals(null, aliceStorage.load().localIdentity)
         assertEquals("", aliceStorage.load().deviceId)
     }
+
+    @Test
+    fun acceptIdentityChangePersistsReconciledBaselineWhenRefused() {
+        val server = FakeKeyServer()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val alice2Storage = InMemoryCryptoStorage()
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), alice2Storage)
+        val bob1 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val aliceSetup = alice1.setupIdentity()
+        val bobOrig = bob1.setupIdentity()
+
+        // Alice1 pins Bob's original key; Alice2 restores with Bob pinned to bobOrig.
+        alice1.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "hi"))
+        alice2.restoreWithRecoveryKey(aliceSetup.recoveryKey)
+
+        // Bob resets to bobV2 -> Alice1 sees the change and accepts bobV2.
+        val bob2 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val bobV2 = bob2.setupIdentity(reset = true)
+        alice1.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "see v2"))
+        alice1.acceptIdentityChange("usr_bob", bobOrig.fingerprintHex, bobV2.fingerprintHex)
+
+        // Bob resets again to bobV3 -> Alice2 sees bobV3 while still holding stale bobOrig locally.
+        val bob3 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val bobV3 = bob3.setupIdentity(reset = true)
+        alice2.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "see v3"))
+        assertEquals(bobOrig.fingerprintHex, alice2.identityStatus().pendingChanges.single().pinnedFingerprint)
+
+        // Alice2 tries to accept bobV3 against stale bobOrig -> refused, AND reconciled bobV2 baseline is persisted!
+        try {
+            alice2.acceptIdentityChange("usr_bob", bobOrig.fingerprintHex, bobV3.fingerprintHex)
+            fail("Expected refusal because another device already moved the pin to bobV2")
+        } catch (_: IdentityMismatchException) {
+            // expected
+        }
+        val refreshedPending = alice2.identityStatus().pendingChanges.single()
+        assertEquals(bobV2.fingerprintHex, refreshedPending.pinnedFingerprint)
+        assertEquals(bobV3.fingerprintHex, refreshedPending.candidateFingerprint)
+        assertEquals(bobV2.fingerprintHex, alice2Storage.load().trustState.pinnedMasters["usr_bob"])
+
+        // Now retrying against the persisted bobV2 baseline succeeds cleanly.
+        alice2.acceptIdentityChange("usr_bob", bobV2.fingerprintHex, bobV3.fingerprintHex)
+        assertTrue(alice2.identityStatus().pendingChanges.isEmpty())
+    }
 }

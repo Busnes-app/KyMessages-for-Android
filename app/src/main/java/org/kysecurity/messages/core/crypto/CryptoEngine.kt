@@ -893,6 +893,8 @@ class CryptoEngine private constructor(
                 }
             }
             if (refused) {
+                snap.localIdentity = snap.localIdentity?.copy(pinsCounter = finalCounter)
+                storage.save(snap)
                 throw IdentityMismatchException("This identity changed again. Check the new fingerprint before accepting.")
             }
             return finalCounter
