@@ -38,6 +38,7 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 data class RoomComposerDraft(
     val text: String = "",
@@ -64,8 +65,11 @@ class KyMessagesApp : Application() {
     lateinit var messageNotifier: MessageNotifier
         private set
 
-    private var cachedKey: String? = null
-    private var cachedChatEngine: ChatEngine? = null
+    @Volatile
+    private var cachedEngineEntry: Pair<String, ChatEngine>? = null
+    private val cachedChatEngine: ChatEngine?
+        get() = cachedEngineEntry?.second
+    private val engineInitLock = ReentrantLock()
     private val accountCacheLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val accountCryptoLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -444,62 +448,64 @@ class KyMessagesApp : Application() {
         "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
 
     /**
-     * Non-blocking lookup of an already initialized [ChatEngine] for [account]; returns `null`
-     * on a cache miss so UI composition can defer Keystore/native initialization to `Dispatchers.IO`.
+     * Lock-free lookup of an already initialized [ChatEngine] for [account]; returns `null`
+     * on a cache miss so main-thread UI composition never blocks behind background Keystore or
+     * native crypto initialization.
      */
-    @Synchronized
     fun peekChatEngine(account: StoredAccount): ChatEngine? {
         val key = accountEngineKey(account)
-        val existing = cachedChatEngine
-        return if (existing != null && cachedKey == key) existing else null
+        val entry = cachedEngineEntry
+        return if (entry != null && entry.first == key) entry.second else null
     }
 
-    @Synchronized
     fun chatEngineFor(account: StoredAccount): ChatEngine {
         val key = accountEngineKey(account)
-        val existing = cachedChatEngine
-        if (existing != null && cachedKey == key) return existing
-        if (cachedKey != null && cachedKey != key) {
-            existing?.close()
-            val jobsToCancel = inFlightRoomSends.values.toList()
-            inFlightRoomSends.clear()
-            pendingAttachmentRefs.clear()
-            _sendingRoomIds.value = emptySet()
-            _pendingRecoveryKey.value = null
-            _roomDrafts.value = emptyMap()
-            _pendingQrVerification.value = PendingQrVerification()
-            jobsToCancel.forEach { it.cancel() }
+        cachedEngineEntry?.let { entry ->
+            if (entry.first == key) return entry.second
         }
+        return engineInitLock.withLock {
+            val current = cachedEngineEntry
+            if (current != null && current.first == key) return@withLock current.second
+            if (current != null) {
+                current.second.close()
+                clearInFlightUiState()
+            }
 
-        val accountLockKey = "${account.origin}\n${account.userId}"
-        val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
-        val sharedCryptoLock = accountCryptoLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
-        val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
-        val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
-        val crypto = CryptoEngine.open(
-            userId = account.userId,
-            server = keyServer,
-            storage = AndroidCryptoStorage(this, account.origin, account.userId),
-            publish = false,
-            storageLock = sharedCryptoLock,
-        )
-        val engine = ChatEngine(
-            userId = account.userId,
-            chatApi = chatApi,
-            crypto = crypto,
-            storage = AndroidChatStorage(this, account.origin, account.userId),
-            cacheLock = sharedCacheLock,
-        )
-        cachedKey = key
-        cachedChatEngine = engine
-        return engine
+            val accountLockKey = "${account.origin}\n${account.userId}"
+            val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
+            val sharedCryptoLock = accountCryptoLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
+            val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
+            val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
+            val crypto = CryptoEngine.open(
+                userId = account.userId,
+                server = keyServer,
+                storage = AndroidCryptoStorage(this, account.origin, account.userId),
+                publish = false,
+                storageLock = sharedCryptoLock,
+            )
+            val engine = ChatEngine(
+                userId = account.userId,
+                chatApi = chatApi,
+                crypto = crypto,
+                storage = AndroidChatStorage(this, account.origin, account.userId),
+                cacheLock = sharedCacheLock,
+            )
+            cachedEngineEntry = key to engine
+            engine
+        }
+    }
+
+    fun clearChatEngine() {
+        engineInitLock.withLock {
+            val prev = cachedEngineEntry?.second
+            cachedEngineEntry = null
+            prev?.close()
+            clearInFlightUiState()
+        }
     }
 
     @Synchronized
-    fun clearChatEngine() {
-        cachedChatEngine?.close()
-        cachedKey = null
-        cachedChatEngine = null
+    private fun clearInFlightUiState() {
         val jobsToCancel = inFlightRoomSends.values.toList()
         inFlightRoomSends.clear()
         pendingAttachmentRefs.clear()

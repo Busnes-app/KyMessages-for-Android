@@ -30,7 +30,7 @@ object UnreadPollScheduler {
             .setPeriodic(POLL_INTERVAL_MS)
             .setPersisted(false)
             .build()
-        scheduler.schedule(job)
+        runCatching { scheduler.schedule(job) }
     }
 
     fun cancel(context: Context) {
