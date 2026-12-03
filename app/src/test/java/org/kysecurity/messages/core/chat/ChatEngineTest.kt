@@ -1635,9 +1635,11 @@ class ChatEngineTest {
         reader.syncBootstrap()
         chatApi.markReadCalls.clear()
 
-        // Syncing with markRead = false fetches messages without clearing unread state.
+        // Syncing with markRead = false fetches messages without clearing unread state and exposes syncedSeq.
         val page = reader.syncRoomPage(room.id, markRead = false)
         assertEquals(listOf(m1.seq, m2.seq), page.messages.map { it.seq })
+        assertEquals(m2.seq, page.syncedSeq)
+        assertEquals(m2.seq, reader.cachedRoomPage(room.id).syncedSeq)
         assertTrue(chatApi.markReadCalls.isEmpty())
         assertEquals(2, reader.cachedRooms().single { it.id == room.id }.unreadCount)
 

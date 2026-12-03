@@ -374,6 +374,7 @@ private fun RoomConversationScreen(
     BackHandler(onBack = onBack)
     var messages by remember(roomId) { mutableStateOf<List<CachedMessage>>(emptyList()) }
     var hasMore by remember(roomId) { mutableStateOf(false) }
+    var syncedSeq by remember(roomId) { mutableStateOf(0L) }
     var loadingOlder by remember(roomId) { mutableStateOf(false) }
     var positionedForRoom by remember(roomId) { mutableStateOf(false) }
     var lastLatestMessageId by remember(roomId) { mutableStateOf<String?>(null) }
@@ -388,6 +389,7 @@ private fun RoomConversationScreen(
                 val page = withContext(Dispatchers.IO) { chatEngine.syncRoomPage(roomId, markRead = false) }
                 messages = page.messages
                 hasMore = page.hasMore
+                syncedSeq = page.syncedSeq
             } catch (e: Exception) {
                 error = e.message ?: "Could not load messages."
             } finally {
@@ -398,13 +400,14 @@ private fun RoomConversationScreen(
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestDisplayedSeq = messages.lastOrNull()?.seq ?: 0L
-    LaunchedEffect(chatEngine, roomId, latestDisplayedSeq, lifecycleOwner) {
-        if (latestDisplayedSeq <= 0L) return@LaunchedEffect
+    val displayedSyncedSeq = minOf(latestDisplayedSeq, syncedSeq)
+    LaunchedEffect(chatEngine, roomId, displayedSyncedSeq, lifecycleOwner) {
+        if (displayedSyncedSeq <= 0L) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             var retryDelayMs = 2_000L
             while (isActive) {
                 val outcome = withContext(Dispatchers.IO) {
-                    chatEngine.acknowledgeRoomReadUpToSynced(roomId, maxSeq = latestDisplayedSeq)
+                    chatEngine.acknowledgeRoomReadUpToSynced(roomId, maxSeq = displayedSyncedSeq)
                 }
                 if (outcome != ReadAckResult.FAILED) break
                 delay(retryDelayMs)
@@ -422,6 +425,7 @@ private fun RoomConversationScreen(
                 val page = withContext(Dispatchers.IO) { chatEngine.loadOlderMessages(roomId) }
                 messages = page.messages
                 hasMore = page.hasMore
+                syncedSeq = page.syncedSeq
             } catch (e: Exception) {
                 error = e.message ?: "Could not load older messages."
             } finally {
@@ -436,6 +440,7 @@ private fun RoomConversationScreen(
                 val page = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
                 messages = page.messages
                 hasMore = page.hasMore
+                syncedSeq = page.syncedSeq
             }
         }
         onDispose { unsubscribe() }
@@ -445,6 +450,7 @@ private fun RoomConversationScreen(
         val cached = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
         messages = cached.messages
         hasMore = cached.hasMore
+        syncedSeq = cached.syncedSeq
         sync()
     }
 

@@ -19,6 +19,7 @@ import kotlin.concurrent.withLock
 data class RoomSyncPage(
     val messages: List<CachedMessage>,
     val hasMore: Boolean,
+    val syncedSeq: Long = 0L,
 )
 
 enum class ReadAckResult {
@@ -229,7 +230,11 @@ class ChatEngine(
         val oldestBoundary = snap.oldestSyncedSeqByRoom[roomId]
             ?: (msgs.firstOrNull()?.seq ?: 0L)
         val moreOlder = snap.hasMoreByRoom[roomId] ?: (oldestBoundary > 1L)
-        RoomSyncPage(messages = msgs, hasMore = moreOlder)
+        RoomSyncPage(
+            messages = msgs,
+            hasMore = moreOlder,
+            syncedSeq = snap.syncedSeqByRoom[roomId] ?: 0L,
+        )
     }
 
     /**
@@ -401,7 +406,11 @@ class ChatEngine(
                 force = fetchedMaxSeq > 0L,
             )
         }
-        RoomSyncPage(messages = writeResult.messages, hasMore = writeResult.hasMore)
+        RoomSyncPage(
+            messages = writeResult.messages,
+            hasMore = writeResult.hasMore,
+            syncedSeq = writeResult.syncedSeq,
+        )
     }
 
     /**
@@ -485,18 +494,19 @@ class ChatEngine(
                     ?: snap.messagesByRoom[roomId]?.values?.minOfOrNull { it.seq }
             }
             if (cursor == null || cursor <= 1L) {
-                val existing = withCacheWrite(dirtyRoomIds = emptySet()) { snap ->
+                val (existing, synced) = withCacheWrite(dirtyRoomIds = emptySet()) { snap ->
                     snap.hasMoreByRoom[roomId] = false
-                    snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
+                    val msgs = snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
+                    msgs to (snap.syncedSeqByRoom[roomId] ?: 0L)
                 }
-                return@withLock RoomSyncPage(messages = existing, hasMore = false)
+                return@withLock RoomSyncPage(messages = existing, hasMore = false, syncedSeq = synced)
             }
             runCatching { crypto.receiveToDevice() }
             val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
             val matched = page.messages.filter { it.roomId == roomId }
             val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
             val oldestFetched = matched.minOfOrNull { it.seq }
-            val merged = withCacheWrite(
+            val (merged, synced) = withCacheWrite(
                 dirtyRoomIds = if (decrypted.isNotEmpty()) setOf(roomId) else emptySet(),
             ) { snap ->
                 val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
@@ -514,9 +524,9 @@ class ChatEngine(
                     }
                 }
                 snap.hasMoreByRoom[roomId] = page.hasMore
-                map.values.sortedBy { it.seq }
+                map.values.sortedBy { it.seq } to (snap.syncedSeqByRoom[roomId] ?: 0L)
             }
-            RoomSyncPage(messages = merged, hasMore = page.hasMore)
+            RoomSyncPage(messages = merged, hasMore = page.hasMore, syncedSeq = synced)
         }
 
     fun sendTextMessage(
