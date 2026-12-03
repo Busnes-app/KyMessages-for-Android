@@ -371,6 +371,10 @@ class ChatEngine(
     }
 
     fun downloadAndDecryptAttachment(descriptor: FileAttachmentDescriptor): ByteArray {
+        val downloadLimit = minOf(AttachmentCipher.maxPlaintextBytes(), MAX_IN_MEMORY_ATTACHMENT_BYTES)
+        require(isWithinInMemoryAttachmentLimit(descriptor)) {
+            "Attachment exceeds the ${downloadLimit / (1024 * 1024)} MiB in-memory download limit."
+        }
         val ciphertext = chatApi.downloadAttachment(
             attachmentId = descriptor.blob.attachmentId,
             maxBytes = descriptor.blob.ciphertextSize + 1024,
@@ -603,9 +607,18 @@ class ChatEngine(
         private const val STATE_BATCH_SIZE = 100
 
         /**
-         * Memory-safe cap for in-memory attachment encryption and multipart upload on low-RAM
-         * Android devices (bounds plaintext + ciphertext + request buffer well below 256 MiB).
+         * Memory-safe cap for in-memory attachment encryption, upload, download, and decryption on
+         * low-RAM Android devices (bounds plaintext + ciphertext + HTTP buffer well below 256 MiB).
          */
         const val MAX_IN_MEMORY_ATTACHMENT_BYTES = 16 * 1024 * 1024
+
+        fun isWithinInMemoryAttachmentLimit(descriptor: FileAttachmentDescriptor): Boolean {
+            val limit = minOf(AttachmentCipher.maxPlaintextBytes(), MAX_IN_MEMORY_ATTACHMENT_BYTES)
+            val chunkSize = descriptor.blob.chunkSize
+            if (chunkSize !in AttachmentCipher.MIN_CHUNK_SIZE..AttachmentCipher.MAX_CHUNK_SIZE) return false
+            val maxCiphertext = AttachmentCipher.ciphertextSize(limit, chunkSize)
+            return descriptor.blob.plaintextSize in 0..limit &&
+                descriptor.blob.ciphertextSize in 0..maxCiphertext
+        }
     }
 }

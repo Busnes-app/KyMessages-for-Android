@@ -230,8 +230,8 @@ class MainActivity : ComponentActivity() {
                                 themeSelection = themeSelection,
                                 railOnRight = railOnRight,
                                 pendingRecoveryKey = pendingRecoveryKey,
-                                onRecoveryKeyCreated = { app.setPendingRecoveryKey(it) },
-                                onAcknowledgeRecoveryKey = { app.setPendingRecoveryKey(null) },
+                                onSetupIdentity = { app.setupIdentity(chatEngine.crypto) },
+                                onAcknowledgeRecoveryKey = { app.clearPendingRecoveryKey() },
                                 scannedQrText = scannedE2eeQr,
                                 onClearScannedQr = { scannedE2eeQr = null },
                                 onRequestScanQr = { launchQrScanner(QrTarget.E2EE_VERIFY) },
@@ -264,9 +264,21 @@ class MainActivity : ComponentActivity() {
                                     openAttachmentLauncher.launch(arrayOf("*/*"))
                                 },
                                 onDownloadAttachment = { descriptor ->
-                                    pendingDownloadDescriptor = descriptor
-                                    pendingDownloadAttachmentId = descriptor.blob.attachmentId
-                                    saveAttachmentLauncher.launch(descriptor.name.ifBlank { "attachment" })
+                                    if (!ChatEngine.isWithinInMemoryAttachmentLimit(descriptor)) {
+                                        val limitMiB = minOf(
+                                            AttachmentCipher.maxPlaintextBytes(),
+                                            ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES,
+                                        ) / (1024 * 1024)
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Attachment exceeds the $limitMiB MiB in-memory download limit.",
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    } else {
+                                        pendingDownloadDescriptor = descriptor
+                                        pendingDownloadAttachmentId = descriptor.blob.attachmentId
+                                        saveAttachmentLauncher.launch(descriptor.name.ifBlank { "attachment" })
+                                    }
                                 },
                             )
                         }

@@ -1,6 +1,11 @@
 package org.kysecurity.messages
 
 import android.app.Application
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -9,6 +14,7 @@ import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.HttpChatServerClient
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.HttpKeyServerClient
+import org.kysecurity.messages.core.crypto.SetupIdentityResult
 import org.kysecurity.messages.notifications.MessageNotifier
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
@@ -30,6 +36,8 @@ class KyMessagesApp : Application() {
 
     private var cachedKey: String? = null
     private var cachedChatEngine: ChatEngine? = null
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var inFlightIdentitySetup: Pair<CryptoEngine, Deferred<SetupIdentityResult>>? = null
 
     // Process-scoped, in-memory-only holder for a newly generated recovery key so screen rotation
     // or activity recreation does not discard it before the user confirms saving it. Never written
@@ -37,8 +45,42 @@ class KyMessagesApp : Application() {
     private val _pendingRecoveryKey = MutableStateFlow<String?>(null)
     val pendingRecoveryKey: StateFlow<String?> = _pendingRecoveryKey.asStateFlow()
 
-    fun setPendingRecoveryKey(key: String?) {
-        _pendingRecoveryKey.value = key
+    /**
+     * Runs [CryptoEngine.setupIdentity] in [appScope] so activity recreation or navigating away
+     * during the network/crypto setup cannot cancel persistence of the recovery key into
+     * [pendingRecoveryKey].
+     */
+    suspend fun setupIdentity(crypto: CryptoEngine): SetupIdentityResult {
+        val deferred = synchronized(this) {
+            val existing = inFlightIdentitySetup
+            if (existing != null && existing.first === crypto && existing.second.isActive) {
+                existing.second
+            } else {
+                appScope.async {
+                    val res = crypto.setupIdentity()
+                    synchronized(this@KyMessagesApp) {
+                        if (cachedChatEngine?.crypto === crypto) {
+                            _pendingRecoveryKey.value = res.recoveryKey
+                        }
+                    }
+                    res
+                }.also { job ->
+                    inFlightIdentitySetup = crypto to job
+                    job.invokeOnCompletion {
+                        synchronized(this@KyMessagesApp) {
+                            if (inFlightIdentitySetup?.second === job) {
+                                inFlightIdentitySetup = null
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return deferred.await()
+    }
+
+    fun clearPendingRecoveryKey() {
+        _pendingRecoveryKey.value = null
     }
 
     override fun onCreate() {

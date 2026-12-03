@@ -172,7 +172,7 @@ class ChatEngineTest {
         override fun deletePairing(pairingId: String, unsealedOnly: Boolean) = Unit
     }
 
-    private class FakeChatServer : ChatServerClient {
+    private open class FakeChatServer : ChatServerClient {
         val rooms = LinkedHashMap<String, RoomSummary>()
         val roomMembers = LinkedHashMap<String, List<String>>()
         val messagesByRoom = LinkedHashMap<String, MutableList<WireMessage>>()
@@ -755,5 +755,39 @@ class ChatEngineTest {
             )
         }
         assertTrue(chatApi.attachments.isEmpty())
+    }
+
+    @Test
+    fun downloadAndDecryptAttachmentRejectsPayloadsExceedingInMemoryDownloadCapBeforeFetching() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val downloads = AtomicInteger(0)
+        val chatApi = object : FakeChatServer() {
+            override fun downloadAttachment(attachmentId: String, maxBytes: Int): ByteArray {
+                downloads.incrementAndGet()
+                return super.downloadAttachment(attachmentId, maxBytes)
+            }
+        }
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val oversizedPlaintext = ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES + 1
+        val oversizedDescriptor = org.kysecurity.messages.core.crypto.FileAttachmentDescriptor(
+            blob = org.kysecurity.messages.core.crypto.SealedBlobDescriptor(
+                attachmentId = "att_huge",
+                keyBase64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                noncePrefixBase64 = "AAAAAAAAAA==",
+                chunkSize = org.kysecurity.messages.core.crypto.AttachmentCipher.DEFAULT_CHUNK_SIZE,
+                sha256Hex = "0".repeat(64),
+                ciphertextSize = org.kysecurity.messages.core.crypto.AttachmentCipher.ciphertextSize(oversizedPlaintext),
+                plaintextSize = oversizedPlaintext,
+            ),
+            name = "huge.bin",
+            mimeType = "application/octet-stream",
+        )
+        assertFalse(ChatEngine.isWithinInMemoryAttachmentLimit(oversizedDescriptor))
+        assertThrows(IllegalArgumentException::class.java) {
+            engine.downloadAndDecryptAttachment(oversizedDescriptor)
+        }
+        assertEquals(0, downloads.get())
     }
 }

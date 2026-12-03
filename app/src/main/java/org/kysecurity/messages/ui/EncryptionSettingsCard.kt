@@ -57,7 +57,7 @@ import org.kysecurity.messages.core.crypto.QrVerificationPeer
 fun EncryptionSettingsCard(
     crypto: CryptoEngine,
     pendingRecoveryKey: String?,
-    onRecoveryKeyCreated: (String) -> Unit,
+    onSetupIdentity: suspend () -> Unit,
     onAcknowledgeRecoveryKey: () -> Unit,
     onRequestScanQr: () -> Unit,
     scannedQrText: String?,
@@ -89,7 +89,7 @@ fun EncryptionSettingsCard(
         }
     }
 
-    LaunchedEffect(crypto) { refresh() }
+    LaunchedEffect(crypto, pendingRecoveryKey) { refresh() }
 
     LaunchedEffect(scannedQrText) {
         if (!scannedQrText.isNullOrBlank()) {
@@ -209,8 +209,7 @@ fun EncryptionSettingsCard(
                             message = null
                             scope.launch {
                                 try {
-                                    val res = withContext(Dispatchers.IO) { crypto.setupIdentity() }
-                                    onRecoveryKeyCreated(res.recoveryKey)
+                                    onSetupIdentity()
                                     status = withContext(Dispatchers.IO) { crypto.identityStatus() }
                                 } catch (e: Exception) {
                                     error = e.message ?: "Encryption setup failed."
