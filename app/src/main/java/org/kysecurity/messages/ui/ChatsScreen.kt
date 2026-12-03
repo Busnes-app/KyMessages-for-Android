@@ -44,6 +44,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -399,8 +400,15 @@ private fun RoomConversationScreen(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    val latestDisplayedSeq = messages.lastOrNull()?.seq ?: 0L
-    val displayedSyncedSeq = minOf(latestDisplayedSeq, syncedSeq)
+    val messagesById = remember(messages) { messages.associateBy { it.id } }
+    val maxVisibleSeq by remember(messagesById, listState) {
+        derivedStateOf {
+            listState.layoutInfo.visibleItemsInfo
+                .mapNotNull { item -> (item.key as? String)?.let { messagesById[it]?.seq } }
+                .maxOrNull() ?: 0L
+        }
+    }
+    val displayedSyncedSeq = minOf(maxVisibleSeq, syncedSeq)
     LaunchedEffect(chatEngine, roomId, displayedSyncedSeq, lifecycleOwner) {
         if (displayedSyncedSeq <= 0L) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
