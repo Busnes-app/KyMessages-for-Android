@@ -10,7 +10,7 @@ KyMessages for Android is an end-to-end encrypted client for `KyMessages-Native`
 
 ### What the server cannot see
 - **Hosted account passwords:** Hosted Krotri accounts authenticate through KyIdentity in the system browser (OIDC with PKCE / OPAQUE) and pair via short-lived QR secrets; neither this app nor the KyMessages server handles hosted passwords.
-- **Message, attachment, and call content (PR 2+):** Rooms use vodozemac Olm/Megolm with post-quantum X-Wing room-key sealing (`kymessages.room_key.v2`) and hybrid `ML-DSA-65 + Ed25519` identity signatures; attachments use client-side A256GCM-STREAM v1; search runs only on the device; push notifications carry no plaintext previews.
+- **Message, attachment, and call content:** Rooms use `vodozemac = "=0.11.2"` Olm/Megolm (via `native/kymessages-crypto` JNI) with post-quantum X-Wing room-key sealing (`kymessages.room_key.v2`), hybrid `ML-DSA-65 + Ed25519` master identities, two-layer QR device verification, and X-Wing key backup; client-side attachments, on-device search, and call media encryption build on this core in follow-up PRs.
 
 ### What the server can still do
 - **Availability and metadata:** The server sees room membership, room names/topics, sender/recipient device IDs, timestamps, ciphertext sizes, reactions, call start/end/participants, and device public keys. It can refuse requests, withhold updates, or drop/delay delivery (mitigated by client-side device-list high-water marks, TOFU pinning, and rollback/fork detection).

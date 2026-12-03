@@ -298,6 +298,35 @@ class AuthApi(
         )
     }
 
+    /**
+     * Executes an authenticated JSON request over the single audited [tls] boundary.
+     * Used by E2EE key-server and chat clients so every HTTPS connection shares [CertFloor],
+     * leaf pinning, disabled redirects, and bounded response reads.
+     */
+    fun sendAuthenticatedJson(
+        origin: String,
+        path: String,
+        method: String,
+        sessionToken: String,
+        body: String? = null,
+        pin: String? = null,
+        maxResponseBytes: Int = MAX_API_RESPONSE_BYTES,
+    ): Pair<Int, String> {
+        val validOrigin = requireOrigin(origin)
+        require(path.startsWith("/") && !path.startsWith("//") && "://" !in path) {
+            "API path must be relative to origin"
+        }
+        val resp = request(
+            method = method,
+            url = "$validOrigin$path",
+            body = body,
+            bearerToken = sessionToken,
+            pin = pin,
+            maxResponseBytes = maxResponseBytes,
+        )
+        return resp.code to resp.body
+    }
+
     private fun solvePowChallenge(origin: String, pin: String?): String {
         val resp = request(
             method = "GET",
@@ -374,6 +403,7 @@ class AuthApi(
         body: String? = null,
         bearerToken: String? = null,
         pin: String? = null,
+        maxResponseBytes: Int = MAX_RESPONSE_BYTES,
     ): HttpResponse {
         val conn = URI(url).toURL().openConnection() as HttpURLConnection
         try {
@@ -399,7 +429,7 @@ class AuthApi(
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.use { readBoundedUtf8(it, MAX_RESPONSE_BYTES) } ?: ""
+            val text = stream?.use { readBoundedUtf8(it, maxResponseBytes) } ?: ""
             val cookies = conn.headerFields
                 .filterKeys { it.equals("Set-Cookie", ignoreCase = true) }
                 .values
@@ -456,5 +486,6 @@ class AuthApi(
     companion object {
         const val HOSTED_ORIGIN = "https://chat.krotri.app"
         private const val MAX_RESPONSE_BYTES = 64 * 1024
+        private const val MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
     }
 }

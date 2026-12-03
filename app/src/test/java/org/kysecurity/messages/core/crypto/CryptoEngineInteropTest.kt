@@ -1,0 +1,501 @@
+package org.kysecurity.messages.core.crypto
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * End-to-end cryptographic engine tests exercising two-user PQ `kymessages.room_key.v2` +
+ * `e2ee_room_v1` messaging, replay/cross-room rejection, X-Wing key backup & recovery-key restore,
+ * two-device QR verification with 6-digit comparison code, and Megolm session rotation.
+ */
+class CryptoEngineInteropTest {
+
+    private class FakeKeyServer(private val tenantId: String = "tenant_interop") {
+        private val nextMailId = AtomicLong(1L)
+        private val nextPairingNum = AtomicLong(1L)
+
+        private data class StoredDevice(
+            val userId: String,
+            val record: DeviceKeyRecord,
+            val masterVersion: Long = 0L,
+            val otks: ArrayDeque<SignedKeyPayload> = ArrayDeque(),
+            var fallback: SignedKeyPayload? = null,
+        )
+
+        private data class StoredPairing(
+            val id: String,
+            val userId: String,
+            val initiatorDevice: String,
+            var newDevice: String = "",
+            var ephemeralKey: String = "",
+            var sealed: String = "",
+        )
+
+        private val devices = LinkedHashMap<String, MutableMap<String, StoredDevice>>()
+        private val masters = LinkedHashMap<String, ServerMasterIdentity>()
+        private val reservations = LinkedHashMap<String, Pair<Long, String>>()
+        private val backups = LinkedHashMap<String, MutableMap<String, BackupEntryPayload>>()
+        private val mailboxes = LinkedHashMap<String, MutableList<InboundToDeviceMessage>>()
+        private val pairings = LinkedHashMap<String, StoredPairing>()
+
+        val observedToDeviceTypes = ArrayList<String>()
+
+        fun clientFor(userId: String): KeyServerClient = object : KeyServerClient {
+            override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
+                val userDevs = devices.getOrPut(userId) { LinkedHashMap() }
+                val existing = userDevs[request.deviceId]
+                val dev = if (request.deviceKeys != null) {
+                    val dk = request.deviceKeys
+                    require(
+                        Vodozemac.verifyEd25519(
+                            dk.ed25519,
+                            TrustEvaluator.deviceSelfSignedString(userId, request.deviceId, dk.curve25519, dk.ed25519),
+                            dk.signature,
+                        ),
+                    ) { "Invalid self signature" }
+                    val rec = DeviceKeyRecord(request.deviceId, dk.curve25519, dk.ed25519, dk.signature)
+                    StoredDevice(userId, rec).also { userDevs[request.deviceId] = it }
+                } else {
+                    existing ?: error("Unknown device ${request.deviceId}")
+                }
+                for (k in request.oneTimeKeys) {
+                    require(
+                        Vodozemac.verifyEd25519(
+                            dev.record.ed25519,
+                            TrustEvaluator.oneTimeKeySignedString(userId, request.deviceId, k.keyId, k.key),
+                            k.signature,
+                        ),
+                    )
+                    dev.otks.addLast(k)
+                }
+                request.fallbackKey?.let { fk ->
+                    require(
+                        Vodozemac.verifyEd25519(
+                            dev.record.ed25519,
+                            TrustEvaluator.oneTimeKeySignedString(userId, request.deviceId, fk.keyId, fk.key),
+                            fk.signature,
+                        ),
+                    )
+                    dev.fallback = fk
+                }
+                return KeyUploadResponse(dev.otks.size, dev.fallback != null)
+            }
+
+            override fun queryKeys(userIds: List<String>): KeyQueryBatch {
+                val devsOut = LinkedHashMap<String, List<DeviceKeyRecord>>()
+                val mastersOut = LinkedHashMap<String, MasterKeyRecord>()
+                for (uid in userIds) {
+                    val m = masters[uid]
+                    if (m != null) {
+                        mastersOut[uid] = MasterKeyRecord(m.version, m.masterKey, m.selfSignature, m.deviceList)
+                    }
+                    val list = devices[uid]?.values?.map { sd ->
+                        if (m != null && sd.masterVersion == m.version) {
+                            sd.record
+                        } else {
+                            sd.record.copy(masterSignature = "", xwingKey = "")
+                        }
+                    }.orEmpty()
+                    devsOut[uid] = list
+                }
+                return KeyQueryBatch(tenantId, devsOut, mastersOut)
+            }
+
+            override fun claimKeys(devices: List<Pair<String, String>>): List<ClaimedOneTimeKey> {
+                val out = ArrayList<ClaimedOneTimeKey>()
+                for ((uid, did) in devices) {
+                    val sd = this@FakeKeyServer.devices[uid]?.get(did) ?: continue
+                    val otk = sd.otks.removeFirstOrNull()
+                    if (otk != null) {
+                        out += ClaimedOneTimeKey(uid, did, otk.keyId, otk.key, otk.signature, fallback = false)
+                    } else {
+                        val fb = sd.fallback ?: continue
+                        out += ClaimedOneTimeKey(uid, did, fb.keyId, fb.key, fb.signature, fallback = true)
+                    }
+                }
+                return out
+            }
+
+            override fun sendToDevice(deviceId: String, messages: List<OutboundToDeviceMessage>) {
+                val sender = devices[userId]?.get(deviceId) ?: error("Unknown sender device")
+                val m = masters[userId]
+                require(m?.deviceList?.deviceIds?.contains(deviceId) == true) {
+                    "Sender device $deviceId is not on its signed device list"
+                }
+                for (msg in messages) {
+                    observedToDeviceTypes += msg.type
+                    val key = "${msg.userId}\n${msg.deviceId}"
+                    mailboxes.getOrPut(key) { ArrayList() }.add(
+                        InboundToDeviceMessage(
+                            id = nextMailId.getAndIncrement(),
+                            senderUserId = userId,
+                            senderDeviceId = deviceId,
+                            senderKeys = sender.record,
+                            type = msg.type,
+                            content = msg.content,
+                            sentAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+
+            override fun fetchToDevice(deviceId: String, after: Long): List<InboundToDeviceMessage> =
+                mailboxes["$userId\n$deviceId"].orEmpty().filter { it.id > after }.toList()
+
+            override fun ackToDevice(deviceId: String, ids: List<Long>) {
+                val idSet = ids.toSet()
+                mailboxes["$userId\n$deviceId"]?.removeAll { it.id in idSet }
+            }
+
+            override fun deleteDevice(deviceId: String) {
+                devices[userId]?.remove(deviceId)
+            }
+
+            override fun getMaster(): GetMasterResponse = GetMasterResponse(tenantId, masters[userId])
+
+            override fun putMaster(
+                expectedVersion: Long,
+                masterKey: String,
+                selfSignature: String,
+                backupPublicKey: String,
+                backupSignature: String,
+                wrappedMasterKey: String,
+                wrappedBackupKey: String,
+            ): Long {
+                val cur = masters[userId]?.version ?: 0L
+                if (cur != expectedVersion) throw KeyServerConflictException("Version conflict")
+                val nextVer = cur + 1L
+                val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(masterKey))
+                require(pub.verify(E2eeId.DOMAIN_MASTER, E2eeId.masterSelfMessage(tenantId, userId, pub), E2eeId.decodeBase64(selfSignature)))
+                val bkBytes = E2eeId.decodeBase64(backupPublicKey)
+                XWing.parsePublicKey(bkBytes)
+                require(pub.verify(E2eeId.DOMAIN_BACKUP_KEY, E2eeId.backupKeyMessage(tenantId, userId, nextVer, bkBytes), E2eeId.decodeBase64(backupSignature)))
+                masters[userId] = ServerMasterIdentity(
+                    version = nextVer,
+                    masterKey = masterKey,
+                    selfSignature = selfSignature,
+                    deviceList = null,
+                    backupPublicKey = backupPublicKey,
+                    backupSignature = backupSignature,
+                    backupGeneration = 0L,
+                    wrappedMasterKey = wrappedMasterKey,
+                    wrappedBackupKey = wrappedBackupKey,
+                    pinsCounter = 0L,
+                    pinsSealed = "",
+                )
+                backups.remove(userId)
+                return nextVer
+            }
+
+            override fun putPins(version: Long, expectedCounter: Long, sealed: String, signature: String): Long {
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                if (m.version != version || m.pinsCounter != expectedCounter) throw KeyServerConflictException("Pins conflict")
+                val next = expectedCounter + 1L
+                masters[userId] = m.copy(pinsCounter = next, pinsSealed = sealed)
+                return next
+            }
+
+            override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                if (m.version != version) throw KeyServerConflictException("Version mismatch")
+                val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
+                val sd = devices[userId]?.get(deviceId) ?: error("Unknown device")
+                val ok = if (!xwingKey.isNullOrEmpty()) {
+                    val xw = XWing.parsePublicKey(E2eeId.decodeBase64(xwingKey))
+                    pub.verify(
+                        E2eeId.DOMAIN_DEVICE_V3,
+                        E2eeId.deviceMessageV3(tenantId, userId, deviceId, sd.record.curve25519, sd.record.ed25519, xw.bytes),
+                        E2eeId.decodeBase64(signature),
+                    )
+                } else {
+                    pub.verify(
+                        E2eeId.DOMAIN_DEVICE,
+                        E2eeId.deviceMessage(tenantId, userId, deviceId, sd.record.curve25519, sd.record.ed25519),
+                        E2eeId.decodeBase64(signature),
+                    )
+                }
+                require(ok) { "Invalid device cross-signature" }
+                devices[userId]!![deviceId] = sd.copy(
+                    record = sd.record.copy(masterSignature = signature, xwingKey = xwingKey.orEmpty()),
+                    masterVersion = version,
+                )
+            }
+
+            override fun reserveDeviceList(
+                version: Long,
+                expectedEpoch: Long,
+                digest: String,
+                signature: String,
+            ): ReserveDeviceListResponse {
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                val curEpoch = m.deviceList?.epoch ?: 0L
+                if (m.version != version || curEpoch != expectedEpoch) throw KeyServerConflictException("Epoch conflict")
+                val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
+                require(
+                    pub.verify(
+                        E2eeId.DOMAIN_DEVICE_LIST_RESERVE,
+                        E2eeId.deviceListReserveMessage(tenantId, userId, version, expectedEpoch, digest),
+                        E2eeId.decodeBase64(signature),
+                    ),
+                )
+                val nextEpoch = curEpoch + 1L
+                reservations[userId] = nextEpoch to digest
+                return ReserveDeviceListResponse(nextEpoch, 29_000L)
+            }
+
+            override fun putDeviceList(
+                version: Long,
+                expectedEpoch: Long,
+                epoch: Long,
+                deviceIds: List<String>,
+                signature: String,
+            ): Long {
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                val res = reservations[userId] ?: throw KeyServerConflictException("No reservation")
+                if (res.first != epoch || res.second != E2eeId.deviceListDigest(deviceIds)) {
+                    throw KeyServerConflictException("Reservation mismatch")
+                }
+                val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
+                require(
+                    pub.verify(
+                        E2eeId.DOMAIN_DEVICE_LIST,
+                        E2eeId.deviceListMessage(tenantId, userId, version, epoch, deviceIds),
+                        E2eeId.decodeBase64(signature),
+                    ),
+                )
+                masters[userId] = m.copy(deviceList = SignedDeviceList(epoch, deviceIds, signature))
+                reservations.remove(userId)
+                return epoch
+            }
+
+            override fun getBackup(
+                version: Long,
+                afterRoom: String,
+                afterSender: String,
+                afterSession: String,
+            ): BackupPageResponse {
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                val entries = backups[userId]?.values?.toList().orEmpty()
+                return BackupPageResponse(version, m.backupGeneration, entries, more = false)
+            }
+
+            override fun putBackup(
+                version: Long,
+                generation: Long,
+                sessions: List<BackupEntryPayload>,
+                signature: String,
+            ): BackupPutResponse {
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                if (m.version != version || m.backupGeneration != generation) throw KeyServerConflictException("Backup conflict")
+                val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
+                val backupEntries = sessions.map {
+                    E2eeId.BackupEntry(it.roomId, it.senderKey, it.sessionId, it.firstIndex)
+                }
+                val sealedBlobs = sessions.map { E2eeId.decodeBase64(it.sealed) }
+                require(
+                    pub.verify(
+                        E2eeId.DOMAIN_BACKUP_WRITE,
+                        E2eeId.backupWriteMessage(tenantId, userId, version, generation, backupEntries, sealedBlobs),
+                        E2eeId.decodeBase64(signature),
+                    ),
+                )
+                val map = backups.getOrPut(userId) { LinkedHashMap() }
+                for (s in sessions) {
+                    map["${s.roomId}\n${s.senderKey}\n${s.sessionId}"] = s
+                }
+                return BackupPutResponse(sessions.size, 0, false, emptyList())
+            }
+
+            override fun deleteBackup(version: Long): Long {
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                backups.remove(userId)
+                val nextGen = m.backupGeneration + 1L
+                masters[userId] = m.copy(backupGeneration = nextGen)
+                return nextGen
+            }
+
+            override fun startPairing(deviceId: String): PairingStartResponse {
+                val idBytes = ByteArray(16) { (nextPairingNum.getAndIncrement() + it).toByte() }
+                val id = E2eeId.encodeBase64Url(idBytes)
+                pairings[id] = StoredPairing(id, userId, deviceId)
+                return PairingStartResponse(id, System.currentTimeMillis() + 180_000L, 180_000L)
+            }
+
+            override fun getPairing(pairingId: String): PairingStateResponse {
+                val p = pairings[pairingId] ?: error("Unknown pairing")
+                return PairingStateResponse(
+                    pairingId = p.id,
+                    initiatorDevice = p.initiatorDevice,
+                    newDevice = p.newDevice,
+                    ephemeralKey = p.ephemeralKey,
+                    sealed = p.sealed.isNotEmpty(),
+                    expiresAt = System.currentTimeMillis() + 180_000L,
+                    expiresInMs = 180_000L,
+                )
+            }
+
+            override fun joinPairing(pairingId: String, deviceId: String, ephemeralKey: String) {
+                val p = pairings[pairingId] ?: error("Unknown pairing")
+                p.newDevice = deviceId
+                p.ephemeralKey = ephemeralKey
+            }
+
+            override fun sealPairing(pairingId: String, deviceId: String, sealed: String) {
+                val p = pairings[pairingId] ?: error("Unknown pairing")
+                require(p.initiatorDevice == deviceId)
+                p.sealed = sealed
+            }
+
+            override fun consumePairing(pairingId: String, deviceId: String): PairingConsumeResponse {
+                val p = pairings.remove(pairingId) ?: error("Unknown pairing")
+                require(p.newDevice == deviceId && p.sealed.isNotEmpty())
+                return PairingConsumeResponse(p.initiatorDevice, p.sealed)
+            }
+
+            override fun deletePairing(pairingId: String, unsealedOnly: Boolean) {
+                val p = pairings[pairingId] ?: return
+                if (!unsealedOnly || p.sealed.isEmpty()) pairings.remove(pairingId)
+            }
+        }
+    }
+
+    @Test
+    fun endToEndPostQuantumMessagingReplayBackupRecoveryAndQrVerification() {
+        val server = FakeKeyServer()
+        var now = 1_700_000_000_000L
+        val clock = { now }
+
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage(), clockMs = clock)
+        val bob1 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage(), clockMs = clock)
+
+        // Unverified device cannot send.
+        try {
+            alice1.encryptRoomMessage("rm_1", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_1", "text", "nope"))
+            fail("Expected NotVerifiedException")
+        } catch (_: NotVerifiedException) {
+            // expected
+        }
+
+        // Alice and Bob set up post-quantum hybrid identities.
+        val aliceSetup = alice1.setupIdentity()
+        val bobSetup = bob1.setupIdentity()
+        assertEquals(IdentityState.VERIFIED, alice1.identityStatus().state)
+        assertEquals(IdentityState.VERIFIED, bob1.identityStatus().state)
+        assertNotEquals(aliceSetup.fingerprintHex, bobSetup.fingerprintHex)
+
+        // Alice encrypts a message in rm_1 -> Bob receives PQ room_key.v2 and decrypts it.
+        val env1 = alice1.encryptRoomMessage(
+            roomId = "rm_1",
+            memberUserIds = listOf("usr_alice", "usr_bob"),
+            inner = RoomMessageInner("rm_1", "text", "Hello Bob, post-quantum!"),
+        )
+        // Before receiving room key, Bob sees WaitingForKey.
+        val waiting = bob1.decryptRoomMessage(SealedRoomMessage("msg_1", "rm_1", "usr_alice", env1))
+        assertTrue(waiting is DecryptedMessageResult.WaitingForKey)
+
+        val arrived = bob1.receiveToDevice()
+        assertEquals(1, arrived.size)
+
+        val opened = bob1.decryptRoomMessage(SealedRoomMessage("msg_1", "rm_1", "usr_alice", env1))
+        assertTrue(opened is DecryptedMessageResult.Decrypted)
+        opened as DecryptedMessageResult.Decrypted
+        assertEquals("Hello Bob, post-quantum!", opened.inner.body)
+        assertTrue(opened.authenticated)
+        assertFalse(opened.restoredFromBackup)
+
+        // Replay of the same ciphertext under another message ID is rejected.
+        val replay = bob1.decryptRoomMessage(SealedRoomMessage("msg_replay", "rm_1", "usr_alice", env1))
+        assertTrue(replay is DecryptedMessageResult.Failed)
+
+        // Moving the ciphertext to another room is rejected.
+        val wrongRoom = bob1.decryptRoomMessage(SealedRoomMessage("msg_xroom", "rm_other", "usr_alice", env1))
+        assertTrue(wrongRoom is DecryptedMessageResult.Failed)
+
+        // Alice flushes key backup -> Alice's second device restores via recovery key and reads msg_1.
+        assertTrue(alice1.flushBackup() >= 1)
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage(), clockMs = clock)
+        assertEquals(IdentityState.UNVERIFIED, alice2.identityStatus().state)
+
+        val restored = alice2.restoreWithRecoveryKey(aliceSetup.recoveryKey)
+        assertEquals(aliceSetup.fingerprintHex, restored.fingerprintHex)
+        assertTrue(restored.restoredSessions >= 1)
+        assertEquals(IdentityState.VERIFIED, alice2.identityStatus().state)
+
+        val fromBackup = alice2.decryptRoomMessage(SealedRoomMessage("msg_1", "rm_1", "usr_alice", env1))
+        assertTrue(fromBackup is DecryptedMessageResult.Decrypted)
+        fromBackup as DecryptedMessageResult.Decrypted
+        assertEquals("Hello Bob, post-quantum!", fromBackup.inner.body)
+        assertTrue(fromBackup.restoredFromBackup)
+
+        // Alice1 verifies Alice3 via QR code + 6-digit comparison code.
+        val alice3 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage(), clockMs = clock)
+        val offer = alice1.offerQrVerification()
+        val join = alice3.joinQrVerification(offer.qrText)
+        val peer = alice1.pollQrVerification(offer)
+        assertNotNull(peer)
+        assertEquals(join.comparisonCode, peer!!.comparisonCode)
+        assertEquals(6, peer.comparisonCode.length)
+        alice1.approveQrVerification(offer, peer)
+
+        val qrRestored = alice3.pollAndFinishQrVerification(join)
+        assertNotNull(qrRestored)
+        assertEquals(aliceSetup.fingerprintHex, qrRestored!!.fingerprintHex)
+        assertEquals(IdentityState.VERIFIED, alice3.identityStatus().state)
+
+        // Alice3 can now send to Bob and Bob reads it authenticated!
+        val envFromAlice3 = alice3.encryptRoomMessage(
+            roomId = "rm_1",
+            memberUserIds = listOf("usr_alice", "usr_bob"),
+            inner = RoomMessageInner("rm_1", "text", "From QR-verified Android!"),
+        )
+        assertTrue(bob1.receiveToDevice().isNotEmpty())
+        val bobReadsAlice3 = bob1.decryptRoomMessage(SealedRoomMessage("msg_2", "rm_1", "usr_alice", envFromAlice3))
+        assertTrue(bobReadsAlice3 is DecryptedMessageResult.Decrypted)
+        bobReadsAlice3 as DecryptedMessageResult.Decrypted
+        assertEquals("From QR-verified Android!", bobReadsAlice3.inner.body)
+        assertTrue(bobReadsAlice3.authenticated)
+
+        // Session rotation after 7 days and after member leaves.
+        val sidBefore = JSONObject(envFromAlice3).getString("session_id")
+        now += CryptoEngine.ROTATE_AFTER_MS + 1000L
+        val envAfterWeek = alice3.encryptRoomMessage(
+            roomId = "rm_1",
+            memberUserIds = listOf("usr_alice", "usr_bob"),
+            inner = RoomMessageInner("rm_1", "text", "Next week"),
+        )
+        val sidAfterWeek = JSONObject(envAfterWeek).getString("session_id")
+        assertNotEquals("Session must rotate after 7 days", sidBefore, sidAfterWeek)
+
+        alice3.memberLeft("rm_1")
+        val envAfterLeave = alice3.encryptRoomMessage(
+            roomId = "rm_1",
+            memberUserIds = listOf("usr_alice"),
+            inner = RoomMessageInner("rm_1", "text", "After Bob left"),
+        )
+        val sidAfterLeave = JSONObject(envAfterLeave).getString("session_id")
+        assertNotEquals("Session must rotate after memberLeft", sidAfterWeek, sidAfterLeave)
+    }
+
+    @Test
+    fun rotatesSessionAtOneHundredMessages() {
+        val server = FakeKeyServer()
+        val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        alice.setupIdentity()
+
+        val firstEnv = alice.encryptRoomMessage("rm_rot", listOf("usr_alice"), RoomMessageInner("rm_rot", "text", "m0"))
+        val firstSid = JSONObject(firstEnv).getString("session_id")
+        for (i in 1 until 100) {
+            val env = alice.encryptRoomMessage("rm_rot", listOf("usr_alice"), RoomMessageInner("rm_rot", "text", "m$i"))
+            assertEquals("Expected same session before 100th message (index $i)", firstSid, JSONObject(env).getString("session_id"))
+        }
+        val env100 = alice.encryptRoomMessage("rm_rot", listOf("usr_alice"), RoomMessageInner("rm_rot", "text", "m100"))
+        assertNotEquals("Expected rotation at 100th message", firstSid, JSONObject(env100).getString("session_id"))
+    }
+}

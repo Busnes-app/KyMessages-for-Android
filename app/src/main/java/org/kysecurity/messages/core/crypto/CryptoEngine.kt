@@ -1,0 +1,1369 @@
+package org.kysecurity.messages.core.crypto
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.SecureRandom
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+class NotVerifiedException(
+    message: String = "Set up encryption or verify this device before sending encrypted messages.",
+) : Exception(message)
+
+class IdentityMismatchException(message: String) : Exception(message)
+
+enum class IdentityState {
+    NO_IDENTITY,
+    UNVERIFIED,
+    VERIFIED,
+    IDENTITY_MOVED,
+}
+
+data class IdentityStatusSnapshot(
+    val state: IdentityState,
+    val deviceId: String,
+    val fingerprintHex: String? = null,
+    val formattedFingerprint: String? = null,
+    val masterVersion: Long = 0L,
+    val pendingChanges: List<PendingIdentityChange> = emptyList(),
+)
+
+data class SetupIdentityResult(
+    val recoveryKey: String,
+    val fingerprintHex: String,
+    val version: Long,
+)
+
+data class RestoreResult(
+    val fingerprintHex: String,
+    val version: Long,
+    val restoredSessions: Int,
+)
+
+data class QrVerificationOffer(
+    val pairingId: String,
+    val secret: ByteArray,
+    val qrText: String,
+    val expiresInMs: Long,
+)
+
+data class QrVerificationPeer(
+    val newDeviceId: String,
+    val ephemeralKeyBase64: String,
+    val comparisonCode: String,
+)
+
+data class QrVerificationJoin(
+    val qr: E2eeId.QrCode,
+    val ephemeralPrivateKey: XWing.PrivateKey,
+    val comparisonCode: String,
+)
+
+data class RoomMessageInner(
+    val roomId: String,
+    val type: String = "text",
+    val body: String,
+    val replyToId: String? = null,
+    val messageId: String? = null,
+    val ref: String? = null,
+    val filesJson: String? = null,
+)
+
+data class SealedRoomMessage(
+    val id: String,
+    val roomId: String,
+    val senderId: String,
+    val body: String,
+)
+
+sealed interface DecryptedMessageResult {
+    data class Decrypted(
+        val inner: RoomMessageInner,
+        val authenticated: Boolean,
+        val restoredFromBackup: Boolean,
+    ) : DecryptedMessageResult
+
+    data class WaitingForKey(val sessionId: String) : DecryptedMessageResult
+
+    data class Failed(val reason: String) : DecryptedMessageResult
+}
+
+/**
+ * Device-side E2EE engine implementing `KyMessages-Native` E3 (hybrid master identity,
+ * X-Wing key backup, QR verification), E7 (post-quantum X-Wing room-key sealing),
+ * and Olm/Megolm room messaging over `vodozemac = "=0.11.2"`.
+ */
+class CryptoEngine private constructor(
+    val userId: String,
+    val deviceId: String,
+    val curve25519: String,
+    val ed25519: String,
+    val xwingPublicBase64: String,
+    private val server: KeyServerClient,
+    private val storage: CryptoStorage,
+    private val pickleKey: ByteArray,
+    private val clockMs: () -> Long,
+) {
+    private val lock = ReentrantLock()
+
+    fun publishKeys(): Int = lock.withLock {
+        val snap = storage.load()
+        val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
+        try {
+            if (!snap.fallbackGenerated) {
+                acct.generateFallbackKey()
+                snap.fallbackGenerated = true
+            }
+            var up = uploadPending(snap, acct)
+            if (!up.hasFallbackKey) {
+                acct.generateFallbackKey()
+                up = uploadPending(snap, acct)
+            }
+            var count = up.oneTimeKeyCount
+            val max = acct.maxOneTimeKeys
+            if (count < max) {
+                acct.generateOneTimeKeys(max - count)
+                count = uploadPending(snap, acct).oneTimeKeyCount
+            }
+            count
+        } finally {
+            acct.close()
+        }
+    }
+
+    private fun uploadPending(snap: CryptoSnapshot, acct: VodozemacAccount): KeyUploadResponse {
+        val otks = acct.oneTimeKeys().map { (kid, key) ->
+            SignedKeyPayload(
+                keyId = kid,
+                key = key,
+                signature = acct.sign(TrustEvaluator.oneTimeKeySignedString(userId, deviceId, kid, key)),
+            )
+        }
+        val fb = acct.fallbackKey().entries.firstOrNull()?.let { (kid, key) ->
+            SignedKeyPayload(
+                keyId = kid,
+                key = key,
+                signature = acct.sign(TrustEvaluator.oneTimeKeySignedString(userId, deviceId, kid, key)),
+            )
+        }
+        val devKeys = if (snap.registered) {
+            null
+        } else {
+            DeviceUploadKeys(
+                curve25519 = curve25519,
+                ed25519 = ed25519,
+                signature = acct.sign(TrustEvaluator.deviceSelfSignedString(userId, deviceId, curve25519, ed25519)),
+            )
+        }
+        // Save generated keys before sending so a failed upload retries the same keys.
+        snap.accountPickle = acct.pickle(pickleKey)
+        storage.save(snap)
+
+        val resp = server.uploadKeys(
+            KeyUploadRequest(
+                deviceId = deviceId,
+                deviceKeys = devKeys,
+                oneTimeKeys = otks,
+                fallbackKey = fb,
+            ),
+        )
+        acct.markKeysAsPublished()
+        snap.accountPickle = acct.pickle(pickleKey)
+        snap.registered = true
+        storage.save(snap)
+        return resp
+    }
+
+    fun identityStatus(): IdentityStatusSnapshot = lock.withLock {
+        val snap = storage.load()
+        val remote = server.getMaster()
+        val m = remote.master
+        val local = snap.localIdentity
+        val pending = snap.trustState.pendingChanges.values.toList()
+        if (m == null) {
+            return IdentityStatusSnapshot(
+                state = IdentityState.NO_IDENTITY,
+                deviceId = deviceId,
+                pendingChanges = pending,
+            )
+        }
+        val remotePub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
+        val remoteFp = E2eeId.fingerprintHex(remotePub)
+        if (local == null) {
+            return IdentityStatusSnapshot(
+                state = IdentityState.UNVERIFIED,
+                deviceId = deviceId,
+                fingerprintHex = remoteFp,
+                formattedFingerprint = formatFingerprint(remoteFp),
+                masterVersion = m.version,
+                pendingChanges = pending,
+            )
+        }
+        if (local.tenantId != remote.tenantId || local.version != m.version || local.fingerprintHex != remoteFp) {
+            return IdentityStatusSnapshot(
+                state = IdentityState.IDENTITY_MOVED,
+                deviceId = deviceId,
+                fingerprintHex = remoteFp,
+                formattedFingerprint = formatFingerprint(remoteFp),
+                masterVersion = m.version,
+                pendingChanges = pending,
+            )
+        }
+        val listed = m.deviceList?.deviceIds?.contains(deviceId) == true
+        return IdentityStatusSnapshot(
+            state = if (listed) IdentityState.VERIFIED else IdentityState.UNVERIFIED,
+            deviceId = deviceId,
+            fingerprintHex = remoteFp,
+            formattedFingerprint = formatFingerprint(remoteFp),
+            masterVersion = m.version,
+            pendingChanges = pending,
+        )
+    }
+
+    fun setupIdentity(reset: Boolean = false): SetupIdentityResult = lock.withLock {
+        val snap = storage.load()
+        val remote = server.getMaster()
+        val expectedVersion = if (reset) {
+            remote.master?.version ?: 0L
+        } else {
+            if (remote.master != null) {
+                throw KeyServerConflictException("An encryption identity already exists; verify this device or pass reset=true.")
+            }
+            0L
+        }
+        val tenantId = remote.tenantId
+        val nextVersion = expectedVersion + 1L
+
+        val masterPriv = HybridSig.generate()
+        val masterPub = masterPriv.publicKey
+        val masterSeed = E2eeId.masterSeed(masterPriv)
+        val masterKeyB64 = E2eeId.encodeBase64(masterPub.bytes)
+        val selfSig = masterPriv.sign(E2eeId.DOMAIN_MASTER, E2eeId.masterSelfMessage(tenantId, userId, masterPub))
+
+        val backupPriv = XWing.generate()
+        val backupPubBytes = backupPriv.publicKey.bytes
+        val backupPubB64 = E2eeId.encodeBase64(backupPubBytes)
+        val backupSig = masterPriv.sign(
+            E2eeId.DOMAIN_BACKUP_KEY,
+            E2eeId.backupKeyMessage(tenantId, userId, nextVersion, backupPubBytes),
+        )
+
+        val recoverySecret = E2eeId.newSecret()
+        val wrappedMaster = E2eeId.wrapRecovery(recoverySecret, "master-key", tenantId, userId, masterSeed)
+        val wrappedBackup = E2eeId.wrapRecovery(recoverySecret, "backup-key", tenantId, userId, backupPriv.seed)
+
+        val version = server.putMaster(
+            expectedVersion = expectedVersion,
+            masterKey = masterKeyB64,
+            selfSignature = E2eeId.encodeBase64(selfSig),
+            backupPublicKey = backupPubB64,
+            backupSignature = E2eeId.encodeBase64(backupSig),
+            wrappedMasterKey = E2eeId.encodeBase64(wrappedMaster),
+            wrappedBackupKey = E2eeId.encodeBase64(wrappedBackup),
+        )
+
+        val fp = E2eeId.fingerprintHex(masterPub)
+        val local = LocalMasterIdentity(
+            tenantId = tenantId,
+            version = version,
+            masterKeyBase64 = masterKeyB64,
+            fingerprintHex = fp,
+            masterSeedBase64 = E2eeId.encodeBase64(masterSeed),
+            backupPublicKeyBase64 = backupPubB64,
+            backupSeedBase64 = E2eeId.encodeBase64(backupPriv.seed),
+            backupGeneration = 0L,
+            pinsCounter = 0L,
+        )
+        crossSignAndEnlistSelf(snap, local, masterPriv)
+        snap.localIdentity = local
+        snap.trustState.pinnedMasters[userId] = fp
+        storage.save(snap)
+
+        SetupIdentityResult(
+            recoveryKey = E2eeId.formatRecoveryKey(recoverySecret),
+            fingerprintHex = fp,
+            version = version,
+        )
+    }
+
+    fun restoreWithRecoveryKey(recoveryKeyText: String): RestoreResult = lock.withLock {
+        val secret = E2eeId.parseRecoveryKey(recoveryKeyText)
+        val remote = server.getMaster()
+        val m = remote.master ?: throw IllegalStateException("No encryption identity exists on the server yet.")
+        val tenantId = remote.tenantId
+        val masterSeed = E2eeId.unwrapRecovery(
+            secret,
+            "master-key",
+            tenantId,
+            userId,
+            E2eeId.decodeBase64(m.wrappedMasterKey),
+        )
+        val backupSeed = E2eeId.unwrapRecovery(
+            secret,
+            "backup-key",
+            tenantId,
+            userId,
+            E2eeId.decodeBase64(m.wrappedBackupKey),
+        )
+        adoptIdentityAndRestore(tenantId, m, masterSeed, backupSeed, expectedFingerprintHex = null)
+    }
+
+    fun offerQrVerification(): QrVerificationOffer = lock.withLock {
+        val snap = storage.load()
+        val local = snap.localIdentity ?: throw NotVerifiedException()
+        val started = server.startPairing(deviceId)
+        val secret = E2eeId.newSecret()
+        val qr = E2eeId.QrCode(
+            pairingId = E2eeId.decodeBase64Url(started.pairingId),
+            secret = secret,
+            fingerprint = hexToBytes(local.fingerprintHex),
+        )
+        QrVerificationOffer(
+            pairingId = started.pairingId,
+            secret = secret,
+            qrText = E2eeId.encodeBase64Url(qr.toBytes()),
+            expiresInMs = started.expiresInMs,
+        )
+    }
+
+    fun pollQrVerification(offer: QrVerificationOffer): QrVerificationPeer? {
+        val st = server.getPairing(offer.pairingId)
+        if (st.newDevice.isEmpty() || st.ephemeralKey.isEmpty()) return null
+        val epBytes = E2eeId.decodeBase64(st.ephemeralKey)
+        XWing.parsePublicKey(epBytes)
+        val code = E2eeId.comparisonCode(offer.secret, offer.pairingId, st.newDevice, epBytes)
+        return QrVerificationPeer(
+            newDeviceId = st.newDevice,
+            ephemeralKeyBase64 = st.ephemeralKey,
+            comparisonCode = code,
+        )
+    }
+
+    fun approveQrVerification(offer: QrVerificationOffer, peer: QrVerificationPeer) = lock.withLock {
+        val snap = storage.load()
+        val local = snap.localIdentity ?: throw NotVerifiedException()
+        val epPub = XWing.parsePublicKey(E2eeId.decodeBase64(peer.ephemeralKeyBase64))
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        val backupSeed = E2eeId.decodeBase64(local.backupSeedBase64)
+        val sealed = E2eeId.sealTransfer(
+            ephemeral = epPub,
+            secret = offer.secret,
+            pairingId = offer.pairingId,
+            verifiedDevice = deviceId,
+            newDevice = peer.newDeviceId,
+            keys = E2eeId.encodeTransferKeys(masterSeed, backupSeed),
+        )
+        server.sealPairing(offer.pairingId, deviceId, E2eeId.encodeBase64(sealed))
+    }
+
+    fun cancelQrVerification(pairingId: String, unsealedOnly: Boolean = true) {
+        server.deletePairing(pairingId, unsealedOnly = unsealedOnly)
+    }
+
+    fun joinQrVerification(qrText: String): QrVerificationJoin = lock.withLock {
+        val qr = E2eeId.QrCode.parse(E2eeId.decodeBase64Url(qrText.trim()))
+        val pairingId = E2eeId.encodeBase64Url(qr.pairingId)
+        val epPriv = XWing.generate()
+        val epPubBytes = epPriv.publicKey.bytes
+        server.joinPairing(pairingId, deviceId, E2eeId.encodeBase64(epPubBytes))
+        val code = E2eeId.comparisonCode(qr.secret, pairingId, deviceId, epPubBytes)
+        QrVerificationJoin(qr = qr, ephemeralPrivateKey = epPriv, comparisonCode = code)
+    }
+
+    fun pollAndFinishQrVerification(join: QrVerificationJoin): RestoreResult? = lock.withLock {
+        val pairingId = E2eeId.encodeBase64Url(join.qr.pairingId)
+        val st = server.getPairing(pairingId)
+        if (!st.sealed) return null
+        val consumed = server.consumePairing(pairingId, deviceId)
+        val rawKeys = E2eeId.openTransfer(
+            ephemeral = join.ephemeralPrivateKey,
+            secret = join.qr.secret,
+            pairingId = pairingId,
+            verifiedDevice = consumed.initiatorDevice,
+            newDevice = deviceId,
+            sealed = E2eeId.decodeBase64(consumed.sealed),
+        )
+        val (masterSeed, backupSeed) = E2eeId.decodeTransferKeys(rawKeys)
+        val remote = server.getMaster()
+        val m = remote.master ?: throw IdentityMismatchException("Server has no master identity for pairing.")
+        adoptIdentityAndRestore(
+            tenantId = remote.tenantId,
+            remoteMaster = m,
+            masterSeed = masterSeed,
+            backupSeed = backupSeed,
+            expectedFingerprintHex = E2eeId.toHex(join.qr.fingerprint),
+        )
+    }
+
+    private fun adoptIdentityAndRestore(
+        tenantId: String,
+        remoteMaster: ServerMasterIdentity,
+        masterSeed: ByteArray,
+        backupSeed: ByteArray,
+        expectedFingerprintHex: String?,
+    ): RestoreResult {
+        val masterPriv = E2eeId.masterFromSeed(masterSeed)
+        val masterPub = masterPriv.publicKey
+        val fp = E2eeId.fingerprintHex(masterPub)
+        if (expectedFingerprintHex != null && expectedFingerprintHex != fp) {
+            throw IdentityMismatchException("Transferred master key does not match the QR fingerprint.")
+        }
+        val expectedKeyB64 = E2eeId.encodeBase64(masterPub.bytes)
+        if (remoteMaster.masterKey != expectedKeyB64) {
+            throw IdentityMismatchException("Recovered master key does not match server identity.")
+        }
+        if (!masterPub.verify(
+                E2eeId.DOMAIN_MASTER,
+                E2eeId.masterSelfMessage(tenantId, userId, masterPub),
+                E2eeId.decodeBase64(remoteMaster.selfSignature),
+            )
+        ) {
+            throw IdentityMismatchException("Server master key self-signature is invalid.")
+        }
+        val backupPriv = XWing.fromSeed(backupSeed)
+        val backupPubBytes = backupPriv.publicKey.bytes
+        val backupPubB64 = E2eeId.encodeBase64(backupPubBytes)
+        if (remoteMaster.backupPublicKey != backupPubB64 || !masterPub.verify(
+                E2eeId.DOMAIN_BACKUP_KEY,
+                E2eeId.backupKeyMessage(tenantId, userId, remoteMaster.version, backupPubBytes),
+                E2eeId.decodeBase64(remoteMaster.backupSignature),
+            )
+        ) {
+            throw IdentityMismatchException("Recovered backup key does not match server identity.")
+        }
+
+        val snap = storage.load()
+        val local = LocalMasterIdentity(
+            tenantId = tenantId,
+            version = remoteMaster.version,
+            masterKeyBase64 = expectedKeyB64,
+            fingerprintHex = fp,
+            masterSeedBase64 = E2eeId.encodeBase64(masterSeed),
+            backupPublicKeyBase64 = backupPubB64,
+            backupSeedBase64 = E2eeId.encodeBase64(backupSeed),
+            backupGeneration = remoteMaster.backupGeneration,
+            pinsCounter = remoteMaster.pinsCounter,
+        )
+
+        crossSignAndEnlistSelf(snap, local, masterPriv)
+        snap.localIdentity = local
+        snap.trustState.pinnedMasters[userId] = fp
+
+        // Restore key backup pages.
+        var restored = 0
+        var afterRoom = ""
+        var afterSender = ""
+        var afterSession = ""
+        while (true) {
+            val page = server.getBackup(local.version, afterRoom, afterSender, afterSession)
+            for (entry in page.sessions) {
+                val opened = openBackupEntry(backupPriv, masterSeed, entry) ?: continue
+                val key = inboundKey(opened.senderKey, entry.sessionId)
+                val existing = snap.inboundSessions[key]
+                if (existing == null) {
+                    snap.inboundSessions[key] = opened
+                    restored++
+                } else if (existing.verified && !existing.fromBackup && opened.firstIndex < existing.firstIndex) {
+                    val existingCover = snap.backupCovers[key]
+                    if (existingCover == null || opened.firstIndex < existingCover.firstIndex) {
+                        snap.backupCovers[key] = opened
+                        restored++
+                    }
+                } else if (!existing.verified && opened.firstIndex < existing.firstIndex) {
+                    snap.inboundSessions[key] = opened
+                    restored++
+                }
+            }
+            if (!page.more || page.sessions.isEmpty()) break
+            val last = page.sessions.last()
+            afterRoom = last.roomId
+            afterSender = last.senderKey
+            afterSession = last.sessionId
+        }
+        storage.save(snap)
+        return RestoreResult(fingerprintHex = fp, version = local.version, restoredSessions = restored)
+    }
+
+    private fun crossSignAndEnlistSelf(
+        snap: CryptoSnapshot,
+        local: LocalMasterIdentity,
+        masterPriv: HybridSig.PrivateKey,
+    ) {
+        val xwBytes = E2eeId.decodeBase64(xwingPublicBase64)
+        val devSig = masterPriv.sign(
+            E2eeId.DOMAIN_DEVICE_V3,
+            E2eeId.deviceMessageV3(local.tenantId, userId, deviceId, curve25519, ed25519, xwBytes),
+        )
+        server.signDevice(deviceId, local.version, E2eeId.encodeBase64(devSig), xwingPublicBase64)
+
+        // Reserve & publish signed device list with retry on 409 conflict.
+        repeat(5) {
+            val latest = server.getMaster().master
+                ?: throw IdentityMismatchException("Server master identity vanished while updating device list.")
+            if (latest.version != local.version || latest.masterKey != local.masterKeyBase64) {
+                throw IdentityMismatchException("Master identity changed while updating device list.")
+            }
+            val currentList = latest.deviceList
+            val currentIds = LinkedHashSet<String>()
+            if (currentList != null) {
+                val ok = masterPriv.publicKey.verify(
+                    E2eeId.DOMAIN_DEVICE_LIST,
+                    E2eeId.deviceListMessage(local.tenantId, userId, local.version, currentList.epoch, currentList.deviceIds),
+                    E2eeId.decodeBase64(currentList.signature),
+                )
+                if (!ok) throw IdentityMismatchException("Existing device list signature is invalid.")
+                currentIds.addAll(currentList.deviceIds)
+            }
+            if (deviceId in currentIds) {
+                val markKey = "${local.tenantId}\n$userId\n${local.fingerprintHex}\n${local.version}"
+                snap.trustState.listMarks[markKey] = ListHighWaterMark(
+                    epoch = currentList!!.epoch,
+                    digest = E2eeId.deviceListDigest(currentList.deviceIds),
+                )
+                return
+            }
+            currentIds += deviceId
+            val nextIds = currentIds.sorted()
+            val expectedEpoch = currentList?.epoch ?: 0L
+            val digest = E2eeId.deviceListDigest(nextIds)
+            val reserveSig = masterPriv.sign(
+                E2eeId.DOMAIN_DEVICE_LIST_RESERVE,
+                E2eeId.deviceListReserveMessage(local.tenantId, userId, local.version, expectedEpoch, digest),
+            )
+            try {
+                val grant = server.reserveDeviceList(
+                    version = local.version,
+                    expectedEpoch = expectedEpoch,
+                    digest = digest,
+                    signature = E2eeId.encodeBase64(reserveSig),
+                )
+                val listSig = masterPriv.sign(
+                    E2eeId.DOMAIN_DEVICE_LIST,
+                    E2eeId.deviceListMessage(local.tenantId, userId, local.version, grant.epoch, nextIds),
+                )
+                val publishedEpoch = server.putDeviceList(
+                    version = local.version,
+                    expectedEpoch = expectedEpoch,
+                    epoch = grant.epoch,
+                    deviceIds = nextIds,
+                    signature = E2eeId.encodeBase64(listSig),
+                )
+                val markKey = "${local.tenantId}\n$userId\n${local.fingerprintHex}\n${local.version}"
+                snap.trustState.listMarks[markKey] = ListHighWaterMark(
+                    epoch = publishedEpoch,
+                    digest = digest,
+                )
+                return
+            } catch (_: KeyServerConflictException) {
+                // Retry with updated epoch.
+            }
+        }
+        throw KeyServerConflictException("Could not update signed device list after retries.")
+    }
+
+    fun flushBackup(): Int = lock.withLock {
+        val snap = storage.load()
+        val local = snap.localIdentity ?: return 0
+        if (snap.backupQueue.isEmpty()) return 0
+
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        val masterPriv = E2eeId.masterFromSeed(masterSeed)
+        val backupPub = XWing.parsePublicKey(E2eeId.decodeBase64(local.backupPublicKeyBase64))
+        var generation = local.backupGeneration
+        var uploaded = 0
+
+        val queued = snap.backupQueue.toList()
+        for (chunk in queued.chunked(BACKUP_BATCH)) {
+            val entries = ArrayList<BackupEntryPayload>()
+            val backupEntries = ArrayList<E2eeId.BackupEntry>()
+            val sealedBlobs = ArrayList<ByteArray>()
+            val keysInChunk = ArrayList<String>()
+            for (k in chunk) {
+                val rec = snap.inboundSessions[k]
+                if (rec == null || !rec.verified || rec.fromBackup) {
+                    snap.backupQueue.remove(k)
+                    continue
+                }
+                val session = VodozemacInboundGroupSession.fromPickle(rec.pickle, pickleKey)
+                try {
+                    val sessionId = session.sessionId
+                    val firstIndex = session.firstKnownIndex
+                    val exported = session.exportAtFirstKnownIndex()
+                    val payloadJson = JSONObject()
+                        .put("v", 1)
+                        .put("room_id", rec.roomId)
+                        .put("sender_key", rec.senderKey)
+                        .put("session_id", sessionId)
+                        .put("first_index", firstIndex)
+                        .put("sender_user", rec.senderUser)
+                        .put("sender_device", rec.senderDevice)
+                        .put("session_key", exported)
+                        .toString()
+                        .toByteArray(Charsets.UTF_8)
+                    val entry = E2eeId.BackupEntry(rec.roomId, rec.senderKey, sessionId, firstIndex)
+                    val sealedBytes = E2eeId.sealBackup(backupPub, masterSeed, entry, payloadJson)
+                    val sealed = E2eeId.encodeBase64(sealedBytes)
+                    entries += BackupEntryPayload(rec.roomId, rec.senderKey, sessionId, firstIndex, sealed)
+                    backupEntries += entry
+                    sealedBlobs += sealedBytes
+                    keysInChunk += k
+                } finally {
+                    session.close()
+                }
+            }
+            if (entries.isEmpty()) continue
+            val putOnce = { gen: Long ->
+                val sig = masterPriv.sign(
+                    E2eeId.DOMAIN_BACKUP_WRITE,
+                    E2eeId.backupWriteMessage(local.tenantId, userId, local.version, gen, backupEntries, sealedBlobs),
+                )
+                server.putBackup(local.version, gen, entries, E2eeId.encodeBase64(sig))
+            }
+            val res = try {
+                putOnce(generation)
+            } catch (_: KeyServerConflictException) {
+                val refreshed = server.getMaster().master ?: throw IdentityMismatchException("Master identity missing")
+                generation = refreshed.backupGeneration
+                snap.localIdentity = local.copy(backupGeneration = generation)
+                putOnce(generation)
+            }
+            val refusedSet = res.refused.toSet()
+            for ((idx, key) in keysInChunk.withIndex()) {
+                if (idx !in refusedSet) {
+                    snap.backupQueue.remove(key)
+                }
+            }
+            uploaded += res.stored
+        }
+        storage.save(snap)
+        uploaded
+    }
+
+    /**
+     * Encrypts [inner] for [roomId] to all verified devices of [memberUserIds], rotating
+     * the Megolm outbound session when required (100 messages, 7 days, or membership/device change)
+     * and sharing the room key via Olm (`kymessages.room_key.v2` for PQ devices, `v1` for legacy).
+     */
+    fun encryptRoomMessage(
+        roomId: String,
+        memberUserIds: List<String>,
+        inner: RoomMessageInner,
+    ): String = lock.withLock {
+        val snap = storage.load()
+        if (snap.localIdentity == null) throw NotVerifiedException()
+
+        val allIds = (memberUserIds + userId).distinct()
+        val batches = queryInBatches(allIds)
+        val tenantId = batches.first().tenantId
+        val evaluation = TrustEvaluator.evaluate(tenantId, allIds, batches, snap.trustState)
+
+        // Confirm this exact device is trusted in the same query before committing or sending.
+        val selfTrusted = evaluation.trustedTargets.any {
+            it.userId == userId &&
+                it.deviceId == deviceId &&
+                it.curve25519 == curve25519 &&
+                it.ed25519 == ed25519 &&
+                (it.xwingKey == null || it.xwingKey == xwingPublicBase64)
+        }
+        if (!selfTrusted) throw NotVerifiedException()
+
+        evaluation.commitTo(snap.trustState)
+        val memberSet = memberUserIds.toSet()
+        val targets = evaluation.trustedTargets.filter { t ->
+            t.userId in memberSet &&
+                !(t.userId == userId && t.deviceId == deviceId) &&
+                checkAndPinDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
+        }
+
+        var out = snap.outboundSessions[roomId]
+        var session = out?.let { VodozemacGroupSession.fromPickle(it.pickle, pickleKey) }
+        try {
+            if (out == null || session == null || mustRotate(out, session, memberSet, targets)) {
+                session?.close()
+                session = VodozemacGroupSession.create()
+                out = OutboundRoomSession(pickle = "", createdAtMs = clockMs(), shared = LinkedHashMap())
+                val own = VodozemacInboundGroupSession.fromSessionKey(session.sessionKey)
+                try {
+                    val k = inboundKey(curve25519, session.sessionId)
+                    snap.inboundSessions[k] = InboundRoomSession(
+                        pickle = own.pickle(pickleKey),
+                        roomId = roomId,
+                        senderUser = userId,
+                        senderDevice = deviceId,
+                        senderKey = curve25519,
+                        firstIndex = own.firstKnownIndex,
+                        verified = true,
+                        fromBackup = false,
+                    )
+                    snap.backupQueue += k
+                } finally {
+                    own.close()
+                }
+            }
+
+            val need = targets.filter { t -> out.shared[devKey(t.userId, t.deviceId)] != sharedTag(t) }
+            if (need.isNotEmpty()) {
+                val sent = shareRoomKey(snap, roomId, session, need)
+                for (t in sent) {
+                    out.shared[devKey(t.userId, t.deviceId)] = sharedTag(t)
+                }
+            }
+
+            val innerJson = JSONObject()
+                .put("room_id", roomId)
+                .put("type", inner.type)
+                .put("body", inner.body)
+                .apply {
+                    inner.replyToId?.let { put("reply_to_id", it) }
+                    inner.messageId?.let { put("message_id", it) }
+                    inner.ref?.let { put("ref", it) }
+                    inner.filesJson?.let { put("files", JSONArray(it)) }
+                }
+                .toString()
+
+            val ciphertext = session.encrypt(innerJson)
+            out = out.copy(pickle = session.pickle(pickleKey))
+            snap.outboundSessions[roomId] = out
+            storage.save(snap)
+
+            JSONObject()
+                .put("alg", "megolm.v1")
+                .put("sender_key", curve25519)
+                .put("device_id", deviceId)
+                .put("session_id", session.sessionId)
+                .put("ciphertext", ciphertext)
+                .toString()
+        } finally {
+            session?.close()
+        }
+    }
+
+    /**
+     * Drains this device's to-device mailbox, verifies senders and Olm/X-Wing payloads,
+     * stores inbound Megolm room sessions, acknowledges processed mail, and replenishes OTKs.
+     */
+    fun receiveToDevice(): List<String> {
+        val arrived = ArrayList<String>()
+        var spentPreKey = false
+        lock.withLock {
+            val snap = storage.load()
+            while (true) {
+                val mail = server.fetchToDevice(deviceId)
+                if (mail.isEmpty()) break
+                val senderUsers = mail.map { it.senderUserId }.filter { it.isNotBlank() }.distinct()
+                val batches = if (senderUsers.isNotEmpty()) queryInBatches(senderUsers) else emptyList()
+                val tenantId = batches.firstOrNull()?.tenantId ?: snap.localIdentity?.tenantId.orEmpty()
+                val eval = if (batches.isNotEmpty()) {
+                    TrustEvaluator.evaluate(tenantId, senderUsers, batches, snap.trustState).also {
+                        it.commitTo(snap.trustState)
+                    }
+                } else {
+                    null
+                }
+                val activeTrusted = eval?.trustedTargets?.map { "${it.userId}\n${it.deviceId}\n${it.curve25519}" }.orEmpty().toSet()
+                val masterPubByUser = LinkedHashMap<String, HybridSig.PublicKey>()
+                for (b in batches) {
+                    for ((uid, rec) in b.masterKeys) {
+                        val pinned = snap.trustState.pinnedMasters[uid] ?: continue
+                        val parsed = try {
+                            HybridSig.parsePublicKey(E2eeId.decodeBase64(rec.masterKey))
+                        } catch (_: Exception) {
+                            null
+                        } ?: continue
+                        if (E2eeId.fingerprintHex(parsed) == pinned) {
+                            masterPubByUser[uid] = parsed
+                        }
+                    }
+                }
+
+                val ackIds = ArrayList<Long>(mail.size)
+                for (m in mail) {
+                    try {
+                        val res = handleMail(snap, tenantId, m, activeTrusted, masterPubByUser)
+                        if (res != null) {
+                            arrived += res.first
+                            if (res.second) spentPreKey = true
+                        }
+                    } catch (_: Exception) {
+                        // Malformed or untrusted mail is dropped and acknowledged.
+                    }
+                    ackIds += m.id
+                }
+                storage.save(snap)
+                if (ackIds.isNotEmpty()) {
+                    server.ackToDevice(deviceId, ackIds)
+                }
+                if (mail.size < MAILBOX_PAGE) break
+            }
+        }
+        if (spentPreKey) {
+            try {
+                publishKeys()
+            } catch (_: Exception) {
+                // Next sync will replenish OTKs.
+            }
+        }
+        return arrived
+    }
+
+    fun decryptRoomMessage(message: SealedRoomMessage): DecryptedMessageResult = lock.withLock {
+        val snap = storage.load()
+        val env = try {
+            JSONObject(message.body)
+        } catch (_: Exception) {
+            return DecryptedMessageResult.Failed("This message is damaged.")
+        }
+        if (env.optString("alg", "") != "megolm.v1") {
+            return DecryptedMessageResult.Failed("This message is damaged.")
+        }
+        val senderKey = env.optString("sender_key", "")
+        val envDeviceId = env.optString("device_id", "")
+        val sessionId = env.optString("session_id", "")
+        val ciphertext = env.optString("ciphertext", "")
+        if (senderKey.isEmpty() || envDeviceId.isEmpty() || sessionId.isEmpty() || ciphertext.isEmpty()) {
+            return DecryptedMessageResult.Failed("This message is damaged.")
+        }
+
+        val key = inboundKey(senderKey, sessionId)
+        val primary = snap.inboundSessions[key] ?: return DecryptedMessageResult.WaitingForKey(sessionId)
+        if (primary.senderKey != senderKey || primary.senderDevice != envDeviceId || primary.senderUser != message.senderId) {
+            return DecryptedMessageResult.Failed("This message did not come from the device it names.")
+        }
+        if (primary.roomId != message.roomId) {
+            return DecryptedMessageResult.Failed("This message was encrypted for another room.")
+        }
+
+        val cover = snap.backupCovers[key]?.takeIf {
+            it.roomId == primary.roomId && it.senderUser == primary.senderUser && it.senderDevice == primary.senderDevice
+        }
+        var via = primary
+        var decrypted = openMegolm(primary, ciphertext)
+        if (decrypted == null && cover != null) {
+            decrypted = openMegolm(cover, ciphertext)
+            via = cover
+        }
+        if (decrypted == null) {
+            return DecryptedMessageResult.Failed("This message was sent before this device could read the room.")
+        }
+
+        val innerObj = try {
+            JSONObject(decrypted.plaintext)
+        } catch (_: Exception) {
+            return DecryptedMessageResult.Failed("This message is damaged.")
+        }
+        val innerRoomId = innerObj.optString("room_id", "")
+        val innerType = innerObj.optString("type", "")
+        if (innerRoomId != message.roomId) {
+            return DecryptedMessageResult.Failed("This message was encrypted for another room.")
+        }
+        if (innerType !in ALLOWED_INNER_TYPES || !innerObj.has("body")) {
+            return DecryptedMessageResult.Failed("This message is damaged.")
+        }
+        val editTarget = innerObj.optString("message_id", "").takeIf { it.isNotEmpty() }
+        if (innerType == "edit" && editTarget != message.id) {
+            return DecryptedMessageResult.Failed("This edit belongs to another message.")
+        }
+
+        val seenSlot = "$senderKey\n$sessionId\n${decrypted.messageIndex}"
+        val existingOwner = snap.seenIndices[seenSlot]
+        if (existingOwner != null && existingOwner != message.id) {
+            return DecryptedMessageResult.Failed("This message is a replay of another message.")
+        }
+        if (existingOwner == null) {
+            snap.seenIndices[seenSlot] = message.id
+            storage.save(snap)
+        }
+
+        DecryptedMessageResult.Decrypted(
+            inner = RoomMessageInner(
+                roomId = innerRoomId,
+                type = innerType,
+                body = innerObj.optString("body", ""),
+                replyToId = innerObj.optString("reply_to_id", "").takeIf { it.isNotEmpty() },
+                messageId = editTarget,
+                ref = innerObj.optString("ref", "").takeIf { it.isNotEmpty() },
+                filesJson = innerObj.optJSONArray("files")?.toString(),
+            ),
+            authenticated = via.verified && !via.fromBackup,
+            restoredFromBackup = via.fromBackup,
+        )
+    }
+
+    fun memberLeft(roomId: String) = lock.withLock {
+        val snap = storage.load()
+        if (snap.outboundSessions.remove(roomId) != null) {
+            storage.save(snap)
+        }
+    }
+
+    fun deleteDeviceAndClear() = lock.withLock {
+        try {
+            server.deleteDevice(deviceId)
+        } finally {
+            storage.clear()
+        }
+    }
+
+    private fun queryInBatches(userIds: List<String>): List<KeyQueryBatch> {
+        val out = ArrayList<KeyQueryBatch>()
+        for (chunk in userIds.chunked(BATCH_SIZE)) {
+            out += server.queryKeys(chunk)
+        }
+        return out
+    }
+
+    private fun mustRotate(
+        out: OutboundRoomSession,
+        session: VodozemacGroupSession,
+        memberSet: Set<String>,
+        targets: List<TrustedTarget>,
+    ): Boolean {
+        if (session.messageIndex >= ROTATE_AFTER_MESSAGES || clockMs() - out.createdAtMs >= ROTATE_AFTER_MS) {
+            return true
+        }
+        val current = targets.associate { devKey(it.userId, it.deviceId) to sharedTag(it) }
+        return out.shared.any { (k, tag) ->
+            val uid = k.substringBefore('\n')
+            uid !in memberSet || current[k] != tag
+        }
+    }
+
+    private fun shareRoomKey(
+        snap: CryptoSnapshot,
+        roomId: String,
+        session: VodozemacGroupSession,
+        targets: List<TrustedTarget>,
+    ): List<TrustedTarget> {
+        openOlmSessions(snap, targets)
+        val sessionKey = session.sessionKey
+        val messages = ArrayList<OutboundToDeviceMessage>()
+        val sent = ArrayList<TrustedTarget>()
+        for (t in targets) {
+            val found = latestOlmSession(snap, t.curve25519) ?: continue
+            val (storeKey, olm) = found
+            try {
+                val payload = JSONObject()
+                    .put("sender_user_id", userId)
+                    .put("sender_device_id", deviceId)
+                    .put("sender_ed25519", ed25519)
+                    .put("recipient_user_id", t.userId)
+                    .put("recipient_device_id", t.deviceId)
+                    .put("recipient_ed25519", t.ed25519)
+                if (t.xwingKey != null) {
+                    val xwPub = XWing.parsePublicKey(E2eeId.decodeBase64(t.xwingKey))
+                    val ref = E2eeId.RoomKeyRef(
+                        senderUser = userId,
+                        senderDevice = deviceId,
+                        senderKey = curve25519,
+                        recipientUser = t.userId,
+                        recipientDevice = t.deviceId,
+                        roomId = roomId,
+                        sessionId = session.sessionId,
+                    )
+                    val sealedKey = E2eeId.encodeBase64(
+                        E2eeId.sealRoomKey(xwPub, ref, sessionKey.toByteArray(Charsets.UTF_8)),
+                    )
+                    payload.put("type", ROOM_KEY_TYPE_V2)
+                    payload.put(
+                        "content",
+                        JSONObject()
+                            .put("room_id", roomId)
+                            .put("session_id", session.sessionId)
+                            .put("device_id", deviceId)
+                            .put("sealed_session_key", sealedKey),
+                    )
+                } else {
+                    payload.put("type", ROOM_KEY_TYPE)
+                    payload.put(
+                        "content",
+                        JSONObject()
+                            .put("room_id", roomId)
+                            .put("session_id", session.sessionId)
+                            .put("session_key", sessionKey)
+                            .put("device_id", deviceId),
+                    )
+                }
+                val enc = olm.encrypt(payload.toString())
+                snap.olmSessions[storeKey] = OlmSessionEntry(olm.pickle(pickleKey), clockMs())
+                messages += OutboundToDeviceMessage(
+                    userId = t.userId,
+                    deviceId = t.deviceId,
+                    type = ROOM_KEY_TYPE,
+                    content = JSONObject()
+                        .put("algorithm", "olm.v1")
+                        .put("sender_key", curve25519)
+                        .put("type", enc.type)
+                        .put("body", enc.ciphertext)
+                        .toString(),
+                )
+                sent += t
+            } finally {
+                olm.close()
+            }
+        }
+        // Persist Olm ratchets before sending so a crash never reuses a message key.
+        storage.save(snap)
+        for (chunk in messages.chunked(BATCH_SIZE)) {
+            server.sendToDevice(deviceId, chunk)
+        }
+        return sent
+    }
+
+    private fun openOlmSessions(snap: CryptoSnapshot, targets: List<TrustedTarget>) {
+        val missing = targets.filter { t -> snap.olmSessions.keys.none { it.startsWith("olm:${t.curve25519}:") } }
+        if (missing.isEmpty()) return
+        val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
+        try {
+            for (chunk in missing.chunked(BATCH_SIZE)) {
+                val byDev = chunk.associateBy { devKey(it.userId, it.deviceId) }.toMutableMap()
+                val claimed = server.claimKeys(chunk.map { it.userId to it.deviceId })
+                for (c in claimed) {
+                    val dk = devKey(c.userId, c.deviceId)
+                    val target = byDev[dk] ?: continue
+                    val ok = Vodozemac.verifyEd25519(
+                        target.ed25519,
+                        TrustEvaluator.oneTimeKeySignedString(target.userId, target.deviceId, c.keyId, c.key),
+                        c.signature,
+                    )
+                    if (!ok) continue
+                    byDev.remove(dk)
+                    val s = try {
+                        acct.createOutboundSession(target.curve25519, c.key)
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    try {
+                        snap.olmSessions["olm:${target.curve25519}:${s.sessionId}"] =
+                            OlmSessionEntry(s.pickle(pickleKey), clockMs())
+                    } finally {
+                        s.close()
+                    }
+                }
+            }
+            storage.save(snap)
+        } finally {
+            acct.close()
+        }
+    }
+
+    private fun latestOlmSession(snap: CryptoSnapshot, curve: String): Pair<String, VodozemacSession>? {
+        val prefix = "olm:$curve:"
+        val best = snap.olmSessions.entries
+            .filter { it.key.startsWith(prefix) }
+            .maxByOrNull { it.value.usedAtMs }
+            ?: return null
+        return best.key to VodozemacSession.fromPickle(best.value.pickle, pickleKey)
+    }
+
+    private fun olmDecrypt(snap: CryptoSnapshot, curve: String, type: Int, body: String): Pair<String, Boolean> {
+        val prefix = "olm:$curve:"
+        for ((k, entry) in snap.olmSessions.entries.filter { it.key.startsWith(prefix) }) {
+            val s = VodozemacSession.fromPickle(entry.pickle, pickleKey)
+            try {
+                val pt = s.decrypt(type, body)
+                snap.olmSessions[k] = OlmSessionEntry(s.pickle(pickleKey), clockMs())
+                return pt to false
+            } catch (_: Exception) {
+                // Try next session.
+            } finally {
+                s.close()
+            }
+        }
+        if (type != 0) throw IllegalStateException("No Olm session for message")
+        val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
+        try {
+            val inbound = acct.createInboundSession(curve, body)
+            try {
+                snap.accountPickle = acct.pickle(pickleKey)
+                snap.olmSessions["olm:$curve:${inbound.session.sessionId}"] =
+                    OlmSessionEntry(inbound.session.pickle(pickleKey), clockMs())
+                return inbound.plaintext to true
+            } finally {
+                inbound.session.close()
+            }
+        } finally {
+            acct.close()
+        }
+    }
+
+    private fun handleMail(
+        snap: CryptoSnapshot,
+        tenantId: String,
+        m: InboundToDeviceMessage,
+        activeTrusted: Set<String>,
+        masterPubByUser: Map<String, HybridSig.PublicKey>,
+    ): Pair<String, Boolean>? {
+        if (m.type != ROOM_KEY_TYPE) return null
+        val c = JSONObject(m.content)
+        if (c.optString("algorithm", "") != "olm.v1") return null
+        val senderCurve = c.optString("sender_key", "")
+        val msgType = c.optInt("type", -1)
+        val body = c.optString("body", "")
+        if (senderCurve.isEmpty() || (msgType != 0 && msgType != 1) || body.isEmpty()) return null
+
+        val sk = m.senderKeys
+        if (sk.deviceId != m.senderDeviceId || sk.curve25519 != senderCurve) return null
+        if (!Vodozemac.verifyEd25519(
+                sk.ed25519,
+                TrustEvaluator.deviceSelfSignedString(m.senderUserId, sk.deviceId, sk.curve25519, sk.ed25519),
+                sk.signature,
+            )
+        ) {
+            return null
+        }
+        if (!checkAndPinDevice(snap, m.senderUserId, sk.deviceId, sk.curve25519, sk.ed25519)) return null
+
+        val (plaintext, preKey) = olmDecrypt(snap, sk.curve25519, msgType, body)
+        val p = JSONObject(plaintext)
+        val pType = p.optString("type", "")
+        if (pType != ROOM_KEY_TYPE && pType != ROOM_KEY_TYPE_V2) return null
+        if (p.optString("sender_user_id") != m.senderUserId ||
+            p.optString("sender_device_id") != sk.deviceId ||
+            p.optString("sender_ed25519") != sk.ed25519 ||
+            p.optString("recipient_user_id") != userId ||
+            p.optString("recipient_device_id") != deviceId ||
+            p.optString("recipient_ed25519") != ed25519
+        ) {
+            return null
+        }
+        val content = p.optJSONObject("content") ?: return null
+        val roomId = content.optString("room_id", "")
+        val sessionId = content.optString("session_id", "")
+        if (roomId.isEmpty() || sessionId.isEmpty() || content.optString("device_id", "") != sk.deviceId) {
+            return null
+        }
+
+        val sessionKey = if (pType == ROOM_KEY_TYPE_V2) {
+            val sealed = content.optString("sealed_session_key", "")
+            if (sealed.isEmpty()) return null
+            val xwPriv = XWing.fromSeed(E2eeId.decodeBase64(snap.xwingSeedBase64))
+            val ref = E2eeId.RoomKeyRef(
+                senderUser = m.senderUserId,
+                senderDevice = sk.deviceId,
+                senderKey = sk.curve25519,
+                recipientUser = userId,
+                recipientDevice = deviceId,
+                roomId = roomId,
+                sessionId = sessionId,
+            )
+            E2eeId.openRoomKey(xwPriv, ref, E2eeId.decodeBase64(sealed)).toString(Charsets.UTF_8)
+        } else {
+            val raw = content.optString("session_key", "")
+            if (raw.isEmpty()) return null
+            raw
+        }
+
+        val verified = "${m.senderUserId}\n${sk.deviceId}\n${sk.curve25519}" in activeTrusted ||
+            (tenantId.isNotEmpty() && masterPubByUser[m.senderUserId]?.let { pub ->
+                TrustEvaluator.verifySendTimeCrossSignature(tenantId, m.senderUserId, sk, pub, snap.trustState)
+            } == true)
+
+        val inbound = VodozemacInboundGroupSession.fromSessionKey(sessionKey)
+        try {
+            if (inbound.sessionId != sessionId) return null
+            val key = inboundKey(sk.curve25519, sessionId)
+            val candidate = InboundRoomSession(
+                pickle = inbound.pickle(pickleKey),
+                roomId = roomId,
+                senderUser = m.senderUserId,
+                senderDevice = sk.deviceId,
+                senderKey = sk.curve25519,
+                firstIndex = inbound.firstKnownIndex,
+                verified = verified,
+                fromBackup = false,
+            )
+            val existing = snap.inboundSessions[key]
+            if (existing == null) {
+                snap.inboundSessions[key] = candidate
+                if (verified) snap.backupQueue += key
+                return sessionId to preKey
+            }
+            val same = existing.senderKey == candidate.senderKey &&
+                existing.senderUser == candidate.senderUser &&
+                existing.senderDevice == candidate.senderDevice &&
+                existing.roomId == candidate.roomId
+            if (!same) return null
+
+            val existingAuth = existing.verified && !existing.fromBackup
+            if (existingAuth) {
+                if (verified && candidate.firstIndex < existing.firstIndex) {
+                    snap.inboundSessions[key] = candidate
+                    snap.backupQueue += key
+                } else if (!verified && candidate.firstIndex < existing.firstIndex) {
+                    val curCover = snap.backupCovers[key]
+                    if (curCover == null || candidate.firstIndex < curCover.firstIndex) {
+                        snap.backupCovers[key] = candidate
+                    }
+                }
+            } else if (verified) {
+                if (existing.firstIndex < candidate.firstIndex) {
+                    val curCover = snap.backupCovers[key]
+                    if (curCover == null || existing.firstIndex < curCover.firstIndex) {
+                        snap.backupCovers[key] = existing
+                    }
+                }
+                snap.inboundSessions[key] = candidate
+                snap.backupQueue += key
+            } else if (candidate.firstIndex < existing.firstIndex) {
+                snap.inboundSessions[key] = candidate
+            }
+            return sessionId to preKey
+        } finally {
+            inbound.close()
+        }
+    }
+
+    private fun openBackupEntry(
+        backupPriv: XWing.PrivateKey,
+        masterSeed: ByteArray,
+        entry: BackupEntryPayload,
+    ): InboundRoomSession? = try {
+        val ref = E2eeId.BackupEntry(entry.roomId, entry.senderKey, entry.sessionId, entry.firstIndex)
+        val plain = E2eeId.openBackup(backupPriv, masterSeed, ref, E2eeId.decodeBase64(entry.sealed))
+        val obj = JSONObject(plain.toString(Charsets.UTF_8))
+        if (obj.optInt("v", 0) != 1 ||
+            obj.optString("room_id") != entry.roomId ||
+            obj.optString("session_id") != entry.sessionId ||
+            obj.optString("sender_key") != entry.senderKey ||
+            obj.optLong("first_index", -1L) != entry.firstIndex
+        ) {
+            null
+        } else {
+            val senderUser = obj.optString("sender_user", "")
+            val senderDevice = obj.optString("sender_device", "")
+            val exported = obj.optString("session_key", "")
+            if (senderUser.isEmpty() || senderDevice.isEmpty() || exported.isEmpty()) {
+                null
+            } else {
+                val sess = VodozemacInboundGroupSession.importExported(exported)
+                try {
+                    if (sess.sessionId != entry.sessionId || sess.firstKnownIndex != entry.firstIndex) {
+                        null
+                    } else {
+                        InboundRoomSession(
+                            pickle = sess.pickle(pickleKey),
+                            roomId = entry.roomId,
+                            senderUser = senderUser,
+                            senderDevice = senderDevice,
+                            senderKey = entry.senderKey,
+                            firstIndex = sess.firstKnownIndex,
+                            verified = true,
+                            fromBackup = true,
+                        )
+                    }
+                } finally {
+                    sess.close()
+                }
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun openMegolm(rec: InboundRoomSession, ciphertext: String): DecryptedMegolm? {
+        val sess = VodozemacInboundGroupSession.fromPickle(rec.pickle, pickleKey)
+        return try {
+            sess.decrypt(ciphertext)
+        } catch (_: Exception) {
+            null
+        } finally {
+            sess.close()
+        }
+    }
+
+    private fun checkAndPinDevice(
+        snap: CryptoSnapshot,
+        uid: String,
+        did: String,
+        curve: String,
+        ed: String,
+    ): Boolean {
+        val key = devKey(uid, did)
+        val existing = snap.devicePins[key]
+        if (existing != null) {
+            return existing.curve25519 == curve && existing.ed25519 == ed
+        }
+        snap.devicePins[key] = DevicePin(curve, ed)
+        return true
+    }
+
+    companion object {
+        const val ROOM_KEY_TYPE = "kymessages.room_key.v1"
+        const val ROOM_KEY_TYPE_V2 = "kymessages.room_key.v2"
+        const val ROTATE_AFTER_MESSAGES = 100L
+        const val ROTATE_AFTER_MS = 7L * 24L * 60L * 60L * 1000L
+        private const val BATCH_SIZE = 100
+        private const val MAILBOX_PAGE = 100
+        private const val BACKUP_BATCH = 100
+        private val ALLOWED_INNER_TYPES = setOf("text", "reply", "attachment", "edit")
+        private val random = SecureRandom()
+
+        fun formatFingerprint(fpHex: String): String =
+            fpHex.uppercase().chunked(4).joinToString(" ")
+
+        private fun hexToBytes(hex: String): ByteArray {
+            require(hex.length % 2 == 0) { "Invalid hex length" }
+            return ByteArray(hex.length / 2) { i ->
+                hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        }
+
+        private fun devKey(userId: String, deviceId: String): String = "$userId\n$deviceId"
+        private fun sharedTag(t: TrustedTarget): String = if (t.xwingKey != null) "${t.curve25519}+pq" else t.curve25519
+        private fun inboundKey(senderKey: String, sessionId: String): String = "$senderKey\n$sessionId"
+
+        fun open(
+            userId: String,
+            server: KeyServerClient,
+            storage: CryptoStorage,
+            publish: Boolean = true,
+            clockMs: () -> Long = { System.currentTimeMillis() },
+        ): CryptoEngine {
+            val pickleKey = storage.pickleKey()
+            val snap = storage.load()
+            var changed = false
+            if (snap.deviceId.isEmpty() || snap.accountPickle.isEmpty()) {
+                val idBytes = ByteArray(16).also { random.nextBytes(it) }
+                snap.deviceId = E2eeId.encodeBase64Url(idBytes)
+                snap.registered = false
+                snap.fallbackGenerated = false
+                val fresh = VodozemacAccount.create()
+                try {
+                    snap.accountPickle = fresh.pickle(pickleKey)
+                } finally {
+                    fresh.close()
+                }
+                changed = true
+            }
+            if (snap.xwingSeedBase64.isEmpty() || snap.xwingPublicBase64.isEmpty()) {
+                val xw = XWing.generate()
+                snap.xwingSeedBase64 = E2eeId.encodeBase64(xw.seed)
+                snap.xwingPublicBase64 = E2eeId.encodeBase64(xw.publicKey.bytes)
+                changed = true
+            }
+            if (changed) storage.save(snap)
+
+            val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
+            val (curve, ed) = try {
+                acct.curve25519 to acct.ed25519
+            } finally {
+                acct.close()
+            }
+            val engine = CryptoEngine(
+                userId = userId,
+                deviceId = snap.deviceId,
+                curve25519 = curve,
+                ed25519 = ed,
+                xwingPublicBase64 = snap.xwingPublicBase64,
+                server = server,
+                storage = storage,
+                pickleKey = pickleKey,
+                clockMs = clockMs,
+            )
+            if (publish) {
+                engine.publishKeys()
+            }
+            return engine
+        }
+    }
+}
