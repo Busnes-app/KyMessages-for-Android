@@ -951,6 +951,50 @@ class ChatEngineTest {
     }
 
     @Test
+    fun syncBootstrapRejectsStaleOverlappingResponseAfterNewerBootstrapCommits() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val firstBootstrapFetched = CountDownLatch(1)
+        val releaseFirstBootstrap = CountDownLatch(1)
+        val bootstrapCallCount = AtomicInteger(0)
+        val chatApi = object : FakeChatServer() {
+            override fun bootstrap(): BootstrapPayload {
+                val callNum = bootstrapCallCount.incrementAndGet()
+                val payload = super.bootstrap()
+                if (callNum == 1) {
+                    firstBootstrapFetched.countDown()
+                    assertTrue("Timed out waiting for second bootstrap", releaseFirstBootstrap.await(5, TimeUnit.SECONDS))
+                }
+                return payload
+            }
+        }
+        val existingRoom = chatApi.createChannel("general")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            // Start bootstrap #1 before the new channel exists.
+            val staleFuture = executor.submit<List<RoomSummary>> { engine.syncBootstrap() }
+            assertTrue(firstBootstrapFetched.await(5, TimeUnit.SECONDS))
+
+            // Create channel + message, then run bootstrap #2 to completion (clearing localRoomCreations).
+            val created = engine.createChannel("new-room")
+            val sent = engine.sendTextMessage(created.id, "keep me")
+            engine.syncBootstrap()
+
+            // Release stale bootstrap #1; it must be rejected instead of evicting new-room.
+            releaseFirstBootstrap.countDown()
+            val staleResult = staleFuture.get(5, TimeUnit.SECONDS)
+            assertTrue(staleResult.any { it.id == existingRoom.id })
+            assertTrue(staleResult.any { it.id == created.id })
+            assertTrue(engine.cachedRooms().any { it.id == created.id })
+            assertEquals(listOf(sent.id), engine.cachedMessages(created.id).map { it.id })
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun syncRoomPageBoundsReconciliationBatchSizeAndRotatesOlderHistory() {
         val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
         crypto.setupIdentity()

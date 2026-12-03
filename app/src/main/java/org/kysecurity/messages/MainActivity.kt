@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -30,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -44,7 +44,6 @@ import org.kysecurity.messages.ui.KyMessagesTheme
 import org.kysecurity.messages.ui.SettingsScreen
 import org.kysecurity.messages.ui.SignInScreen
 import org.kysecurity.messages.ui.TopDestination
-import java.io.ByteArrayOutputStream
 
 class MainActivity : ComponentActivity() {
     private enum class QrTarget { SIGN_IN_PAIRING, E2EE_VERIFY }
@@ -339,26 +338,11 @@ class MainActivity : ComponentActivity() {
         val active = app.signInController.account.value ?: return
         val engine = app.chatEngineFor(active)
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val (name, mime) = resolveDisplayMeta(uri)
-                    val uploadCap = minOf(
-                        AttachmentCipher.maxPlaintextBytes(),
-                        ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES,
-                    ).toLong()
-                    val plaintext = readBoundedBytes(uri, uploadCap)
-                    engine.sendEncryptedAttachment(
-                        roomId = roomId,
-                        filename = name,
-                        mimeType = mime,
-                        plaintextBytes = plaintext,
-                        replyToId = replyToId,
-                    )
-                }
-            }
-            result.onSuccess {
-                app.clearRoomReplyTarget(roomId, replyToId)
-            }.onFailure { err ->
+            try {
+                app.sendRoomAttachment(engine, roomId, uri, replyToId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Exception) {
                 Toast.makeText(
                     this@MainActivity,
                     err.message ?: getString(R.string.chat_attachment_upload_failed),
@@ -415,38 +399,6 @@ class MainActivity : ComponentActivity() {
                     Toast.LENGTH_LONG,
                 ).show()
             }
-        }
-    }
-
-    private fun resolveDisplayMeta(uri: Uri): Pair<String, String> {
-        var name = "attachment"
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && c.moveToFirst()) {
-                val found = c.getString(idx)
-                if (!found.isNullOrBlank()) name = found
-            }
-        }
-        val mime = contentResolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
-        return name to mime
-    }
-
-    private fun readBoundedBytes(uri: Uri, maxBytes: Long): ByteArray {
-        val input = contentResolver.openInputStream(uri) ?: error("Could not open selected file")
-        input.use { stream ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(16 * 1024)
-            var total = 0L
-            while (true) {
-                val n = stream.read(buf)
-                if (n <= 0) break
-                total += n
-                if (total > maxBytes) {
-                    throw IllegalArgumentException("File exceeds maximum encrypted attachment size.")
-                }
-                out.write(buf, 0, n)
-            }
-            return out.toByteArray()
         }
     }
 

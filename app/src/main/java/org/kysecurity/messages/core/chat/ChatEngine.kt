@@ -44,6 +44,8 @@ class ChatEngine(
     private val locallyDeletedMessages = ConcurrentHashMap.newKeySet<String>()
     private val roomMutationVersion = AtomicLong(0L)
     private val localRoomCreations = ConcurrentHashMap<String, Long>()
+    private val bootstrapGeneration = AtomicLong(0L)
+    private var lastCommittedBootstrapGen = 0L
     private val reconcileOlderCursorByRoom = ConcurrentHashMap<String, Int>()
 
     /**
@@ -82,33 +84,46 @@ class ChatEngine(
     fun syncBootstrap(): List<RoomSummary> {
         // Drain any pending to-device room keys before updating room summaries.
         runCatching { crypto.receiveToDevice() }
+        val myBootstrapGen = bootstrapGeneration.incrementAndGet()
         val startedAtVersion = roomMutationVersion.get()
         val boot = chatApi.bootstrap()
-        return withCacheWrite { snap ->
-            val preservedRooms = LinkedHashMap<String, RoomSummary>()
-            for ((roomId, createdVersion) in localRoomCreations.entries) {
-                if (createdVersion > startedAtVersion) {
-                    snap.rooms[roomId]?.let { preservedRooms[roomId] = it }
+        val (rooms, changed) = cacheLock.withLock {
+            if (myBootstrapGen < lastCommittedBootstrapGen) {
+                val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
+                snap.rooms.values.toList() to false
+            } else {
+                lastCommittedBootstrapGen = myBootstrapGen
+                cachedSnapshot = null
+                val snap = storage.load()
+                val preservedRooms = LinkedHashMap<String, RoomSummary>()
+                for ((roomId, createdVersion) in localRoomCreations.entries) {
+                    if (createdVersion > startedAtVersion) {
+                        snap.rooms[roomId]?.let { preservedRooms[roomId] = it }
+                    }
                 }
+                snap.rooms.clear()
+                for (r in boot.rooms) {
+                    snap.rooms[r.id] = r
+                    localRoomCreations.remove(r.id)
+                }
+                for ((roomId, room) in preservedRooms) {
+                    snap.rooms.putIfAbsent(roomId, room)
+                }
+                // Drop cached messages for rooms the user is no longer in, while preserving any
+                // room created locally after this bootstrap request began.
+                val activeIds = snap.rooms.keys.toSet()
+                snap.messagesByRoom.keys.retainAll(activeIds)
+                snap.hasMoreByRoom.keys.retainAll(activeIds)
+                snap.syncedSeqByRoom.keys.retainAll(activeIds)
+                snap.oldestSyncedSeqByRoom.keys.retainAll(activeIds)
+                reconcileOlderCursorByRoom.keys.retainAll(activeIds)
+                storage.save(snap)
+                cachedSnapshot = snap
+                snap.rooms.values.toList() to true
             }
-            snap.rooms.clear()
-            for (r in boot.rooms) {
-                snap.rooms[r.id] = r
-                localRoomCreations.remove(r.id)
-            }
-            for ((roomId, room) in preservedRooms) {
-                snap.rooms.putIfAbsent(roomId, room)
-            }
-            // Drop cached messages for rooms the user is no longer in, while preserving any room
-            // created locally after this bootstrap request began.
-            val activeIds = snap.rooms.keys.toSet()
-            snap.messagesByRoom.keys.retainAll(activeIds)
-            snap.hasMoreByRoom.keys.retainAll(activeIds)
-            snap.syncedSeqByRoom.keys.retainAll(activeIds)
-            snap.oldestSyncedSeqByRoom.keys.retainAll(activeIds)
-            reconcileOlderCursorByRoom.keys.retainAll(activeIds)
-            snap.rooms.values.toList()
         }
+        if (changed) notifyCacheListeners()
+        return rooms
     }
 
     fun listDirectoryUsers(): List<DirectoryUser> = chatApi.listUsers()

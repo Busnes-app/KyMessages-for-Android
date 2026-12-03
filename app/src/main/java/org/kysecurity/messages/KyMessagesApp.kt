@@ -1,6 +1,8 @@
 package org.kysecurity.messages
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +17,7 @@ import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.HttpChatServerClient
+import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.E2eeId
 import org.kysecurity.messages.core.crypto.HttpKeyServerClient
@@ -29,6 +32,7 @@ import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
+import java.io.ByteArrayOutputStream
 
 data class RoomComposerDraft(
     val text: String = "",
@@ -186,6 +190,91 @@ class KyMessagesApp : Application() {
             }
         }
         return deferred.await()
+    }
+
+    /**
+     * Reads, encrypts, and uploads an attachment on [appScope], sharing [inFlightRoomSends] and
+     * [sendingRoomIds] so activity recreation mid-upload keeps the composer disabled, prevents
+     * duplicate retries, and clears the matching reply target upon completion.
+     */
+    suspend fun sendRoomAttachment(
+        engine: ChatEngine,
+        roomId: String,
+        uri: Uri,
+        replyToId: String?,
+    ): CachedMessage {
+        val deferred = synchronized(this) {
+            val existing = inFlightRoomSends[roomId]
+            if (existing != null && existing.isActive) {
+                existing
+            } else {
+                _sendingRoomIds.update { it + roomId }
+                appScope.async {
+                    val (name, mime) = resolveDisplayMeta(uri)
+                    val uploadCap = minOf(
+                        AttachmentCipher.maxPlaintextBytes(),
+                        ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES,
+                    ).toLong()
+                    val plaintext = readBoundedBytes(uri, uploadCap)
+                    val sent = engine.sendEncryptedAttachment(
+                        roomId = roomId,
+                        filename = name,
+                        mimeType = mime,
+                        plaintextBytes = plaintext,
+                        replyToId = replyToId,
+                    )
+                    synchronized(this@KyMessagesApp) {
+                        if (cachedChatEngine === engine) {
+                            clearRoomReplyTarget(roomId, replyToId)
+                        }
+                    }
+                    sent
+                }.also { job ->
+                    inFlightRoomSends[roomId] = job
+                    job.invokeOnCompletion {
+                        synchronized(this@KyMessagesApp) {
+                            if (inFlightRoomSends[roomId] === job) {
+                                inFlightRoomSends.remove(roomId)
+                                _sendingRoomIds.update { it - roomId }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return deferred.await()
+    }
+
+    private fun resolveDisplayMeta(uri: Uri): Pair<String, String> {
+        var name = "attachment"
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) {
+                val found = c.getString(idx)
+                if (!found.isNullOrBlank()) name = found
+            }
+        }
+        val mime = contentResolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        return name to mime
+    }
+
+    private fun readBoundedBytes(uri: Uri, maxBytes: Long): ByteArray {
+        val input = contentResolver.openInputStream(uri) ?: error("Could not open selected file")
+        input.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("File exceeds maximum encrypted attachment size.")
+                }
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
     }
 
     // Process-scoped, in-memory-only holder for an in-progress QR device verification exchange so
