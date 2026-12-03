@@ -435,6 +435,8 @@ interface CryptoStorage {
     fun pickleKey(): ByteArray
     fun load(): CryptoSnapshot
     fun save(snapshot: CryptoSnapshot)
+    fun seenOwner(slot: String): String?
+    fun recordSeenOwner(slot: String, messageId: String)
     fun clear()
 }
 
@@ -443,6 +445,9 @@ class InMemoryCryptoStorage(
     private val key: ByteArray = ByteArray(32).also { SecureRandom().nextBytes(it) },
 ) : CryptoStorage {
     private var serialized: String? = null
+    private val seen = LinkedHashMap<String, String>()
+    var saveCount: Int = 0
+        private set
 
     override fun pickleKey(): ByteArray = key.clone()
 
@@ -450,9 +455,19 @@ class InMemoryCryptoStorage(
 
     override fun save(snapshot: CryptoSnapshot) {
         serialized = snapshot.toJsonString()
+        saveCount++
+    }
+
+    override fun seenOwner(slot: String): String? = seen[slot]
+
+    override fun recordSeenOwner(slot: String, messageId: String) {
+        if (slot !in seen) {
+            seen[slot] = messageId
+        }
     }
 
     override fun clear() {
         serialized = null
+        seen.clear()
     }
 }

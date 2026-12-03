@@ -1008,4 +1008,32 @@ class CryptoEngineInteropTest {
         assertEquals("visible on other own device", (dec as DecryptedMessageResult.Decrypted).inner.body)
         assertTrue(dec.authenticated)
     }
+
+    @Test
+    fun decryptRoomMessagePersistsReplayIndicesIncrementallyWithoutRewritingSnapshot() {
+        val server = FakeKeyServer()
+        val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val bobStorage = InMemoryCryptoStorage()
+        val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), bobStorage)
+        alice.setupIdentity()
+        bob.setupIdentity()
+
+        val envelopes = (0 until 10).map { i ->
+            alice.encryptRoomMessage("rm_inc", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_inc", "text", "msg $i"))
+        }
+        assertTrue(bob.receiveToDevice().isNotEmpty())
+
+        val savesBefore = bobStorage.saveCount
+        for ((i, env) in envelopes.withIndex()) {
+            val dec = bob.decryptRoomMessage(SealedRoomMessage("m_$i", "rm_inc", "usr_alice", env))
+            assertTrue(dec is DecryptedMessageResult.Decrypted)
+            assertEquals("msg $i", (dec as DecryptedMessageResult.Decrypted).inner.body)
+        }
+        assertEquals("Decrypting unseen messages must not rewrite the full crypto snapshot", savesBefore, bobStorage.saveCount)
+
+        // Replay detection persists across engine reopen on the same storage.
+        val bobReopened = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), bobStorage, publish = false)
+        val replay = bobReopened.decryptRoomMessage(SealedRoomMessage("m_replay", "rm_inc", "usr_alice", envelopes[0]))
+        assertTrue("Replayed message index must be rejected after reopen", replay is DecryptedMessageResult.Failed)
+    }
 }

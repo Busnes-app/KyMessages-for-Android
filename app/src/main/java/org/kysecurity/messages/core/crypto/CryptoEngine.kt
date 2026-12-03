@@ -1386,13 +1386,12 @@ class CryptoEngine private constructor(
         }
 
         val seenSlot = "$senderKey\n$sessionId\n${decrypted.messageIndex}"
-        val existingOwner = snap.seenIndices[seenSlot]
+        val existingOwner = storage.seenOwner(seenSlot) ?: snap.seenIndices[seenSlot]
         if (existingOwner != null && existingOwner != message.id) {
             return DecryptedMessageResult.Failed("This message is a replay of another message.")
         }
         if (existingOwner == null) {
-            snap.seenIndices[seenSlot] = message.id
-            storage.save(snap)
+            storage.recordSeenOwner(seenSlot, message.id)
         }
 
         DecryptedMessageResult.Decrypted(
