@@ -56,6 +56,58 @@ class ChatSnapshot(
     val syncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
     val oldestSyncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
 ) {
+    fun metadataToJsonString(): String {
+        val roomsObj = JSONObject()
+        for ((id, r) in rooms) {
+            roomsObj.put(
+                id,
+                JSONObject()
+                    .put("id", r.id)
+                    .put("kind", r.kind)
+                    .put("name", r.name)
+                    .put("topic", r.topic)
+                    .put("is_private", r.isPrivate)
+                    .put("last_seq", r.lastSeq)
+                    .put("last_read_seq", r.lastReadSeq)
+                    .put("unread_count", r.unreadCount)
+                    .put("closed", r.closed),
+            )
+        }
+        val hasMoreObj = JSONObject()
+        for ((roomId, more) in hasMoreByRoom) {
+            hasMoreObj.put(roomId, more)
+        }
+        val syncedSeqObj = JSONObject()
+        for ((roomId, seq) in syncedSeqByRoom) {
+            syncedSeqObj.put(roomId, seq)
+        }
+        val oldestSyncedSeqObj = JSONObject()
+        for ((roomId, seq) in oldestSyncedSeqByRoom) {
+            oldestSyncedSeqObj.put(roomId, seq)
+        }
+        val roomMessageIds = JSONArray()
+        for (roomId in messagesByRoom.keys.sorted()) {
+            roomMessageIds.put(roomId)
+        }
+        return JSONObject()
+            .put("v", 2)
+            .put("rooms", roomsObj)
+            .put("has_more", hasMoreObj)
+            .put("synced_seq", syncedSeqObj)
+            .put("oldest_synced_seq", oldestSyncedSeqObj)
+            .put("message_rooms", roomMessageIds)
+            .toString()
+    }
+
+    fun roomMessagesToJsonString(roomId: String): String {
+        val map = messagesByRoom[roomId] ?: return "[]"
+        val arr = JSONArray()
+        for (m in map.values.sortedBy { it.seq }) {
+            arr.put(serializeMessage(m))
+        }
+        return arr.toString()
+    }
+
     fun toJsonString(): String {
         val roomsObj = JSONObject()
         for ((id, r) in rooms) {
@@ -77,25 +129,7 @@ class ChatSnapshot(
         for ((roomId, map) in messagesByRoom) {
             val arr = JSONArray()
             for (m in map.values.sortedBy { it.seq }) {
-                arr.put(
-                    JSONObject()
-                        .put("id", m.id)
-                        .put("room_id", m.roomId)
-                        .put("seq", m.seq)
-                        .put("sender_id", m.senderId)
-                        .put("sender_name", m.senderName)
-                        .put("body", m.body)
-                        .put("reply_to_id", m.replyToId ?: JSONObject.NULL)
-                        .put("created_at", m.createdAtMs)
-                        .put("edited_at", m.editedAtMs ?: JSONObject.NULL)
-                        .put("state", m.state.name)
-                        .put("error_reason", m.errorReason ?: JSONObject.NULL)
-                        .put("authenticated", m.authenticated)
-                        .put("restored", m.restoredFromBackup)
-                        .put("files_json", m.filesJson ?: JSONObject.NULL)
-                        .put("server_att_ids", JSONArray(m.serverAttachmentIds))
-                        .put("raw_envelope", m.rawEnvelope ?: JSONObject.NULL),
-                )
+                arr.put(serializeMessage(m))
             }
             msgsObj.put(roomId, arr)
         }
@@ -122,9 +156,82 @@ class ChatSnapshot(
     }
 
     companion object {
-        fun fromJsonString(raw: String): ChatSnapshot {
+        private fun serializeMessage(m: CachedMessage): JSONObject = JSONObject()
+            .put("id", m.id)
+            .put("room_id", m.roomId)
+            .put("seq", m.seq)
+            .put("sender_id", m.senderId)
+            .put("sender_name", m.senderName)
+            .put("body", m.body)
+            .put("reply_to_id", m.replyToId ?: JSONObject.NULL)
+            .put("created_at", m.createdAtMs)
+            .put("edited_at", m.editedAtMs ?: JSONObject.NULL)
+            .put("state", m.state.name)
+            .put("error_reason", m.errorReason ?: JSONObject.NULL)
+            .put("authenticated", m.authenticated)
+            .put("restored", m.restoredFromBackup)
+            .put("files_json", m.filesJson ?: JSONObject.NULL)
+            .put("server_att_ids", JSONArray(m.serverAttachmentIds))
+            .put("raw_envelope", m.rawEnvelope ?: JSONObject.NULL)
+
+        fun parseRoomMessages(roomId: String, rawArray: String): MutableMap<String, CachedMessage> {
+            val arr = JSONArray(rawArray)
+            return parseMessageArray(roomId, arr)
+        }
+
+        private fun parseMessageArray(roomId: String, arr: JSONArray): MutableMap<String, CachedMessage> {
+            val map = LinkedHashMap<String, CachedMessage>()
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                val id = m.optString("id", "")
+                if (id.isEmpty()) continue
+                val attArr = m.optJSONArray("server_att_ids")
+                val attIds = ArrayList<String>()
+                if (attArr != null) {
+                    for (j in 0 until attArr.length()) {
+                        val v = attArr.optString(j, "")
+                        if (v.isNotEmpty()) attIds += v
+                    }
+                }
+                val state = DecryptState.entries.firstOrNull { it.name == m.optString("state") }
+                    ?: DecryptState.DECRYPTED
+                map[id] = CachedMessage(
+                    id = id,
+                    roomId = m.optString("room_id", roomId),
+                    seq = m.optLong("seq", 0L),
+                    senderId = m.optString("sender_id", ""),
+                    senderName = m.optString("sender_name", ""),
+                    body = m.optString("body", ""),
+                    replyToId = if (m.isNull("reply_to_id")) null else m.optString("reply_to_id"),
+                    createdAtMs = m.optLong("created_at", 0L),
+                    editedAtMs = if (m.isNull("edited_at")) null else m.optLong("edited_at"),
+                    state = state,
+                    errorReason = if (m.isNull("error_reason")) null else m.optString("error_reason"),
+                    authenticated = m.optBoolean("authenticated", false),
+                    restoredFromBackup = m.optBoolean("restored", false),
+                    filesJson = if (m.isNull("files_json")) null else m.optString("files_json"),
+                    serverAttachmentIds = attIds,
+                    rawEnvelope = if (m.isNull("raw_envelope")) null else m.optString("raw_envelope"),
+                )
+            }
+            return map
+        }
+
+        fun fromMetadataJsonString(raw: String): Pair<ChatSnapshot, List<String>> {
             val root = JSONObject(raw)
             val snap = ChatSnapshot()
+            populateMetadata(root, snap)
+            val roomIds = ArrayList<String>()
+            root.optJSONArray("message_rooms")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val rid = arr.optString(i, "")
+                    if (rid.isNotEmpty()) roomIds += rid
+                }
+            }
+            return snap to roomIds
+        }
+
+        private fun populateMetadata(root: JSONObject, snap: ChatSnapshot) {
             root.optJSONObject("rooms")?.let { obj ->
                 val keys = obj.keys()
                 while (keys.hasNext()) {
@@ -141,48 +248,6 @@ class ChatSnapshot(
                         unreadCount = r.optInt("unread_count", 0),
                         closed = r.optBoolean("closed", false),
                     )
-                }
-            }
-            root.optJSONObject("messages")?.let { obj ->
-                val keys = obj.keys()
-                while (keys.hasNext()) {
-                    val roomId = keys.next()
-                    val arr = obj.optJSONArray(roomId) ?: continue
-                    val map = LinkedHashMap<String, CachedMessage>()
-                    for (i in 0 until arr.length()) {
-                        val m = arr.optJSONObject(i) ?: continue
-                        val id = m.optString("id", "")
-                        if (id.isEmpty()) continue
-                        val attArr = m.optJSONArray("server_att_ids")
-                        val attIds = ArrayList<String>()
-                        if (attArr != null) {
-                            for (j in 0 until attArr.length()) {
-                                val v = attArr.optString(j, "")
-                                if (v.isNotEmpty()) attIds += v
-                            }
-                        }
-                        val state = DecryptState.entries.firstOrNull { it.name == m.optString("state") }
-                            ?: DecryptState.DECRYPTED
-                        map[id] = CachedMessage(
-                            id = id,
-                            roomId = m.optString("room_id", roomId),
-                            seq = m.optLong("seq", 0L),
-                            senderId = m.optString("sender_id", ""),
-                            senderName = m.optString("sender_name", ""),
-                            body = m.optString("body", ""),
-                            replyToId = if (m.isNull("reply_to_id")) null else m.optString("reply_to_id"),
-                            createdAtMs = m.optLong("created_at", 0L),
-                            editedAtMs = if (m.isNull("edited_at")) null else m.optLong("edited_at"),
-                            state = state,
-                            errorReason = if (m.isNull("error_reason")) null else m.optString("error_reason"),
-                            authenticated = m.optBoolean("authenticated", false),
-                            restoredFromBackup = m.optBoolean("restored", false),
-                            filesJson = if (m.isNull("files_json")) null else m.optString("files_json"),
-                            serverAttachmentIds = attIds,
-                            rawEnvelope = if (m.isNull("raw_envelope")) null else m.optString("raw_envelope"),
-                        )
-                    }
-                    snap.messagesByRoom[roomId] = map
                 }
             }
             root.optJSONObject("has_more")?.let { obj ->
@@ -204,6 +269,20 @@ class ChatSnapshot(
                 while (keys.hasNext()) {
                     val roomId = keys.next()
                     snap.oldestSyncedSeqByRoom[roomId] = obj.optLong(roomId, 0L)
+                }
+            }
+        }
+
+        fun fromJsonString(raw: String): ChatSnapshot {
+            val root = JSONObject(raw)
+            val snap = ChatSnapshot()
+            populateMetadata(root, snap)
+            root.optJSONObject("messages")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val roomId = keys.next()
+                    val arr = obj.optJSONArray(roomId) ?: continue
+                    snap.messagesByRoom[roomId] = parseMessageArray(roomId, arr)
                 }
             }
             return snap

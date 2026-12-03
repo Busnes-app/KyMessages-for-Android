@@ -82,18 +82,29 @@ class ChatEngine(
         block(snap)
     }
 
-    private fun <T> withCacheWrite(block: (ChatSnapshot) -> T): T {
+    private fun <T> withCacheWrite(block: (ChatSnapshot) -> T): T =
+        withConditionalCacheWrite { snap -> block(snap) to true }
+
+    private fun <T> withConditionalCacheWrite(block: (ChatSnapshot) -> Pair<T, Boolean>): T {
         val (result, committed) = cacheLock.withLock {
             if (closed.get()) {
-                val snap = storage.load()
-                block(snap) to false
+                val snap = cachedSnapshot ?: storage.load()
+                block(snap).first to false
             } else {
-                cachedSnapshot = null
-                val snap = storage.load()
-                val out = block(snap)
-                storage.save(snap)
-                cachedSnapshot = snap
-                out to true
+                val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
+                val (out, dirty) = block(snap)
+                if (dirty) {
+                    try {
+                        storage.save(snap)
+                        cachedSnapshot = snap
+                    } catch (t: Throwable) {
+                        cachedSnapshot = null
+                        throw t
+                    }
+                    out to true
+                } else {
+                    out to false
+                }
             }
         }
         if (committed) notifyCacheListeners()
@@ -112,33 +123,44 @@ class ChatEngine(
                 snap.rooms.values.toList() to false
             } else {
                 lastCommittedBootstrapGen = myBootstrapGen
-                cachedSnapshot = null
-                val snap = storage.load()
+                val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
                 val preservedRooms = LinkedHashMap<String, RoomSummary>()
                 for ((roomId, createdVersion) in localRoomCreations.entries) {
                     if (createdVersion > startedAtVersion) {
                         snap.rooms[roomId]?.let { preservedRooms[roomId] = it }
                     }
                 }
-                snap.rooms.clear()
+                val nextRooms = LinkedHashMap<String, RoomSummary>()
                 for (r in boot.rooms) {
-                    snap.rooms[r.id] = r
+                    nextRooms[r.id] = r
                     localRoomCreations.remove(r.id)
                 }
                 for ((roomId, room) in preservedRooms) {
-                    snap.rooms.putIfAbsent(roomId, room)
+                    nextRooms.putIfAbsent(roomId, room)
+                }
+                val activeIds = nextRooms.keys.toSet()
+                var dirty = snap.rooms != nextRooms
+                if (dirty) {
+                    snap.rooms.clear()
+                    snap.rooms.putAll(nextRooms)
                 }
                 // Drop cached messages for rooms the user is no longer in, while preserving any
                 // room created locally after this bootstrap request began.
-                val activeIds = snap.rooms.keys.toSet()
-                snap.messagesByRoom.keys.retainAll(activeIds)
-                snap.hasMoreByRoom.keys.retainAll(activeIds)
-                snap.syncedSeqByRoom.keys.retainAll(activeIds)
-                snap.oldestSyncedSeqByRoom.keys.retainAll(activeIds)
+                if (snap.messagesByRoom.keys.retainAll(activeIds)) dirty = true
+                if (snap.hasMoreByRoom.keys.retainAll(activeIds)) dirty = true
+                if (snap.syncedSeqByRoom.keys.retainAll(activeIds)) dirty = true
+                if (snap.oldestSyncedSeqByRoom.keys.retainAll(activeIds)) dirty = true
                 reconcileOlderCursorByRoom.keys.retainAll(activeIds)
-                storage.save(snap)
-                cachedSnapshot = snap
-                snap.rooms.values.toList() to true
+                if (dirty) {
+                    try {
+                        storage.save(snap)
+                        cachedSnapshot = snap
+                    } catch (t: Throwable) {
+                        cachedSnapshot = null
+                        throw t
+                    }
+                }
+                snap.rooms.values.toList() to dirty
             }
         }
         if (changed) notifyCacheListeners()
@@ -293,31 +315,45 @@ class ChatEngine(
 
         val fetchedMinSeq = fetched.minOfOrNull { it.seq } ?: 0L
         val fetchedMaxSeq = fetched.maxOfOrNull { it.seq } ?: 0L
-        val writeResult = withCacheWrite { snap ->
-            val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
-            for ((id, cached) in updates) {
-                applyCachedUpdate(roomId, map, id, cached)
+        val writeResult = withConditionalCacheWrite { snap ->
+            var dirty = false
+            val existingMap = snap.messagesByRoom[roomId]
+            val map = if (updates.isNotEmpty()) {
+                snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
+            } else {
+                existingMap
             }
-            if (initialHasMore != null) {
+            if (map != null) {
+                for ((id, cached) in updates) {
+                    if (applyCachedUpdate(roomId, map, id, cached)) {
+                        dirty = true
+                    }
+                }
+            }
+            if (initialHasMore != null && snap.hasMoreByRoom[roomId] != initialHasMore) {
                 snap.hasMoreByRoom[roomId] = initialHasMore
+                dirty = true
             }
-            if (prevSyncedSeq == 0L && fetchedMinSeq > 0L) {
+            if (prevSyncedSeq == 0L && fetchedMinSeq > 0L && snap.oldestSyncedSeqByRoom[roomId] != fetchedMinSeq) {
                 snap.oldestSyncedSeqByRoom[roomId] = fetchedMinSeq
+                dirty = true
             }
             val currentSynced = snap.syncedSeqByRoom[roomId] ?: 0L
             val nextSynced = maxOf(currentSynced, fetchedMaxSeq)
             if (nextSynced > currentSynced) {
                 snap.syncedSeqByRoom[roomId] = nextSynced
+                dirty = true
             }
+            val sortedMessages = map?.values?.sortedBy { it.seq }.orEmpty()
             val oldestBoundary = snap.oldestSyncedSeqByRoom[roomId]
-                ?: (map.values.minOfOrNull { it.seq } ?: 0L)
+                ?: (sortedMessages.firstOrNull()?.seq ?: 0L)
             val moreOlder = snap.hasMoreByRoom[roomId] ?: (oldestBoundary > 1L)
             SyncWriteResult(
-                messages = map.values.sortedBy { it.seq },
+                messages = sortedMessages,
                 hasMore = moreOlder,
                 roomSummary = snap.rooms[roomId],
                 syncedSeq = nextSynced,
-            )
+            ) to dirty
         }
         val targetReadSeq = writeResult.syncedSeq
         val roomSummary = writeResult.roomSummary
@@ -331,15 +367,24 @@ class ChatEngine(
                 true
             }.getOrDefault(false)
             if (marked) {
-                withCacheWrite { snap ->
-                    snap.rooms[roomId]?.let { room ->
+                withConditionalCacheWrite { snap ->
+                    val room = snap.rooms[roomId]
+                    if (room == null) {
+                        Unit to false
+                    } else {
                         val nextLastSeq = maxOf(room.lastSeq, targetReadSeq)
                         val nextLastRead = maxOf(room.lastReadSeq, targetReadSeq)
-                        snap.rooms[roomId] = room.copy(
+                        val updated = room.copy(
                             lastSeq = nextLastSeq,
                             lastReadSeq = nextLastRead,
                             unreadCount = if (nextLastRead >= nextLastSeq) 0 else room.unreadCount,
                         )
+                        if (updated != room) {
+                            snap.rooms[roomId] = updated
+                            Unit to true
+                        } else {
+                            Unit to false
+                        }
                     }
                 }
             }
@@ -519,10 +564,9 @@ class ChatEngine(
         locallyDeletedMessages += deletedKey(roomId, messageId)
         val changed = cacheLock.withLock {
             if (closed.get()) return@withLock false
-            cachedSnapshot = null
-            val snap = storage.load()
+            val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
             val existing = snap.messagesByRoom[roomId]?.get(messageId)
-            if (existing != null) {
+            if (existing != null && existing.state != DecryptState.DELETED) {
                 snap.messagesByRoom[roomId]!![messageId] = existing.copy(
                     body = "",
                     replyToId = null,
@@ -530,11 +574,15 @@ class ChatEngine(
                     filesJson = null,
                     rawEnvelope = null,
                 )
-                storage.save(snap)
-                cachedSnapshot = snap
+                try {
+                    storage.save(snap)
+                    cachedSnapshot = snap
+                } catch (t: Throwable) {
+                    cachedSnapshot = null
+                    throw t
+                }
                 true
             } else {
-                cachedSnapshot = snap
                 false
             }
         }
@@ -571,8 +619,7 @@ class ChatEngine(
             if (removed.isNotEmpty() || refreshed.isNotEmpty()) {
                 val changed = cacheLock.withLock {
                     if (closed.get()) return@withLock false
-                    cachedSnapshot = null
-                    val snap = storage.load()
+                    val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
                     var dirty = false
                     for (hit in removed) {
                         val current = snap.messagesByRoom[hit.roomId]?.get(hit.message.id)
@@ -587,8 +634,15 @@ class ChatEngine(
                             dirty = true
                         }
                     }
-                    if (dirty) storage.save(snap)
-                    cachedSnapshot = snap
+                    if (dirty) {
+                        try {
+                            storage.save(snap)
+                            cachedSnapshot = snap
+                        } catch (t: Throwable) {
+                            cachedSnapshot = null
+                            throw t
+                        }
+                    }
                     dirty
                 }
                 if (changed) notifyCacheListeners()
@@ -660,6 +714,7 @@ class ChatEngine(
                 return false
             }
         }
+        if (existing == incoming) return false
         map[id] = incoming
         return true
     }

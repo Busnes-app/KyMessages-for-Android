@@ -13,34 +13,52 @@ import java.security.MessageDigest
 /**
  * Android Keystore AES-256-GCM sealed on-device cache of decrypted room messages and metadata
  * (also backing on-device search). Stored under `filesDir/chat/`, excluded from backups.
+ *
+ * Splits room metadata (`meta.sealed`) from per-room message files (`room_<hash>.sealed`) and
+ * tracks the last-written digest per file so metadata-only updates (bootstrap, read receipts) never
+ * re-encrypt or rewrite unrelated message history.
  */
 class AndroidChatStorage(
     context: Context,
     origin: String,
     userId: String,
 ) : ChatStorage {
-    private val dir = File(context.applicationContext.filesDir, "chat").apply { mkdirs() }
-    private val accountHash = MessageDigest.getInstance("SHA-256")
-        .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
-    private val file = File(dir, "$accountHash.chat.sealed")
+    private val rootDir = File(context.applicationContext.filesDir, "chat").apply { mkdirs() }
+    private val accountHash = sha256Hex("$origin\n$userId")
+    private val accountDir = File(rootDir, accountHash).apply { mkdirs() }
+    private val metaFile = File(accountDir, "meta.sealed")
+    private val legacyFile = File(rootDir, "$accountHash.chat.sealed")
     private val cipher = KeystoreCipher("org.kysecurity.messages.chat.v1.$accountHash")
-    private val aad = "org.kysecurity.messages/chat-cache/v1/$accountHash".toByteArray(StandardCharsets.UTF_8)
+    private val legacyAad = "org.kysecurity.messages/chat-cache/v1/$accountHash".toByteArray(StandardCharsets.UTF_8)
+    private val metaAad = "org.kysecurity.messages/chat-meta/v2/$accountHash".toByteArray(StandardCharsets.UTF_8)
+
+    private var lastMetaDigest: String? = null
+    private val lastRoomDigestById = HashMap<String, String>()
 
     @Synchronized
     override fun load(): ChatSnapshot {
-        val sealed = try {
-            AtomicFile(file).readFully()
-        } catch (_: FileNotFoundException) {
-            return ChatSnapshot()
-        }
-        return try {
-            val raw = cipher.open(sealed, aad)
-            try {
-                ChatSnapshot.fromJsonString(String(raw, StandardCharsets.UTF_8))
-            } finally {
-                raw.fill(0)
+        lastMetaDigest = null
+        lastRoomDigestById.clear()
+        val metaRaw = readSealed(metaFile, metaAad)
+        if (metaRaw != null) {
+            return try {
+                val (snap, roomIds) = ChatSnapshot.fromMetadataJsonString(metaRaw)
+                lastMetaDigest = sha256Hex(metaRaw)
+                for (roomId in roomIds) {
+                    val roomRaw = readSealed(roomFile(roomId), roomAad(roomId)) ?: continue
+                    runCatching {
+                        snap.messagesByRoom[roomId] = ChatSnapshot.parseRoomMessages(roomId, roomRaw)
+                        lastRoomDigestById[roomId] = sha256Hex(roomRaw)
+                    }
+                }
+                snap
+            } catch (_: Exception) {
+                ChatSnapshot()
             }
+        }
+        val legacyRaw = readSealed(legacyFile, legacyAad) ?: return ChatSnapshot()
+        return try {
+            ChatSnapshot.fromJsonString(legacyRaw)
         } catch (_: Exception) {
             ChatSnapshot()
         }
@@ -48,7 +66,69 @@ class AndroidChatStorage(
 
     @Synchronized
     override fun save(snapshot: ChatSnapshot) {
-        val plaintext = snapshot.toJsonString().toByteArray(StandardCharsets.UTF_8)
+        if (!accountDir.exists()) accountDir.mkdirs()
+
+        // Write only per-room message files whose content actually changed.
+        val currentRoomIds = snapshot.messagesByRoom.keys.toSet()
+        for ((roomId, _) in snapshot.messagesByRoom) {
+            val roomJson = snapshot.roomMessagesToJsonString(roomId)
+            val digest = sha256Hex(roomJson)
+            if (lastRoomDigestById[roomId] != digest) {
+                writeSealed(roomFile(roomId), roomAad(roomId), roomJson)
+                lastRoomDigestById[roomId] = digest
+            }
+        }
+        val removedRoomIds = lastRoomDigestById.keys.filter { it !in currentRoomIds }
+        for (roomId in removedRoomIds) {
+            AtomicFile(roomFile(roomId)).delete()
+            lastRoomDigestById.remove(roomId)
+        }
+
+        // Write metadata only when rooms, cursors, or room-file membership changed.
+        val metaJson = snapshot.metadataToJsonString()
+        val metaDigest = sha256Hex(metaJson)
+        if (lastMetaDigest != metaDigest) {
+            writeSealed(metaFile, metaAad, metaJson)
+            lastMetaDigest = metaDigest
+        }
+        if (legacyFile.exists()) {
+            AtomicFile(legacyFile).delete()
+        }
+    }
+
+    @Synchronized
+    override fun clear() {
+        lastMetaDigest = null
+        lastRoomDigestById.clear()
+        accountDir.listFiles()?.forEach { AtomicFile(it).delete() }
+        AtomicFile(legacyFile).delete()
+    }
+
+    private fun roomFile(roomId: String): File = File(accountDir, "room_${sha256Hex(roomId)}.sealed")
+
+    private fun roomAad(roomId: String): ByteArray =
+        "org.kysecurity.messages/chat-room/v2/$accountHash/$roomId".toByteArray(StandardCharsets.UTF_8)
+
+    private fun readSealed(file: File, aad: ByteArray): String? {
+        val sealed = try {
+            AtomicFile(file).readFully()
+        } catch (_: FileNotFoundException) {
+            return null
+        }
+        return try {
+            val raw = cipher.open(sealed, aad)
+            try {
+                String(raw, StandardCharsets.UTF_8)
+            } finally {
+                raw.fill(0)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeSealed(file: File, aad: ByteArray, json: String) {
+        val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
             val sealed = cipher.seal(plaintext, aad)
             val atomic = AtomicFile(file)
@@ -70,8 +150,7 @@ class AndroidChatStorage(
         }
     }
 
-    @Synchronized
-    override fun clear() {
-        AtomicFile(file).delete()
-    }
+    private fun sha256Hex(value: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(StandardCharsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
 }

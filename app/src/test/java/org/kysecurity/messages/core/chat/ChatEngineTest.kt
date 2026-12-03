@@ -264,6 +264,9 @@ class ChatEngineTest {
                 reactions = emptyList(),
             )
             messagesByRoom.getOrPut(roomId) { ArrayList() }.add(msg)
+            rooms[roomId]?.let { existing ->
+                rooms[roomId] = existing.copy(lastSeq = maxOf(existing.lastSeq, seq))
+            }
             return msg
         }
 
@@ -295,6 +298,15 @@ class ChatEngineTest {
             if (markReadFailuresRemaining > 0) {
                 markReadFailuresRemaining -= 1
                 throw IllegalStateException("transient markRead failure")
+            }
+            rooms[roomId]?.let { existing ->
+                val nextLastRead = maxOf(existing.lastReadSeq, lastReadSeq)
+                val nextLastSeq = maxOf(existing.lastSeq, lastReadSeq)
+                rooms[roomId] = existing.copy(
+                    lastSeq = nextLastSeq,
+                    lastReadSeq = nextLastRead,
+                    unreadCount = if (nextLastRead >= nextLastSeq) 0 else existing.unreadCount,
+                )
             }
         }
 
@@ -1083,5 +1095,47 @@ class ChatEngineTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun syncBootstrapAndSyncRoomPageSkipStorageReadsAndWritesWhenUnchanged() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("idle-poll")
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        remote.sendTextMessage(room.id, "hello steady state")
+
+        val delegate = InMemoryChatStorage()
+        val loads = AtomicInteger(0)
+        val saves = AtomicInteger(0)
+        val countingStorage = object : ChatStorage {
+            override fun load(): ChatSnapshot {
+                loads.incrementAndGet()
+                return delegate.load()
+            }
+            override fun save(snapshot: ChatSnapshot) {
+                saves.incrementAndGet()
+                delegate.save(snapshot)
+            }
+            override fun clear() = delegate.clear()
+        }
+
+        val engine = ChatEngine("usr_alice", chatApi, crypto, countingStorage)
+        // Initial bootstrap + room sync populate the cache and persist once per actual change.
+        engine.syncBootstrap()
+        engine.syncRoomPage(room.id)
+        val loadsAfterInitial = loads.get()
+        val savesAfterInitial = saves.get()
+        assertEquals(1, loadsAfterInitial)
+        assertTrue(savesAfterInitial >= 1)
+
+        // Repeated foreground polls with no new server changes perform zero disk reloads or saves.
+        repeat(5) {
+            engine.syncBootstrap()
+            engine.syncRoomPage(room.id)
+        }
+        assertEquals(loadsAfterInitial, loads.get())
+        assertEquals(savesAfterInitial, saves.get())
     }
 }
