@@ -10,16 +10,21 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 - Channel build flavors:
   - `play`: Krotri Chat (launcher label `Chat`, default theme `heather-pair`, operator line `"Krotri is operated by busnes.app LLC. Built on Ky Technologies."`).
   - `github` and `fdroid`: KyMessages (launcher label `KyMessages`, default theme `busnes-pair`, operator line `"Built on Ky Technologies."`).
-- Brand build metadata lives in `app/brand-build.json` and `app/brand-build-krotri.json` (generated from `ky-ui`), with Play-only palette resources in `app/src/play/res/` and Ky F-Droid metadata in `fastlane/metadata/android/en-US/`.
+- Brand build metadata lives in `app/brand-build.json` and `app/brand-build-krotri.json` (generated from `ky-ui`), with Play-only palette and Krotri launcher icons in `app/src/play/res/`, Krotri Google Play store art in `store/play/en-US/images/` (`icon.png`, `featureGraphic.png`), Ky arch launcher icons in `app/src/main/res/`, and Ky F-Droid metadata in `fastlane/metadata/android/en-US/`.
 
 ## Local Contracts
 
-- **Core isolation:** `app/src/main/java/org/kysecurity/messages/core/` (including `core/crypto/`) has zero `android.*`, `androidx.*`, or `com.google.*` imports so every protocol, TLS, and crypto contract runs in fast JVM tests.
+- **Core isolation:** `app/src/main/java/org/kysecurity/messages/core/` (including `core/crypto/` and `core/chat/`) has zero `android.*`, `androidx.*`, or `com.google.*` imports so every protocol, TLS, crypto, and chat contract runs in fast JVM tests.
 - **E2EE crypto core (`core/crypto/`, `native/kymessages-crypto/`):**
   - Native Olm/Megolm runs through the pinned Rust JNI crate `native/kymessages-crypto` (`vodozemac = "=0.11.2"`, Rust `1.99.0`), built via `./scripts/build-vodozemac.sh --host|--android|--all`. Never commit compiled `.so` files.
   - Post-quantum E3/E7 (`XWing` HPKE KEM `0x647A`, `HybridSig` `mldsa65+ed25519`, `E2eeId`, `TrustEvaluator`, `CryptoEngine`) uses BouncyCastle `1.87` and matches `KyMessages-Native/internal/e2eeid/testdata/vectors.json` (77 vectors) and `trust_scenarios.json` (12 scenarios).
-  - Device E2EE state and vodozemac pickle keys are sealed on disk by `storage/AndroidCryptoStorage.kt` via `KeystoreCipher`.
+  - Encrypted file attachments use `AttachmentCipher` (`A256GCM-STREAM` v1: 64 KiB chunks, random 32-byte key + 7-byte nonce prefix, `nonce = prefix(7) || u32be(index) || final(0|1)`, AAD `"kymessages.attachment.v1\0" || kind || u32be(index) || final(0|1)`, SHA-256 over the full ciphertext stream, bounded to 16 MiB in-memory on Android), matching `KyMessages-Native/web/src/crypto/attachments.ts`.
+  - Device E2EE state, vodozemac pickle keys, and the local decrypted message cache (`storage/AndroidChatStorage.kt`) are sealed on disk via `KeystoreCipher`.
   - Keep `VodozemacNative` and its `native <methods>` in `app/proguard-rules.pro`.
+- **Chat, on-device search, and notifications (`core/chat/`, `notifications/`):**
+  - `ChatEngine` syncs rooms/DMs, sends/decrypts Megolm text, thread replies, and encrypted attachments, and keeps an encrypted local cache.
+  - `OnDeviceSearch` indexes decrypted messages strictly on-device; before returning results it checks `POST /api/v1/messages/state` to prune deleted or superseded messages. Queries never leave the device.
+  - `MessageNotifier` and the unexported `UnreadPollJobService` (`JobScheduler`, 15-minute periodic pull persisted across reboots while signed in) display strictly zero-plaintext unread-count notifications (`VISIBILITY_PRIVATE`, no sender/room/body) with zero Google Play Services dependency.
 - **UI rules:**
   - Account footer shows display name/username and role on the left, with Settings and Sign out as icon buttons on the right (never the visible text `"Sign out"`).
   - Account, Phones & apps, and Appearance live inside Settings, never as top-level navigation items.

@@ -313,9 +313,7 @@ class AuthApi(
         maxResponseBytes: Int = MAX_API_RESPONSE_BYTES,
     ): Pair<Int, String> {
         val validOrigin = requireOrigin(origin)
-        require(path.startsWith("/") && !path.startsWith("//") && "://" !in path) {
-            "API path must be relative to origin"
-        }
+        requireRelativePath(path)
         val resp = request(
             method = method,
             url = "$validOrigin$path",
@@ -325,6 +323,78 @@ class AuthApi(
             maxResponseBytes = maxResponseBytes,
         )
         return resp.code to resp.body
+    }
+
+    /**
+     * Uploads a single multipart/form-data file part over the audited [tls] boundary
+     * (used for `POST /api/v1/rooms/{id}/attachments?encrypted=1`).
+     */
+    fun sendAuthenticatedMultipartFile(
+        origin: String,
+        path: String,
+        sessionToken: String,
+        partName: String,
+        filename: String,
+        fileBytes: ByteArray,
+        pin: String? = null,
+    ): Pair<Int, String> {
+        val validOrigin = requireOrigin(origin)
+        requireRelativePath(path)
+        val boundary = "KyMsgBoundary" + java.util.UUID.randomUUID().toString().replace("-", "")
+        val header = buildString {
+            append("--").append(boundary).append("\r\n")
+            append("Content-Disposition: form-data; name=\"").append(partName)
+                .append("\"; filename=\"").append(filename).append("\"\r\n")
+            append("Content-Type: application/octet-stream\r\n\r\n")
+        }.toByteArray(StandardCharsets.UTF_8)
+        val footer = "\r\n--$boundary--\r\n".toByteArray(StandardCharsets.UTF_8)
+        val payload = ByteArray(header.size + fileBytes.size + footer.size).also { out ->
+            System.arraycopy(header, 0, out, 0, header.size)
+            System.arraycopy(fileBytes, 0, out, header.size, fileBytes.size)
+            System.arraycopy(footer, 0, out, header.size + fileBytes.size, footer.size)
+        }
+        val resp = requestBytes(
+            method = "POST",
+            url = "$validOrigin$path",
+            bodyBytes = payload,
+            contentType = "multipart/form-data; boundary=$boundary",
+            accept = "application/json",
+            bearerToken = sessionToken,
+            pin = pin,
+            maxResponseBytes = MAX_API_RESPONSE_BYTES,
+            readTimeoutOverrideMs = 120_000,
+        )
+        return resp.code to String(resp.body, StandardCharsets.UTF_8)
+    }
+
+    /** Downloads bounded binary bytes over the audited [tls] boundary (encrypted attachments). */
+    fun downloadAuthenticatedBytes(
+        origin: String,
+        path: String,
+        sessionToken: String,
+        maxBytes: Int,
+        pin: String? = null,
+    ): Pair<Int, ByteArray> {
+        val validOrigin = requireOrigin(origin)
+        requireRelativePath(path)
+        val resp = requestBytes(
+            method = "GET",
+            url = "$validOrigin$path",
+            bodyBytes = null,
+            contentType = null,
+            accept = "application/octet-stream",
+            bearerToken = sessionToken,
+            pin = pin,
+            maxResponseBytes = maxBytes,
+            readTimeoutOverrideMs = 120_000,
+        )
+        return resp.code to resp.body
+    }
+
+    private fun requireRelativePath(path: String) {
+        require(path.startsWith("/") && !path.startsWith("//") && "://" !in path) {
+            "API path must be relative to origin"
+        }
     }
 
     private fun solvePowChallenge(origin: String, pin: String?): String {
@@ -397,6 +467,12 @@ class AuthApi(
         val setCookies: List<String>,
     )
 
+    private data class HttpBytesResponse(
+        val code: Int,
+        val body: ByteArray,
+        val setCookies: List<String>,
+    )
+
     private fun request(
         method: String,
         url: String,
@@ -405,6 +481,35 @@ class AuthApi(
         pin: String? = null,
         maxResponseBytes: Int = MAX_RESPONSE_BYTES,
     ): HttpResponse {
+        val raw = requestBytes(
+            method = method,
+            url = url,
+            bodyBytes = body?.toByteArray(StandardCharsets.UTF_8),
+            contentType = if (body != null) "application/json" else null,
+            accept = "application/json",
+            bearerToken = bearerToken,
+            pin = pin,
+            maxResponseBytes = maxResponseBytes,
+            readTimeoutOverrideMs = null,
+        )
+        return HttpResponse(
+            code = raw.code,
+            body = String(raw.body, StandardCharsets.UTF_8),
+            setCookies = raw.setCookies,
+        )
+    }
+
+    private fun requestBytes(
+        method: String,
+        url: String,
+        bodyBytes: ByteArray?,
+        contentType: String?,
+        accept: String,
+        bearerToken: String?,
+        pin: String?,
+        maxResponseBytes: Int,
+        readTimeoutOverrideMs: Int?,
+    ): HttpBytesResponse {
         val conn = URI(url).toURL().openConnection() as HttpURLConnection
         try {
             if (conn is HttpsURLConnection) {
@@ -415,26 +520,27 @@ class AuthApi(
             conn.requestMethod = method
             conn.instanceFollowRedirects = false
             conn.connectTimeout = connectTimeoutMs
-            conn.readTimeout = readTimeoutMs
-            conn.setRequestProperty("Accept", "application/json")
+            conn.readTimeout = readTimeoutOverrideMs ?: readTimeoutMs
+            conn.setRequestProperty("Accept", accept)
             if (!bearerToken.isNullOrEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer $bearerToken")
             }
-            if (body != null) {
-                val bytes = body.toByteArray(StandardCharsets.UTF_8)
+            if (bodyBytes != null) {
                 conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.setFixedLengthStreamingMode(bytes.size)
-                conn.outputStream.use { it.write(bytes) }
+                if (!contentType.isNullOrEmpty()) {
+                    conn.setRequestProperty("Content-Type", contentType)
+                }
+                conn.setFixedLengthStreamingMode(bodyBytes.size)
+                conn.outputStream.use { it.write(bodyBytes) }
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.use { readBoundedUtf8(it, maxResponseBytes) } ?: ""
+            val bytes = stream?.use { readBoundedBytes(it, maxResponseBytes) } ?: ByteArray(0)
             val cookies = conn.headerFields
                 .filterKeys { it.equals("Set-Cookie", ignoreCase = true) }
                 .values
                 .flatten()
-            return HttpResponse(code = code, body = text, setCookies = cookies)
+            return HttpBytesResponse(code = code, body = bytes, setCookies = cookies)
         } finally {
             conn.disconnect()
         }
@@ -467,9 +573,9 @@ class AuthApi(
         return null
     }
 
-    private fun readBoundedUtf8(stream: InputStream, maxBytes: Int): String {
+    private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
-        val buf = ByteArray(4096)
+        val buf = ByteArray(8192)
         var total = 0
         while (true) {
             val n = stream.read(buf)
@@ -480,7 +586,7 @@ class AuthApi(
             }
             out.write(buf, 0, n)
         }
-        return out.toString(StandardCharsets.UTF_8.name())
+        return out.toByteArray()
     }
 
     companion object {

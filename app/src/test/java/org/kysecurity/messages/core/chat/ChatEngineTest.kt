@@ -1,0 +1,1672 @@
+package org.kysecurity.messages.core.chat
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.kysecurity.messages.core.crypto.BackupEntryPayload
+import org.kysecurity.messages.core.crypto.BackupPageResponse
+import org.kysecurity.messages.core.crypto.BackupPutResponse
+import org.kysecurity.messages.core.crypto.ClaimedOneTimeKey
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.DeviceKeyRecord
+import org.kysecurity.messages.core.crypto.GetMasterResponse
+import org.kysecurity.messages.core.crypto.InboundToDeviceMessage
+import org.kysecurity.messages.core.crypto.InMemoryCryptoStorage
+import org.kysecurity.messages.core.crypto.KeyQueryBatch
+import org.kysecurity.messages.core.crypto.KeyServerClient
+import org.kysecurity.messages.core.crypto.KeyUploadRequest
+import org.kysecurity.messages.core.crypto.KeyUploadResponse
+import org.kysecurity.messages.core.crypto.MasterKeyRecord
+import org.kysecurity.messages.core.crypto.OutboundToDeviceMessage
+import org.kysecurity.messages.core.crypto.PairingConsumeResponse
+import org.kysecurity.messages.core.crypto.PairingStartResponse
+import org.kysecurity.messages.core.crypto.PairingStateResponse
+import org.kysecurity.messages.core.crypto.ReserveDeviceListResponse
+import org.kysecurity.messages.core.crypto.ServerMasterIdentity
+import org.kysecurity.messages.core.crypto.SignedDeviceList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class ChatEngineTest {
+
+    private open class StubKeyServer : KeyServerClient {
+        private var master: ServerMasterIdentity? = null
+        private val devices = LinkedHashMap<String, DeviceKeyRecord>()
+
+        override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
+            request.deviceKeys?.let { dk ->
+                val prev = devices[request.deviceId]
+                devices[request.deviceId] = DeviceKeyRecord(
+                    deviceId = request.deviceId,
+                    curve25519 = dk.curve25519,
+                    ed25519 = dk.ed25519,
+                    signature = dk.signature,
+                    masterSignature = prev?.masterSignature.orEmpty(),
+                    xwingKey = prev?.xwingKey.orEmpty(),
+                )
+            }
+            return KeyUploadResponse(
+                oneTimeKeyCount = request.oneTimeKeys.size,
+                hasFallbackKey = request.fallbackKey != null,
+            )
+        }
+
+        override fun queryKeys(userIds: List<String>): KeyQueryBatch {
+            val m = master
+            val masters = if (m != null && "usr_alice" in userIds) {
+                mapOf(
+                    "usr_alice" to MasterKeyRecord(
+                        version = m.version,
+                        masterKey = m.masterKey,
+                        selfSignature = m.selfSignature,
+                        deviceList = m.deviceList,
+                    ),
+                )
+            } else {
+                emptyMap()
+            }
+            val devs = if ("usr_alice" in userIds) mapOf("usr_alice" to devices.values.toList()) else emptyMap()
+            return KeyQueryBatch(tenantId = "tenant_test", devices = devs, masterKeys = masters)
+        }
+
+        override fun claimKeys(devices: List<Pair<String, String>>): List<ClaimedOneTimeKey> = emptyList()
+        override fun sendToDevice(deviceId: String, messages: List<OutboundToDeviceMessage>) = Unit
+        override fun fetchToDevice(deviceId: String, after: Long): List<InboundToDeviceMessage> = emptyList()
+        override fun ackToDevice(deviceId: String, ids: List<Long>) = Unit
+        override fun deleteDevice(deviceId: String) {
+            devices.remove(deviceId)
+        }
+
+        override fun getMaster(): GetMasterResponse = GetMasterResponse(tenantId = "tenant_test", master = master)
+        override fun putMaster(
+            expectedVersion: Long,
+            masterKey: String,
+            selfSignature: String,
+            backupPublicKey: String,
+            backupSignature: String,
+            wrappedMasterKey: String,
+            wrappedBackupKey: String,
+        ): Long {
+            val next = expectedVersion + 1
+            master = ServerMasterIdentity(
+                version = next,
+                masterKey = masterKey,
+                selfSignature = selfSignature,
+                deviceList = null,
+                backupPublicKey = backupPublicKey,
+                backupSignature = backupSignature,
+                backupGeneration = 0L,
+                wrappedMasterKey = wrappedMasterKey,
+                wrappedBackupKey = wrappedBackupKey,
+                pinsCounter = 0L,
+                pinsSealed = "",
+            )
+            return next
+        }
+
+        override fun putPins(version: Long, expectedCounter: Long, sealed: String, signature: String): Long {
+            val next = expectedCounter + 1
+            master = master?.copy(pinsCounter = next, pinsSealed = sealed)
+            return next
+        }
+
+        override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
+            devices[deviceId]?.let { prev ->
+                devices[deviceId] = prev.copy(
+                    masterSignature = signature,
+                    xwingKey = xwingKey ?: prev.xwingKey,
+                )
+            }
+        }
+
+        override fun reserveDeviceList(
+            version: Long,
+            expectedEpoch: Long,
+            digest: String,
+            signature: String,
+        ): ReserveDeviceListResponse = ReserveDeviceListResponse(epoch = expectedEpoch + 1, expiresInMs = 30_000L)
+
+        override fun putDeviceList(
+            version: Long,
+            expectedEpoch: Long,
+            epoch: Long,
+            deviceIds: List<String>,
+            signature: String,
+        ): Long {
+            master = master?.copy(deviceList = SignedDeviceList(epoch = epoch, deviceIds = deviceIds, signature = signature))
+            return epoch
+        }
+
+        override fun getBackup(
+            version: Long,
+            afterRoom: String,
+            afterSender: String,
+            afterSession: String,
+        ): BackupPageResponse = BackupPageResponse(version = version, generation = 0L, sessions = emptyList(), more = false)
+
+        override fun putBackup(
+            version: Long,
+            generation: Long,
+            sessions: List<BackupEntryPayload>,
+            signature: String,
+        ): BackupPutResponse = BackupPutResponse(stored = sessions.size, kept = 0, full = false, refused = emptyList())
+
+        override fun deleteBackup(version: Long): Long = 0L
+        override fun startPairing(deviceId: String): PairingStartResponse = throw UnsupportedOperationException()
+        override fun getPairing(pairingId: String): PairingStateResponse = throw UnsupportedOperationException()
+        override fun joinPairing(pairingId: String, deviceId: String, ephemeralKey: String) =
+            throw UnsupportedOperationException()
+
+        override fun sealPairing(pairingId: String, deviceId: String, sealed: String) =
+            throw UnsupportedOperationException()
+
+        override fun consumePairing(pairingId: String, deviceId: String): PairingConsumeResponse =
+            throw UnsupportedOperationException()
+
+        override fun deletePairing(pairingId: String, unsealedOnly: Boolean) = Unit
+    }
+
+    private open class FakeChatServer : ChatServerClient {
+        val rooms = LinkedHashMap<String, RoomSummary>()
+        val roomMembers = LinkedHashMap<String, List<String>>()
+        val messagesByRoom = LinkedHashMap<String, MutableList<WireMessage>>()
+        val attachments = LinkedHashMap<String, ByteArray>()
+        var markReadFailuresRemaining = 0
+        val markReadCalls = ArrayList<Pair<String, Long>>()
+        val sentIdempotencyKeys = ArrayList<String?>()
+        private val seqCounter = AtomicInteger(0)
+        private val attCounter = AtomicInteger(0)
+
+        override fun bootstrap(): BootstrapPayload = BootstrapPayload(
+            rooms = rooms.values.toList(),
+            attachmentsAvailable = true,
+            maxUploadBytes = 25L * 1024 * 1024,
+        )
+
+        override fun listUsers(): List<DirectoryUser> = emptyList()
+
+        override fun listRooms(): List<RoomSummary> = rooms.values.toList()
+
+        override fun createChannel(
+            name: String,
+            topic: String,
+            isPrivate: Boolean,
+            memberIds: List<String>,
+        ): RoomSummary {
+            val id = "rm_${rooms.size + 1}"
+            val summary = RoomSummary(
+                id = id,
+                kind = "channel",
+                name = name,
+                topic = topic,
+                isPrivate = isPrivate,
+                lastSeq = 0L,
+                lastReadSeq = 0L,
+                unreadCount = 0,
+                closed = false,
+            )
+            rooms[id] = summary
+            roomMembers[id] = (memberIds + "usr_alice").distinct()
+            return summary
+        }
+
+        override fun getOrCreateDm(targetUserId: String): RoomSummary {
+            val id = "dm_${rooms.size + 1}"
+            val summary = RoomSummary(
+                id = id,
+                kind = "dm",
+                name = "dm-$targetUserId",
+                topic = "",
+                isPrivate = true,
+                lastSeq = 0L,
+                lastReadSeq = 0L,
+                unreadCount = 0,
+                closed = false,
+            )
+            rooms[id] = summary
+            roomMembers[id] = listOf("usr_alice", targetUserId).distinct()
+            return summary
+        }
+
+        override fun getRoom(roomId: String): RoomDetail = RoomDetail(
+            room = rooms.getValue(roomId),
+            memberIds = roomMembers[roomId] ?: listOf("usr_alice"),
+        )
+
+        override fun listMessages(roomId: String, beforeSeq: Long, afterSeq: Long, limit: Int): MessagePage {
+            val all = messagesByRoom[roomId].orEmpty().sortedBy { it.seq }
+            val filtered = all.filter { m ->
+                (beforeSeq <= 0L || m.seq < beforeSeq) && (afterSeq <= 0L || m.seq > afterSeq)
+            }
+            val hasMore = filtered.size > limit
+            val page = when {
+                !hasMore -> filtered
+                afterSeq > 0L -> filtered.take(limit)
+                else -> filtered.takeLast(limit)
+            }
+            return MessagePage(messages = page, hasMore = hasMore)
+        }
+
+        override fun getMessage(roomId: String, messageId: String): WireMessage =
+            messagesByRoom[roomId].orEmpty().single { it.id == messageId }
+
+        override fun sendMessage(
+            roomId: String,
+            ciphertextEnvelope: String,
+            replyToId: String?,
+            idempotencyKey: String?,
+            attachmentIds: List<String>,
+        ): WireMessage {
+            sentIdempotencyKeys += idempotencyKey
+            val seq = seqCounter.incrementAndGet().toLong()
+            val msg = WireMessage(
+                id = "msg_$seq",
+                roomId = roomId,
+                seq = seq,
+                senderId = "usr_alice",
+                senderName = "Alice",
+                encoding = "e2ee_room_v1",
+                body = ciphertextEnvelope,
+                replyToId = replyToId,
+                createdAtMs = 1_700_000_000_000L + seq * 1000L,
+                editedAtMs = null,
+                deleted = false,
+                attachmentIds = attachmentIds,
+                reactions = emptyList(),
+            )
+            messagesByRoom.getOrPut(roomId) { ArrayList() }.add(msg)
+            rooms[roomId]?.let { existing ->
+                rooms[roomId] = existing.copy(lastSeq = maxOf(existing.lastSeq, seq))
+            }
+            return msg
+        }
+
+        override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage {
+            val list = messagesByRoom.getValue(roomId)
+            val idx = list.indexOfFirst { it.id == messageId }
+            val updated = list[idx].copy(
+                body = ciphertextEnvelope,
+                editedAtMs = (list[idx].editedAtMs ?: list[idx].createdAtMs) + 5000L,
+            )
+            list[idx] = updated
+            return updated
+        }
+
+        override fun deleteMessage(roomId: String, messageId: String) {
+            val list = messagesByRoom[roomId] ?: return
+            val idx = list.indexOfFirst { it.id == messageId }
+            if (idx >= 0) {
+                list[idx] = list[idx].copy(body = "", deleted = true)
+            }
+        }
+
+        override fun addReaction(roomId: String, messageId: String, emoji: String) = Unit
+
+        override fun removeReaction(roomId: String, messageId: String, emoji: String) = Unit
+
+        override fun markRead(roomId: String, lastReadSeq: Long) {
+            markReadCalls += roomId to lastReadSeq
+            if (markReadFailuresRemaining > 0) {
+                markReadFailuresRemaining -= 1
+                throw IllegalStateException("transient markRead failure")
+            }
+            rooms[roomId]?.let { existing ->
+                val nextLastRead = maxOf(existing.lastReadSeq, lastReadSeq)
+                val nextLastSeq = maxOf(existing.lastSeq, lastReadSeq)
+                rooms[roomId] = existing.copy(
+                    lastSeq = nextLastSeq,
+                    lastReadSeq = nextLastRead,
+                    unreadCount = if (nextLastRead >= nextLastSeq) 0 else existing.unreadCount,
+                )
+            }
+        }
+
+        override fun messageStates(ids: List<String>): List<MessageFreshness> {
+            val all = messagesByRoom.values.flatten().associateBy { it.id }
+            return ids.mapNotNull { id ->
+                all[id]?.let { m ->
+                    MessageFreshness(id = m.id, roomId = m.roomId, editedAtMs = m.editedAtMs, deleted = m.deleted)
+                }
+            }
+        }
+
+        override fun uploadEncryptedAttachment(roomId: String, ciphertext: ByteArray): String {
+            val id = "att_${attCounter.incrementAndGet()}"
+            attachments[id] = ciphertext
+            return id
+        }
+
+        override fun downloadAttachment(attachmentId: String, maxBytes: Int): ByteArray =
+            attachments.getValue(attachmentId)
+    }
+
+    @Test
+    fun syncRoomPageAndLoadOlderMessagesPaginateWithBeforeSeqAndFeedSearch() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("history")
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        for (i in 1..7) {
+            val text = if (i == 1) "ancient needle alpha" else "message number $i"
+            writer.sendTextMessage(room.id, text)
+        }
+
+        // Fresh reader cache with page size 3: latest page returns seq 5, 6, 7 with hasMore = true.
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        val firstPage = reader.syncRoomPage(room.id, limit = 3)
+        assertTrue(firstPage.hasMore)
+        assertEquals(listOf(5L, 6L, 7L), firstPage.messages.map { it.seq })
+        assertTrue(reader.searchOnDevice("ancient needle").isEmpty())
+
+        // Second page fetches seq 2, 3, 4 (beforeSeq = 5) with hasMore = true.
+        val secondPage = reader.loadOlderMessages(room.id, limit = 3)
+        assertTrue(secondPage.hasMore)
+        assertEquals(listOf(2L, 3L, 4L, 5L, 6L, 7L), secondPage.messages.map { it.seq })
+
+        // Final page fetches seq 1 (beforeSeq = 2) with hasMore = false, making it searchable.
+        val thirdPage = reader.loadOlderMessages(room.id, limit = 3)
+        assertFalse(thirdPage.hasMore)
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L, 6L, 7L), thirdPage.messages.map { it.seq })
+        val hits = reader.searchOnDevice("ancient needle")
+        assertEquals(1, hits.size)
+        assertEquals("ancient needle alpha", hits[0].message.body)
+    }
+
+    @Test
+    fun concurrentCacheUpdatesSerializeReadModifyWriteTransactions() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("concurrent")
+
+        val baseStorage = InMemoryChatStorage()
+        val slowStorage = object : ChatStorage {
+            override fun load(): ChatSnapshot {
+                Thread.sleep(15)
+                return baseStorage.load()
+            }
+
+            override fun save(snapshot: ChatSnapshot) {
+                Thread.sleep(15)
+                baseStorage.save(snapshot)
+            }
+
+            override fun clear() = baseStorage.clear()
+        }
+        val engine = ChatEngine("usr_alice", chatApi, crypto, slowStorage)
+        engine.syncBootstrap()
+
+        // Seed an initial message on server that syncRoomPage will pull concurrently with an upload.
+        val seeder = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val existing = seeder.sendTextMessage(room.id, "from server refresh")
+
+        val startLatch = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val f1 = pool.submit<List<CachedMessage>> {
+                startLatch.await(5, TimeUnit.SECONDS)
+                engine.syncRoom(room.id)
+            }
+            val f2 = pool.submit<CachedMessage> {
+                startLatch.await(5, TimeUnit.SECONDS)
+                engine.sendEncryptedAttachment(
+                    roomId = room.id,
+                    filename = "report.txt",
+                    mimeType = "text/plain",
+                    plaintextBytes = "secret attachment body".toByteArray(),
+                    caption = "uploaded concurrently",
+                )
+            }
+            startLatch.countDown()
+            f1.get(15, TimeUnit.SECONDS)
+            val uploaded = f2.get(15, TimeUnit.SECONDS)
+
+            val cachedIds = engine.cachedMessages(room.id).map { it.id }.toSet()
+            assertTrue("Server-synced message must survive concurrent upload save", existing.id in cachedIds)
+            assertTrue("Uploaded attachment message must survive concurrent sync save", uploaded.id in cachedIds)
+
+            val attId = uploaded.attachments().single().blob.attachmentId
+            val recovered = engine.findAttachmentDescriptor(attId)
+            assertNotNull("findAttachmentDescriptor must recover cached attachment by ID", recovered)
+            assertEquals("report.txt", recovered!!.name)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun syncRoomRejectsMessagesFromAnotherRoomAndNeverCachesThem() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val roomA = chatApi.createChannel("room-a")
+        val roomB = chatApi.createChannel("room-b")
+
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val legitimateA = writer.sendTextMessage(roomA.id, "belongs in A")
+        val fromRoomB = writer.sendTextMessage(roomB.id, "secret from B")
+
+        // Malicious server injects roomB's valid encrypted wire message into roomA's listing.
+        val wireFromB = chatApi.messagesByRoom.getValue(roomB.id).single { it.id == fromRoomB.id }
+        chatApi.messagesByRoom.getValue(roomA.id).add(wireFromB)
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        val syncedA = reader.syncRoom(roomA.id)
+
+        assertEquals(listOf(legitimateA.id), syncedA.map { it.id })
+        assertTrue(reader.cachedMessages(roomA.id).none { it.id == fromRoomB.id })
+    }
+
+    @Test
+    fun decryptedStandaloneMessageIgnoresForgedWireReplyTarget() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("reply-auth")
+
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val original = writer.sendTextMessage(room.id, "earlier target")
+        val standalone = writer.sendTextMessage(room.id, "standalone statement", replyToId = null)
+
+        // Malicious server injects a forged wire replyToId on the standalone message.
+        val list = chatApi.messagesByRoom.getValue(room.id)
+        val idx = list.indexOfFirst { it.id == standalone.id }
+        list[idx] = list[idx].copy(replyToId = original.id)
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        val synced = reader.syncRoom(room.id)
+        val decStandalone = synced.single { it.id == standalone.id }
+
+        assertEquals("standalone statement", decStandalone.body)
+        assertNull("Unauthenticated wire replyToId must never be applied to a standalone message", decStandalone.replyToId)
+    }
+
+    @Test
+    fun sendTextMessageRejectsMismatchedRoomInServerResponse() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val base = FakeChatServer()
+        val roomA = base.createChannel("send-a")
+        val roomB = base.createChannel("send-b")
+
+        val tamperingApi = object : ChatServerClient by base {
+            override fun sendMessage(
+                roomId: String,
+                ciphertextEnvelope: String,
+                replyToId: String?,
+                idempotencyKey: String?,
+                attachmentIds: List<String>,
+            ): WireMessage = base.sendMessage(roomId, ciphertextEnvelope, replyToId, idempotencyKey, attachmentIds)
+                .copy(roomId = roomB.id)
+        }
+        val engine = ChatEngine("usr_alice", tamperingApi, crypto, InMemoryChatStorage())
+        assertThrows(IllegalStateException::class.java) {
+            engine.sendTextMessage(roomA.id, "should reject wrong room")
+        }
+        assertTrue(engine.cachedMessages(roomA.id).isEmpty())
+    }
+
+    @Test
+    fun syncRoomPageCatchesUpAcrossMultiplePagesWithoutGaps() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("catchup")
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        for (i in 1..3) {
+            writer.sendTextMessage(room.id, "initial $i")
+        }
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        val initial = reader.syncRoomPage(room.id, limit = 3)
+        assertFalse(initial.hasMore)
+        assertEquals(listOf(1L, 2L, 3L), initial.messages.map { it.seq })
+
+        // More than one page (7 messages > limit=3) arrives before the next sync.
+        for (i in 4..10) {
+            writer.sendTextMessage(room.id, "later $i")
+        }
+
+        val caughtUp = reader.syncRoomPage(room.id, limit = 3)
+        assertFalse(caughtUp.hasMore)
+        assertEquals((1L..10L).toList(), caughtUp.messages.map { it.seq })
+    }
+
+    @Test
+    fun cacheListenerFiresWhenAttachmentUploadCommits() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("observer")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        engine.syncBootstrap()
+
+        val notifications = AtomicInteger(0)
+        val unsubscribe = engine.addCacheListener { notifications.incrementAndGet() }
+        try {
+            val uploaded = engine.sendEncryptedAttachment(
+                roomId = room.id,
+                filename = "doc.txt",
+                mimeType = "text/plain",
+                plaintextBytes = "hello".toByteArray(),
+            )
+            assertTrue("Cache listener must fire after attachment upload", notifications.get() >= 1)
+            assertTrue(engine.cachedMessages(room.id).any { it.id == uploaded.id })
+        } finally {
+            unsubscribe()
+        }
+    }
+
+    @Test
+    fun syncRoomPageDoesNotSkipIncomingMessagesWhenLocalSendHappensFirst() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("no-skip")
+
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        remote.sendTextMessage(room.id, "msg 1")
+        remote.sendTextMessage(room.id, "msg 2")
+        local.syncBootstrap()
+        assertEquals(listOf(1L, 2L), local.syncRoomPage(room.id, limit = 50).messages.map { it.seq })
+
+        // Remote messages 3 and 4 arrive, then local sends message 5 before syncing.
+        remote.sendTextMessage(room.id, "msg 3")
+        remote.sendTextMessage(room.id, "msg 4")
+        local.sendTextMessage(room.id, "local 5")
+
+        val synced = local.syncRoomPage(room.id, limit = 50).messages
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), synced.map { it.seq })
+        assertEquals(listOf("msg 1", "msg 2", "msg 3", "msg 4", "local 5"), synced.map { it.body })
+    }
+
+    @Test
+    fun syncRoomPageReconcilesRemoteEditsAndDeletesForCachedMessages() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("reconcile")
+
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val m1 = remote.sendTextMessage(room.id, "original body")
+        val m2 = remote.sendTextMessage(room.id, "will be deleted")
+        local.syncBootstrap()
+        local.syncRoomPage(room.id)
+
+        // Another device edits m1 and deletes m2 (their seq numbers stay unchanged).
+        remote.editMessage(room.id, m1.id, "edited body")
+        remote.deleteMessage(room.id, m2.id)
+
+        val refreshed = local.syncRoomPage(room.id).messages.associateBy { it.id }
+        assertEquals("edited body", refreshed.getValue(m1.id).body)
+        assertEquals(DecryptState.DECRYPTED, refreshed.getValue(m1.id).state)
+        assertEquals(DecryptState.DELETED, refreshed.getValue(m2.id).state)
+        assertEquals("", refreshed.getValue(m2.id).body)
+    }
+
+    @Test
+    fun syncRoomPageRetriesWaitingForKeyMessagesAfterKeyArrives() {
+        val keyServer = StubKeyServer()
+        val senderCrypto = CryptoEngine.open("usr_alice", keyServer, InMemoryCryptoStorage())
+        senderCrypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("waiting-retry")
+
+        val sender = ChatEngine("usr_alice", chatApi, senderCrypto, InMemoryChatStorage())
+        val sent = sender.sendTextMessage(room.id, "arrived before key")
+
+        // Reader initially has no room session key -> caches WAITING_FOR_KEY with retained envelope.
+        val readerStorage = InMemoryChatStorage()
+        val readerNoKey = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage(), publish = false)
+        val initialReader = ChatEngine("usr_alice", chatApi, readerNoKey, readerStorage)
+        initialReader.syncBootstrap()
+        val firstPass = initialReader.syncRoomPage(room.id).messages.single()
+        assertEquals(DecryptState.WAITING_FOR_KEY, firstPass.state)
+        assertNotNull(firstPass.rawEnvelope)
+
+        // Once the room session key is available (e.g. via to-device delivery or backup recovery),
+        // the next syncRoomPage retries the waiting message and clears rawEnvelope.
+        val recoveredReader = ChatEngine("usr_alice", chatApi, senderCrypto, readerStorage)
+        val retried = recoveredReader.syncRoomPage(room.id).messages.single()
+        assertEquals(sent.id, retried.id)
+        assertEquals(DecryptState.DECRYPTED, retried.state)
+        assertEquals("arrived before key", retried.body)
+        assertNull(retried.rawEnvelope)
+    }
+
+    @Test
+    fun searchOnDeviceRetainsAndRefreshesEditedMessageInsteadOfDroppingFromCache() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("search-edit")
+
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val msg = remote.sendTextMessage(room.id, "alpha old phrase")
+        local.syncBootstrap()
+        local.syncRoomPage(room.id)
+
+        // Another device edits the message; local cache still holds the old phrase.
+        remote.editMessage(room.id, msg.id, "beta updated phrase")
+
+        // Searching for the old phrase excludes the stale hit, AND refreshes the cached message
+        // in place instead of deleting it from the timeline.
+        assertTrue(local.searchOnDevice("old phrase").isEmpty())
+        val cached = local.cachedMessages(room.id).single { it.id == msg.id }
+        assertEquals("beta updated phrase", cached.body)
+        assertEquals(DecryptState.DECRYPTED, cached.state)
+
+        // Searching for the new phrase now finds the refreshed message immediately.
+        val updatedHits = local.searchOnDevice("updated phrase")
+        assertEquals(1, updatedHits.size)
+        assertEquals(msg.id, updatedHits[0].message.id)
+    }
+
+    @Test
+    fun editMessagePreservesExistingReplyTargetAndAttachmentMetadata() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("edit-meta")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val parent = engine.sendTextMessage(room.id, "parent message")
+        val withAtt = engine.sendEncryptedAttachment(
+            roomId = room.id,
+            filename = "spec.pdf",
+            mimeType = "application/pdf",
+            plaintextBytes = "pdf-bytes".toByteArray(),
+            caption = "initial caption",
+            replyToId = parent.id,
+        )
+        assertEquals(parent.id, withAtt.replyToId)
+        assertEquals(1, withAtt.attachments().size)
+
+        val edited = engine.editMessage(room.id, withAtt.id, "updated caption")
+        assertEquals("updated caption", edited.body)
+        assertEquals(parent.id, edited.replyToId)
+        assertEquals(1, edited.attachments().size)
+        assertEquals("spec.pdf", edited.attachments().single().name)
+    }
+
+    @Test
+    fun syncRoomPageClearsCachedUnreadCountAfterMarkRead() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("unread-clear")
+
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        writer.sendTextMessage(room.id, "hello unread")
+        // Simulate server bootstrap reporting 1 unread message at seq 1.
+        chatApi.rooms[room.id] = chatApi.rooms.getValue(room.id).copy(lastSeq = 1L, lastReadSeq = 0L, unreadCount = 1)
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        assertEquals(1, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+
+        reader.syncRoomPage(room.id)
+        val updatedRoom = reader.cachedRooms().single { it.id == room.id }
+        assertEquals(0, updatedRoom.unreadCount)
+        assertEquals(1L, updatedRoom.lastReadSeq)
+    }
+
+    @Test
+    fun syncRoomPageRetriesFailedMarkReadOnSubsequentSync() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("unread-retry")
+
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        writer.sendTextMessage(room.id, "hello transient failure")
+        chatApi.rooms[room.id] = chatApi.rooms.getValue(room.id).copy(lastSeq = 1L, lastReadSeq = 0L, unreadCount = 1)
+        chatApi.markReadFailuresRemaining = 1
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        assertEquals(1, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+
+        // First sync fetches seq 1 and advances syncedSeqByRoom, but markRead fails transiently.
+        reader.syncRoomPage(room.id)
+        val afterFailure = reader.cachedRooms().single { it.id == room.id }
+        assertEquals(1, afterFailure.unreadCount)
+        assertEquals(0L, afterFailure.lastReadSeq)
+        assertEquals(1, chatApi.markReadCalls.size)
+
+        // Second sync receives no new messages, yet retries markRead(seq=1) and clears unreadCount.
+        reader.syncRoomPage(room.id)
+        val afterRetry = reader.cachedRooms().single { it.id == room.id }
+        assertEquals(0, afterRetry.unreadCount)
+        assertEquals(1L, afterRetry.lastReadSeq)
+        assertEquals(2, chatApi.markReadCalls.size)
+        assertEquals(room.id to 1L, chatApi.markReadCalls.last())
+
+        // Third sync with no new messages and unread already cleared does not repeat markRead.
+        reader.syncRoomPage(room.id)
+        assertEquals(2, chatApi.markReadCalls.size)
+    }
+
+    @Test
+    fun sendEncryptedAttachmentRejectsPayloadsExceedingInMemoryUploadCap() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("cap")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val oversized = ByteArray(ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES + 1)
+        assertThrows(IllegalArgumentException::class.java) {
+            engine.sendEncryptedAttachment(
+                roomId = room.id,
+                filename = "huge.bin",
+                mimeType = "application/octet-stream",
+                plaintextBytes = oversized,
+            )
+        }
+        assertTrue(chatApi.attachments.isEmpty())
+    }
+
+    @Test
+    fun downloadAndDecryptAttachmentRejectsPayloadsExceedingInMemoryDownloadCapBeforeFetching() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val downloads = AtomicInteger(0)
+        val chatApi = object : FakeChatServer() {
+            override fun downloadAttachment(attachmentId: String, maxBytes: Int): ByteArray {
+                downloads.incrementAndGet()
+                return super.downloadAttachment(attachmentId, maxBytes)
+            }
+        }
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val oversizedPlaintext = ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES + 1
+        val oversizedDescriptor = org.kysecurity.messages.core.crypto.FileAttachmentDescriptor(
+            blob = org.kysecurity.messages.core.crypto.SealedBlobDescriptor(
+                attachmentId = "att_huge",
+                keyBase64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                noncePrefixBase64 = "AAAAAAAAAA==",
+                chunkSize = org.kysecurity.messages.core.crypto.AttachmentCipher.DEFAULT_CHUNK_SIZE,
+                sha256Hex = "0".repeat(64),
+                ciphertextSize = org.kysecurity.messages.core.crypto.AttachmentCipher.ciphertextSize(oversizedPlaintext),
+                plaintextSize = oversizedPlaintext,
+            ),
+            name = "huge.bin",
+            mimeType = "application/octet-stream",
+        )
+        assertFalse(ChatEngine.isWithinInMemoryAttachmentLimit(oversizedDescriptor))
+        assertThrows(IllegalArgumentException::class.java) {
+            engine.downloadAndDecryptAttachment(oversizedDescriptor)
+        }
+        assertEquals(0, downloads.get())
+    }
+
+    @Test
+    fun loadOlderMessagesUsesOldestSyncedBoundaryWhenLocalSendPrecededFirstSync() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("history-boundary")
+
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Local client sends seq 1 before ever syncing the room.
+        local.sendTextMessage(room.id, "local-1")
+        // Remote peer sends seqs 2..10 while local has not yet synced.
+        for (i in 2..10) {
+            remote.sendTextMessage(room.id, "remote-$i")
+        }
+
+        // First sync with page size 4 fetches latest 4 messages (7..10) alongside cached seq 1.
+        val first = local.syncRoomPage(room.id, limit = 4)
+        assertTrue(first.hasMore)
+        assertEquals(listOf(1L, 7L, 8L, 9L, 10L), first.messages.map { it.seq })
+
+        // loadOlderMessages must paginate from oldest synced seq (7), NOT min cached seq (1).
+        val older1 = local.loadOlderMessages(room.id, limit = 4)
+        assertTrue(older1.hasMore)
+        assertEquals(listOf(1L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L), older1.messages.map { it.seq })
+
+        val older2 = local.loadOlderMessages(room.id, limit = 4)
+        assertFalse(older2.hasMore)
+        assertEquals((1L..10L).toList(), older2.messages.map { it.seq })
+    }
+
+    @Test
+    fun syncRoomPageBoundsMarkReadToContiguousSyncedSeqWhenCatchupHitsPageCap() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("bounded-read")
+
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Establish initial syncedSeq = 1.
+        remote.sendTextMessage(room.id, "msg-1")
+        local.syncBootstrap()
+        local.syncRoomPage(room.id, limit = 2)
+        assertEquals(1L, chatApi.markReadCalls.last().second)
+
+        // 45 incoming messages (seqs 2..46) exceed MAX_CATCHUP_PAGES (20) * limit (2) = 40.
+        for (i in 2..46) {
+            remote.sendTextMessage(room.id, "msg-$i")
+        }
+        // Local client also sends seq 47, which is cached locally past the unsynced gap.
+        local.sendTextMessage(room.id, "local-47")
+        chatApi.rooms[room.id] = chatApi.rooms.getValue(room.id).copy(lastSeq = 47L, lastReadSeq = 1L, unreadCount = 46)
+        local.syncBootstrap()
+
+        // First catch-up fetches seqs 2..41 (40 messages); markRead must stop at 41, never 47.
+        local.syncRoomPage(room.id, limit = 2)
+        assertEquals(41L, chatApi.markReadCalls.last().second)
+        val midRoom = local.cachedRooms().single { it.id == room.id }
+        assertEquals(41L, midRoom.lastReadSeq)
+        assertTrue(midRoom.unreadCount > 0)
+
+        // Next sync fetches remaining seqs 42..47 and advances markRead to 47.
+        local.syncRoomPage(room.id, limit = 2)
+        assertEquals(47L, chatApi.markReadCalls.last().second)
+        val finalRoom = local.cachedRooms().single { it.id == room.id }
+        assertEquals(47L, finalRoom.lastReadSeq)
+        assertEquals(0, finalRoom.unreadCount)
+    }
+
+    @Test
+    fun syncRoomPageDoesNotResurrectMessageDeletedConcurrentlyBeforeMerge() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val fetchedLatch = CountDownLatch(1)
+        val releaseMergeLatch = CountDownLatch(1)
+        var pauseNextSync = false
+        val chatApi = object : FakeChatServer() {
+            override fun listMessages(roomId: String, beforeSeq: Long, afterSeq: Long, limit: Int): MessagePage {
+                val page = super.listMessages(roomId, beforeSeq, afterSeq, limit)
+                if (pauseNextSync) {
+                    pauseNextSync = false
+                    fetchedLatch.countDown()
+                    assertTrue("Timed out waiting for concurrent delete", releaseMergeLatch.await(5, TimeUnit.SECONDS))
+                }
+                return page
+            }
+        }
+        val room = chatApi.createChannel("concurrent-delete")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val msg = engine.sendTextMessage(room.id, "ephemeral secret")
+        // Pause the first sync right after listMessages returns the pre-delete wire message.
+        pauseNextSync = true
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val syncFuture = executor.submit<RoomSyncPage> { engine.syncRoomPage(room.id) }
+            assertTrue("Sync did not reach fetch pause", fetchedLatch.await(5, TimeUnit.SECONDS))
+
+            // Delete the message concurrently before syncRoomPage acquires cacheLock to commit.
+            engine.deleteMessage(room.id, msg.id)
+            releaseMergeLatch.countDown()
+
+            val page = syncFuture.get(5, TimeUnit.SECONDS)
+            val afterSync = page.messages.single { it.id == msg.id }
+            assertEquals(DecryptState.DELETED, afterSync.state)
+            assertEquals("", afterSync.body)
+            val cached = engine.cachedMessages(room.id).single { it.id == msg.id }
+            assertEquals(DecryptState.DELETED, cached.state)
+            assertEquals("", cached.body)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun syncBootstrapDoesNotEvictRoomCreatedConcurrently() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val fetchedLatch = CountDownLatch(1)
+        val releaseBootstrapLatch = CountDownLatch(1)
+        var pauseNextBootstrap = false
+        val chatApi = object : FakeChatServer() {
+            override fun bootstrap(): BootstrapPayload {
+                val payload = super.bootstrap()
+                if (pauseNextBootstrap) {
+                    pauseNextBootstrap = false
+                    fetchedLatch.countDown()
+                    assertTrue("Timed out waiting for concurrent createChannel", releaseBootstrapLatch.await(5, TimeUnit.SECONDS))
+                }
+                return payload
+            }
+        }
+        val existingRoom = chatApi.createChannel("general")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        pauseNextBootstrap = true
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val bootFuture = executor.submit<List<RoomSummary>> { engine.syncBootstrap() }
+            assertTrue("Bootstrap did not reach fetch pause", fetchedLatch.await(5, TimeUnit.SECONDS))
+
+            // Create a new channel and send a message while the older bootstrap response is in flight.
+            val created = engine.createChannel("brand-new")
+            val sent = engine.sendTextMessage(created.id, "first message")
+            releaseBootstrapLatch.countDown()
+
+            val returnedRooms = bootFuture.get(5, TimeUnit.SECONDS)
+            assertTrue(returnedRooms.any { it.id == existingRoom.id })
+            assertTrue(returnedRooms.any { it.id == created.id })
+            assertTrue(engine.cachedRooms().any { it.id == created.id })
+            assertEquals(listOf(sent.id), engine.cachedMessages(created.id).map { it.id })
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun syncBootstrapRejectsStaleOverlappingResponseAfterNewerBootstrapCommits() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val firstBootstrapFetched = CountDownLatch(1)
+        val releaseFirstBootstrap = CountDownLatch(1)
+        val bootstrapCallCount = AtomicInteger(0)
+        val chatApi = object : FakeChatServer() {
+            override fun bootstrap(): BootstrapPayload {
+                val callNum = bootstrapCallCount.incrementAndGet()
+                val payload = super.bootstrap()
+                if (callNum == 1) {
+                    firstBootstrapFetched.countDown()
+                    assertTrue("Timed out waiting for second bootstrap", releaseFirstBootstrap.await(5, TimeUnit.SECONDS))
+                }
+                return payload
+            }
+        }
+        val existingRoom = chatApi.createChannel("general")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            // Start bootstrap #1 before the new channel exists.
+            val staleFuture = executor.submit<List<RoomSummary>> { engine.syncBootstrap() }
+            assertTrue(firstBootstrapFetched.await(5, TimeUnit.SECONDS))
+
+            // Create channel + message, then run bootstrap #2 to completion (clearing localRoomCreations).
+            val created = engine.createChannel("new-room")
+            val sent = engine.sendTextMessage(created.id, "keep me")
+            engine.syncBootstrap()
+
+            // Release stale bootstrap #1; it must be rejected instead of evicting new-room.
+            releaseFirstBootstrap.countDown()
+            val staleResult = staleFuture.get(5, TimeUnit.SECONDS)
+            assertTrue(staleResult.any { it.id == existingRoom.id })
+            assertTrue(staleResult.any { it.id == created.id })
+            assertTrue(engine.cachedRooms().any { it.id == created.id })
+            assertEquals(listOf(sent.id), engine.cachedMessages(created.id).map { it.id })
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun syncRoomPageBoundsReconciliationBatchSizeAndRotatesOlderHistory() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val stateBatches = ArrayList<List<String>>()
+        val chatApi = object : FakeChatServer() {
+            override fun messageStates(ids: List<String>): List<MessageFreshness> {
+                stateBatches += ids
+                return super.messageStates(ids)
+            }
+        }
+        val room = chatApi.createChannel("large-history")
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Populate 140 messages (> MAX_RECONCILE_PER_SYNC = 100) and load all into local cache.
+        val allMsgs = (1..140).map { i -> remote.sendTextMessage(room.id, "msg-$i") }
+        local.syncRoomPage(room.id, limit = 50)
+        local.loadOlderMessages(room.id, limit = 50)
+        local.loadOlderMessages(room.id, limit = 50)
+        assertEquals(140, local.cachedMessages(room.id).size)
+
+        // Delete the very oldest message (msg-1) remotely and clear recorded state batches.
+        remote.deleteMessage(room.id, allMsgs.first().id)
+        stateBatches.clear()
+
+        // First sync reconciles at most MAX_RECONCILE_PER_SYNC (100) IDs: 50 newest + 50 older.
+        local.syncRoomPage(room.id, limit = 50)
+        assertEquals(1, stateBatches.size)
+        assertEquals(ChatEngine.MAX_RECONCILE_PER_SYNC, stateBatches.single().size)
+
+        // Second sync rotates through the remaining older slice and reconciles msg-1 as DELETED.
+        local.syncRoomPage(room.id, limit = 50)
+        assertEquals(2, stateBatches.size)
+        assertEquals(ChatEngine.MAX_RECONCILE_PER_SYNC, stateBatches[1].size)
+        assertEquals(DecryptState.DELETED, local.cachedMessages(room.id).first { it.id == allMsgs.first().id }.state)
+    }
+
+    @Test
+    fun closedEngineDoesNotWriteOverNewEngineSharingAccountStorageLock() {
+        val keyServer = StubKeyServer()
+        val cryptoStorage = InMemoryCryptoStorage()
+        val cryptoLock = java.util.concurrent.locks.ReentrantLock()
+        val oldCrypto = CryptoEngine.open("usr_alice", keyServer, cryptoStorage, publish = true, storageLock = cryptoLock)
+        oldCrypto.setupIdentity()
+        val sendStarted = CountDownLatch(1)
+        val releaseSend = CountDownLatch(1)
+        val sharedStorage = InMemoryChatStorage()
+        val sharedLock = java.util.concurrent.locks.ReentrantLock()
+        val chatApi = object : FakeChatServer() {
+            var pauseFirstSend = true
+            override fun sendMessage(
+                roomId: String,
+                ciphertextEnvelope: String,
+                replyToId: String?,
+                idempotencyKey: String?,
+                attachmentIds: List<String>,
+            ): WireMessage {
+                val wire = super.sendMessage(roomId, ciphertextEnvelope, replyToId, idempotencyKey, attachmentIds)
+                if (pauseFirstSend) {
+                    pauseFirstSend = false
+                    sendStarted.countDown()
+                    assertTrue(releaseSend.await(5, TimeUnit.SECONDS))
+                }
+                return wire
+            }
+        }
+        val room = chatApi.createChannel("teardown-race")
+        val oldEngine = ChatEngine("usr_alice", chatApi, oldCrypto, sharedStorage, sharedLock)
+        oldEngine.syncBootstrap()
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val inFlightSend = executor.submit<CachedMessage> {
+                oldEngine.sendTextMessage(room.id, "from old engine")
+            }
+            assertTrue(sendStarted.await(5, TimeUnit.SECONDS))
+
+            // Simulate sign-out tearing down oldEngine and sign-in creating newEngine for the same account.
+            oldEngine.close()
+            val newCrypto = CryptoEngine.open("usr_alice", keyServer, cryptoStorage, publish = false, storageLock = cryptoLock)
+            val newEngine = ChatEngine("usr_alice", chatApi, newCrypto, sharedStorage, sharedLock)
+            val newMsg = newEngine.sendTextMessage(room.id, "from new engine")
+
+            // Release the old engine's blocked HTTP send; its closed fence must prevent cache writes.
+            releaseSend.countDown()
+            runCatching { inFlightSend.get(5, TimeUnit.SECONDS) }
+
+            val cachedIds = newEngine.cachedMessages(room.id).map { it.id }
+            assertEquals(listOf(newMsg.id), cachedIds)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun syncBootstrapAndSyncRoomPageSkipStorageReadsAndWritesWhenUnchanged() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("idle-poll")
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        remote.sendTextMessage(room.id, "hello steady state")
+
+        val delegate = InMemoryChatStorage()
+        val loads = AtomicInteger(0)
+        val saves = AtomicInteger(0)
+        val countingStorage = object : ChatStorage {
+            override fun load(): ChatSnapshot {
+                loads.incrementAndGet()
+                return delegate.load()
+            }
+            override fun save(snapshot: ChatSnapshot) {
+                saves.incrementAndGet()
+                delegate.save(snapshot)
+            }
+            override fun clear() = delegate.clear()
+        }
+
+        val engine = ChatEngine("usr_alice", chatApi, crypto, countingStorage)
+        // Initial bootstrap + room sync populate the cache and persist once per actual change.
+        engine.syncBootstrap()
+        engine.syncRoomPage(room.id)
+        val loadsAfterInitial = loads.get()
+        val savesAfterInitial = saves.get()
+        assertEquals(1, loadsAfterInitial)
+        assertTrue(savesAfterInitial >= 1)
+
+        // Repeated foreground polls with no new server changes perform zero disk reloads or saves.
+        repeat(5) {
+            engine.syncBootstrap()
+            engine.syncRoomPage(room.id)
+        }
+        assertEquals(loadsAfterInitial, loads.get())
+        assertEquals(savesAfterInitial, saves.get())
+    }
+
+    @Test
+    fun retiredCryptoEngineDelayedPublishKeysDoesNotOverwriteNewerRatchetOrDeviceListEpoch() {
+        val sharedStorage = InMemoryCryptoStorage()
+        val sharedCryptoLock = java.util.concurrent.locks.ReentrantLock()
+        val uploadEntered = CountDownLatch(1)
+        val releaseUpload = CountDownLatch(1)
+        val keyServer = object : StubKeyServer() {
+            var pauseNextUpload = false
+            override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
+                if (pauseNextUpload) {
+                    pauseNextUpload = false
+                    uploadEntered.countDown()
+                    assertTrue(releaseUpload.await(5, TimeUnit.SECONDS))
+                }
+                return super.uploadKeys(request)
+            }
+        }
+
+        // Open initial crypto engine, publish keys, and establish verified identity.
+        val oldCrypto = CryptoEngine.open(
+            userId = "usr_alice",
+            server = keyServer,
+            storage = sharedStorage,
+            publish = true,
+            storageLock = sharedCryptoLock,
+        )
+        oldCrypto.setupIdentity()
+
+        // Start a slow publishKeys() on oldCrypto and pause inside server.uploadKeys().
+        keyServer.pauseNextUpload = true
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val delayedPublish = executor.submit<Throwable?> {
+                try {
+                    oldCrypto.publishKeys()
+                    null
+                } catch (t: Throwable) {
+                    t
+                }
+            }
+            assertTrue("publishKeys did not reach upload pause", uploadEntered.await(5, TimeUnit.SECONDS))
+
+            // Simulate sign-out retiring oldCrypto and same-account sign-in opening newCrypto.
+            oldCrypto.close()
+            val newCrypto = CryptoEngine.open(
+                userId = "usr_alice",
+                server = keyServer,
+                storage = sharedStorage,
+                publish = false,
+                storageLock = sharedCryptoLock,
+            )
+
+            // Advance persisted ratchet state & device-list high-water mark via newCrypto.
+            val chatApi = FakeChatServer()
+            val room = chatApi.createChannel("crypto-fence")
+            val newChat = ChatEngine("usr_alice", chatApi, newCrypto, InMemoryChatStorage())
+            val msg1 = newChat.sendTextMessage(room.id, "ratchet-step-1")
+            val msg2 = newChat.sendTextMessage(room.id, "ratchet-step-2")
+            val snapBeforeDelayed = sharedStorage.load()
+            val outboundBefore = snapBeforeDelayed.outboundSessions[room.id]
+            assertNotNull(outboundBefore)
+            // Bump persisted device-list epoch to simulate a newer revocation epoch on newCrypto.
+            val elevatedEpoch = 42L
+            val highWaterKey = snapBeforeDelayed.trustState.listMarks.keys.firstOrNull()
+                ?: "tenant_test\nusr_alice"
+            val elevatedMark = org.kysecurity.messages.core.crypto.ListHighWaterMark(
+                epoch = elevatedEpoch,
+                digest = "a".repeat(64),
+                forked = false,
+            )
+            snapBeforeDelayed.trustState.listMarks[highWaterKey] = elevatedMark
+            snapBeforeDelayed.trustState.pinnedMasters["usr_bob"] = "b".repeat(64)
+            sharedStorage.save(snapBeforeDelayed)
+
+            // Release oldCrypto's delayed uploadKeys(); its closed fence must abort before saving.
+            releaseUpload.countDown()
+            val err = delayedPublish.get(5, TimeUnit.SECONDS)
+            assertTrue("Expected closed fence exception, got $err", err is IllegalStateException)
+
+            // Persisted outbound ratchet, contact pins, and device-list high-water mark must remain intact.
+            val snapAfter = sharedStorage.load()
+            assertEquals(elevatedMark, snapAfter.trustState.listMarks[highWaterKey])
+            assertEquals("b".repeat(64), snapAfter.trustState.pinnedMasters["usr_bob"])
+            assertEquals(outboundBefore, snapAfter.outboundSessions[room.id])
+            assertEquals("ratchet-step-1", msg1.body)
+            assertEquals("ratchet-step-2", msg2.body)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun dmMembershipMismatchBlocksTextAttachmentAndEditBeforeKeyDistribution() {
+        val queriedUsers = ArrayList<List<String>>()
+        val keyServer = object : StubKeyServer() {
+            override fun queryKeys(userIds: List<String>): KeyQueryBatch {
+                queriedUsers += userIds
+                return super.queryKeys(userIds)
+            }
+        }
+        val crypto = CryptoEngine.open("usr_alice", keyServer, InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val storage = InMemoryChatStorage()
+        val engine = ChatEngine("usr_alice", chatApi, crypto, storage)
+
+        // Start a DM bound to usr_bob and send one legitimate message while membership matches.
+        val dm = engine.startDm("usr_bob")
+        val original = engine.sendTextMessage(dm.id, "legit dm message")
+
+        // Server omits the DM during bootstrap, then re-adds the same room ID; the established
+        // DM peer binding must survive both bootstrap omission and engine reopening.
+        val savedDm = chatApi.rooms.remove(dm.id)!!
+        engine.syncBootstrap()
+        assertTrue(engine.cachedRooms().none { it.id == dm.id })
+        chatApi.rooms[dm.id] = savedDm
+        val reopenedEngine = ChatEngine("usr_alice", chatApi, crypto, storage)
+
+        // Compromised server tries three membership attacks: extra member, swapped peer, and kind downgrade.
+        val attacks: List<Pair<String, () -> Unit>> = listOf(
+            "injected-extra-member" to {
+                chatApi.rooms[dm.id] = chatApi.rooms.getValue(dm.id).copy(kind = "dm")
+                chatApi.roomMembers[dm.id] = listOf("usr_alice", "usr_bob", "usr_mallory")
+            },
+            "swapped-peer" to {
+                chatApi.rooms[dm.id] = chatApi.rooms.getValue(dm.id).copy(kind = "dm")
+                chatApi.roomMembers[dm.id] = listOf("usr_alice", "usr_mallory")
+            },
+            "downgraded-to-channel" to {
+                chatApi.rooms[dm.id] = chatApi.rooms.getValue(dm.id).copy(kind = "channel")
+                chatApi.roomMembers[dm.id] = listOf("usr_alice", "usr_bob", "usr_mallory")
+            },
+        )
+        for ((label, tamper) in attacks) {
+            tamper()
+            queriedUsers.clear()
+            chatApi.attachments.clear()
+
+            assertThrows("Text send must fail for $label", IllegalStateException::class.java) {
+                reopenedEngine.sendTextMessage(dm.id, "should not distribute keys")
+            }
+            assertThrows("Attachment send must fail for $label", IllegalStateException::class.java) {
+                reopenedEngine.sendEncryptedAttachment(dm.id, "secret.txt", "text/plain", "secret".toByteArray())
+            }
+            assertThrows("Edit must fail for $label", IllegalStateException::class.java) {
+                reopenedEngine.editMessage(dm.id, original.id, "edited text")
+            }
+            assertTrue("No key queries allowed before DM membership check for $label", queriedUsers.isEmpty())
+            assertTrue("No attachment upload allowed before DM membership check for $label", chatApi.attachments.isEmpty())
+        }
+    }
+
+    @Test
+    fun sendTextMessageAndAttachmentReuseCallerIdempotencyKeyAcrossRetries() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("idempotency")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        engine.sendTextMessage(room.id, "retryable text", idempotencyKey = "ref-text-1")
+        engine.sendTextMessage(room.id, "retryable text", idempotencyKey = "ref-text-1")
+        engine.sendEncryptedAttachment(
+            roomId = room.id,
+            filename = "doc.txt",
+            mimeType = "text/plain",
+            plaintextBytes = "abc".toByteArray(),
+            idempotencyKey = "ref-att-1",
+        )
+        engine.sendEncryptedAttachment(
+            roomId = room.id,
+            filename = "doc.txt",
+            mimeType = "text/plain",
+            plaintextBytes = "abc".toByteArray(),
+            idempotencyKey = "ref-att-1",
+        )
+        assertEquals(listOf("ref-text-1", "ref-text-1", "ref-att-1", "ref-att-1"), chatApi.sentIdempotencyKeys)
+    }
+
+    @Test
+    fun concurrentInitialRoomSyncsSerializeWithoutCreatingHistoryGap() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val baseApi = FakeChatServer()
+        val room = baseApi.createChannel("concurrent-init-sync")
+        val writer = ChatEngine("usr_alice", baseApi, crypto, InMemoryChatStorage())
+
+        // Seed messages 1..3 before the first sync starts.
+        for (i in 1..3) {
+            writer.sendTextMessage(room.id, "msg-$i")
+        }
+
+        val firstFetchEntered = CountDownLatch(1)
+        val allowFirstFetchToReturn = CountDownLatch(1)
+        val listCalls = AtomicInteger(0)
+        val gatingApi = object : ChatServerClient by baseApi {
+            override fun listMessages(
+                roomId: String,
+                beforeSeq: Long,
+                afterSeq: Long,
+                limit: Int,
+            ): MessagePage {
+                val callNum = listCalls.incrementAndGet()
+                val page = baseApi.listMessages(roomId, beforeSeq, afterSeq, limit)
+                if (callNum == 1) {
+                    firstFetchEntered.countDown()
+                    assertTrue(allowFirstFetchToReturn.await(5, TimeUnit.SECONDS))
+                }
+                return page
+            }
+        }
+
+        val reader = ChatEngine("usr_alice", gatingApi, crypto, InMemoryChatStorage())
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val firstFuture = pool.submit<RoomSyncPage> { reader.syncRoomPage(room.id, limit = 3) }
+            assertTrue(firstFetchEntered.await(5, TimeUnit.SECONDS))
+
+            // Burst of messages 4..9 arrives while the first initial sync is in flight.
+            for (i in 4..9) {
+                writer.sendTextMessage(room.id, "msg-$i")
+            }
+
+            // A second concurrent initial sync starts while the first is still running.
+            val secondFuture = pool.submit<RoomSyncPage> { reader.syncRoomPage(room.id, limit = 3) }
+            Thread.sleep(60)
+            allowFirstFetchToReturn.countDown()
+
+            firstFuture.get(5, TimeUnit.SECONDS)
+            val secondResult = secondFuture.get(5, TimeUnit.SECONDS)
+
+            // Serializing per-room sync means the first sync commits 1..3 and the second runs
+            // afterSeq=3 to fetch 4..9 contiguously, leaving zero history gap.
+            assertEquals((1L..9L).toList(), secondResult.messages.map { it.seq })
+            assertEquals((1L..9L).toList(), reader.cachedMessages(room.id).map { it.seq })
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun searchPrunePreventsStaleInFlightFetchFromResurrectingDeletedOrPurgedMessage() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val baseApi = FakeChatServer()
+        val room = baseApi.createChannel("search-resurrection")
+        val writer = ChatEngine("usr_alice", baseApi, crypto, InMemoryChatStorage())
+
+        val deletedMsg = writer.sendTextMessage(room.id, "deleted secret needle")
+        val purgedMsg = writer.sendTextMessage(room.id, "purged secret needle")
+        val keptMsg = writer.sendTextMessage(room.id, "kept latest message")
+
+        // Seed reader with seq 1..3 cached, then test both deleted and purged pruning against a
+        // stale concurrent fetch that captured pre-deletion wire payloads before pruning finished.
+        val staleLoadEntered = CountDownLatch(1)
+        val allowStaleLoadCommit = CountDownLatch(1)
+        val gatingApi = object : ChatServerClient by baseApi {
+            override fun listMessages(
+                roomId: String,
+                beforeSeq: Long,
+                afterSeq: Long,
+                limit: Int,
+            ): MessagePage {
+                val page = baseApi.listMessages(roomId, beforeSeq, afterSeq, limit)
+                if (beforeSeq > 0L) {
+                    staleLoadEntered.countDown()
+                    assertTrue(allowStaleLoadCommit.await(5, TimeUnit.SECONDS))
+                }
+                return page
+            }
+        }
+
+        val reader = ChatEngine("usr_alice", gatingApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        reader.syncRoomPage(room.id, limit = 10)
+        assertEquals(2, reader.searchOnDevice("secret needle").size)
+
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            // Start an explicit older-page fetch that captures seq 1..2 BEFORE deletion/purge.
+            val staleFuture = pool.submit<RoomSyncPage> {
+                reader.loadOlderMessages(room.id, limit = 10, beforeSeq = keptMsg.seq)
+            }
+            assertTrue(staleLoadEntered.await(5, TimeUnit.SECONDS))
+
+            // Server now marks deletedMsg deleted and hard-purges purgedMsg from messageStates.
+            baseApi.deleteMessage(room.id, deletedMsg.id)
+            baseApi.messagesByRoom[room.id]?.removeIf { it.id == purgedMsg.id }
+
+            // Search pruning runs while the stale fetch is paused before committing its cache write.
+            assertTrue(reader.searchOnDevice("secret needle").isEmpty())
+
+            // Now let the stale pre-deletion fetch commit.
+            allowStaleLoadCommit.countDown()
+            staleFuture.get(5, TimeUnit.SECONDS)
+
+            val byId = reader.cachedMessages(room.id).associateBy { it.id }
+            assertEquals(DecryptState.DELETED, byId.getValue(deletedMsg.id).state)
+            assertEquals("", byId.getValue(deletedMsg.id).body)
+            val purgedEntry = byId[purgedMsg.id]
+            if (purgedEntry != null) {
+                assertEquals(DecryptState.DELETED, purgedEntry.state)
+                assertEquals("", purgedEntry.body)
+            }
+            assertEquals(DecryptState.DECRYPTED, byId.getValue(keptMsg.id).state)
+            assertTrue(reader.searchOnDevice("secret needle").isEmpty())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun metadataAndSingleRoomUpdatesUseTargetedStorageSavesWithoutFullSerialization() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val roomA = chatApi.createChannel("targeted-a")
+        val roomB = chatApi.createChannel("targeted-b")
+
+        val fullSaves = AtomicInteger(0)
+        val metadataSaves = AtomicInteger(0)
+        val roomSaves = ArrayList<Set<String>>()
+        val backing = InMemoryChatStorage()
+        val trackingStorage = object : ChatStorage {
+            override fun load(): ChatSnapshot = backing.load()
+
+            override fun save(snapshot: ChatSnapshot) {
+                fullSaves.incrementAndGet()
+                backing.save(snapshot)
+            }
+
+            override fun saveMetadata(snapshot: ChatSnapshot) {
+                metadataSaves.incrementAndGet()
+                backing.save(snapshot)
+            }
+
+            override fun saveRooms(snapshot: ChatSnapshot, dirtyRoomIds: Set<String>) {
+                roomSaves += dirtyRoomIds
+                backing.save(snapshot)
+            }
+
+            override fun clear() = backing.clear()
+        }
+
+        val engine = ChatEngine("usr_alice", chatApi, crypto, trackingStorage)
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Metadata-only bootstrap refresh uses saveMetadata, never touching per-room history.
+        engine.syncBootstrap()
+        assertEquals(0, fullSaves.get())
+        assertEquals(1, metadataSaves.get())
+        assertTrue(roomSaves.isEmpty())
+
+        // Remote message in roomA -> syncRoomPage saves only roomA messages + metadata markRead.
+        writer.sendTextMessage(roomA.id, "hello room A")
+        metadataSaves.set(0)
+        roomSaves.clear()
+        engine.syncRoomPage(roomA.id)
+        assertEquals(0, fullSaves.get())
+        assertEquals(listOf(setOf(roomA.id)), roomSaves)
+        assertEquals(1, metadataSaves.get())
+
+        // Send, edit, and delete in roomB only ever dirty roomB (never roomA, zero full saves).
+        metadataSaves.set(0)
+        roomSaves.clear()
+        val msgB = engine.sendTextMessage(roomB.id, "hello room B")
+        engine.editMessage(roomB.id, msgB.id, "edited room B")
+        engine.deleteMessage(roomB.id, msgB.id)
+        assertEquals(0, fullSaves.get())
+        assertEquals(0, metadataSaves.get())
+        assertEquals(listOf(setOf(roomB.id), setOf(roomB.id), setOf(roomB.id)), roomSaves)
+    }
+
+    @Test
+    fun delayedSendResponsesDoNotOverwriteDeletionTombstone() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val baseApi = FakeChatServer()
+        val room = baseApi.createChannel("delayed-send")
+
+        var releaseResponse: CountDownLatch? = null
+        var sendRecorded: CountDownLatch? = null
+        val gatingApi = object : ChatServerClient by baseApi {
+            override fun sendMessage(
+                roomId: String,
+                ciphertextEnvelope: String,
+                replyToId: String?,
+                idempotencyKey: String?,
+                attachmentIds: List<String>,
+            ): WireMessage {
+                val wire = baseApi.sendMessage(roomId, ciphertextEnvelope, replyToId, idempotencyKey, attachmentIds)
+                sendRecorded?.countDown()
+                releaseResponse?.let { assertTrue(it.await(5, TimeUnit.SECONDS)) }
+                return wire
+            }
+        }
+
+        val engine = ChatEngine("usr_alice", gatingApi, crypto, InMemoryChatStorage())
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            // 1) Delayed text send response arrives after sync + delete.
+            val textSent = CountDownLatch(1)
+            val textRelease = CountDownLatch(1)
+            sendRecorded = textSent
+            releaseResponse = textRelease
+            val textFuture = pool.submit<CachedMessage> { engine.sendTextMessage(room.id, "ephemeral text") }
+            assertTrue(textSent.await(5, TimeUnit.SECONDS))
+            val textMsg = engine.syncRoomPage(room.id).messages.single()
+            engine.deleteMessage(room.id, textMsg.id)
+            textRelease.countDown()
+            textFuture.get(5, TimeUnit.SECONDS)
+            val cachedText = engine.cachedMessages(room.id).single { it.id == textMsg.id }
+            assertEquals(DecryptState.DELETED, cachedText.state)
+            assertEquals("", cachedText.body)
+
+            // 2) Delayed attachment send response arrives after sync + delete.
+            val attSent = CountDownLatch(1)
+            val attRelease = CountDownLatch(1)
+            sendRecorded = attSent
+            releaseResponse = attRelease
+            val attFuture = pool.submit<CachedMessage> {
+                engine.sendEncryptedAttachment(room.id, "secret.txt", "text/plain", "secret".toByteArray(), caption = "cap")
+            }
+            assertTrue(attSent.await(5, TimeUnit.SECONDS))
+            val attMsg = engine.syncRoomPage(room.id).messages.single { it.id != textMsg.id }
+            engine.deleteMessage(room.id, attMsg.id)
+            attRelease.countDown()
+            attFuture.get(5, TimeUnit.SECONDS)
+            val cachedAtt = engine.cachedMessages(room.id).single { it.id == attMsg.id }
+            assertEquals(DecryptState.DELETED, cachedAtt.state)
+            assertEquals("", cachedAtt.body)
+            assertNull(cachedAtt.filesJson)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun senderIdentityFormatBindsVerifiedIdAndKeepsServerDisplayNameSecondary() {
+        val spoofed = SenderIdentityFormat.format(senderId = "usr_mallory", senderName = "Alice")
+        assertEquals("usr_mallory", spoofed.verifiedId)
+        assertEquals("Alice", spoofed.unverifiedDisplayName)
+        assertEquals("usr_mallory (Alice)", spoofed.inlineLabel())
+
+        val identical = SenderIdentityFormat.format(senderId = "usr_alice", senderName = "usr_alice")
+        assertEquals("usr_alice", identical.verifiedId)
+        assertNull(identical.unverifiedDisplayName)
+        assertEquals("usr_alice", identical.inlineLabel())
+
+        val blank = SenderIdentityFormat.format(senderId = "usr_bob", senderName = "   ")
+        assertEquals("usr_bob", blank.verifiedId)
+        assertNull(blank.unverifiedDisplayName)
+        assertEquals("usr_bob", blank.inlineLabel())
+    }
+
+    @Test
+    fun syncRoomPageWithMarkReadFalseDefersReadReceiptUntilExplicitAcknowledge() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("deferred-read")
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val m1 = writer.sendTextMessage(room.id, "first")
+        val m2 = writer.sendTextMessage(room.id, "second")
+        chatApi.rooms[room.id] = chatApi.rooms.getValue(room.id).copy(
+            lastSeq = m2.seq,
+            lastReadSeq = 0L,
+            unreadCount = 2,
+        )
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        chatApi.markReadCalls.clear()
+
+        // Syncing with markRead = false fetches messages without clearing unread state and exposes syncedSeq.
+        val page = reader.syncRoomPage(room.id, markRead = false)
+        assertEquals(listOf(m1.seq, m2.seq), page.messages.map { it.seq })
+        assertEquals(m2.seq, page.syncedSeq)
+        assertEquals(m2.seq, reader.cachedRoomPage(room.id).syncedSeq)
+        assertTrue(chatApi.markReadCalls.isEmpty())
+        assertEquals(2, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+
+        // Explicit visibility-gated acknowledgement respects maxSeq and never exceeds syncedSeq.
+        assertTrue(reader.markRoomReadUpToSynced(room.id, maxSeq = m1.seq))
+        assertEquals(listOf(room.id to m1.seq), chatApi.markReadCalls)
+        assertEquals(m1.seq, reader.cachedRooms().single { it.id == room.id }.lastReadSeq)
+
+        // Acknowledging up to m2 (or higher) caps at syncedSeq (m2.seq) and clears unreadCount.
+        chatApi.markReadFailuresRemaining = 1
+        assertEquals(
+            ReadAckResult.FAILED,
+            reader.acknowledgeRoomReadUpToSynced(room.id, maxSeq = m2.seq + 50L),
+        )
+        assertEquals(2, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+        assertEquals(
+            ReadAckResult.ACKNOWLEDGED,
+            reader.acknowledgeRoomReadUpToSynced(room.id, maxSeq = m2.seq + 50L),
+        )
+        assertEquals(
+            listOf(room.id to m1.seq, room.id to m2.seq, room.id to m2.seq),
+            chatApi.markReadCalls,
+        )
+        assertEquals(0, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+        assertEquals(
+            ReadAckResult.UP_TO_DATE,
+            reader.acknowledgeRoomReadUpToSynced(room.id, maxSeq = m2.seq),
+        )
+    }
+}
