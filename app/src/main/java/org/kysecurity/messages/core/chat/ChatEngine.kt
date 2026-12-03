@@ -216,7 +216,7 @@ class ChatEngine(
         }
 
         val fetchedMaxSeq = fetched.maxOfOrNull { it.seq } ?: 0L
-        val (merged, hasMore) = withCacheWrite { snap ->
+        val (merged, hasMore, roomSummary) = withCacheWrite { snap ->
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             for ((id, cached) in updates) {
                 map[id] = cached
@@ -230,18 +230,23 @@ class ChatEngine(
             }
             val oldest = map.values.minOfOrNull { it.seq } ?: 0L
             val moreOlder = snap.hasMoreByRoom[roomId] ?: (oldest > 1L)
-            map.values.sortedBy { it.seq } to moreOlder
+            Triple(map.values.sortedBy { it.seq }, moreOlder, snap.rooms[roomId])
         }
-        fetchedMaxSeq.takeIf { it > 0L }?.let { maxSeq ->
+        val targetReadSeq = maxOf(fetchedMaxSeq, merged.maxOfOrNull { it.seq } ?: 0L)
+        val needsMarkRead = targetReadSeq > 0L && (
+            fetchedMaxSeq > 0L ||
+                (roomSummary != null && (roomSummary.unreadCount > 0 || targetReadSeq > roomSummary.lastReadSeq))
+            )
+        if (needsMarkRead) {
             val marked = runCatching {
-                chatApi.markRead(roomId, maxSeq)
+                chatApi.markRead(roomId, targetReadSeq)
                 true
             }.getOrDefault(false)
             if (marked) {
                 withCacheWrite { snap ->
                     snap.rooms[roomId]?.let { room ->
-                        val nextLastSeq = maxOf(room.lastSeq, maxSeq)
-                        val nextLastRead = maxOf(room.lastReadSeq, maxSeq)
+                        val nextLastSeq = maxOf(room.lastSeq, targetReadSeq)
+                        val nextLastRead = maxOf(room.lastReadSeq, targetReadSeq)
                         snap.rooms[roomId] = room.copy(
                             lastSeq = nextLastSeq,
                             lastReadSeq = nextLastRead,

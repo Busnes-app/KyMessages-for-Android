@@ -177,6 +177,8 @@ class ChatEngineTest {
         val roomMembers = LinkedHashMap<String, List<String>>()
         val messagesByRoom = LinkedHashMap<String, MutableList<WireMessage>>()
         val attachments = LinkedHashMap<String, ByteArray>()
+        var markReadFailuresRemaining = 0
+        val markReadCalls = ArrayList<Pair<String, Long>>()
         private val seqCounter = AtomicInteger(0)
         private val attCounter = AtomicInteger(0)
 
@@ -288,7 +290,13 @@ class ChatEngineTest {
 
         override fun removeReaction(roomId: String, messageId: String, emoji: String) = Unit
 
-        override fun markRead(roomId: String, lastReadSeq: Long) = Unit
+        override fun markRead(roomId: String, lastReadSeq: Long) {
+            markReadCalls += roomId to lastReadSeq
+            if (markReadFailuresRemaining > 0) {
+                markReadFailuresRemaining -= 1
+                throw IllegalStateException("transient markRead failure")
+            }
+        }
 
         override fun messageStates(ids: List<String>): List<MessageFreshness> {
             val all = messagesByRoom.values.flatten().associateBy { it.id }
@@ -691,6 +699,42 @@ class ChatEngineTest {
         val updatedRoom = reader.cachedRooms().single { it.id == room.id }
         assertEquals(0, updatedRoom.unreadCount)
         assertEquals(1L, updatedRoom.lastReadSeq)
+    }
+
+    @Test
+    fun syncRoomPageRetriesFailedMarkReadOnSubsequentSync() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("unread-retry")
+
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        writer.sendTextMessage(room.id, "hello transient failure")
+        chatApi.rooms[room.id] = chatApi.rooms.getValue(room.id).copy(lastSeq = 1L, lastReadSeq = 0L, unreadCount = 1)
+        chatApi.markReadFailuresRemaining = 1
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        assertEquals(1, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+
+        // First sync fetches seq 1 and advances syncedSeqByRoom, but markRead fails transiently.
+        reader.syncRoomPage(room.id)
+        val afterFailure = reader.cachedRooms().single { it.id == room.id }
+        assertEquals(1, afterFailure.unreadCount)
+        assertEquals(0L, afterFailure.lastReadSeq)
+        assertEquals(1, chatApi.markReadCalls.size)
+
+        // Second sync receives no new messages, yet retries markRead(seq=1) and clears unreadCount.
+        reader.syncRoomPage(room.id)
+        val afterRetry = reader.cachedRooms().single { it.id == room.id }
+        assertEquals(0, afterRetry.unreadCount)
+        assertEquals(1L, afterRetry.lastReadSeq)
+        assertEquals(2, chatApi.markReadCalls.size)
+        assertEquals(room.id to 1L, chatApi.markReadCalls.last())
+
+        // Third sync with no new messages and unread already cleared does not repeat markRead.
+        reader.syncRoomPage(room.id)
+        assertEquals(2, chatApi.markReadCalls.size)
     }
 
     @Test

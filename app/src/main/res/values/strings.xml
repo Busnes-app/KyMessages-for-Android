@@ -80,6 +80,8 @@
     <string name="e2ee_state_moved">Your encryption identity changed on another device</string>
     <string name="e2ee_setup_button">Set up encryption</string>
     <string name="e2ee_recovery_save_notice">Save this recovery key now. It will not be shown again:</string>
+    <string name="e2ee_recovery_copy_button">Copy recovery key</string>
+    <string name="e2ee_recovery_copied">Recovery key copied.</string>
     <string name="e2ee_recovery_saved">I saved my recovery key</string>
     <string name="e2ee_recovery_label">Recovery key</string>
     <string name="e2ee_restore_button">Verify with recovery key</string>

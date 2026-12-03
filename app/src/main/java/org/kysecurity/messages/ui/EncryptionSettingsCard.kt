@@ -56,16 +56,19 @@ import org.kysecurity.messages.core.crypto.QrVerificationPeer
 @Composable
 fun EncryptionSettingsCard(
     crypto: CryptoEngine,
+    pendingRecoveryKey: String?,
+    onRecoveryKeyCreated: (String) -> Unit,
+    onAcknowledgeRecoveryKey: () -> Unit,
     onRequestScanQr: () -> Unit,
     scannedQrText: String?,
     onClearScannedQr: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var status by remember { mutableStateOf<IdentityStatusSnapshot?>(null) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var freshRecoveryKey by remember { mutableStateOf<String?>(null) }
     var recoveryInput by remember { mutableStateOf("") }
     var qrInput by remember { mutableStateOf("") }
     var activeOffer by remember { mutableStateOf<QrVerificationOffer?>(null) }
@@ -159,7 +162,8 @@ fun EncryptionSettingsCard(
                 )
             }
 
-            if (freshRecoveryKey != null) {
+            if (pendingRecoveryKey != null) {
+                val recoveryCopiedMessage = stringResource(R.string.e2ee_recovery_copied)
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = MaterialTheme.shapes.small,
@@ -173,12 +177,23 @@ fun EncryptionSettingsCard(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
-                        Text(
-                            text = freshRecoveryKey!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                        TextButton(onClick = { freshRecoveryKey = null }) {
+                        SelectionContainer {
+                            Text(
+                                text = pendingRecoveryKey,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                copySensitiveText(context, "Recovery key", pendingRecoveryKey)
+                                message = recoveryCopiedMessage
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.e2ee_recovery_copy_button))
+                        }
+                        TextButton(onClick = onAcknowledgeRecoveryKey) {
                             Text(stringResource(R.string.e2ee_recovery_saved))
                         }
                     }
@@ -195,7 +210,7 @@ fun EncryptionSettingsCard(
                             scope.launch {
                                 try {
                                     val res = withContext(Dispatchers.IO) { crypto.setupIdentity() }
-                                    freshRecoveryKey = res.recoveryKey
+                                    onRecoveryKeyCreated(res.recoveryKey)
                                     status = withContext(Dispatchers.IO) { crypto.identityStatus() }
                                 } catch (e: Exception) {
                                     error = e.message ?: "Encryption setup failed."
@@ -343,7 +358,6 @@ fun EncryptionSettingsCard(
                             Text(stringResource(R.string.e2ee_verify_other_button))
                         }
                     } else {
-                        val context = LocalContext.current
                         val qrBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = offer.qrText) {
                             value = withContext(Dispatchers.Default) {
                                 renderQrBitmap(offer.qrText)?.asImageBitmap()

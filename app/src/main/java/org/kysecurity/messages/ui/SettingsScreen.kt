@@ -43,6 +43,9 @@ fun SettingsScreen(
     crypto: CryptoEngine,
     themeSelection: ThemeSelection,
     railOnRight: Boolean,
+    pendingRecoveryKey: String?,
+    onRecoveryKeyCreated: (String) -> Unit,
+    onAcknowledgeRecoveryKey: () -> Unit,
     scannedQrText: String?,
     onClearScannedQr: () -> Unit,
     onRequestScanQr: () -> Unit,
@@ -113,6 +116,9 @@ fun SettingsScreen(
 
             EncryptionSettingsCard(
                 crypto = crypto,
+                pendingRecoveryKey = pendingRecoveryKey,
+                onRecoveryKeyCreated = onRecoveryKeyCreated,
+                onAcknowledgeRecoveryKey = onAcknowledgeRecoveryKey,
                 onRequestScanQr = onRequestScanQr,
                 scannedQrText = scannedQrText,
                 onClearScannedQr = onClearScannedQr,

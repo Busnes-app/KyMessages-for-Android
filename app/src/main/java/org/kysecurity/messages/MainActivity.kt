@@ -16,6 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -27,6 +28,7 @@ import androidx.lifecycle.lifecycleScope
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.core.chat.ChatEngine
@@ -59,7 +61,7 @@ class MainActivity : ComponentActivity() {
             val engine = app.chatEngineFor(active)
             lifecycleScope.launch {
                 val unread = withContext(Dispatchers.IO) {
-                    runCatching { engine.cachedRooms().sumOf { it.unreadCount } }.getOrDefault(0)
+                    runCatching { engine.cachedRooms().sumOf { it.unreadCount.coerceAtLeast(0) } }.getOrDefault(0)
                 }
                 if (unread > 0) {
                     app.messageNotifier.showUnreadSummary(unread)
@@ -180,6 +182,27 @@ class MainActivity : ComponentActivity() {
                         val chatEngine = remember(active.origin, active.userId, active.sessionToken) {
                             app.chatEngineFor(active)
                         }
+                        val pendingRecoveryKey by app.pendingRecoveryKey.collectAsState()
+                        DisposableEffect(chatEngine) {
+                            var refreshJob: Job? = null
+                            val unsubscribe = chatEngine.addCacheListener {
+                                lifecycleScope.launch {
+                                    refreshJob?.cancel()
+                                    refreshJob = lifecycleScope.launch {
+                                        val unread = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                chatEngine.cachedRooms().sumOf { it.unreadCount.coerceAtLeast(0) }
+                                            }.getOrDefault(0)
+                                        }
+                                        app.messageNotifier.showUnreadSummary(unread)
+                                    }
+                                }
+                            }
+                            onDispose {
+                                unsubscribe()
+                                refreshJob?.cancel()
+                            }
+                        }
                         LaunchedEffect(chatEngine) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                 !notificationPermissionRequested &&
@@ -195,7 +218,7 @@ class MainActivity : ComponentActivity() {
                                 runCatching { chatEngine.crypto.publishKeys() }
                                 runCatching {
                                     val rooms = chatEngine.syncBootstrap()
-                                    val unread = rooms.sumOf { it.unreadCount }
+                                    val unread = rooms.sumOf { it.unreadCount.coerceAtLeast(0) }
                                     app.messageNotifier.showUnreadSummary(unread)
                                 }
                             }
@@ -206,6 +229,9 @@ class MainActivity : ComponentActivity() {
                                 crypto = chatEngine.crypto,
                                 themeSelection = themeSelection,
                                 railOnRight = railOnRight,
+                                pendingRecoveryKey = pendingRecoveryKey,
+                                onRecoveryKeyCreated = { app.setPendingRecoveryKey(it) },
+                                onAcknowledgeRecoveryKey = { app.setPendingRecoveryKey(null) },
                                 scannedQrText = scannedE2eeQr,
                                 onClearScannedQr = { scannedE2eeQr = null },
                                 onRequestScanQr = { launchQrScanner(QrTarget.E2EE_VERIFY) },

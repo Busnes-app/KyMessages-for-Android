@@ -1,6 +1,9 @@
 package org.kysecurity.messages
 
 import android.app.Application
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.HttpChatServerClient
@@ -28,6 +31,16 @@ class KyMessagesApp : Application() {
     private var cachedKey: String? = null
     private var cachedChatEngine: ChatEngine? = null
 
+    // Process-scoped, in-memory-only holder for a newly generated recovery key so screen rotation
+    // or activity recreation does not discard it before the user confirms saving it. Never written
+    // to savedInstanceState or disk, and cleared on acknowledgement, account switch, or sign-out.
+    private val _pendingRecoveryKey = MutableStateFlow<String?>(null)
+    val pendingRecoveryKey: StateFlow<String?> = _pendingRecoveryKey.asStateFlow()
+
+    fun setPendingRecoveryKey(key: String?) {
+        _pendingRecoveryKey.value = key
+    }
+
     override fun onCreate() {
         super.onCreate()
         sessionStore = SessionStore(this)
@@ -50,6 +63,9 @@ class KyMessagesApp : Application() {
         val key = "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
         val existing = cachedChatEngine
         if (existing != null && cachedKey == key) return existing
+        if (cachedKey != null && cachedKey != key) {
+            _pendingRecoveryKey.value = null
+        }
 
         val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
         val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
@@ -74,5 +90,6 @@ class KyMessagesApp : Application() {
     fun clearChatEngine() {
         cachedKey = null
         cachedChatEngine = null
+        _pendingRecoveryKey.value = null
     }
 }
