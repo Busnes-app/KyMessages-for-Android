@@ -18,7 +18,7 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 - **E2EE crypto core (`core/crypto/`, `native/kymessages-crypto/`):**
   - Native Olm/Megolm runs through the pinned Rust JNI crate `native/kymessages-crypto` (`vodozemac = "=0.11.2"`, Rust `1.99.0`), built via `./scripts/build-vodozemac.sh --host|--android|--all`. Never commit compiled `.so` files.
   - Post-quantum E3/E7 (`XWing` HPKE KEM `0x647A`, `HybridSig` `mldsa65+ed25519`, `E2eeId`, `TrustEvaluator`, `CryptoEngine`) uses BouncyCastle `1.87` and matches `KyMessages-Native/internal/e2eeid/testdata/vectors.json` (77 vectors) and `trust_scenarios.json` (12 scenarios).
-  - Encrypted file attachments use `AttachmentCipher` (`A256GCM-STREAM` v1: 64 KiB chunks, random 32-byte key + 8-byte IV prefix, AAD `"kymessages.file.v1\0" || chunk_index || final_flag`, SHA-256 over the full ciphertext stream), matching `KyMessages-Native/web/src/crypto/attachments.ts`.
+  - Encrypted file attachments use `AttachmentCipher` (`A256GCM-STREAM` v1: 64 KiB chunks, random 32-byte key + 7-byte nonce prefix, `nonce = prefix(7) || u32be(index) || final(0|1)`, AAD `"kymessages.attachment.v1\0" || kind || u32be(index) || final(0|1)`, SHA-256 over the full ciphertext stream, bounded to 16 MiB in-memory on Android), matching `KyMessages-Native/web/src/crypto/attachments.ts`.
   - Device E2EE state, vodozemac pickle keys, and the local decrypted message cache (`storage/AndroidChatStorage.kt`) are sealed on disk via `KeystoreCipher`.
   - Keep `VodozemacNative` and its `native <methods>` in `app/proguard-rules.pro`.
 - **Chat, on-device search, and notifications (`core/chat/`, `notifications/`):**
