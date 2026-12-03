@@ -29,6 +29,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.ui.AppShell
@@ -257,7 +258,11 @@ class MainActivity : ComponentActivity() {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val (name, mime) = resolveDisplayMeta(uri)
-                    val plaintext = readBoundedBytes(uri, AttachmentCipher.maxPlaintextBytes().toLong())
+                    val uploadCap = minOf(
+                        AttachmentCipher.maxPlaintextBytes(),
+                        ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES,
+                    ).toLong()
+                    val plaintext = readBoundedBytes(uri, uploadCap)
                     engine.sendEncryptedAttachment(
                         roomId = roomId,
                         filename = name,

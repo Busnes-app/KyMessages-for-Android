@@ -643,4 +643,73 @@ class ChatEngineTest {
         assertEquals(1, updatedHits.size)
         assertEquals(msg.id, updatedHits[0].message.id)
     }
+
+    @Test
+    fun editMessagePreservesExistingReplyTargetAndAttachmentMetadata() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("edit-meta")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val parent = engine.sendTextMessage(room.id, "parent message")
+        val withAtt = engine.sendEncryptedAttachment(
+            roomId = room.id,
+            filename = "spec.pdf",
+            mimeType = "application/pdf",
+            plaintextBytes = "pdf-bytes".toByteArray(),
+            caption = "initial caption",
+            replyToId = parent.id,
+        )
+        assertEquals(parent.id, withAtt.replyToId)
+        assertEquals(1, withAtt.attachments().size)
+
+        val edited = engine.editMessage(room.id, withAtt.id, "updated caption")
+        assertEquals("updated caption", edited.body)
+        assertEquals(parent.id, edited.replyToId)
+        assertEquals(1, edited.attachments().size)
+        assertEquals("spec.pdf", edited.attachments().single().name)
+    }
+
+    @Test
+    fun syncRoomPageClearsCachedUnreadCountAfterMarkRead() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("unread-clear")
+
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        writer.sendTextMessage(room.id, "hello unread")
+        // Simulate server bootstrap reporting 1 unread message at seq 1.
+        chatApi.rooms[room.id] = chatApi.rooms.getValue(room.id).copy(lastSeq = 1L, lastReadSeq = 0L, unreadCount = 1)
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        assertEquals(1, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+
+        reader.syncRoomPage(room.id)
+        val updatedRoom = reader.cachedRooms().single { it.id == room.id }
+        assertEquals(0, updatedRoom.unreadCount)
+        assertEquals(1L, updatedRoom.lastReadSeq)
+    }
+
+    @Test
+    fun sendEncryptedAttachmentRejectsPayloadsExceedingInMemoryUploadCap() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("cap")
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val oversized = ByteArray(ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES + 1)
+        assertThrows(IllegalArgumentException::class.java) {
+            engine.sendEncryptedAttachment(
+                roomId = room.id,
+                filename = "huge.bin",
+                mimeType = "application/octet-stream",
+                plaintextBytes = oversized,
+            )
+        }
+        assertTrue(chatApi.attachments.isEmpty())
+    }
 }

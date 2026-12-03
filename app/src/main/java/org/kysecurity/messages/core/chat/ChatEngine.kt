@@ -233,7 +233,23 @@ class ChatEngine(
             map.values.sortedBy { it.seq } to moreOlder
         }
         fetchedMaxSeq.takeIf { it > 0L }?.let { maxSeq ->
-            runCatching { chatApi.markRead(roomId, maxSeq) }
+            val marked = runCatching {
+                chatApi.markRead(roomId, maxSeq)
+                true
+            }.getOrDefault(false)
+            if (marked) {
+                withCacheWrite { snap ->
+                    snap.rooms[roomId]?.let { room ->
+                        val nextLastSeq = maxOf(room.lastSeq, maxSeq)
+                        val nextLastRead = maxOf(room.lastReadSeq, maxSeq)
+                        snap.rooms[roomId] = room.copy(
+                            lastSeq = nextLastSeq,
+                            lastReadSeq = nextLastRead,
+                            unreadCount = if (nextLastRead >= nextLastSeq) 0 else room.unreadCount,
+                        )
+                    }
+                }
+            }
         }
         return RoomSyncPage(messages = merged, hasMore = hasMore)
     }
@@ -307,6 +323,10 @@ class ChatEngine(
         caption: String = "",
         replyToId: String? = null,
     ): CachedMessage {
+        val uploadLimit = minOf(AttachmentCipher.maxPlaintextBytes(), MAX_IN_MEMORY_ATTACHMENT_BYTES)
+        require(plaintextBytes.size <= uploadLimit) {
+            "Attachment exceeds the ${uploadLimit / (1024 * 1024)} MiB in-memory upload limit."
+        }
         val (ciphertext, rawBlob) = AttachmentCipher.encryptBlob(plaintextBytes, AttachmentBlobKind.FILE)
         val attachmentId = chatApi.uploadEncryptedAttachment(roomId, ciphertext)
         val fileDesc = FileAttachmentDescriptor(
@@ -356,13 +376,20 @@ class ChatEngine(
     fun editMessage(roomId: String, messageId: String, newBody: String): CachedMessage {
         val clean = newBody.trim()
         require(clean.isNotEmpty()) { "Message cannot be empty." }
+        val existing = withCacheRead { snap -> snap.messagesByRoom[roomId]?.get(messageId) }
+            ?: runCatching { chatApi.getMessage(roomId, messageId) }
+                .getOrNull()
+                ?.takeIf { it.roomId == roomId && it.id == messageId }
+                ?.let { openWireMessage(roomId, it) }
         val detail = chatApi.getRoom(roomId)
         val members = detail.memberIds.ifEmpty { listOf(userId) }
         val inner = RoomMessageInner(
             roomId = roomId,
             type = "edit",
             body = clean,
+            replyToId = existing?.replyToId,
             messageId = messageId,
+            filesJson = existing?.filesJson,
         )
         val envelope = crypto.encryptRoomMessage(roomId, members, inner)
         val wire = chatApi.editMessage(roomId, messageId, envelope)
@@ -566,8 +593,14 @@ class ChatEngine(
         }
     }
 
-    private companion object {
-        const val MAX_CATCHUP_PAGES = 20
-        const val STATE_BATCH_SIZE = 100
+    companion object {
+        private const val MAX_CATCHUP_PAGES = 20
+        private const val STATE_BATCH_SIZE = 100
+
+        /**
+         * Memory-safe cap for in-memory attachment encryption and multipart upload on low-RAM
+         * Android devices (bounds plaintext + ciphertext + request buffer well below 256 MiB).
+         */
+        const val MAX_IN_MEMORY_ATTACHMENT_BYTES = 16 * 1024 * 1024
     }
 }
