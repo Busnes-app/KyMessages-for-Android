@@ -107,11 +107,32 @@ class CryptoEngine private constructor(
     private val storage: CryptoStorage,
     private val pickleKey: ByteArray,
     private val clockMs: () -> Long,
+    initialSnapshot: CryptoSnapshot,
 ) {
     private val lock = ReentrantLock()
+    private var cachedSnapshot: CryptoSnapshot? = initialSnapshot
+
+    private fun readSnapshotLocked(): CryptoSnapshot =
+        cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
+
+    private fun loadMutableSnapshotLocked(): CryptoSnapshot {
+        cachedSnapshot = null
+        return storage.load()
+    }
+
+    private fun saveSnapshotLocked(snap: CryptoSnapshot) {
+        cachedSnapshot = null
+        storage.save(snap)
+        cachedSnapshot = snap
+    }
+
+    private fun clearSnapshotLocked() {
+        cachedSnapshot = null
+        storage.clear()
+    }
 
     fun publishKeys(): Int = lock.withLock {
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
         try {
             if (!snap.fallbackGenerated) {
@@ -161,7 +182,7 @@ class CryptoEngine private constructor(
         }
         // Save generated keys before sending so a failed upload retries the same keys.
         snap.accountPickle = acct.pickle(pickleKey)
-        storage.save(snap)
+        saveSnapshotLocked(snap)
 
         val resp = server.uploadKeys(
             KeyUploadRequest(
@@ -174,12 +195,12 @@ class CryptoEngine private constructor(
         acct.markKeysAsPublished()
         snap.accountPickle = acct.pickle(pickleKey)
         snap.registered = true
-        storage.save(snap)
+        saveSnapshotLocked(snap)
         return resp
     }
 
     fun identityStatus(): IdentityStatusSnapshot = lock.withLock {
-        val snap = storage.load()
+        val snap = readSnapshotLocked()
         val remote = server.getMaster()
         val m = remote.master
         val local = snap.localIdentity
@@ -225,7 +246,7 @@ class CryptoEngine private constructor(
     }
 
     fun setupIdentity(reset: Boolean = false): SetupIdentityResult = lock.withLock {
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         val remote = server.getMaster()
         val tenantId = remote.tenantId
         val remoteMaster = remote.master
@@ -260,7 +281,7 @@ class CryptoEngine private constructor(
             ).also {
                 // Persist before calling putMaster so a failure during publish or enlistment can resume cleanly.
                 snap.pendingIdentitySetup = it
-                storage.save(snap)
+                saveSnapshotLocked(snap)
             }
             chosen to null
         }
@@ -314,12 +335,12 @@ class CryptoEngine private constructor(
         if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
             requeueVerifiedHistoryForBackup(snap)
         }
-        storage.save(snap)
+        saveSnapshotLocked(snap)
 
         crossSignAndEnlistSelf(snap, local, masterPriv)
         // Clear pending setup only after enlistment completes and recovery key is ready to return.
         snap.pendingIdentitySetup = null
-        storage.save(snap)
+        saveSnapshotLocked(snap)
 
         SetupIdentityResult(
             recoveryKey = E2eeId.formatRecoveryKey(recoverySecret),
@@ -351,7 +372,7 @@ class CryptoEngine private constructor(
     }
 
     fun offerQrVerification(): QrVerificationOffer = lock.withLock {
-        val snap = storage.load()
+        val snap = readSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val started = server.startPairing(deviceId)
         val secret = E2eeId.newSecret()
@@ -392,7 +413,7 @@ class CryptoEngine private constructor(
      * enforced locally once observed.
      */
     fun approveQrVerification(offer: QrVerificationOffer, peer: QrVerificationPeer) = lock.withLock {
-        val snap = storage.load()
+        val snap = readSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val epPub = XWing.parsePublicKey(E2eeId.decodeBase64(peer.ephemeralKeyBase64))
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
@@ -425,7 +446,7 @@ class CryptoEngine private constructor(
     fun pollAndFinishQrVerification(join: QrVerificationJoin): RestoreResult? = lock.withLock {
         val pairingId = E2eeId.encodeBase64Url(join.qr.pairingId)
         val expectedFp = E2eeId.toHex(join.qr.fingerprint)
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         val pending = snap.pendingQrAdoption?.takeIf {
             it.pairingId == pairingId && it.expectedFingerprintHex == expectedFp
         } ?: run {
@@ -450,14 +471,14 @@ class CryptoEngine private constructor(
                 backupSeedBase64 = E2eeId.encodeBase64(backupSeed),
             ).also {
                 snap.pendingQrAdoption = it
-                storage.save(snap)
+                saveSnapshotLocked(snap)
             }
         }
         finishPendingQrAdoptionLocked(pending)
     }
 
     fun resumePendingQrAdoption(): RestoreResult? = lock.withLock {
-        val pending = storage.load().pendingQrAdoption ?: return null
+        val pending = readSnapshotLocked().pendingQrAdoption ?: return null
         finishPendingQrAdoptionLocked(pending)
     }
 
@@ -471,9 +492,9 @@ class CryptoEngine private constructor(
             backupSeed = E2eeId.decodeBase64(pending.backupSeedBase64),
             expectedFingerprintHex = pending.expectedFingerprintHex,
         )
-        val updated = storage.load()
+        val updated = loadMutableSnapshotLocked()
         updated.pendingQrAdoption = null
-        storage.save(updated)
+        saveSnapshotLocked(updated)
         return result
     }
 
@@ -514,7 +535,7 @@ class CryptoEngine private constructor(
             throw IdentityMismatchException("Recovered backup key does not match server identity.")
         }
 
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         val local = LocalMasterIdentity(
             tenantId = tenantId,
             version = remoteMaster.version,
@@ -581,7 +602,7 @@ class CryptoEngine private constructor(
             afterSender = last.senderKey
             afterSession = last.sessionId
         }
-        storage.save(snap)
+        saveSnapshotLocked(snap)
         return RestoreResult(fingerprintHex = fp, version = local.version, restoredSessions = restored)
     }
 
@@ -599,13 +620,13 @@ class CryptoEngine private constructor(
     }
 
     fun syncPins() = lock.withLock {
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: return@withLock
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
         val masterPriv = E2eeId.masterFromSeed(masterSeed)
         val counter = syncPinsLocked(snap, local, masterSeed, masterPriv)
         snap.localIdentity = local.copy(pinsCounter = counter)
-        storage.save(snap)
+        saveSnapshotLocked(snap)
     }
 
     fun acceptIdentityChange(
@@ -613,7 +634,7 @@ class CryptoEngine private constructor(
         previousFingerprint: String,
         newFingerprint: String,
     ) = lock.withLock {
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
         val masterPriv = E2eeId.masterFromSeed(masterSeed)
@@ -625,7 +646,7 @@ class CryptoEngine private constructor(
             accept = PinAccept(targetUserId, previousFingerprint, newFingerprint),
         )
         snap.localIdentity = local.copy(pinsCounter = counter)
-        storage.save(snap)
+        saveSnapshotLocked(snap)
     }
 
     private data class PinAccept(
@@ -681,7 +702,7 @@ class CryptoEngine private constructor(
             if (list.epoch == existing.epoch) {
                 if (digest != existing.digest) {
                     snap.trustState.listMarks[markKey] = existing.copy(forked = true)
-                    storage.save(snap)
+                    saveSnapshotLocked(snap)
                     throw IdentityMismatchException("The server returned a conflicting device list at epoch ${list.epoch}.")
                 }
                 return
@@ -925,7 +946,7 @@ class CryptoEngine private constructor(
             }
             if (refused) {
                 snap.localIdentity = snap.localIdentity?.copy(pinsCounter = finalCounter)
-                storage.save(snap)
+                saveSnapshotLocked(snap)
                 throw IdentityMismatchException("This identity changed again. Check the new fingerprint before accepting.")
             }
             return finalCounter
@@ -1033,7 +1054,7 @@ class CryptoEngine private constructor(
     }
 
     fun flushBackup(): Int = lock.withLock {
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: return 0
         if (snap.backupQueue.isEmpty()) return 0
 
@@ -1113,7 +1134,7 @@ class CryptoEngine private constructor(
             }
             uploaded += res.stored
         }
-        storage.save(snap)
+        saveSnapshotLocked(snap)
         uploaded
     }
 
@@ -1127,7 +1148,7 @@ class CryptoEngine private constructor(
         memberUserIds: List<String>,
         inner: RoomMessageInner,
     ): String = lock.withLock {
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
 
         val allIds = (memberUserIds + userId).distinct()
@@ -1225,7 +1246,7 @@ class CryptoEngine private constructor(
             }
             out = out.copy(pickle = session.pickle(pickleKey))
             snap.outboundSessions[roomId] = out
-            storage.save(snap)
+            saveSnapshotLocked(snap)
 
             JSONObject()
                 .put("alg", "megolm.v1")
@@ -1247,7 +1268,7 @@ class CryptoEngine private constructor(
         val arrived = ArrayList<String>()
         var spentPreKey = false
         lock.withLock {
-            val snap = storage.load()
+            val snap = loadMutableSnapshotLocked()
             while (true) {
                 val mail = server.fetchToDevice(deviceId)
                 if (mail.isEmpty()) break
@@ -1310,7 +1331,7 @@ class CryptoEngine private constructor(
                     }
                     ackIds += m.id
                 }
-                storage.save(snap)
+                saveSnapshotLocked(snap)
                 if (ackIds.isNotEmpty()) {
                     server.ackToDevice(deviceId, ackIds)
                 }
@@ -1328,7 +1349,7 @@ class CryptoEngine private constructor(
     }
 
     fun decryptRoomMessage(message: SealedRoomMessage): DecryptedMessageResult = lock.withLock {
-        val snap = storage.load()
+        val snap = readSnapshotLocked()
         val env = try {
             JSONObject(message.body)
         } catch (_: Exception) {
@@ -1410,20 +1431,20 @@ class CryptoEngine private constructor(
     }
 
     fun memberLeft(roomId: String) = lock.withLock {
-        val snap = storage.load()
+        val snap = loadMutableSnapshotLocked()
         if (snap.outboundSessions.remove(roomId) != null) {
-            storage.save(snap)
+            saveSnapshotLocked(snap)
         }
     }
 
     fun deleteDeviceAndClear() = lock.withLock {
         server.deleteDevice(deviceId)
-        storage.clear()
+        clearSnapshotLocked()
     }
 
     /** Explicitly wipes local crypto storage without contacting the server. */
     fun clearLocalState() = lock.withLock {
-        storage.clear()
+        clearSnapshotLocked()
     }
 
     private fun queryInBatches(userIds: List<String>): List<KeyQueryBatch> {
@@ -1530,7 +1551,7 @@ class CryptoEngine private constructor(
             }
         }
         // Persist Olm ratchets before sending so a crash never reuses a message key.
-        storage.save(snap)
+        saveSnapshotLocked(snap)
         for (chunk in messages.chunked(BATCH_SIZE)) {
             server.sendToDevice(deviceId, chunk)
         }
@@ -1568,7 +1589,7 @@ class CryptoEngine private constructor(
                     }
                 }
             }
-            storage.save(snap)
+            saveSnapshotLocked(snap)
         } finally {
             acct.close()
         }
@@ -1937,6 +1958,7 @@ class CryptoEngine private constructor(
                 storage = storage,
                 pickleKey = pickleKey,
                 clockMs = clockMs,
+                initialSnapshot = snap,
             )
             if (publish) {
                 engine.publishKeys()

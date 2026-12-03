@@ -442,16 +442,21 @@ interface CryptoStorage {
 
 /** Pure JVM in-memory storage used by unit and interop tests. */
 class InMemoryCryptoStorage(
-    private val key: ByteArray = ByteArray(32).also { SecureRandom().nextBytes(it) },
+    private val key: ByteArray = ByteArray(32).also { DEFAULT_RANDOM.nextBytes(it) },
 ) : CryptoStorage {
     private var serialized: String? = null
     private val seen = LinkedHashMap<String, String>()
+    var loadCount: Int = 0
+        private set
     var saveCount: Int = 0
         private set
 
     override fun pickleKey(): ByteArray = key.clone()
 
-    override fun load(): CryptoSnapshot = serialized?.let(CryptoSnapshot::fromJsonString) ?: CryptoSnapshot()
+    override fun load(): CryptoSnapshot {
+        loadCount++
+        return serialized?.let(CryptoSnapshot::fromJsonString) ?: CryptoSnapshot()
+    }
 
     override fun save(snapshot: CryptoSnapshot) {
         serialized = snapshot.toJsonString()
@@ -469,5 +474,9 @@ class InMemoryCryptoStorage(
     override fun clear() {
         serialized = null
         seen.clear()
+    }
+
+    companion object {
+        private val DEFAULT_RANDOM = SecureRandom()
     }
 }

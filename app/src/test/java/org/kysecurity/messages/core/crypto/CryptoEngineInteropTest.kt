@@ -1024,16 +1024,20 @@ class CryptoEngineInteropTest {
         assertTrue(bob.receiveToDevice().isNotEmpty())
 
         val savesBefore = bobStorage.saveCount
+        val loadsBefore = bobStorage.loadCount
         for ((i, env) in envelopes.withIndex()) {
             val dec = bob.decryptRoomMessage(SealedRoomMessage("m_$i", "rm_inc", "usr_alice", env))
             assertTrue(dec is DecryptedMessageResult.Decrypted)
             assertEquals("msg $i", (dec as DecryptedMessageResult.Decrypted).inner.body)
         }
         assertEquals("Decrypting unseen messages must not rewrite the full crypto snapshot", savesBefore, bobStorage.saveCount)
+        assertEquals("Decrypting cached timeline messages must not reload the full crypto snapshot", loadsBefore, bobStorage.loadCount)
 
         // Replay detection persists across engine reopen on the same storage.
         val bobReopened = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), bobStorage, publish = false)
+        val loadsAfterReopen = bobStorage.loadCount
         val replay = bobReopened.decryptRoomMessage(SealedRoomMessage("m_replay", "rm_inc", "usr_alice", envelopes[0]))
         assertTrue("Replayed message index must be rejected after reopen", replay is DecryptedMessageResult.Failed)
+        assertEquals(loadsAfterReopen, bobStorage.loadCount)
     }
 }

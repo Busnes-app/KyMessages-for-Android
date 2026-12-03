@@ -2,17 +2,15 @@ package org.kysecurity.messages.storage
 
 import android.content.Context
 import androidx.core.util.AtomicFile
-import org.json.JSONObject
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
+import org.kysecurity.messages.core.crypto.SealedReplayJournal
 import java.io.File
 import java.io.FileNotFoundException
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Base64
 
 /**
  * Android Keystore AES-256-GCM backed storage for one `(origin, userId)` E2EE state.
@@ -37,7 +35,11 @@ class AndroidCryptoStorage(
     private val keyAad = "org.kysecurity.messages/e2ee-pickle-key/v1/$accountHash".toByteArray(StandardCharsets.UTF_8)
     private val seenAad = "org.kysecurity.messages/e2ee-seen/v1/$accountHash".toByteArray(StandardCharsets.UTF_8)
     private val random = SecureRandom()
-    private var seenCache: MutableMap<String, String>? = null
+    private val seenJournal = SealedReplayJournal(
+        file = seenFile,
+        seal = { cipher.seal(it, seenAad) },
+        open = { cipher.open(it, seenAad) },
+    )
 
     @Synchronized
     override fun pickleKey(): ByteArray {
@@ -81,60 +83,18 @@ class AndroidCryptoStorage(
     }
 
     @Synchronized
-    override fun seenOwner(slot: String): String? = ensureSeenCacheLocked()[slot]
+    override fun seenOwner(slot: String): String? = seenJournal.ownerOf(slot)
 
     @Synchronized
     override fun recordSeenOwner(slot: String, messageId: String) {
-        val cache = ensureSeenCacheLocked()
-        if (slot in cache) return
-        val linePlain = JSONObject().put("s", slot).put("m", messageId).toString().toByteArray(StandardCharsets.UTF_8)
-        val encodedLine = try {
-            Base64.getEncoder().encodeToString(cipher.seal(linePlain, seenAad)) + "\n"
-        } finally {
-            linePlain.fill(0)
-        }
-        FileOutputStream(seenFile, true).use { fos ->
-            fos.write(encodedLine.toByteArray(StandardCharsets.US_ASCII))
-            fos.flush()
-            fos.fd.sync()
-        }
-        cache[slot] = messageId
+        seenJournal.record(slot, messageId)
     }
 
     @Synchronized
     override fun clear() {
-        seenCache = null
         AtomicFile(stateFile).delete()
         AtomicFile(keyFile).delete()
-        if (seenFile.exists()) seenFile.delete()
-    }
-
-    private fun ensureSeenCacheLocked(): MutableMap<String, String> {
-        seenCache?.let { return it }
-        val map = LinkedHashMap<String, String>()
-        if (seenFile.exists()) {
-            seenFile.forEachLine(StandardCharsets.US_ASCII) { line ->
-                if (line.isBlank()) return@forEachLine
-                try {
-                    val sealed = Base64.getDecoder().decode(line)
-                    val plain = cipher.open(sealed, seenAad)
-                    try {
-                        val obj = JSONObject(String(plain, StandardCharsets.UTF_8))
-                        val s = obj.optString("s", "")
-                        val m = obj.optString("m", "")
-                        if (s.isNotEmpty() && m.isNotEmpty() && s !in map) {
-                            map[s] = m
-                        }
-                    } finally {
-                        plain.fill(0)
-                    }
-                } catch (_: Exception) {
-                    // Ignore a partially written trailing record after an unclean process kill.
-                }
-            }
-        }
-        seenCache = map
-        return map
+        seenJournal.clear()
     }
 
     /**
