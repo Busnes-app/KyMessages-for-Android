@@ -985,4 +985,27 @@ class CryptoEngineInteropTest {
         assertTrue(dec4.restoredFromBackup)
         assertFalse(dec4.authenticated)
     }
+
+    @Test
+    fun encryptIncludesOwnOtherVerifiedDevicesWhenCallerOmitsSelfUserId() {
+        val server = FakeKeyServer()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val aliceSetup = alice1.setupIdentity()
+        alice2.restoreWithRecoveryKey(aliceSetup.recoveryKey)
+        bob.setupIdentity()
+
+        // Caller omits usr_alice from memberUserIds; alice2 must still receive the live room key directly.
+        val env = alice1.encryptRoomMessage(
+            roomId = "rm_self_omit",
+            memberUserIds = listOf("usr_bob"),
+            inner = RoomMessageInner("rm_self_omit", "text", "visible on other own device"),
+        )
+        assertTrue(alice2.receiveToDevice().isNotEmpty())
+        val dec = alice2.decryptRoomMessage(SealedRoomMessage("m_self", "rm_self_omit", "usr_alice", env))
+        assertTrue(dec is DecryptedMessageResult.Decrypted)
+        assertEquals("visible on other own device", (dec as DecryptedMessageResult.Decrypted).inner.body)
+        assertTrue(dec.authenticated)
+    }
 }

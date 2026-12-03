@@ -1163,7 +1163,8 @@ class CryptoEngine private constructor(
 
         evaluation.commitTo(snap.trustState)
 
-        val memberSet = memberUserIds.toSet()
+        // Always include own other verified devices even if the caller omitted userId from memberUserIds.
+        val memberSet = allIds.toSet()
         val targets = evaluation.trustedTargets.filter { t ->
             t.userId in memberSet &&
                 !(t.userId == userId && t.deviceId == deviceId) &&
