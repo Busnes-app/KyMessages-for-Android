@@ -3,6 +3,8 @@ package org.kysecurity.messages.core.chat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.kysecurity.messages.core.crypto.BackupEntryPayload
@@ -381,5 +383,79 @@ class ChatEngineTest {
         } finally {
             pool.shutdownNow()
         }
+    }
+
+    @Test
+    fun syncRoomRejectsMessagesFromAnotherRoomAndNeverCachesThem() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val roomA = chatApi.createChannel("room-a")
+        val roomB = chatApi.createChannel("room-b")
+
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val legitimateA = writer.sendTextMessage(roomA.id, "belongs in A")
+        val fromRoomB = writer.sendTextMessage(roomB.id, "secret from B")
+
+        // Malicious server injects roomB's valid encrypted wire message into roomA's listing.
+        val wireFromB = chatApi.messagesByRoom.getValue(roomB.id).single { it.id == fromRoomB.id }
+        chatApi.messagesByRoom.getValue(roomA.id).add(wireFromB)
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        val syncedA = reader.syncRoom(roomA.id)
+
+        assertEquals(listOf(legitimateA.id), syncedA.map { it.id })
+        assertTrue(reader.cachedMessages(roomA.id).none { it.id == fromRoomB.id })
+    }
+
+    @Test
+    fun decryptedStandaloneMessageIgnoresForgedWireReplyTarget() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("reply-auth")
+
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val original = writer.sendTextMessage(room.id, "earlier target")
+        val standalone = writer.sendTextMessage(room.id, "standalone statement", replyToId = null)
+
+        // Malicious server injects a forged wire replyToId on the standalone message.
+        val list = chatApi.messagesByRoom.getValue(room.id)
+        val idx = list.indexOfFirst { it.id == standalone.id }
+        list[idx] = list[idx].copy(replyToId = original.id)
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        val synced = reader.syncRoom(room.id)
+        val decStandalone = synced.single { it.id == standalone.id }
+
+        assertEquals("standalone statement", decStandalone.body)
+        assertNull("Unauthenticated wire replyToId must never be applied to a standalone message", decStandalone.replyToId)
+    }
+
+    @Test
+    fun sendTextMessageRejectsMismatchedRoomInServerResponse() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val base = FakeChatServer()
+        val roomA = base.createChannel("send-a")
+        val roomB = base.createChannel("send-b")
+
+        val tamperingApi = object : ChatServerClient by base {
+            override fun sendMessage(
+                roomId: String,
+                ciphertextEnvelope: String,
+                replyToId: String?,
+                idempotencyKey: String?,
+                attachmentIds: List<String>,
+            ): WireMessage = base.sendMessage(roomId, ciphertextEnvelope, replyToId, idempotencyKey, attachmentIds)
+                .copy(roomId = roomB.id)
+        }
+        val engine = ChatEngine("usr_alice", tamperingApi, crypto, InMemoryChatStorage())
+        assertThrows(IllegalStateException::class.java) {
+            engine.sendTextMessage(roomA.id, "should reject wrong room")
+        }
+        assertTrue(engine.cachedMessages(roomA.id).isEmpty())
     }
 }

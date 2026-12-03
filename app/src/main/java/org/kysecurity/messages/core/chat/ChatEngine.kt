@@ -109,7 +109,8 @@ class ChatEngine(
     fun syncRoomPage(roomId: String, limit: Int = 50): RoomSyncPage {
         runCatching { crypto.receiveToDevice() }
         val page = chatApi.listMessages(roomId = roomId, limit = limit)
-        val decrypted = page.messages.map { it.id to openWireMessage(it) }
+        val matched = page.messages.filter { it.roomId == roomId }
+        val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
         val merged = withCacheWrite { snap ->
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             for ((id, cached) in decrypted) {
@@ -117,7 +118,7 @@ class ChatEngine(
             }
             map.values.sortedBy { it.seq }
         }
-        page.messages.maxOfOrNull { it.seq }?.takeIf { it > 0L }?.let { maxSeq ->
+        matched.maxOfOrNull { it.seq }?.takeIf { it > 0L }?.let { maxSeq ->
             runCatching { chatApi.markRead(roomId, maxSeq) }
         }
         return RoomSyncPage(messages = merged, hasMore = page.hasMore)
@@ -136,7 +137,8 @@ class ChatEngine(
         }
         runCatching { crypto.receiveToDevice() }
         val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
-        val decrypted = page.messages.map { it.id to openWireMessage(it) }
+        val matched = page.messages.filter { it.roomId == roomId }
+        val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
         val merged = withCacheWrite { snap ->
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             for ((id, cached) in decrypted) {
@@ -167,7 +169,10 @@ class ChatEngine(
             replyToId = replyToId,
             idempotencyKey = ref,
         )
-        val cached = openWireMessage(wire)
+        if (wire.roomId != roomId) {
+            throw IllegalStateException("Server returned a message for room ${wire.roomId}, expected $roomId.")
+        }
+        val cached = openWireMessage(roomId, wire)
         withCacheWrite { snap ->
             snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }[wire.id] = cached
         }
@@ -210,7 +215,10 @@ class ChatEngine(
             idempotencyKey = ref,
             attachmentIds = listOf(attachmentId),
         )
-        val cached = openWireMessage(wire)
+        if (wire.roomId != roomId) {
+            throw IllegalStateException("Server returned a message for room ${wire.roomId}, expected $roomId.")
+        }
+        val cached = openWireMessage(roomId, wire)
         withCacheWrite { snap ->
             snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }[wire.id] = cached
         }
@@ -239,7 +247,10 @@ class ChatEngine(
         )
         val envelope = crypto.encryptRoomMessage(roomId, members, inner)
         val wire = chatApi.editMessage(roomId, messageId, envelope)
-        val cached = openWireMessage(wire)
+        if (wire.roomId != roomId || wire.id != messageId) {
+            throw IllegalStateException("Server returned an unexpected edit response for room ${wire.roomId}, message ${wire.id}.")
+        }
+        val cached = openWireMessage(roomId, wire)
         withCacheWrite { snap ->
             snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }[wire.id] = cached
         }
@@ -299,16 +310,19 @@ class ChatEngine(
         return rooms.sumOf { it.unreadCount.coerceAtLeast(0) }
     }
 
-    private fun openWireMessage(w: WireMessage): CachedMessage {
+    private fun openWireMessage(expectedRoomId: String, w: WireMessage): CachedMessage {
+        require(w.roomId == expectedRoomId) {
+            "Server returned a message for room ${w.roomId}, expected $expectedRoomId."
+        }
         if (w.deleted) {
             return CachedMessage(
                 id = w.id,
-                roomId = w.roomId,
+                roomId = expectedRoomId,
                 seq = w.seq,
                 senderId = w.senderId,
                 senderName = w.senderName,
                 body = "",
-                replyToId = w.replyToId,
+                replyToId = null,
                 createdAtMs = w.createdAtMs,
                 editedAtMs = w.editedAtMs,
                 state = DecryptState.DELETED,
@@ -317,27 +331,27 @@ class ChatEngine(
         if (w.encoding != "e2ee_room_v1") {
             return CachedMessage(
                 id = w.id,
-                roomId = w.roomId,
+                roomId = expectedRoomId,
                 seq = w.seq,
                 senderId = w.senderId,
                 senderName = w.senderName,
                 body = "",
-                replyToId = w.replyToId,
+                replyToId = null,
                 createdAtMs = w.createdAtMs,
                 editedAtMs = w.editedAtMs,
                 state = DecryptState.FAILED,
                 errorReason = "Unsupported unencrypted message format.",
             )
         }
-        return when (val dec = crypto.decryptRoomMessage(SealedRoomMessage(w.id, w.roomId, w.senderId, w.body))) {
+        return when (val dec = crypto.decryptRoomMessage(SealedRoomMessage(w.id, expectedRoomId, w.senderId, w.body))) {
             is DecryptedMessageResult.Decrypted -> CachedMessage(
                 id = w.id,
-                roomId = w.roomId,
+                roomId = expectedRoomId,
                 seq = w.seq,
                 senderId = w.senderId,
                 senderName = w.senderName,
                 body = dec.inner.body,
-                replyToId = dec.inner.replyToId ?: w.replyToId,
+                replyToId = dec.inner.replyToId,
                 createdAtMs = w.createdAtMs,
                 editedAtMs = w.editedAtMs,
                 state = DecryptState.DECRYPTED,
@@ -348,12 +362,12 @@ class ChatEngine(
             )
             is DecryptedMessageResult.WaitingForKey -> CachedMessage(
                 id = w.id,
-                roomId = w.roomId,
+                roomId = expectedRoomId,
                 seq = w.seq,
                 senderId = w.senderId,
                 senderName = w.senderName,
                 body = "",
-                replyToId = w.replyToId,
+                replyToId = null,
                 createdAtMs = w.createdAtMs,
                 editedAtMs = w.editedAtMs,
                 state = DecryptState.WAITING_FOR_KEY,
@@ -361,12 +375,12 @@ class ChatEngine(
             )
             is DecryptedMessageResult.Failed -> CachedMessage(
                 id = w.id,
-                roomId = w.roomId,
+                roomId = expectedRoomId,
                 seq = w.seq,
                 senderId = w.senderId,
                 senderName = w.senderName,
                 body = "",
-                replyToId = w.replyToId,
+                replyToId = null,
                 createdAtMs = w.createdAtMs,
                 editedAtMs = w.editedAtMs,
                 state = DecryptState.FAILED,
