@@ -190,8 +190,14 @@ class MainActivity : ComponentActivity() {
                         }
                         val pendingRecoveryKey by app.pendingRecoveryKey.collectAsState()
                         val roomDrafts by app.roomDrafts.collectAsState()
+                        val sendingRoomIds by app.sendingRoomIds.collectAsState()
                         val pendingQrVerification by app.pendingQrVerification.collectAsState()
-                        val currentSelectedRoomId by rememberUpdatedState(selectedRoomId)
+                        val visibleRoomId = if (!showSettings && destination == TopDestination.CHATS) {
+                            selectedRoomId
+                        } else {
+                            null
+                        }
+                        val currentVisibleRoomId by rememberUpdatedState(visibleRoomId)
                         DisposableEffect(chatEngine) {
                             var refreshJob: Job? = null
                             val unsubscribe = chatEngine.addCacheListener {
@@ -234,7 +240,7 @@ class MainActivity : ComponentActivity() {
                                             val unread = rooms.sumOf { it.unreadCount.coerceAtLeast(0) }
                                             app.messageNotifier.showUnreadSummary(unread)
                                         }
-                                        val activeRoom = currentSelectedRoomId
+                                        val activeRoom = currentVisibleRoomId
                                         if (activeRoom != null) {
                                             runCatching { chatEngine.syncRoomPage(activeRoom) }
                                         }
@@ -285,6 +291,7 @@ class MainActivity : ComponentActivity() {
                                 selectedRoomId = selectedRoomId,
                                 onSelectRoom = { selectedRoomId = it },
                                 roomDrafts = roomDrafts,
+                                sendingRoomIds = sendingRoomIds,
                                 onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(rid, draft) },
                                 onSendTextMessage = { rid, text, replyId ->
                                     app.sendRoomTextMessage(chatEngine, rid, text, replyId)

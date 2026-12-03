@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -71,6 +72,7 @@ fun ChatsTabContent(
     selectedRoomId: String?,
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
+    sendingRoomIds: Set<String>,
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
@@ -118,6 +120,7 @@ fun ChatsTabContent(
             roomId = selectedRoomId,
             roomName = room?.name ?: selectedRoomId,
             composerDraft = roomDrafts[selectedRoomId] ?: RoomComposerDraft(),
+            isSending = selectedRoomId in sendingRoomIds,
             onUpdateDraft = { next -> onUpdateRoomDraft(selectedRoomId, next) },
             onSendTextMessage = { text, replyId -> onSendTextMessage(selectedRoomId, text, replyId) },
             onBack = { onSelectRoom(null) },
@@ -351,6 +354,7 @@ private fun RoomConversationScreen(
     roomId: String,
     roomName: String,
     composerDraft: RoomComposerDraft,
+    isSending: Boolean,
     onUpdateDraft: (RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (text: String, replyToId: String?) -> Unit,
     onBack: () -> Unit,
@@ -358,9 +362,12 @@ private fun RoomConversationScreen(
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
     var messages by remember(roomId) { mutableStateOf<List<CachedMessage>>(emptyList()) }
     var hasMore by remember(roomId) { mutableStateOf(false) }
     var loadingOlder by remember(roomId) { mutableStateOf(false) }
+    var positionedForRoom by remember(roomId) { mutableStateOf(false) }
+    var lastLatestMessageId by remember(roomId) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -411,6 +418,25 @@ private fun RoomConversationScreen(
         sync()
     }
 
+    LaunchedEffect(roomId, messages, hasMore) {
+        if (messages.isEmpty()) return@LaunchedEffect
+        val bottomIndex = (if (hasMore) 2 else 1) + messages.lastIndex
+        val latest = messages.last()
+        if (!positionedForRoom) {
+            listState.scrollToItem(bottomIndex)
+            positionedForRoom = true
+            lastLatestMessageId = latest.id
+        } else if (latest.id != lastLatestMessageId) {
+            val totalItems = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val nearBottom = totalItems == 0 || lastVisible >= totalItems - 3
+            lastLatestMessageId = latest.id
+            if (nearBottom || latest.senderId == chatEngine.userId) {
+                listState.animateScrollToItem(bottomIndex)
+            }
+        }
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -450,6 +476,7 @@ private fun RoomConversationScreen(
             }
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -522,6 +549,7 @@ private fun RoomConversationScreen(
                 }
             }
 
+            val composerDisabled = busy || isSending
             Row(
                 modifier = Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -529,24 +557,24 @@ private fun RoomConversationScreen(
             ) {
                 IconButton(
                     onClick = { onRequestPickAttachment(composerDraft.replyToId) },
-                    enabled = !busy,
+                    enabled = !composerDisabled,
                 ) {
                     Icon(Icons.Rounded.AttachFile, contentDescription = stringResource(R.string.chat_attach_file))
                 }
                 OutlinedTextField(
                     value = composerDraft.text,
                     onValueChange = { onUpdateDraft(composerDraft.copy(text = it)) },
-                    enabled = !busy,
+                    enabled = !composerDisabled,
                     placeholder = { Text(stringResource(R.string.chat_message_placeholder)) },
                     modifier = Modifier.weight(1f),
                     maxLines = 4,
                 )
                 IconButton(
                     onClick = {
+                        if (isSending) return@IconButton
                         val text = composerDraft.text.trim()
                         if (text.isEmpty()) return@IconButton
                         val currentReplyId = composerDraft.replyToId
-                        busy = true
                         error = null
                         scope.launch {
                             try {
@@ -554,12 +582,10 @@ private fun RoomConversationScreen(
                                 messages = withContext(Dispatchers.IO) { chatEngine.cachedMessages(roomId) }
                             } catch (e: Exception) {
                                 error = e.message ?: "Could not send message."
-                            } finally {
-                                busy = false
                             }
                         }
                     },
-                    enabled = !busy && composerDraft.text.isNotBlank(),
+                    enabled = !composerDisabled && composerDraft.text.isNotBlank(),
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.chat_send))
                 }

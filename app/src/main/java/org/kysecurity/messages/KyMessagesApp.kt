@@ -105,6 +105,12 @@ class KyMessagesApp : Application() {
     private val _roomDrafts = MutableStateFlow<Map<String, RoomComposerDraft>>(emptyMap())
     val roomDrafts: StateFlow<Map<String, RoomComposerDraft>> = _roomDrafts.asStateFlow()
 
+    // Tracks active app-scoped text sends per room so activity recreation or reopening the room
+    // keeps the composer disabled and prevents duplicate submissions while a send is in flight.
+    private val _sendingRoomIds = MutableStateFlow<Set<String>>(emptySet())
+    val sendingRoomIds: StateFlow<Set<String>> = _sendingRoomIds.asStateFlow()
+    private val inFlightRoomSends = HashMap<String, Deferred<CachedMessage>>()
+
     fun updateRoomDraft(roomId: String, draft: RoomComposerDraft) {
         _roomDrafts.update { current ->
             val next = current.toMutableMap()
@@ -130,34 +136,57 @@ class KyMessagesApp : Application() {
     }
 
     /**
-     * Sends a room text message on [appScope] and clears the matching draft on completion even if
-     * the calling UI coroutine is cancelled by rotation or navigation mid-send.
+     * Sends a room text message on [appScope], deduplicating concurrent submissions for the same
+     * room and clearing the matching draft on completion even if the calling UI coroutine is
+     * cancelled by rotation or navigation mid-send.
      */
     suspend fun sendRoomTextMessage(
         engine: ChatEngine,
         roomId: String,
         text: String,
         replyToId: String?,
-    ): CachedMessage = appScope.async {
-        val sent = engine.sendTextMessage(roomId, text, replyToId)
-        synchronized(this@KyMessagesApp) {
-            if (cachedChatEngine === engine) {
-                _roomDrafts.update { current ->
-                    val existing = current[roomId] ?: return@update current
-                    val next = current.toMutableMap()
-                    when {
-                        existing.text.trim() == text && existing.replyToId == replyToId -> next.remove(roomId)
-                        existing.replyToId == replyToId -> {
-                            val updated = existing.copy(replyToId = null, replyToSenderName = null)
-                            if (updated.text.isEmpty()) next.remove(roomId) else next[roomId] = updated
+    ): CachedMessage {
+        val deferred = synchronized(this) {
+            val existing = inFlightRoomSends[roomId]
+            if (existing != null && existing.isActive) {
+                existing
+            } else {
+                _sendingRoomIds.update { it + roomId }
+                appScope.async {
+                    val sent = engine.sendTextMessage(roomId, text, replyToId)
+                    synchronized(this@KyMessagesApp) {
+                        if (cachedChatEngine === engine) {
+                            _roomDrafts.update { current ->
+                                val existingDraft = current[roomId] ?: return@update current
+                                val next = current.toMutableMap()
+                                when {
+                                    existingDraft.text.trim() == text && existingDraft.replyToId == replyToId ->
+                                        next.remove(roomId)
+                                    existingDraft.replyToId == replyToId -> {
+                                        val updated = existingDraft.copy(replyToId = null, replyToSenderName = null)
+                                        if (updated.text.isEmpty()) next.remove(roomId) else next[roomId] = updated
+                                    }
+                                }
+                                next
+                            }
                         }
                     }
-                    next
+                    sent
+                }.also { job ->
+                    inFlightRoomSends[roomId] = job
+                    job.invokeOnCompletion {
+                        synchronized(this@KyMessagesApp) {
+                            if (inFlightRoomSends[roomId] === job) {
+                                inFlightRoomSends.remove(roomId)
+                                _sendingRoomIds.update { it - roomId }
+                            }
+                        }
+                    }
                 }
             }
         }
-        sent
-    }.await()
+        return deferred.await()
+    }
 
     // Process-scoped, in-memory-only holder for an in-progress QR device verification exchange so
     // rotation or leaving Settings never drops the offer/peer/join state needed to finish it.
@@ -269,6 +298,8 @@ class KyMessagesApp : Application() {
         if (cachedKey != null && cachedKey != key) {
             _pendingRecoveryKey.value = null
             _roomDrafts.value = emptyMap()
+            inFlightRoomSends.clear()
+            _sendingRoomIds.value = emptySet()
             _pendingQrVerification.value = PendingQrVerification()
         }
 
@@ -297,6 +328,8 @@ class KyMessagesApp : Application() {
         cachedChatEngine = null
         _pendingRecoveryKey.value = null
         _roomDrafts.value = emptyMap()
+        inFlightRoomSends.clear()
+        _sendingRoomIds.value = emptySet()
         _pendingQrVerification.value = PendingQrVerification()
     }
 }
