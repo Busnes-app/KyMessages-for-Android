@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,6 +56,11 @@ import org.kysecurity.messages.core.SignInRouteKind
 
 private enum class SignInTab { HOSTED, SELF_HOSTED, PAIR }
 
+private val SelfHostedSignInStateSaver = listSaver<SelfHostedSignInState, Any?>(
+    save = { it.toSavedList() },
+    restore = { SelfHostedSignInState.fromSavedList(it) },
+)
+
 @Composable
 fun SignInScreen(
     authApi: AuthApi,
@@ -75,14 +81,13 @@ fun SignInScreen(
 ) {
     val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
     var selectedTab by rememberSaveable { mutableStateOf(defaultTab) }
-    var selfHosted by remember {
+    var selfHosted by rememberSaveable(stateSaver = SelfHostedSignInStateSaver) {
         mutableStateOf(
             SelfHostedSignInState(
                 serverUrl = if (BuildConfig.DEFAULT_HOSTED) AuthApi.HOSTED_ORIGIN else "",
             ),
         )
     }
-    var username by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var mfaCode by remember { mutableStateOf("") }
     var useRecoveryCode by rememberSaveable { mutableStateOf(false) }
@@ -303,7 +308,10 @@ fun SignInScreen(
                                 } else {
                                     OutlinedTextField(
                                         value = selfHosted.serverUrl,
-                                        onValueChange = { selfHosted = selfHosted.onServerUrlChanged(it) },
+                                        onValueChange = {
+                                            selfHosted = selfHosted.onServerUrlChanged(it)
+                                            password = ""
+                                        },
                                         enabled = !busy,
                                         label = { Text(stringResource(R.string.signin_server_label)) },
                                         placeholder = { Text(stringResource(R.string.signin_server_placeholder)) },
@@ -388,17 +396,13 @@ fun SignInScreen(
                                                         val route = withContext(Dispatchers.IO) {
                                                             authApi.resolveSignInRoute(settings.origin, targetEmail)
                                                         }
-                                                        val updated = selfHosted.applySignInRoute(
+                                                        selfHosted = selfHosted.applySignInRoute(
                                                             discoveryGen = discGen,
                                                             routeGen = routeGen,
                                                             requestedOrigin = settings.origin,
                                                             requestedEmail = targetEmail,
                                                             route = route,
                                                         )
-                                                        selfHosted = updated
-                                                        if (updated.detectedRoute == SignInRouteKind.PASSWORD && username.isBlank()) {
-                                                            username = targetEmail
-                                                        }
                                                     } catch (e: Exception) {
                                                         if (selfHosted.discoveryGeneration == discGen && selfHosted.routeGeneration == routeGen) {
                                                             localError = e.message ?: "Could not check sign-in method."
@@ -452,7 +456,7 @@ fun SignInScreen(
                                             onClick = {
                                                 clearErrors()
                                                 selfHosted = selfHosted.useLocalPasswordFallback()
-                                                if (username.isBlank()) username = selfHosted.email.trim()
+                                                password = ""
                                             },
                                             enabled = !busy,
                                         ) {
@@ -462,6 +466,7 @@ fun SignInScreen(
                                             onClick = {
                                                 clearErrors()
                                                 selfHosted = selfHosted.resetAccountRoute()
+                                                password = ""
                                             },
                                             enabled = !busy,
                                         ) {
@@ -469,8 +474,8 @@ fun SignInScreen(
                                         }
                                     } else {
                                         OutlinedTextField(
-                                            value = username,
-                                            onValueChange = { username = it },
+                                            value = selfHosted.username,
+                                            onValueChange = { selfHosted = selfHosted.onUsernameChanged(it) },
                                             enabled = !busy,
                                             label = { Text(stringResource(R.string.signin_username_label)) },
                                             singleLine = true,
@@ -496,9 +501,9 @@ fun SignInScreen(
                                                 clearErrors()
                                                 val chars = password.toCharArray()
                                                 password = ""
-                                                onPasswordSignIn(verifiedOrigin, username, chars)
+                                                onPasswordSignIn(verifiedOrigin, selfHosted.username, chars)
                                             },
-                                            enabled = !busy && username.isNotBlank() && password.isNotEmpty(),
+                                            enabled = !busy && selfHosted.username.isNotBlank() && password.isNotEmpty(),
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
                                             Text(stringResource(R.string.signin_action))
@@ -508,6 +513,7 @@ fun SignInScreen(
                                                 onClick = {
                                                     clearErrors()
                                                     selfHosted = selfHosted.resetAccountRoute()
+                                                    password = ""
                                                 },
                                                 enabled = !busy,
                                             ) {
