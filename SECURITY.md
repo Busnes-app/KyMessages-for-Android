@@ -14,6 +14,7 @@ KyMessages for Android is an end-to-end encrypted client for `KyMessages-Native`
 
 ### What the server can still do
 - **Availability and metadata:** The server sees room membership, room names/topics, sender/recipient device IDs, timestamps, ciphertext sizes, reactions, call start/end/participants, and device public keys. It can refuse requests, withhold updates, or drop/delay delivery (mitigated by client-side device-list high-water marks, TOFU pinning, and rollback/fork detection).
+- **Fresh-device TOFU bootstrap:** Per the `KyMessages-Native` E3 wire contract (`kymessages.qr-transfer.v1` carries strictly `Fields(master_seed, backup_seed)` for web PWA interop), a brand-new device with empty local storage has no pre-existing pin counter high-water mark; withholding `pins_sealed` during first bootstrap is within the E3 TOFU threat model and is mitigated by out-of-band fingerprint verification, while any rollback or fork after first observation is rejected locally.
 - **SSO / OIDC initiation:** Browser-based OIDC sign-in runs in the system browser against the server's configured KyIdentity issuer; the app validates that server-provided redirect URLs use HTTPS without userinfo and never uses an embedded WebView.
 
 ### Device-side protections

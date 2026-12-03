@@ -377,6 +377,16 @@ class CryptoEngine private constructor(
         )
     }
 
+    /**
+     * Seals the account's master and backup seeds for a joining device under `kymessages.qr-transfer.v1`.
+     *
+     * Wire compatibility: `KyMessages-Native` (`internal/e2eeid/call.go` `splitTransfer` and
+     * `web/src/crypto/identity.ts` `transferSeal`/`transferOpen`) requires the decrypted transfer
+     * payload to contain strictly `Fields(master_seed, backup_seed)` — adding extra fields breaks
+     * cross-client QR verification with the web PWA. Contact pins are restored from the master-sealed
+     * `pins_sealed` record during adoption (`syncPinsLocked`), with monotonic counter high-water marks
+     * enforced locally once observed.
+     */
     fun approveQrVerification(offer: QrVerificationOffer, peer: QrVerificationPeer) = lock.withLock {
         val snap = storage.load()
         val local = snap.localIdentity ?: throw NotVerifiedException()
