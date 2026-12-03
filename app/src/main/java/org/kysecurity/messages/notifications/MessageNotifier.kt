@@ -43,13 +43,13 @@ class MessageNotifier(private val context: Context) {
             if (!granted) return
         }
         ensureChannel()
-        val body = if (unreadCount == 1) {
-            context.getString(R.string.notification_new_message_one)
-        } else {
-            context.getString(R.string.notification_new_message_many, unreadCount)
-        }
+        val body = context.resources.getQuantityString(
+            R.plurals.notification_new_messages,
+            unreadCount,
+            unreadCount,
+        )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(BuildConfig.BRAND_NAME)
             .setContentText(body)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

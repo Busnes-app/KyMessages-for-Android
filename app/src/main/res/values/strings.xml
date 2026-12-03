@@ -93,6 +93,8 @@
     <string name="e2ee_fingerprint_new">New</string>
     <string name="e2ee_accept_identity_change">Accept new key</string>
     <string name="notification_channel_messages">Encrypted messages</string>
-    <string name="notification_new_message_one">1 new encrypted message</string>
-    <string name="notification_new_message_many">%1$d new encrypted messages</string>
+    <plurals name="notification_new_messages">
+        <item quantity="one">%1$d new encrypted message</item>
+        <item quantity="other">%1$d new encrypted messages</item>
+    </plurals>
 </resources>
