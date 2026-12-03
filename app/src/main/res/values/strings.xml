@@ -26,6 +26,7 @@
     <string name="signin_pair_payload_placeholder">kymessages://pair?host=https://...&amp;secret=...</string>
     <string name="signin_pair_button">Pair this device</string>
     <string name="signin_back">Change account</string>
+    <string name="signin_use_password">Use local password instead</string>
     <string name="nav_chats">Chats</string>
     <string name="nav_search">Search</string>
     <string name="action_settings">Settings</string>

@@ -50,7 +50,6 @@ import org.kysecurity.messages.PendingMfa
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.PairPayload
-import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.SignInMode
 import org.kysecurity.messages.core.SignInRouteKind
 
@@ -76,16 +75,17 @@ fun SignInScreen(
 ) {
     val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
     var selectedTab by rememberSaveable { mutableStateOf(defaultTab) }
-    var serverUrl by rememberSaveable {
-        mutableStateOf(if (BuildConfig.DEFAULT_HOSTED) AuthApi.HOSTED_ORIGIN else "")
+    var selfHosted by remember {
+        mutableStateOf(
+            SelfHostedSignInState(
+                serverUrl = if (BuildConfig.DEFAULT_HOSTED) AuthApi.HOSTED_ORIGIN else "",
+            ),
+        )
     }
-    var email by rememberSaveable { mutableStateOf("") }
     var username by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var mfaCode by remember { mutableStateOf("") }
     var useRecoveryCode by rememberSaveable { mutableStateOf(false) }
-    var discoveredSettings by remember { mutableStateOf<ServerSettings?>(null) }
-    var detectedRoute by remember { mutableStateOf<SignInRouteKind?>(null) }
     var pairPayloadText by rememberSaveable { mutableStateOf("") }
     var localBusy by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -150,9 +150,7 @@ fun SignInScreen(
                                 selectedTab = tab
                                 clearErrors()
                                 if (tab == SignInTab.HOSTED) {
-                                    serverUrl = AuthApi.HOSTED_ORIGIN
-                                    discoveredSettings = null
-                                    detectedRoute = null
+                                    selfHosted = selfHosted.onServerUrlChanged(AuthApi.HOSTED_ORIGIN)
                                     onCancelMfa()
                                 }
                             },
@@ -246,6 +244,7 @@ fun SignInScreen(
                                     OutlinedTextField(
                                         value = mfaCode,
                                         onValueChange = { mfaCode = it },
+                                        enabled = !busy,
                                         label = {
                                             Text(
                                                 stringResource(
@@ -303,12 +302,9 @@ fun SignInScreen(
                                     }
                                 } else {
                                     OutlinedTextField(
-                                        value = serverUrl,
-                                        onValueChange = {
-                                            serverUrl = it
-                                            discoveredSettings = null
-                                            detectedRoute = null
-                                        },
+                                        value = selfHosted.serverUrl,
+                                        onValueChange = { selfHosted = selfHosted.onServerUrlChanged(it) },
+                                        enabled = !busy,
                                         label = { Text(stringResource(R.string.signin_server_label)) },
                                         placeholder = { Text(stringResource(R.string.signin_server_placeholder)) },
                                         singleLine = true,
@@ -316,15 +312,16 @@ fun SignInScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                     )
 
-                                    val settings = discoveredSettings
+                                    val settings = selfHosted.discoveredSettings
                                     if (settings == null) {
                                         Button(
                                             onClick = {
-                                                val origin = PairPayload.parseOrigin(serverUrl)
+                                                val origin = PairPayload.parseOrigin(selfHosted.serverUrl)
                                                 if (origin == null) {
                                                     localError = "Enter a valid HTTPS server URL."
                                                     return@Button
                                                 }
+                                                val generation = selfHosted.discoveryGeneration
                                                 clearErrors()
                                                 localBusy = true
                                                 scope.launch {
@@ -332,18 +329,17 @@ fun SignInScreen(
                                                         val loaded = withContext(Dispatchers.IO) {
                                                             authApi.fetchSettings(origin)
                                                         }
-                                                        discoveredSettings = loaded
-                                                        if (loaded.signInMode == SignInMode.PASSWORD) {
-                                                            detectedRoute = SignInRouteKind.PASSWORD
-                                                        }
+                                                        selfHosted = selfHosted.applyDiscovery(generation, loaded)
                                                     } catch (e: Exception) {
-                                                        localError = e.message ?: "Could not reach server."
+                                                        if (selfHosted.discoveryGeneration == generation) {
+                                                            localError = e.message ?: "Could not reach server."
+                                                        }
                                                     } finally {
                                                         localBusy = false
                                                     }
                                                 }
                                             },
-                                            enabled = !busy && serverUrl.isNotBlank(),
+                                            enabled = !busy && selfHosted.serverUrl.isNotBlank(),
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
                                             Text(stringResource(R.string.signin_continue))
@@ -370,13 +366,11 @@ fun SignInScreen(
                                         ) {
                                             Text(stringResource(R.string.signin_open_sso))
                                         }
-                                    } else if (settings.signInMode == SignInMode.EMAIL && detectedRoute == null) {
+                                    } else if (settings.signInMode == SignInMode.EMAIL && selfHosted.detectedRoute == null) {
                                         OutlinedTextField(
-                                            value = email,
-                                            onValueChange = {
-                                                email = it
-                                                detectedRoute = null
-                                            },
+                                            value = selfHosted.email,
+                                            onValueChange = { selfHosted = selfHosted.onEmailChanged(it) },
+                                            enabled = !busy,
                                             label = { Text(stringResource(R.string.signin_email_label)) },
                                             singleLine = true,
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
@@ -384,47 +378,66 @@ fun SignInScreen(
                                         )
                                         Button(
                                             onClick = {
+                                                val discGen = selfHosted.discoveryGeneration
+                                                val routeGen = selfHosted.routeGeneration
+                                                val targetEmail = selfHosted.email.trim()
                                                 clearErrors()
                                                 localBusy = true
                                                 scope.launch {
                                                     try {
                                                         val route = withContext(Dispatchers.IO) {
-                                                            authApi.resolveSignInRoute(settings.origin, email)
+                                                            authApi.resolveSignInRoute(settings.origin, targetEmail)
                                                         }
-                                                        detectedRoute = route
-                                                        if (route == SignInRouteKind.PASSWORD && username.isBlank()) {
-                                                            username = email.trim()
+                                                        val updated = selfHosted.applySignInRoute(
+                                                            discoveryGen = discGen,
+                                                            routeGen = routeGen,
+                                                            requestedOrigin = settings.origin,
+                                                            requestedEmail = targetEmail,
+                                                            route = route,
+                                                        )
+                                                        selfHosted = updated
+                                                        if (updated.detectedRoute == SignInRouteKind.PASSWORD && username.isBlank()) {
+                                                            username = targetEmail
                                                         }
                                                     } catch (e: Exception) {
-                                                        localError = e.message ?: "Could not check sign-in method."
+                                                        if (selfHosted.discoveryGeneration == discGen && selfHosted.routeGeneration == routeGen) {
+                                                            localError = e.message ?: "Could not check sign-in method."
+                                                        }
                                                     } finally {
                                                         localBusy = false
                                                     }
                                                 }
                                             },
-                                            enabled = !busy && email.isNotBlank(),
+                                            enabled = !busy && selfHosted.email.isNotBlank(),
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
                                             Text(stringResource(R.string.signin_continue))
                                         }
-                                    } else if (detectedRoute == SignInRouteKind.SSO) {
+                                    } else if (selfHosted.detectedRoute == SignInRouteKind.SSO) {
                                         Button(
                                             onClick = {
+                                                val discGen = selfHosted.discoveryGeneration
+                                                val routeGen = selfHosted.routeGeneration
+                                                val targetEmail = selfHosted.email.trim()
                                                 clearErrors()
                                                 localBusy = true
                                                 scope.launch {
                                                     try {
                                                         val authUrl = withContext(Dispatchers.IO) {
-                                                            authApi.startEmailSso(settings.origin, email)
+                                                            authApi.startEmailSso(settings.origin, targetEmail)
                                                         }
-                                                        if (onOpenBrowserUrl(authUrl)) {
-                                                            onBrowserSsoOpened()
-                                                            selectedTab = SignInTab.PAIR
-                                                        } else {
-                                                            localError = noBrowserError
+                                                        if (selfHosted.discoveryGeneration == discGen && selfHosted.routeGeneration == routeGen) {
+                                                            if (onOpenBrowserUrl(authUrl)) {
+                                                                onBrowserSsoOpened()
+                                                                selectedTab = SignInTab.PAIR
+                                                            } else {
+                                                                localError = noBrowserError
+                                                            }
                                                         }
                                                     } catch (e: Exception) {
-                                                        localError = e.message ?: "Could not start SSO sign-in."
+                                                        if (selfHosted.discoveryGeneration == discGen && selfHosted.routeGeneration == routeGen) {
+                                                            localError = e.message ?: "Could not start SSO sign-in."
+                                                        }
                                                     } finally {
                                                         localBusy = false
                                                     }
@@ -437,8 +450,18 @@ fun SignInScreen(
                                         }
                                         TextButton(
                                             onClick = {
-                                                detectedRoute = SignInRouteKind.PASSWORD
-                                                if (username.isBlank()) username = email.trim()
+                                                clearErrors()
+                                                selfHosted = selfHosted.useLocalPasswordFallback()
+                                                if (username.isBlank()) username = selfHosted.email.trim()
+                                            },
+                                            enabled = !busy,
+                                        ) {
+                                            Text(stringResource(R.string.signin_use_password))
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                clearErrors()
+                                                selfHosted = selfHosted.resetAccountRoute()
                                             },
                                             enabled = !busy,
                                         ) {
@@ -448,6 +471,7 @@ fun SignInScreen(
                                         OutlinedTextField(
                                             value = username,
                                             onValueChange = { username = it },
+                                            enabled = !busy,
                                             label = { Text(stringResource(R.string.signin_username_label)) },
                                             singleLine = true,
                                             modifier = Modifier.fillMaxWidth(),
@@ -455,6 +479,7 @@ fun SignInScreen(
                                         OutlinedTextField(
                                             value = password,
                                             onValueChange = { password = it },
+                                            enabled = !busy,
                                             label = { Text(stringResource(R.string.signin_password_label)) },
                                             singleLine = true,
                                             visualTransformation = PasswordVisualTransformation(),
@@ -463,15 +488,31 @@ fun SignInScreen(
                                         )
                                         Button(
                                             onClick = {
+                                                val verifiedOrigin = selfHosted.verifiedPasswordOrigin()
+                                                if (verifiedOrigin == null) {
+                                                    localError = "Server URL changed; continue to re-verify the server before signing in."
+                                                    return@Button
+                                                }
                                                 clearErrors()
                                                 val chars = password.toCharArray()
                                                 password = ""
-                                                onPasswordSignIn(settings.origin, username, chars)
+                                                onPasswordSignIn(verifiedOrigin, username, chars)
                                             },
                                             enabled = !busy && username.isNotBlank() && password.isNotEmpty(),
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
                                             Text(stringResource(R.string.signin_action))
+                                        }
+                                        if (settings.signInMode == SignInMode.EMAIL) {
+                                            TextButton(
+                                                onClick = {
+                                                    clearErrors()
+                                                    selfHosted = selfHosted.resetAccountRoute()
+                                                },
+                                                enabled = !busy,
+                                            ) {
+                                                Text(stringResource(R.string.signin_back))
+                                            }
                                         }
                                         if (settings.ssoEnabled) {
                                             OutlinedButton(
@@ -511,6 +552,7 @@ fun SignInScreen(
                                 OutlinedTextField(
                                     value = pairPayloadText,
                                     onValueChange = { pairPayloadText = it },
+                                    enabled = !busy,
                                     label = { Text(stringResource(R.string.signin_pair_payload_label)) },
                                     placeholder = { Text(stringResource(R.string.signin_pair_payload_placeholder)) },
                                     minLines = 2,
