@@ -33,10 +33,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -46,7 +42,7 @@ import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.R
 import org.kysecurity.messages.storage.StoredAccount
 
-private enum class TopDestination { CHATS, SEARCH }
+enum class TopDestination { CHATS, SEARCH }
 
 /**
  * Adaptive Material 3 shell: bottom bar on phones, navigation rail on wide foldables (`>= 600.dp`)
@@ -58,12 +54,12 @@ private enum class TopDestination { CHATS, SEARCH }
 @Composable
 fun AppShell(
     account: StoredAccount,
+    destination: TopDestination,
+    onSelectDestination: (TopDestination) -> Unit,
     railOnRight: Boolean,
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
-    var destination by rememberSaveable { mutableStateOf(TopDestination.CHATS) }
-
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
         if (wide) {
@@ -72,7 +68,7 @@ fun AppShell(
                     if (!railOnRight) {
                         AppRail(
                             destination = destination,
-                            onSelect = { destination = it },
+                            onSelect = onSelectDestination,
                             onOpenSettings = onOpenSettings,
                             onSignOut = onSignOut,
                         )
@@ -92,7 +88,7 @@ fun AppShell(
                         VerticalDivider(color = MaterialTheme.colorScheme.outline)
                         AppRail(
                             destination = destination,
-                            onSelect = { destination = it },
+                            onSelect = onSelectDestination,
                             onOpenSettings = onOpenSettings,
                             onSignOut = onSignOut,
                         )
@@ -112,13 +108,13 @@ fun AppShell(
                         NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                             NavigationBarItem(
                                 selected = destination == TopDestination.CHATS,
-                                onClick = { destination = TopDestination.CHATS },
+                                onClick = { onSelectDestination(TopDestination.CHATS) },
                                 icon = { Icon(Icons.Rounded.ChatBubble, contentDescription = null) },
                                 label = { Text(stringResource(R.string.nav_chats)) },
                             )
                             NavigationBarItem(
                                 selected = destination == TopDestination.SEARCH,
-                                onClick = { destination = TopDestination.SEARCH },
+                                onClick = { onSelectDestination(TopDestination.SEARCH) },
                                 icon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                                 label = { Text(stringResource(R.string.nav_search)) },
                             )

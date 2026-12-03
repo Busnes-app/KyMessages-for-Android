@@ -13,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -20,6 +21,7 @@ import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.KyMessagesTheme
 import org.kysecurity.messages.ui.SettingsScreen
 import org.kysecurity.messages.ui.SignInScreen
+import org.kysecurity.messages.ui.TopDestination
 
 class MainActivity : ComponentActivity() {
     private var scannedPairPayload by mutableStateOf<String?>(null)
@@ -42,10 +44,11 @@ class MainActivity : ComponentActivity() {
         val app = application as KyMessagesApp
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
-        var showSettings by mutableStateOf(false)
 
         setContent {
             KyMessagesTheme(selection = themeSelection) {
+                var showSettings by rememberSaveable { mutableStateOf(false) }
+                var destination by rememberSaveable { mutableStateOf(TopDestination.CHATS) }
                 val active = app.signInController.account.collectAsState().value
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
@@ -100,10 +103,13 @@ class MainActivity : ComponentActivity() {
 
                     else -> AppShell(
                         account = active,
+                        destination = destination,
+                        onSelectDestination = { destination = it },
                         railOnRight = railOnRight,
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
                             showSettings = false
+                            destination = TopDestination.CHATS
                             app.signInController.signOut()
                         },
                     )
