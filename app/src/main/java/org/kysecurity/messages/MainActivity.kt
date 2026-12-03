@@ -257,7 +257,7 @@ class MainActivity : ComponentActivity() {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val (name, mime) = resolveDisplayMeta(uri)
-                    val plaintext = readBoundedBytes(uri, AttachmentCipher.MAX_CIPHERTEXT_BYTES.toLong())
+                    val plaintext = readBoundedBytes(uri, AttachmentCipher.maxPlaintextBytes().toLong())
                     engine.sendEncryptedAttachment(
                         roomId = roomId,
                         filename = name,

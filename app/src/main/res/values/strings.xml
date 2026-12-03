@@ -55,6 +55,7 @@
     <string name="chat_empty_rooms">No conversations yet. Tap + to create a channel or start a direct message.</string>
     <string name="chat_channel_name_label">Channel name</string>
     <string name="chat_start_dm_heading">Start a direct message</string>
+    <string name="chat_filter_users_label">Filter people</string>
     <string name="chat_create_channel">Create channel</string>
     <string name="chat_replying_to">Replying to</string>
     <string name="chat_attach_file">Attach encrypted file</string>

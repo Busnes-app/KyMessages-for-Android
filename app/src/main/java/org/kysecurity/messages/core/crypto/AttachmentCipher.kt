@@ -81,12 +81,33 @@ object AttachmentCipher {
     fun ciphertextSize(plaintextSize: Int, chunkSize: Int = DEFAULT_CHUNK_SIZE): Int =
         plaintextSize + TAG_BYTES * chunkCount(plaintextSize, chunkSize)
 
+    /**
+     * Maximum plaintext byte length whose chunked `A256GCM-STREAM` ciphertext fits within
+     * [MAX_CIPHERTEXT_BYTES] (for files) or [MAX_THUMB_CIPHERTEXT_BYTES] (for thumbnails).
+     */
+    fun maxPlaintextBytes(
+        kind: AttachmentBlobKind = AttachmentBlobKind.FILE,
+        chunkSize: Int = DEFAULT_CHUNK_SIZE,
+    ): Int {
+        require(chunkSize in MIN_CHUNK_SIZE..MAX_CHUNK_SIZE) { "Invalid chunk size" }
+        val maxCt = if (kind == AttachmentBlobKind.THUMB) MAX_THUMB_CIPHERTEXT_BYTES else MAX_CIPHERTEXT_BYTES
+        val stride = chunkSize + TAG_BYTES
+        val fullChunks = maxCt / stride
+        val remainder = maxCt % stride
+        val partialPlain = (remainder - TAG_BYTES).coerceAtLeast(0)
+        return fullChunks * chunkSize + partialPlain
+    }
+
     fun encryptBlob(
         plaintext: ByteArray,
         kind: AttachmentBlobKind = AttachmentBlobKind.FILE,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
     ): Pair<ByteArray, SealedBlobDescriptor> {
         require(chunkSize in MIN_CHUNK_SIZE..MAX_CHUNK_SIZE) { "Invalid chunk size" }
+        val maxPlain = maxPlaintextBytes(kind, chunkSize)
+        require(plaintext.size <= maxPlain) {
+            "Attachment plaintext (${plaintext.size} bytes) exceeds encrypted size limit ($maxPlain bytes max plaintext)."
+        }
         val keyBytes = ByteArray(32).also { random.nextBytes(it) }
         val prefix = ByteArray(7).also { random.nextBytes(it) }
         val n = chunkCount(plaintext.size, chunkSize)

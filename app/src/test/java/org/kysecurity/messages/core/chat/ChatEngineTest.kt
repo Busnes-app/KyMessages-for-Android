@@ -613,4 +613,34 @@ class ChatEngineTest {
         assertEquals("arrived before key", retried.body)
         assertNull(retried.rawEnvelope)
     }
+
+    @Test
+    fun searchOnDeviceRetainsAndRefreshesEditedMessageInsteadOfDroppingFromCache() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("search-edit")
+
+        val remote = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val local = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val msg = remote.sendTextMessage(room.id, "alpha old phrase")
+        local.syncBootstrap()
+        local.syncRoomPage(room.id)
+
+        // Another device edits the message; local cache still holds the old phrase.
+        remote.editMessage(room.id, msg.id, "beta updated phrase")
+
+        // Searching for the old phrase excludes the stale hit, AND refreshes the cached message
+        // in place instead of deleting it from the timeline.
+        assertTrue(local.searchOnDevice("old phrase").isEmpty())
+        val cached = local.cachedMessages(room.id).single { it.id == msg.id }
+        assertEquals("beta updated phrase", cached.body)
+        assertEquals(DecryptState.DECRYPTED, cached.state)
+
+        // Searching for the new phrase now finds the refreshed message immediately.
+        val updatedHits = local.searchOnDevice("updated phrase")
+        assertEquals(1, updatedHits.size)
+        assertEquals(msg.id, updatedHits[0].message.id)
+    }
 }

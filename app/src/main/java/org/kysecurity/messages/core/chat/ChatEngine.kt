@@ -401,24 +401,44 @@ class ChatEngine(
         if (local.isEmpty()) return emptyList()
         val states = chatApi.messageStates(local.map { it.message.id })
         val valid = OnDeviceSearch.pruneWithServerStates(local, states)
-        // Prune deleted or vanished hits out of the local cache atomically.
         val validIds = valid.map { it.message.id }.toSet()
+        val stateById = states.associateBy { it.id }
         val stale = local.filter { it.message.id !in validIds }
         if (stale.isNotEmpty()) {
-            val pruned = cacheLock.withLock {
-                val snap = storage.load()
-                var dirty = false
-                for (hit in stale) {
-                    val current = snap.messagesByRoom[hit.roomId]?.get(hit.message.id)
-                    if (current != null && current.editedAtMs == hit.message.editedAtMs) {
-                        snap.messagesByRoom[hit.roomId]?.remove(hit.message.id)
-                        dirty = true
+            val refreshed = LinkedHashMap<Pair<String, String>, CachedMessage>()
+            val removed = ArrayList<SearchHit>()
+            for (hit in stale) {
+                val fresh = stateById[hit.message.id]
+                if (fresh == null || fresh.deleted || fresh.roomId != hit.roomId) {
+                    removed += hit
+                } else if (fresh.editedAtMs != null && fresh.editedAtMs != hit.message.editedAtMs) {
+                    // Retain edited messages in the timeline by refetching instead of deleting them.
+                    val wire = runCatching { chatApi.getMessage(hit.roomId, hit.message.id) }.getOrNull()
+                    if (wire != null && wire.roomId == hit.roomId && wire.id == hit.message.id) {
+                        refreshed[hit.roomId to hit.message.id] = openWireMessage(hit.roomId, wire)
                     }
                 }
-                if (dirty) storage.save(snap)
-                dirty
             }
-            if (pruned) notifyCacheListeners()
+            if (removed.isNotEmpty() || refreshed.isNotEmpty()) {
+                val changed = cacheLock.withLock {
+                    val snap = storage.load()
+                    var dirty = false
+                    for (hit in removed) {
+                        val current = snap.messagesByRoom[hit.roomId]?.get(hit.message.id)
+                        if (current != null && current.editedAtMs == hit.message.editedAtMs) {
+                            snap.messagesByRoom[hit.roomId]?.remove(hit.message.id)
+                            dirty = true
+                        }
+                    }
+                    for ((key, updated) in refreshed) {
+                        snap.messagesByRoom.getOrPut(key.first) { LinkedHashMap() }[key.second] = updated
+                        dirty = true
+                    }
+                    if (dirty) storage.save(snap)
+                    dirty
+                }
+                if (changed) notifyCacheListeners()
+            }
         }
         return valid
     }

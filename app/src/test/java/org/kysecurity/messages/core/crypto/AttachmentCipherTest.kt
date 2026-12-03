@@ -56,4 +56,37 @@ class AttachmentCipherTest {
         val badJson = fileDesc.toJson().put("attachment_id", "../escape")
         assertNull(AttachmentCipher.parseFileDescriptor(badJson))
     }
+
+    @Test
+    fun enforcesExactPlaintextBoundSoCiphertextNeverExceedsLimit() {
+        for (kind in listOf(AttachmentBlobKind.FILE, AttachmentBlobKind.THUMB)) {
+            val maxCt = if (kind == AttachmentBlobKind.THUMB) {
+                AttachmentCipher.MAX_THUMB_CIPHERTEXT_BYTES
+            } else {
+                AttachmentCipher.MAX_CIPHERTEXT_BYTES
+            }
+            for (chunkSize in listOf(AttachmentCipher.MIN_CHUNK_SIZE, AttachmentCipher.DEFAULT_CHUNK_SIZE)) {
+                val maxPlain = AttachmentCipher.maxPlaintextBytes(kind, chunkSize)
+                val ctAtMax = AttachmentCipher.ciphertextSize(maxPlain, chunkSize)
+                val ctOverMax = AttachmentCipher.ciphertextSize(maxPlain + 1, chunkSize)
+                org.junit.Assert.assertTrue("ctAtMax=$ctAtMax must be <= $maxCt", ctAtMax <= maxCt)
+                org.junit.Assert.assertTrue("ctOverMax=$ctOverMax must exceed $maxCt", ctOverMax > maxCt)
+            }
+        }
+
+        // Encrypting a thumbnail 1 byte over maxPlaintextBytes must fail before encryption.
+        val overThumb = ByteArray(AttachmentCipher.maxPlaintextBytes(AttachmentBlobKind.THUMB) + 1)
+        assertThrows(IllegalArgumentException::class.java) {
+            AttachmentCipher.encryptBlob(overThumb, AttachmentBlobKind.THUMB)
+        }
+        // Encrypting a thumbnail right at maxPlaintextBytes succeeds and parses back cleanly.
+        val exactThumb = ByteArray(AttachmentCipher.maxPlaintextBytes(AttachmentBlobKind.THUMB)) { it.toByte() }
+        val (ct, desc) = AttachmentCipher.encryptBlob(exactThumb, AttachmentBlobKind.THUMB)
+        assertEquals(AttachmentCipher.MAX_THUMB_CIPHERTEXT_BYTES, ct.size)
+        assertArrayEquals(exactThumb, AttachmentCipher.decryptBlob(ct, desc, AttachmentBlobKind.THUMB))
+        val parsed = AttachmentCipher.parseFileDescriptor(
+            FileAttachmentDescriptor(desc.copy(attachmentId = "att_exact"), "thumb.jpg", "image/jpeg").toJson(),
+        )
+        assertNotNull(parsed)
+    }
 }

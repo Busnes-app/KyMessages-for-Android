@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -262,6 +263,7 @@ private fun NewChatDialog(
     onStartDm: (String) -> Unit,
 ) {
     var channelName by remember { mutableStateOf("") }
+    var userQuery by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.chat_new_room)) },
@@ -274,19 +276,43 @@ private fun NewChatDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                val others = users.filter { it.id != selfUserId }.take(8)
-                if (others.isNotEmpty()) {
+                val allOthers = remember(users, selfUserId) {
+                    users.filter { it.id != selfUserId }
+                }
+                if (allOthers.isNotEmpty()) {
                     Text(
                         text = stringResource(R.string.chat_start_dm_heading),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    others.forEach { user ->
-                        OutlinedButton(
-                            onClick = { onStartDm(user.id) },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(user.displayName.ifBlank { user.username })
+                    OutlinedTextField(
+                        value = userQuery,
+                        onValueChange = { userQuery = it },
+                        label = { Text(stringResource(R.string.chat_filter_users_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    val filtered = remember(allOthers, userQuery) {
+                        val q = userQuery.trim().lowercase()
+                        if (q.isEmpty()) {
+                            allOthers
+                        } else {
+                            allOthers.filter {
+                                it.displayName.lowercase().contains(q) || it.username.lowercase().contains(q)
+                            }
+                        }
+                    }
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(filtered, key = { it.id }) { user ->
+                            OutlinedButton(
+                                onClick = { onStartDm(user.id) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(user.displayName.ifBlank { user.username })
+                            }
                         }
                     }
                 }
