@@ -103,6 +103,7 @@
     <string name="notification_channel_messages">Encrypted messages</string>
     <string name="chat_engine_init_failed">Could not initialize encrypted storage.</string>
     <string name="chat_engine_retry">Retry</string>
+    <string name="chat_unverified_display_name">%1$s (unverified name)</string>
     <plurals name="notification_new_messages">
         <item quantity="one">%1$d new encrypted message</item>
         <item quantity="other">%1$d new encrypted messages</item>

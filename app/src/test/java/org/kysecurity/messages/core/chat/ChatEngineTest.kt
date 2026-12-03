@@ -1596,4 +1596,59 @@ class ChatEngineTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun senderIdentityFormatBindsVerifiedIdAndKeepsServerDisplayNameSecondary() {
+        val spoofed = SenderIdentityFormat.format(senderId = "usr_mallory", senderName = "Alice")
+        assertEquals("usr_mallory", spoofed.verifiedId)
+        assertEquals("Alice", spoofed.unverifiedDisplayName)
+        assertEquals("usr_mallory (Alice)", spoofed.inlineLabel())
+
+        val identical = SenderIdentityFormat.format(senderId = "usr_alice", senderName = "usr_alice")
+        assertEquals("usr_alice", identical.verifiedId)
+        assertNull(identical.unverifiedDisplayName)
+        assertEquals("usr_alice", identical.inlineLabel())
+
+        val blank = SenderIdentityFormat.format(senderId = "usr_bob", senderName = "   ")
+        assertEquals("usr_bob", blank.verifiedId)
+        assertNull(blank.unverifiedDisplayName)
+        assertEquals("usr_bob", blank.inlineLabel())
+    }
+
+    @Test
+    fun syncRoomPageWithMarkReadFalseDefersReadReceiptUntilExplicitAcknowledge() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("deferred-read")
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        val m1 = writer.sendTextMessage(room.id, "first")
+        val m2 = writer.sendTextMessage(room.id, "second")
+        chatApi.rooms[room.id] = chatApi.rooms.getValue(room.id).copy(
+            lastSeq = m2.seq,
+            lastReadSeq = 0L,
+            unreadCount = 2,
+        )
+
+        val reader = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        reader.syncBootstrap()
+        chatApi.markReadCalls.clear()
+
+        // Syncing with markRead = false fetches messages without clearing unread state.
+        val page = reader.syncRoomPage(room.id, markRead = false)
+        assertEquals(listOf(m1.seq, m2.seq), page.messages.map { it.seq })
+        assertTrue(chatApi.markReadCalls.isEmpty())
+        assertEquals(2, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+
+        // Explicit visibility-gated acknowledgement respects maxSeq and never exceeds syncedSeq.
+        assertTrue(reader.markRoomReadUpToSynced(room.id, maxSeq = m1.seq))
+        assertEquals(listOf(room.id to m1.seq), chatApi.markReadCalls)
+        assertEquals(m1.seq, reader.cachedRooms().single { it.id == room.id }.lastReadSeq)
+
+        // Acknowledging up to m2 (or higher) caps at syncedSeq (m2.seq) and clears unreadCount.
+        assertTrue(reader.markRoomReadUpToSynced(room.id, maxSeq = m2.seq + 50L))
+        assertEquals(listOf(room.id to m1.seq, room.id to m2.seq), chatApi.markReadCalls)
+        assertEquals(0, reader.cachedRooms().single { it.id == room.id }.unreadCount)
+    }
 }

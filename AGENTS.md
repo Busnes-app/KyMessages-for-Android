@@ -24,7 +24,7 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 - **Chat, on-device search, and notifications (`core/chat/`, `notifications/`):**
   - `ChatEngine` syncs rooms/DMs, sends/decrypts Megolm text, thread replies, and encrypted attachments, and keeps an encrypted local cache.
   - `OnDeviceSearch` indexes decrypted messages strictly on-device; before returning results it checks `POST /api/v1/messages/state` to prune deleted or superseded messages. Queries never leave the device.
-  - `MessageNotifier` and the unexported `UnreadPollJobService` (`JobScheduler`, 15-minute periodic pull while signed in) display strictly zero-plaintext unread-count notifications (`VISIBILITY_PRIVATE`, no sender/room/body) with zero Google Play Services dependency.
+  - `MessageNotifier` and the unexported `UnreadPollJobService` (`JobScheduler`, 15-minute periodic pull persisted across reboots while signed in) display strictly zero-plaintext unread-count notifications (`VISIBILITY_PRIVATE`, no sender/room/body) with zero Google Play Services dependency.
 - **UI rules:**
   - Account footer shows display name/username and role on the left, with Settings and Sign out as icon buttons on the right (never the visible text `"Sign out"`).
   - Account, Phones & apps, and Appearance live inside Settings, never as top-level navigation items.

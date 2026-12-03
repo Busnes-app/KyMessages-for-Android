@@ -320,7 +320,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                         val activeRoom = currentVisibleRoomId
                                         if (activeRoom != null) {
-                                            runCatching { chatEngine.syncRoomPage(activeRoom) }
+                                            runCatching { chatEngine.syncRoomPage(activeRoom, markRead = false) }
                                         }
                                     }
                                     delay(FOREGROUND_REFRESH_INTERVAL_MS)

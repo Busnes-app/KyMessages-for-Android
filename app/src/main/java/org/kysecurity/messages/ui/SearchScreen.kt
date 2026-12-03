@@ -30,6 +30,7 @@ import kotlinx.coroutines.withContext
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.SearchHit
+import org.kysecurity.messages.core.chat.SenderIdentityFormat
 
 @Composable
 fun OnDeviceSearchScreen(
@@ -118,8 +119,11 @@ fun OnDeviceSearchScreen(
                             .padding(vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
+                        val hitSender = SenderIdentityFormat
+                            .format(hit.message.senderId, hit.message.senderName)
+                            .inlineLabel()
                         Text(
-                            text = "${hit.roomName} · ${hit.message.senderName}",
+                            text = "${hit.roomName} · $hitSender",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                         )

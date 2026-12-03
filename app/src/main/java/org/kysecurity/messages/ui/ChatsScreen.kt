@@ -54,6 +54,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,6 +67,7 @@ import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.DecryptState
 import org.kysecurity.messages.core.chat.DirectoryUser
 import org.kysecurity.messages.core.chat.RoomSummary
+import org.kysecurity.messages.core.chat.SenderIdentityFormat
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -378,13 +382,24 @@ private fun RoomConversationScreen(
         error = null
         scope.launch {
             try {
-                val page = withContext(Dispatchers.IO) { chatEngine.syncRoomPage(roomId) }
+                val page = withContext(Dispatchers.IO) { chatEngine.syncRoomPage(roomId, markRead = false) }
                 messages = page.messages
                 hasMore = page.hasMore
             } catch (e: Exception) {
                 error = e.message ?: "Could not load messages."
             } finally {
                 busy = false
+            }
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestDisplayedSeq = messages.lastOrNull()?.seq ?: 0L
+    LaunchedEffect(chatEngine, roomId, latestDisplayedSeq, lifecycleOwner) {
+        if (latestDisplayedSeq <= 0L) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            withContext(Dispatchers.IO) {
+                runCatching { chatEngine.markRoomReadUpToSynced(roomId, maxSeq = latestDisplayedSeq) }
             }
         }
     }
@@ -508,7 +523,9 @@ private fun RoomConversationScreen(
                             onUpdateDraft(
                                 composerDraft.copy(
                                     replyToId = msg.id,
-                                    replyToSenderName = msg.senderName,
+                                    replyToSenderName = SenderIdentityFormat
+                                        .format(msg.senderId, msg.senderName)
+                                        .inlineLabel(),
                                     pendingRef = null,
                                 ),
                             )
@@ -534,7 +551,9 @@ private fun RoomConversationScreen(
             val replyId = composerDraft.replyToId
             if (replyId != null) {
                 val replySender = composerDraft.replyToSenderName
-                    ?: messages.firstOrNull { it.id == replyId }?.senderName
+                    ?: messages.firstOrNull { it.id == replyId }?.let {
+                        SenderIdentityFormat.format(it.senderId, it.senderName).inlineLabel()
+                    }
                     ?: ""
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
@@ -626,19 +645,41 @@ private fun MessageBubble(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            val formattedSender = SenderIdentityFormat.format(message.senderId, message.senderName)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = message.senderName.ifBlank { message.senderId },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f),
-                )
-                if (message.authenticated) {
-                    Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = stringResource(R.string.chat_encrypted_verified),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = formattedSender.verifiedId,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (message.authenticated) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = stringResource(R.string.chat_encrypted_verified),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    if (formattedSender.unverifiedDisplayName != null) {
+                        Text(
+                            text = stringResource(
+                                R.string.chat_unverified_display_name,
+                                formattedSender.unverifiedDisplayName,
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (message.state == DecryptState.DECRYPTED) {
                     TextButton(onClick = onReply) {
@@ -653,12 +694,15 @@ private fun MessageBubble(
             }
 
             if (parentMessage != null) {
+                val parentSender = SenderIdentityFormat
+                    .format(parentMessage.senderId, parentMessage.senderName)
+                    .inlineLabel()
                 Surface(
                     color = MaterialTheme.colorScheme.background.copy(alpha = 0.5f),
                     shape = MaterialTheme.shapes.extraSmall,
                 ) {
                     Text(
-                        text = "${parentMessage.senderName}: ${parentMessage.body.take(80)}",
+                        text = "$parentSender: ${parentMessage.body.take(80)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth().padding(6.dp),

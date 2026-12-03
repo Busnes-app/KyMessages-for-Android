@@ -256,7 +256,11 @@ class ChatEngine(
      * Uses `syncedSeqByRoom[roomId]` (the last contiguous server-sync sequence, kept separate
      * from locally sent messages) so local sends before catch-up never skip incoming messages.
      */
-    fun syncRoomPage(roomId: String, limit: Int = 50): RoomSyncPage = roomSyncLock(roomId).withLock {
+    fun syncRoomPage(
+        roomId: String,
+        limit: Int = 50,
+        markRead: Boolean = true,
+    ): RoomSyncPage = roomSyncLock(roomId).withLock {
         runCatching { crypto.receiveToDevice() }
         val (prevSyncedSeq, existingCached) = withCacheRead { snap ->
             val synced = snap.syncedSeqByRoom[roomId] ?: 0L
@@ -383,41 +387,76 @@ class ChatEngine(
                 syncedSeq = nextSynced,
             ) to dirty
         }
-        val targetReadSeq = writeResult.syncedSeq
-        val roomSummary = writeResult.roomSummary
-        val needsMarkRead = targetReadSeq > 0L && (
-            fetchedMaxSeq > 0L ||
-                (roomSummary != null && (roomSummary.unreadCount > 0 || targetReadSeq > roomSummary.lastReadSeq))
+        if (markRead) {
+            acknowledgeReadInternal(
+                roomId = roomId,
+                targetReadSeq = writeResult.syncedSeq,
+                roomSummary = writeResult.roomSummary,
+                force = fetchedMaxSeq > 0L,
             )
-        if (needsMarkRead) {
-            val marked = runCatching {
-                chatApi.markRead(roomId, targetReadSeq)
-                true
-            }.getOrDefault(false)
-            if (marked) {
-                withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
-                    val room = snap.rooms[roomId]
-                    if (room == null) {
-                        Unit to false
+        }
+        RoomSyncPage(messages = writeResult.messages, hasMore = writeResult.hasMore)
+    }
+
+    /**
+     * Acknowledges read progress for [roomId] up to `min(maxSeq, syncedSeqByRoom[roomId])`
+     * without syncing new messages. UI callers pass `markRead = false` to [syncRoomPage] and
+     * invoke this only while the conversation remains visible so navigating away or backgrounding
+     * mid-sync never clears unread messages that were not displayed.
+     */
+    fun markRoomReadUpToSynced(roomId: String, maxSeq: Long? = null): Boolean {
+        val (syncedSeq, roomSummary) = withCacheRead { snap ->
+            (snap.syncedSeqByRoom[roomId] ?: 0L) to snap.rooms[roomId]
+        }
+        val targetReadSeq = if (maxSeq != null) minOf(maxSeq, syncedSeq) else syncedSeq
+        return acknowledgeReadInternal(
+            roomId = roomId,
+            targetReadSeq = targetReadSeq,
+            roomSummary = roomSummary,
+            force = false,
+        )
+    }
+
+    private fun acknowledgeReadInternal(
+        roomId: String,
+        targetReadSeq: Long,
+        roomSummary: RoomSummary?,
+        force: Boolean,
+    ): Boolean {
+        val needsMarkRead = targetReadSeq > 0L && (
+            force ||
+                roomSummary == null ||
+                roomSummary.unreadCount > 0 ||
+                targetReadSeq > roomSummary.lastReadSeq
+            )
+        if (!needsMarkRead) return false
+        val marked = runCatching {
+            chatApi.markRead(roomId, targetReadSeq)
+            true
+        }.getOrDefault(false)
+        if (marked) {
+            withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
+                val room = snap.rooms[roomId]
+                if (room == null) {
+                    Unit to false
+                } else {
+                    val nextLastSeq = maxOf(room.lastSeq, targetReadSeq)
+                    val nextLastRead = maxOf(room.lastReadSeq, targetReadSeq)
+                    val updated = room.copy(
+                        lastSeq = nextLastSeq,
+                        lastReadSeq = nextLastRead,
+                        unreadCount = if (nextLastRead >= nextLastSeq) 0 else room.unreadCount,
+                    )
+                    if (updated != room) {
+                        snap.rooms[roomId] = updated
+                        Unit to true
                     } else {
-                        val nextLastSeq = maxOf(room.lastSeq, targetReadSeq)
-                        val nextLastRead = maxOf(room.lastReadSeq, targetReadSeq)
-                        val updated = room.copy(
-                            lastSeq = nextLastSeq,
-                            lastReadSeq = nextLastRead,
-                            unreadCount = if (nextLastRead >= nextLastSeq) 0 else room.unreadCount,
-                        )
-                        if (updated != room) {
-                            snap.rooms[roomId] = updated
-                            Unit to true
-                        } else {
-                            Unit to false
-                        }
+                        Unit to false
                     }
                 }
             }
         }
-        RoomSyncPage(messages = writeResult.messages, hasMore = writeResult.hasMore)
+        return marked
     }
 
     /**

@@ -28,7 +28,7 @@ object UnreadPollScheduler {
         )
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
             .setPeriodic(POLL_INTERVAL_MS)
-            .setPersisted(false)
+            .setPersisted(true)
             .build()
         runCatching { scheduler.schedule(job) }
     }
