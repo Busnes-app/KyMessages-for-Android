@@ -133,8 +133,8 @@ class SignInController(
                     pendingPairing = payload to it
                 }
                 val session = authApi.completePairing(verified)
-                pendingPairing = null
                 commitSession(session)
+                pendingPairing = null
             } catch (e: Exception) {
                 _error.value = e.message ?: "Device pairing failed."
             } finally {

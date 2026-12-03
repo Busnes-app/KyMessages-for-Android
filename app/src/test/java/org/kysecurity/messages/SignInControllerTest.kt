@@ -144,4 +144,41 @@ class SignInControllerTest {
         assertEquals("tok-pair-1", controller.account.value!!.sessionToken)
         assertEquals("Alice", controller.account.value!!.displayName)
     }
+
+    @Test
+    fun retainsVerifiedPairingTokenWhenSessionPersistenceFailsSoRetryDoesNotReRedeemSecret() {
+        val failSaveRemaining = AtomicInteger(1)
+        var persisted: StoredAccount? = null
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { persisted },
+            saveSession = {
+                if (failSaveRemaining.getAndDecrement() > 0) {
+                    throw IllegalStateException("storage full")
+                }
+                persisted = it
+            },
+            clearSession = { persisted = null },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+
+        val payload = PairPayload(
+            origin = origin,
+            secret = "0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        // First attempt consumes the secret and fetches /api/auth/me, then fails during saveSession.
+        controller.pairDevice(payload, deviceName = "TestPhone")
+        assertNull(controller.account.value)
+        assertEquals("storage full", controller.error.value)
+        assertEquals(1, verifyCalls.get())
+
+        // Retry reuses the retained verified pairing token without re-redeeming the single-use secret.
+        controller.pairDevice(payload, deviceName = "TestPhone")
+        assertEquals(1, verifyCalls.get())
+        assertNull(controller.error.value)
+        assertNotNull(controller.account.value)
+        assertEquals("tok-pair-1", controller.account.value!!.sessionToken)
+        assertEquals(controller.account.value, persisted)
+    }
 }
