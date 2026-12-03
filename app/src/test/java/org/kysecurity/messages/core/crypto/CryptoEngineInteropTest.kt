@@ -843,17 +843,19 @@ class CryptoEngineInteropTest {
         alice1.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "hi"))
         alice2.restoreWithRecoveryKey(aliceSetup.recoveryKey)
 
-        // Bob resets to bobV2 -> Alice1 sees the change and accepts bobV2.
+        // Bob resets to bobV2 -> Alice1 sees bobV2 (not accepted yet).
         val bob2 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
         val bobV2 = bob2.setupIdentity(reset = true)
         alice1.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "see v2"))
-        alice1.acceptIdentityChange("usr_bob", bobOrig.fingerprintHex, bobV2.fingerprintHex)
 
-        // Bob resets again to bobV3 -> Alice2 sees bobV3 while still holding stale bobOrig locally.
+        // Bob resets again to bobV3 -> Alice2 sees bobV3 while remote pin is still bobOrig.
         val bob3 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
         val bobV3 = bob3.setupIdentity(reset = true)
         alice2.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "see v3"))
         assertEquals(bobOrig.fingerprintHex, alice2.identityStatus().pendingChanges.single().pinnedFingerprint)
+
+        // Meanwhile Alice1 accepts bobV2, advancing the synced pin set to bobV2.
+        alice1.acceptIdentityChange("usr_bob", bobOrig.fingerprintHex, bobV2.fingerprintHex)
 
         // Alice2 tries to accept bobV3 against stale bobOrig -> refused, AND reconciled bobV2 baseline is persisted!
         try {
@@ -870,5 +872,52 @@ class CryptoEngineInteropTest {
         // Now retrying against the persisted bobV2 baseline succeeds cleanly.
         alice2.acceptIdentityChange("usr_bob", bobV2.fingerprintHex, bobV3.fingerprintHex)
         assertTrue(alice2.identityStatus().pendingChanges.isEmpty())
+    }
+
+    @Test
+    fun reconciledPinChangeExcludesSupersededDeviceFromSendAndReceiveAuthentication() {
+        val server = FakeKeyServer()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val bob1 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val aliceSetup = alice1.setupIdentity()
+        val bobOrig = bob1.setupIdentity()
+
+        // Alice1 and Alice2 both establish sessions with Bob's original identity (bobOrig).
+        alice1.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "init"))
+        alice2.restoreWithRecoveryKey(aliceSetup.recoveryKey)
+        val envBefore = alice2.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "before reset"))
+        val sidBefore = JSONObject(envBefore).getString("session_id")
+        assertTrue(bob1.receiveToDevice().isNotEmpty())
+        assertEquals(0, server.mailboxSize("usr_bob", bob1.deviceId))
+
+        // Snapshot Bob1's old master record so a malicious server can replay it later.
+        val bobOrigMaster = server.masterFor("usr_bob")!!
+
+        // Bob resets to bobV2, and Alice1 accepts bobV2 (updating Alice's synced pin set to bobV2).
+        val bob2 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val bobV2 = bob2.setupIdentity(reset = true)
+        alice1.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "trigger change"))
+        alice1.acceptIdentityChange("usr_bob", bobOrig.fingerprintHex, bobV2.fingerprintHex)
+
+        // Malicious server replays Bob1's superseded master identity to Alice2.
+        server.setMasterFor("usr_bob", bobOrigMaster)
+
+        // Alice2 must reconcile pins to bobV2, rotate the outbound session, and send zero room keys to Bob1.
+        val envAfter = alice2.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "after supersession"))
+        val sidAfter = JSONObject(envAfter).getString("session_id")
+        assertNotEquals("Outbound Megolm session must rotate when superseded device loses trust", sidBefore, sidAfter)
+        assertEquals(0, server.mailboxSize("usr_bob", bob1.deviceId))
+        val pending = alice2.identityStatus().pendingChanges.single()
+        assertEquals("usr_bob", pending.userId)
+        assertEquals(bobV2.fingerprintHex, pending.pinnedFingerprint)
+        assertEquals(bobOrig.fingerprintHex, pending.candidateFingerprint)
+
+        // Incoming room keys from superseded Bob1 under replayed bobOrig master must NOT authenticate.
+        val envFromOldBob = bob1.encryptRoomMessage("rm_sup2", listOf("usr_bob", "usr_alice"), RoomMessageInner("rm_sup2", "text", "spoofed"))
+        assertTrue(alice2.receiveToDevice().isNotEmpty())
+        val dec = alice2.decryptRoomMessage(SealedRoomMessage("m_old", "rm_sup2", "usr_bob", envFromOldBob))
+        assertTrue(dec is DecryptedMessageResult.Decrypted)
+        assertFalse("Superseded device session must not be marked authenticated", (dec as DecryptedMessageResult.Decrypted).authenticated)
     }
 }

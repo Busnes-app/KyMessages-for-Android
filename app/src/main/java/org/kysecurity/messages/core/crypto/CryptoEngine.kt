@@ -1105,6 +1105,22 @@ class CryptoEngine private constructor(
         val allIds = (memberUserIds + userId).distinct()
         val batches = queryInBatches(allIds)
         val tenantId = batches.first().tenantId
+
+        // Stage first-sight contacts, reconcile with the authenticated synced pin set, and then
+        // re-evaluate all member trust against the reconciled pins before choosing recipients.
+        val stagedEval = TrustEvaluator.evaluate(tenantId, allIds, batches, snap.trustState)
+        val contactSights = stagedEval.newMasterPins.filterKeys { it != userId }
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        val masterPriv = E2eeId.masterFromSeed(masterSeed)
+        val syncedCounter = syncPinsLocked(
+            snap = snap,
+            local = local,
+            masterSeed = masterSeed,
+            masterPriv = masterPriv,
+            sights = contactSights,
+        )
+        snap.localIdentity = local.copy(pinsCounter = syncedCounter)
+
         val evaluation = TrustEvaluator.evaluate(tenantId, allIds, batches, snap.trustState)
 
         // Confirm this exact device is trusted in the same query before committing or sending.
@@ -1117,35 +1133,13 @@ class CryptoEngine private constructor(
         }
         if (!selfTrusted) throw NotVerifiedException()
 
-        val contactSights = evaluation.newMasterPins.filterKeys { it != userId }
-        // Commit non-contact trust marks first; contact first-sights are published and reconciled
-        // against the synced pin set so another device's earlier pin always wins.
-        evaluation.newMasterPins[userId]?.let { snap.trustState.pinnedMasters[userId] = it }
-        snap.trustState.pendingChanges.putAll(evaluation.newPendingChanges)
-        snap.trustState.listMarks.putAll(evaluation.newListMarks)
-        snap.trustState.botOwners.putAll(evaluation.newBotOwners)
-        snap.trustState.botListMarks.putAll(evaluation.newBotListMarks)
-        snap.trustState.pqKeys.putAll(evaluation.newPqKeys)
-
-        if (contactSights.isNotEmpty()) {
-            val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
-            val masterPriv = E2eeId.masterFromSeed(masterSeed)
-            val counter = syncPinsLocked(
-                snap = snap,
-                local = local,
-                masterSeed = masterSeed,
-                masterPriv = masterPriv,
-                sights = contactSights,
-            )
-            snap.localIdentity = local.copy(pinsCounter = counter)
-        }
+        evaluation.commitTo(snap.trustState)
 
         val memberSet = memberUserIds.toSet()
         val targets = evaluation.trustedTargets.filter { t ->
             t.userId in memberSet &&
                 !(t.userId == userId && t.deviceId == deviceId) &&
                 t.userId !in snap.trustState.pendingChanges &&
-                (t.isBot || t.userId == userId || contactSights[t.userId] == null || snap.trustState.pinnedMasters[t.userId] == contactSights[t.userId]) &&
                 checkAndPinDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
         }
 
@@ -1232,29 +1226,23 @@ class CryptoEngine private constructor(
                 val batches = if (senderUsers.isNotEmpty()) queryInBatches(senderUsers) else emptyList()
                 val tenantId = batches.firstOrNull()?.tenantId ?: snap.localIdentity?.tenantId.orEmpty()
                 val eval = if (batches.isNotEmpty()) {
-                    TrustEvaluator.evaluate(tenantId, senderUsers, batches, snap.trustState).also { e ->
-                        val local = snap.localIdentity
-                        val contactSights = e.newMasterPins.filterKeys { it != userId }
-                        if (local != null && contactSights.isNotEmpty()) {
-                            e.newMasterPins[userId]?.let { snap.trustState.pinnedMasters[userId] = it }
-                            snap.trustState.pendingChanges.putAll(e.newPendingChanges)
-                            snap.trustState.listMarks.putAll(e.newListMarks)
-                            snap.trustState.botOwners.putAll(e.newBotOwners)
-                            snap.trustState.botListMarks.putAll(e.newBotListMarks)
-                            snap.trustState.pqKeys.putAll(e.newPqKeys)
-                            val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
-                            val masterPriv = E2eeId.masterFromSeed(masterSeed)
-                            val counter = syncPinsLocked(
-                                snap = snap,
-                                local = local,
-                                masterSeed = masterSeed,
-                                masterPriv = masterPriv,
-                                sights = contactSights,
-                            )
-                            snap.localIdentity = local.copy(pinsCounter = counter)
-                        } else {
-                            e.commitTo(snap.trustState)
-                        }
+                    val local = snap.localIdentity
+                    if (local != null) {
+                        val staged = TrustEvaluator.evaluate(tenantId, senderUsers, batches, snap.trustState)
+                        val contactSights = staged.newMasterPins.filterKeys { it != userId }
+                        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+                        val masterPriv = E2eeId.masterFromSeed(masterSeed)
+                        val syncedCounter = syncPinsLocked(
+                            snap = snap,
+                            local = local,
+                            masterSeed = masterSeed,
+                            masterPriv = masterPriv,
+                            sights = contactSights,
+                        )
+                        snap.localIdentity = local.copy(pinsCounter = syncedCounter)
+                    }
+                    TrustEvaluator.evaluate(tenantId, senderUsers, batches, snap.trustState).also {
+                        it.commitTo(snap.trustState)
                     }
                 } else {
                     null
@@ -1267,6 +1255,7 @@ class CryptoEngine private constructor(
                 val masterPubByUser = LinkedHashMap<String, HybridSig.PublicKey>()
                 for (b in batches) {
                     for ((uid, rec) in b.masterKeys) {
+                        if (uid in snap.trustState.pendingChanges) continue
                         val pinned = snap.trustState.pinnedMasters[uid] ?: continue
                         val parsed = try {
                             HybridSig.parsePublicKey(E2eeId.decodeBase64(rec.masterKey))
