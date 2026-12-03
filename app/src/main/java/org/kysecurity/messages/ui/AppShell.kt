@@ -18,8 +18,6 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,13 +31,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.R
+import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.storage.StoredAccount
 
 enum class TopDestination { CHATS, SEARCH }
@@ -54,12 +57,17 @@ enum class TopDestination { CHATS, SEARCH }
 @Composable
 fun AppShell(
     account: StoredAccount,
+    chatEngine: ChatEngine,
     destination: TopDestination,
     onSelectDestination: (TopDestination) -> Unit,
     railOnRight: Boolean,
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
+    onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
+    onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
 ) {
+    var selectedRoomId by rememberSaveable { mutableStateOf<String?>(null) }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
         if (wide) {
@@ -76,7 +84,17 @@ fun AppShell(
                     }
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                            DestinationContent(destination = destination)
+                            DestinationContent(
+                                destination = destination,
+                                chatEngine = chatEngine,
+                                selectedRoomId = selectedRoomId,
+                                onSelectRoom = {
+                                    selectedRoomId = it
+                                    if (it != null) onSelectDestination(TopDestination.CHATS)
+                                },
+                                onRequestPickAttachment = onRequestPickAttachment,
+                                onDownloadAttachment = onDownloadAttachment,
+                            )
                         }
                         AccountFooter(
                             account = account,
@@ -123,7 +141,17 @@ fun AppShell(
                 },
             ) { innerPadding ->
                 Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    DestinationContent(destination = destination)
+                    DestinationContent(
+                        destination = destination,
+                        chatEngine = chatEngine,
+                        selectedRoomId = selectedRoomId,
+                        onSelectRoom = {
+                            selectedRoomId = it
+                            if (it != null) onSelectDestination(TopDestination.CHATS)
+                        },
+                        onRequestPickAttachment = onRequestPickAttachment,
+                        onDownloadAttachment = onDownloadAttachment,
+                    )
                 }
             }
         }
@@ -170,42 +198,26 @@ private fun AppRail(
 }
 
 @Composable
-private fun DestinationContent(destination: TopDestination) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            text = when (destination) {
-                TopDestination.CHATS -> stringResource(R.string.nav_chats)
-                TopDestination.SEARCH -> stringResource(R.string.nav_search)
-            },
-            style = MaterialTheme.typography.headlineSmall,
-            color = MaterialTheme.colorScheme.onBackground,
+private fun DestinationContent(
+    destination: TopDestination,
+    chatEngine: ChatEngine,
+    selectedRoomId: String?,
+    onSelectRoom: (String?) -> Unit,
+    onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
+    onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
+) {
+    when (destination) {
+        TopDestination.CHATS -> ChatsTabContent(
+            chatEngine = chatEngine,
+            selectedRoomId = selectedRoomId,
+            onSelectRoom = onSelectRoom,
+            onRequestPickAttachment = onRequestPickAttachment,
+            onDownloadAttachment = onDownloadAttachment,
         )
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        ) {
-            Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.home_placeholder_title, BuildConfig.BRAND_NAME),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = when (destination) {
-                        TopDestination.CHATS -> stringResource(R.string.home_placeholder_body)
-                        TopDestination.SEARCH -> stringResource(R.string.search_placeholder_body)
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+        TopDestination.SEARCH -> OnDeviceSearchScreen(
+            chatEngine = chatEngine,
+            onOpenRoom = { roomId -> onSelectRoom(roomId) },
+        )
     }
 }
 

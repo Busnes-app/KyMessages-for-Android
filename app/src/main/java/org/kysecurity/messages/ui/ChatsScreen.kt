@@ -1,0 +1,554 @@
+package org.kysecurity.messages.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.kysecurity.messages.R
+import org.kysecurity.messages.core.chat.CachedMessage
+import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.chat.DecryptState
+import org.kysecurity.messages.core.chat.DirectoryUser
+import org.kysecurity.messages.core.chat.RoomSummary
+import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatsTabContent(
+    chatEngine: ChatEngine,
+    selectedRoomId: String?,
+    onSelectRoom: (String?) -> Unit,
+    onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
+    onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
+) {
+    if (selectedRoomId != null) {
+        val room = chatEngine.cachedRooms().firstOrNull { it.id == selectedRoomId }
+        RoomConversationScreen(
+            chatEngine = chatEngine,
+            roomId = selectedRoomId,
+            roomName = room?.name ?: selectedRoomId,
+            onBack = { onSelectRoom(null) },
+            onRequestPickAttachment = { replyId -> onRequestPickAttachment(selectedRoomId, replyId) },
+            onDownloadAttachment = onDownloadAttachment,
+        )
+        return
+    }
+
+    val scope = rememberCoroutineScope()
+    var rooms by remember { mutableStateOf(chatEngine.cachedRooms()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var directory by remember { mutableStateOf<List<DirectoryUser>>(emptyList()) }
+
+    fun refresh() {
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                rooms = withContext(Dispatchers.IO) { chatEngine.syncBootstrap() }
+            } catch (e: Exception) {
+                error = e.message ?: "Could not refresh chats."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    LaunchedEffect(chatEngine) { refresh() }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.nav_chats)) },
+                actions = {
+                    IconButton(onClick = { refresh() }, enabled = !busy) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.action_refresh))
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = {
+                    showCreateDialog = true
+                    scope.launch {
+                        directory = runCatching {
+                            withContext(Dispatchers.IO) { chatEngine.listDirectoryUsers() }
+                        }.getOrDefault(emptyList())
+                    }
+                },
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.chat_new_room))
+            }
+        },
+    ) { innerPadding ->
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (error != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Text(
+                        text = error!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+            if (rooms.isEmpty() && !busy) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_empty_rooms),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    items(rooms, key = { it.id }) { room ->
+                        RoomRow(room = room, onClick = { onSelectRoom(room.id) })
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        NewChatDialog(
+            selfUserId = chatEngine.userId,
+            users = directory,
+            onDismiss = { showCreateDialog = false },
+            onCreateChannel = { name ->
+                showCreateDialog = false
+                scope.launch {
+                    try {
+                        val created = withContext(Dispatchers.IO) { chatEngine.createChannel(name) }
+                        rooms = chatEngine.cachedRooms()
+                        onSelectRoom(created.id)
+                    } catch (e: Exception) {
+                        error = e.message ?: "Could not create channel."
+                    }
+                }
+            },
+            onStartDm = { userId ->
+                showCreateDialog = false
+                scope.launch {
+                    try {
+                        val dm = withContext(Dispatchers.IO) { chatEngine.startDm(userId) }
+                        rooms = chatEngine.cachedRooms()
+                        onSelectRoom(dm.id)
+                    } catch (e: Exception) {
+                        error = e.message ?: "Could not start direct message."
+                    }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RoomRow(room: RoomSummary, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val prefix = if (room.kind == "dm") "" else "# "
+            Text(
+                text = prefix + room.name,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (room.topic.isNotBlank()) {
+                Text(
+                    text = room.topic,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (room.unreadCount > 0) {
+            Badge { Text(room.unreadCount.toString()) }
+        }
+    }
+}
+
+@Composable
+private fun NewChatDialog(
+    selfUserId: String,
+    users: List<DirectoryUser>,
+    onDismiss: () -> Unit,
+    onCreateChannel: (String) -> Unit,
+    onStartDm: (String) -> Unit,
+) {
+    var channelName by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.chat_new_room)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = channelName,
+                    onValueChange = { channelName = it },
+                    label = { Text(stringResource(R.string.chat_channel_name_label)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val others = users.filter { it.id != selfUserId }.take(8)
+                if (others.isNotEmpty()) {
+                    Text(
+                        text = stringResource(R.string.chat_start_dm_heading),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    others.forEach { user ->
+                        OutlinedButton(
+                            onClick = { onStartDm(user.id) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(user.displayName.ifBlank { user.username })
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onCreateChannel(channelName.trim()) },
+                enabled = channelName.isNotBlank(),
+            ) {
+                Text(stringResource(R.string.chat_create_channel))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RoomConversationScreen(
+    chatEngine: ChatEngine,
+    roomId: String,
+    roomName: String,
+    onBack: () -> Unit,
+    onRequestPickAttachment: (replyToId: String?) -> Unit,
+    onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var messages by remember { mutableStateOf(chatEngine.cachedMessages(roomId)) }
+    var draft by remember { mutableStateOf("") }
+    var replyTo by remember { mutableStateOf<CachedMessage?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun sync() {
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                messages = withContext(Dispatchers.IO) { chatEngine.syncRoom(roomId) }
+            } catch (e: Exception) {
+                error = e.message ?: "Could not load messages."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    LaunchedEffect(roomId) { sync() }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text(roomName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { sync() }, enabled = !busy) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.action_refresh))
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+            )
+        },
+    ) { innerPadding ->
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (error != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Text(
+                        text = error!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item { Spacer(modifier = Modifier.height(6.dp)) }
+                items(messages, key = { it.id }) { msg ->
+                    val parent = msg.replyToId?.let { rid -> messages.firstOrNull { it.id == rid } }
+                    MessageBubble(
+                        message = msg,
+                        parentMessage = parent,
+                        isMine = msg.senderId == chatEngine.userId,
+                        onReply = { replyTo = msg },
+                        onDelete = {
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { chatEngine.deleteMessage(roomId, msg.id) }
+                                    messages = chatEngine.cachedMessages(roomId)
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Could not delete message."
+                                }
+                            }
+                        },
+                        onDownloadAttachment = onDownloadAttachment,
+                    )
+                }
+                item { Spacer(modifier = Modifier.height(6.dp)) }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+            if (replyTo != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "${stringResource(R.string.chat_replying_to)} ${replyTo!!.senderName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = { replyTo = null }) {
+                        Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_cancel))
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                IconButton(
+                    onClick = { onRequestPickAttachment(replyTo?.id) },
+                    enabled = !busy,
+                ) {
+                    Icon(Icons.Rounded.AttachFile, contentDescription = stringResource(R.string.chat_attach_file))
+                }
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    enabled = !busy,
+                    placeholder = { Text(stringResource(R.string.chat_message_placeholder)) },
+                    modifier = Modifier.weight(1f),
+                    maxLines = 4,
+                )
+                IconButton(
+                    onClick = {
+                        val text = draft.trim()
+                        if (text.isEmpty()) return@IconButton
+                        val replyId = replyTo?.id
+                        busy = true
+                        error = null
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    chatEngine.sendTextMessage(roomId, text, replyId)
+                                }
+                                draft = ""
+                                replyTo = null
+                                messages = chatEngine.cachedMessages(roomId)
+                            } catch (e: Exception) {
+                                error = e.message ?: "Could not send message."
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                    enabled = !busy && draft.isNotBlank(),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.chat_send))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageBubble(
+    message: CachedMessage,
+    parentMessage: CachedMessage?,
+    isMine: Boolean,
+    onReply: () -> Unit,
+    onDelete: () -> Unit,
+    onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isMine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = message.senderName.ifBlank { message.senderId },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (message.authenticated) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = stringResource(R.string.chat_encrypted_verified),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (message.state == DecryptState.DECRYPTED) {
+                    TextButton(onClick = onReply) {
+                        Text(stringResource(R.string.chat_reply))
+                    }
+                    if (isMine) {
+                        IconButton(onClick = onDelete) {
+                            Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.chat_delete))
+                        }
+                    }
+                }
+            }
+
+            if (parentMessage != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.5f),
+                    shape = MaterialTheme.shapes.extraSmall,
+                ) {
+                    Text(
+                        text = "${parentMessage.senderName}: ${parentMessage.body.take(80)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth().padding(6.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            val displayText = when (message.state) {
+                DecryptState.DECRYPTED -> message.body
+                DecryptState.DELETED -> stringResource(R.string.chat_message_deleted)
+                DecryptState.WAITING_FOR_KEY -> message.errorReason ?: stringResource(R.string.chat_waiting_key)
+                DecryptState.FAILED -> message.errorReason ?: stringResource(R.string.chat_decrypt_failed)
+            }
+            if (displayText.isNotEmpty()) {
+                Text(
+                    text = displayText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            for (att in message.attachments()) {
+                OutlinedButton(
+                    onClick = { onDownloadAttachment(att) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("${att.name} (${att.blob.plaintextSize} B)")
+                }
+            }
+        }
+    }
+}

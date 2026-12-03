@@ -2,8 +2,16 @@ package org.kysecurity.messages
 
 import android.app.Application
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.chat.HttpChatServerClient
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.HttpKeyServerClient
+import org.kysecurity.messages.notifications.MessageNotifier
+import org.kysecurity.messages.storage.AndroidChatStorage
+import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
+import org.kysecurity.messages.storage.StoredAccount
 
 class KyMessagesApp : Application() {
     lateinit var sessionStore: SessionStore
@@ -14,17 +22,57 @@ class KyMessagesApp : Application() {
         private set
     lateinit var signInController: SignInController
         private set
+    lateinit var messageNotifier: MessageNotifier
+        private set
+
+    private var cachedKey: String? = null
+    private var cachedChatEngine: ChatEngine? = null
 
     override fun onCreate() {
         super.onCreate()
         sessionStore = SessionStore(this)
         preferencesStore = PreferencesStore(this)
         authApi = DeviceTls.authApi()
+        messageNotifier = MessageNotifier(this)
         signInController = SignInController(
             authApi = authApi,
             loadSession = { sessionStore.load() },
             saveSession = { sessionStore.save(it) },
-            clearSession = { sessionStore.clear() },
+            clearSession = {
+                clearChatEngine()
+                sessionStore.clear()
+            },
         )
+    }
+
+    @Synchronized
+    fun chatEngineFor(account: StoredAccount): ChatEngine {
+        val key = "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
+        val existing = cachedChatEngine
+        if (existing != null && cachedKey == key) return existing
+
+        val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
+        val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
+        val crypto = CryptoEngine.open(
+            userId = account.userId,
+            server = keyServer,
+            storage = AndroidCryptoStorage(this, account.origin, account.userId),
+            publish = false,
+        )
+        val engine = ChatEngine(
+            userId = account.userId,
+            chatApi = chatApi,
+            crypto = crypto,
+            storage = AndroidChatStorage(this, account.origin, account.userId),
+        )
+        cachedKey = key
+        cachedChatEngine = engine
+        return engine
+    }
+
+    @Synchronized
+    fun clearChatEngine() {
+        cachedKey = null
+        cachedChatEngine = null
     }
 }

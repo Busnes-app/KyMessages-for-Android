@@ -5,32 +5,68 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.kysecurity.messages.core.crypto.AttachmentCipher
+import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.KyMessagesTheme
 import org.kysecurity.messages.ui.SettingsScreen
 import org.kysecurity.messages.ui.SignInScreen
 import org.kysecurity.messages.ui.TopDestination
+import java.io.ByteArrayOutputStream
 
 class MainActivity : ComponentActivity() {
+    private enum class QrTarget { SIGN_IN_PAIRING, E2EE_VERIFY }
+
+    private var qrTarget = QrTarget.SIGN_IN_PAIRING
     private var scannedPairPayload by mutableStateOf<String?>(null)
+    private var scannedE2eeQr by mutableStateOf<String?>(null)
+
+    private var pendingUploadTarget: Pair<String, String?>? = null
+    private var pendingDownloadDescriptor: FileAttachmentDescriptor? = null
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
         val contents = result.contents
         if (!contents.isNullOrBlank()) {
-            scannedPairPayload = contents
+            when (qrTarget) {
+                QrTarget.SIGN_IN_PAIRING -> scannedPairPayload = contents
+                QrTarget.E2EE_VERIFY -> scannedE2eeQr = contents
+            }
         }
+    }
+
+    private val openAttachmentLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val target = pendingUploadTarget
+        pendingUploadTarget = null
+        if (uri == null || target == null) return@registerForActivityResult
+        uploadSelectedAttachment(uri, target.first, target.second)
+    }
+
+    private val saveAttachmentLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val desc = pendingDownloadDescriptor
+        pendingDownloadDescriptor = null
+        if (uri == null || desc == null) return@registerForActivityResult
+        downloadAndSaveAttachment(uri, desc)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -68,7 +104,7 @@ class MainActivity : ComponentActivity() {
                         onClearScannedPayload = { scannedPairPayload = null },
                         onClearSignInError = { app.signInController.clearError() },
                         onCancelMfa = { app.signInController.cancelMfa() },
-                        onRequestScanQr = { launchQrScanner() },
+                        onRequestScanQr = { launchQrScanner(QrTarget.SIGN_IN_PAIRING) },
                         onOpenBrowserUrl = { url -> openExternalHttps(url) },
                         onBrowserSsoOpened = { app.signInController.markBrowserSsoOpened() },
                         onPasswordSignIn = { origin, username, pw ->
@@ -86,39 +122,161 @@ class MainActivity : ComponentActivity() {
                         },
                     )
 
-                    showSettings -> SettingsScreen(
-                        account = active,
-                        themeSelection = themeSelection,
-                        railOnRight = railOnRight,
-                        onSelectTheme = { next ->
-                            themeSelection = next
-                            app.preferencesStore.setThemeSelection(next)
-                        },
-                        onSelectRailOnRight = { onRight ->
-                            railOnRight = onRight
-                            app.preferencesStore.setRailOnRight(onRight)
-                        },
-                        onBack = { showSettings = false },
-                    )
-
-                    else -> AppShell(
-                        account = active,
-                        destination = destination,
-                        onSelectDestination = { destination = it },
-                        railOnRight = railOnRight,
-                        onOpenSettings = { showSettings = true },
-                        onSignOut = {
-                            showSettings = false
-                            destination = TopDestination.CHATS
-                            app.signInController.signOut()
-                        },
-                    )
+                    else -> {
+                        val chatEngine = remember(active.origin, active.userId, active.sessionToken) {
+                            app.chatEngineFor(active)
+                        }
+                        LaunchedEffect(chatEngine) {
+                            withContext(Dispatchers.IO) {
+                                runCatching { chatEngine.crypto.publishKeys() }
+                                runCatching {
+                                    val rooms = chatEngine.syncBootstrap()
+                                    val unread = rooms.sumOf { it.unreadCount }
+                                    app.messageNotifier.showUnreadSummary(unread)
+                                }
+                            }
+                        }
+                        if (showSettings) {
+                            SettingsScreen(
+                                account = active,
+                                crypto = chatEngine.crypto,
+                                themeSelection = themeSelection,
+                                railOnRight = railOnRight,
+                                scannedQrText = scannedE2eeQr,
+                                onClearScannedQr = { scannedE2eeQr = null },
+                                onRequestScanQr = { launchQrScanner(QrTarget.E2EE_VERIFY) },
+                                onSelectTheme = { next ->
+                                    themeSelection = next
+                                    app.preferencesStore.setThemeSelection(next)
+                                },
+                                onSelectRailOnRight = { onRight ->
+                                    railOnRight = onRight
+                                    app.preferencesStore.setRailOnRight(onRight)
+                                },
+                                onBack = { showSettings = false },
+                            )
+                        } else {
+                            AppShell(
+                                account = active,
+                                chatEngine = chatEngine,
+                                destination = destination,
+                                onSelectDestination = { destination = it },
+                                railOnRight = railOnRight,
+                                onOpenSettings = { showSettings = true },
+                                onSignOut = {
+                                    showSettings = false
+                                    destination = TopDestination.CHATS
+                                    app.messageNotifier.showUnreadSummary(0)
+                                    app.signInController.signOut()
+                                },
+                                onRequestPickAttachment = { roomId, replyToId ->
+                                    pendingUploadTarget = roomId to replyToId
+                                    openAttachmentLauncher.launch(arrayOf("*/*"))
+                                },
+                                onDownloadAttachment = { descriptor ->
+                                    pendingDownloadDescriptor = descriptor
+                                    saveAttachmentLauncher.launch(descriptor.name.ifBlank { "attachment" })
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 
-    private fun launchQrScanner() {
+    private fun uploadSelectedAttachment(uri: Uri, roomId: String, replyToId: String?) {
+        val app = application as KyMessagesApp
+        val active = app.signInController.account.value ?: return
+        val engine = app.chatEngineFor(active)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val (name, mime) = resolveDisplayMeta(uri)
+                    val plaintext = readBoundedBytes(uri, AttachmentCipher.MAX_CIPHERTEXT_BYTES.toLong())
+                    engine.sendEncryptedAttachment(
+                        roomId = roomId,
+                        filename = name,
+                        mimeType = mime,
+                        plaintextBytes = plaintext,
+                        replyToId = replyToId,
+                    )
+                }
+            }
+            result.onFailure { err ->
+                Toast.makeText(
+                    this@MainActivity,
+                    err.message ?: getString(R.string.chat_attachment_upload_failed),
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    private fun downloadAndSaveAttachment(uri: Uri, descriptor: FileAttachmentDescriptor) {
+        val app = application as KyMessagesApp
+        val active = app.signInController.account.value ?: return
+        val engine = app.chatEngineFor(active)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val plaintext = engine.downloadAndDecryptAttachment(descriptor)
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(plaintext)
+                        out.flush()
+                    } ?: error("Could not open destination file")
+                }
+            }
+            result.onSuccess {
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.chat_attachment_saved, descriptor.name),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }.onFailure { err ->
+                Toast.makeText(
+                    this@MainActivity,
+                    err.message ?: getString(R.string.chat_attachment_download_failed),
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    private fun resolveDisplayMeta(uri: Uri): Pair<String, String> {
+        var name = "attachment"
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) {
+                val found = c.getString(idx)
+                if (!found.isNullOrBlank()) name = found
+            }
+        }
+        val mime = contentResolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        return name to mime
+    }
+
+    private fun readBoundedBytes(uri: Uri, maxBytes: Long): ByteArray {
+        val input = contentResolver.openInputStream(uri) ?: error("Could not open selected file")
+        input.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("File exceeds maximum encrypted attachment size.")
+                }
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    private fun launchQrScanner(target: QrTarget) {
+        qrTarget = target
         val options = ScanOptions().apply {
             setCaptureActivity(SecureCaptureActivity::class.java)
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)

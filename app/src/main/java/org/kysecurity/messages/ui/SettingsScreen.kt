@@ -28,19 +28,24 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.R
+import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
 /**
- * Settings screen hosting Account, Phones & apps, Appearance, and About sections.
+ * Settings screen hosting Account, Phones & apps, Encryption & verification, Appearance, and About sections.
  * Per owner UI rules, these live inside Settings and never as top-level navigation items.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     account: StoredAccount,
+    crypto: CryptoEngine,
     themeSelection: ThemeSelection,
     railOnRight: Boolean,
+    scannedQrText: String?,
+    onClearScannedQr: () -> Unit,
+    onRequestScanQr: () -> Unit,
     onSelectTheme: (ThemeSelection) -> Unit,
     onSelectRailOnRight: (Boolean) -> Unit,
     onBack: () -> Unit,
@@ -105,6 +110,13 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            EncryptionSettingsCard(
+                crypto = crypto,
+                onRequestScanQr = onRequestScanQr,
+                scannedQrText = scannedQrText,
+                onClearScannedQr = onClearScannedQr,
+            )
 
             SettingsCard(title = stringResource(R.string.settings_appearance)) {
                 Text(

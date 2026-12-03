@@ -1,0 +1,457 @@
+package org.kysecurity.messages.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.kysecurity.messages.R
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.IdentityState
+import org.kysecurity.messages.core.crypto.IdentityStatusSnapshot
+import org.kysecurity.messages.core.crypto.QrVerificationJoin
+import org.kysecurity.messages.core.crypto.QrVerificationOffer
+import org.kysecurity.messages.core.crypto.QrVerificationPeer
+
+@Composable
+fun EncryptionSettingsCard(
+    crypto: CryptoEngine,
+    onRequestScanQr: () -> Unit,
+    scannedQrText: String?,
+    onClearScannedQr: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf<IdentityStatusSnapshot?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var freshRecoveryKey by remember { mutableStateOf<String?>(null) }
+    var recoveryInput by remember { mutableStateOf("") }
+    var qrInput by remember { mutableStateOf("") }
+    var activeOffer by remember { mutableStateOf<QrVerificationOffer?>(null) }
+    var activePeer by remember { mutableStateOf<QrVerificationPeer?>(null) }
+    var activeJoin by remember { mutableStateOf<QrVerificationJoin?>(null) }
+
+    fun refresh() {
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+            } catch (e: Exception) {
+                error = e.message ?: "Could not load encryption status."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    LaunchedEffect(crypto) { refresh() }
+
+    LaunchedEffect(scannedQrText) {
+        if (!scannedQrText.isNullOrBlank()) {
+            qrInput = scannedQrText
+            onClearScannedQr()
+        }
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.settings_encryption),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+
+            Text(
+                text = "${stringResource(R.string.settings_device_id)}: ${crypto.deviceId}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            val snap = status
+            if (snap != null) {
+                val label = when (snap.state) {
+                    IdentityState.NO_IDENTITY -> stringResource(R.string.e2ee_state_none)
+                    IdentityState.UNVERIFIED -> stringResource(R.string.e2ee_state_unverified)
+                    IdentityState.VERIFIED -> stringResource(R.string.e2ee_state_verified)
+                    IdentityState.IDENTITY_MOVED -> stringResource(R.string.e2ee_state_moved)
+                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                snap.formattedFingerprint?.let { fp ->
+                    Text(
+                        text = fp,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (error != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Text(
+                        text = error!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                    )
+                }
+            }
+
+            if (message != null) {
+                Text(
+                    text = message!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            if (freshRecoveryKey != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.e2ee_recovery_save_notice),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            text = freshRecoveryKey!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        TextButton(onClick = { freshRecoveryKey = null }) {
+                            Text(stringResource(R.string.e2ee_recovery_saved))
+                        }
+                    }
+                }
+            }
+
+            when (snap?.state) {
+                IdentityState.NO_IDENTITY -> {
+                    Button(
+                        onClick = {
+                            busy = true
+                            error = null
+                            message = null
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) { crypto.setupIdentity() }
+                                    freshRecoveryKey = res.recoveryKey
+                                    status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Encryption setup failed."
+                                } finally {
+                                    busy = false
+                                }
+                            }
+                        },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.e2ee_setup_button))
+                    }
+                }
+
+                IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> {
+                    OutlinedTextField(
+                        value = recoveryInput,
+                        onValueChange = { recoveryInput = it },
+                        enabled = !busy,
+                        label = { Text(stringResource(R.string.e2ee_recovery_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            busy = true
+                            error = null
+                            message = null
+                            val text = recoveryInput
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) { crypto.restoreWithRecoveryKey(text) }
+                                    recoveryInput = ""
+                                    message = "Device verified (${res.restoredSessions} sessions restored)."
+                                    status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Recovery failed."
+                                } finally {
+                                    busy = false
+                                }
+                            }
+                        },
+                        enabled = !busy && recoveryInput.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.e2ee_restore_button))
+                    }
+
+                    OutlinedTextField(
+                        value = qrInput,
+                        onValueChange = { qrInput = it },
+                        enabled = !busy,
+                        label = { Text(stringResource(R.string.e2ee_qr_join_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = onRequestScanQr,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.signin_scan_qr))
+                    }
+                    if (activeJoin == null) {
+                        OutlinedButton(
+                            onClick = {
+                                busy = true
+                                error = null
+                                val raw = qrInput
+                                scope.launch {
+                                    try {
+                                        activeJoin = withContext(Dispatchers.IO) { crypto.joinQrVerification(raw) }
+                                    } catch (e: Exception) {
+                                        error = e.message ?: "Could not join verification."
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                            },
+                            enabled = !busy && qrInput.isNotBlank(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.e2ee_qr_join_button))
+                        }
+                    } else {
+                        Text(
+                            text = "${stringResource(R.string.e2ee_comparison_code)}: ${activeJoin!!.comparisonCode}",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Button(
+                            onClick = {
+                                busy = true
+                                error = null
+                                val join = activeJoin!!
+                                scope.launch {
+                                    try {
+                                        val res = withContext(Dispatchers.IO) { crypto.pollAndFinishQrVerification(join) }
+                                        if (res == null) {
+                                            message = "Waiting for your other device to confirm."
+                                        } else {
+                                            activeJoin = null
+                                            qrInput = ""
+                                            message = "Device verified (${res.restoredSessions} sessions restored)."
+                                            status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                                        }
+                                    } catch (e: Exception) {
+                                        error = e.message ?: "Could not finish verification."
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.e2ee_qr_check_button))
+                        }
+                    }
+                }
+
+                IdentityState.VERIFIED -> {
+                    val offer = activeOffer
+                    if (offer == null) {
+                        OutlinedButton(
+                            onClick = {
+                                busy = true
+                                error = null
+                                message = null
+                                scope.launch {
+                                    try {
+                                        activeOffer = withContext(Dispatchers.IO) { crypto.offerQrVerification() }
+                                        activePeer = null
+                                    } catch (e: Exception) {
+                                        error = e.message ?: "Could not start verification."
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.e2ee_verify_other_button))
+                        }
+                    } else {
+                        Text(
+                            text = offer.qrText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val peer = activePeer
+                        if (peer == null) {
+                            OutlinedButton(
+                                onClick = {
+                                    busy = true
+                                    error = null
+                                    scope.launch {
+                                        try {
+                                            activePeer = withContext(Dispatchers.IO) { crypto.pollQrVerification(offer) }
+                                            if (activePeer == null) {
+                                                message = "Waiting for the new device to scan this code."
+                                            }
+                                        } catch (e: Exception) {
+                                            error = e.message ?: "Could not check verification."
+                                        } finally {
+                                            busy = false
+                                        }
+                                    }
+                                },
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(stringResource(R.string.e2ee_qr_check_button))
+                            }
+                        } else {
+                            Text(
+                                text = "${stringResource(R.string.e2ee_comparison_code)}: ${peer.comparisonCode}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Button(
+                                onClick = {
+                                    busy = true
+                                    error = null
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { crypto.approveQrVerification(offer, peer) }
+                                            activeOffer = null
+                                            activePeer = null
+                                            message = "Verification approved."
+                                        } catch (e: Exception) {
+                                            error = e.message ?: "Could not approve verification."
+                                        } finally {
+                                            busy = false
+                                        }
+                                    }
+                                },
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(stringResource(R.string.e2ee_qr_confirm_button))
+                            }
+                        }
+                    }
+                }
+
+                null -> Unit
+            }
+
+            val pendingChanges = snap?.pendingChanges.orEmpty()
+            if (pendingChanges.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.e2ee_identity_changes_heading),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                for (change in pendingChanges) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.e2ee_identity_changed_for, change.userId),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Text(
+                                text = "${stringResource(R.string.e2ee_fingerprint_previous)}: ${CryptoEngine.formatFingerprint(change.pinnedFingerprint)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Text(
+                                text = "${stringResource(R.string.e2ee_fingerprint_new)}: ${CryptoEngine.formatFingerprint(change.candidateFingerprint)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    busy = true
+                                    error = null
+                                    message = null
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                crypto.acceptIdentityChange(
+                                                    change.userId,
+                                                    change.pinnedFingerprint,
+                                                    change.candidateFingerprint,
+                                                )
+                                            }
+                                            message = "Accepted updated identity for ${change.userId}."
+                                            status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                                        } catch (e: Exception) {
+                                            error = e.message ?: "Could not accept identity change."
+                                        } finally {
+                                            busy = false
+                                        }
+                                    }
+                                },
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(stringResource(R.string.e2ee_accept_identity_change))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
