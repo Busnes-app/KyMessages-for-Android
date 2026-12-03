@@ -11,6 +11,7 @@ import org.kysecurity.messages.core.crypto.SealedRoomMessage
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -37,8 +38,9 @@ class ChatEngine(
     private val chatApi: ChatServerClient,
     val crypto: CryptoEngine,
     private val storage: ChatStorage,
+    private val cacheLock: ReentrantLock = ReentrantLock(),
 ) {
-    private val cacheLock = ReentrantLock()
+    private val closed = AtomicBoolean(false)
     private var cachedSnapshot: ChatSnapshot? = null
     private val cacheListeners = CopyOnWriteArrayList<() -> Unit>()
     private val locallyDeletedMessages = ConcurrentHashMap.newKeySet<String>()
@@ -47,6 +49,18 @@ class ChatEngine(
     private val bootstrapGeneration = AtomicLong(0L)
     private var lastCommittedBootstrapGen = 0L
     private val reconcileOlderCursorByRoom = ConcurrentHashMap<String, Int>()
+
+    /**
+     * Marks this engine instance closed under [cacheLock] so any in-flight blocking operation
+     * still running after account teardown or sign-out can no longer write to [storage].
+     */
+    fun close() {
+        cacheLock.withLock {
+            closed.set(true)
+            cachedSnapshot = null
+        }
+        cacheListeners.clear()
+    }
 
     /**
      * Registers a listener invoked after any committed local cache update (sync, send, upload,
@@ -69,15 +83,20 @@ class ChatEngine(
     }
 
     private fun <T> withCacheWrite(block: (ChatSnapshot) -> T): T {
-        val result = cacheLock.withLock {
-            cachedSnapshot = null
-            val snap = storage.load()
-            val out = block(snap)
-            storage.save(snap)
-            cachedSnapshot = snap
-            out
+        val (result, committed) = cacheLock.withLock {
+            if (closed.get()) {
+                val snap = storage.load()
+                block(snap) to false
+            } else {
+                cachedSnapshot = null
+                val snap = storage.load()
+                val out = block(snap)
+                storage.save(snap)
+                cachedSnapshot = snap
+                out to true
+            }
         }
-        notifyCacheListeners()
+        if (committed) notifyCacheListeners()
         return result
     }
 
@@ -88,7 +107,7 @@ class ChatEngine(
         val startedAtVersion = roomMutationVersion.get()
         val boot = chatApi.bootstrap()
         val (rooms, changed) = cacheLock.withLock {
-            if (myBootstrapGen < lastCommittedBootstrapGen) {
+            if (closed.get() || myBootstrapGen < lastCommittedBootstrapGen) {
                 val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
                 snap.rooms.values.toList() to false
             } else {
@@ -499,6 +518,7 @@ class ChatEngine(
         chatApi.deleteMessage(roomId, messageId)
         locallyDeletedMessages += deletedKey(roomId, messageId)
         val changed = cacheLock.withLock {
+            if (closed.get()) return@withLock false
             cachedSnapshot = null
             val snap = storage.load()
             val existing = snap.messagesByRoom[roomId]?.get(messageId)
@@ -550,6 +570,7 @@ class ChatEngine(
             }
             if (removed.isNotEmpty() || refreshed.isNotEmpty()) {
                 val changed = cacheLock.withLock {
+                    if (closed.get()) return@withLock false
                     cachedSnapshot = null
                     val snap = storage.load()
                     var dirty = false

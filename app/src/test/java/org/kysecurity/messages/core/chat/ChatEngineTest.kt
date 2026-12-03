@@ -1031,4 +1031,57 @@ class ChatEngineTest {
         assertEquals(ChatEngine.MAX_RECONCILE_PER_SYNC, stateBatches[1].size)
         assertEquals(DecryptState.DELETED, local.cachedMessages(room.id).first { it.id == allMsgs.first().id }.state)
     }
+
+    @Test
+    fun closedEngineDoesNotWriteOverNewEngineSharingAccountStorageLock() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val sendStarted = CountDownLatch(1)
+        val releaseSend = CountDownLatch(1)
+        val sharedStorage = InMemoryChatStorage()
+        val sharedLock = java.util.concurrent.locks.ReentrantLock()
+        val chatApi = object : FakeChatServer() {
+            var pauseFirstSend = true
+            override fun sendMessage(
+                roomId: String,
+                ciphertextEnvelope: String,
+                replyToId: String?,
+                idempotencyKey: String?,
+                attachmentIds: List<String>,
+            ): WireMessage {
+                val wire = super.sendMessage(roomId, ciphertextEnvelope, replyToId, idempotencyKey, attachmentIds)
+                if (pauseFirstSend) {
+                    pauseFirstSend = false
+                    sendStarted.countDown()
+                    assertTrue(releaseSend.await(5, TimeUnit.SECONDS))
+                }
+                return wire
+            }
+        }
+        val room = chatApi.createChannel("teardown-race")
+        val oldEngine = ChatEngine("usr_alice", chatApi, crypto, sharedStorage, sharedLock)
+        oldEngine.syncBootstrap()
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val inFlightSend = executor.submit<CachedMessage> {
+                oldEngine.sendTextMessage(room.id, "from old engine")
+            }
+            assertTrue(sendStarted.await(5, TimeUnit.SECONDS))
+
+            // Simulate sign-out tearing down oldEngine and sign-in creating newEngine for the same account.
+            oldEngine.close()
+            val newEngine = ChatEngine("usr_alice", chatApi, crypto, sharedStorage, sharedLock)
+            val newMsg = newEngine.sendTextMessage(room.id, "from new engine")
+
+            // Release the old engine's blocked HTTP send; its closed fence must prevent cache writes.
+            releaseSend.countDown()
+            inFlightSend.get(5, TimeUnit.SECONDS)
+
+            val cachedIds = newEngine.cachedMessages(room.id).map { it.id }
+            assertEquals(listOf(newMsg.id), cachedIds)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
 }

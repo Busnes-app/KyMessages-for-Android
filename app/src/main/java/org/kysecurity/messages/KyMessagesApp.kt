@@ -33,6 +33,8 @@ import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 
 data class RoomComposerDraft(
     val text: String = "",
@@ -60,6 +62,7 @@ class KyMessagesApp : Application() {
 
     private var cachedKey: String? = null
     private var cachedChatEngine: ChatEngine? = null
+    private val accountCacheLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var inFlightIdentitySetup: Pair<CryptoEngine, Deferred<SetupIdentityResult>>? = null
 
@@ -385,10 +388,12 @@ class KyMessagesApp : Application() {
         val existing = cachedChatEngine
         if (existing != null && cachedKey == key) return existing
         if (cachedKey != null && cachedKey != key) {
-            _pendingRecoveryKey.value = null
-            _roomDrafts.value = emptyMap()
+            existing?.close()
+            inFlightRoomSends.values.forEach { it.cancel() }
             inFlightRoomSends.clear()
             _sendingRoomIds.value = emptySet()
+            _pendingRecoveryKey.value = null
+            _roomDrafts.value = emptyMap()
             _pendingQrVerification.value = PendingQrVerification()
         }
 
@@ -400,11 +405,14 @@ class KyMessagesApp : Application() {
             storage = AndroidCryptoStorage(this, account.origin, account.userId),
             publish = false,
         )
+        val accountLockKey = "${account.origin}\n${account.userId}"
+        val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
         val engine = ChatEngine(
             userId = account.userId,
             chatApi = chatApi,
             crypto = crypto,
             storage = AndroidChatStorage(this, account.origin, account.userId),
+            cacheLock = sharedCacheLock,
         )
         cachedKey = key
         cachedChatEngine = engine
@@ -413,12 +421,14 @@ class KyMessagesApp : Application() {
 
     @Synchronized
     fun clearChatEngine() {
+        cachedChatEngine?.close()
         cachedKey = null
         cachedChatEngine = null
-        _pendingRecoveryKey.value = null
-        _roomDrafts.value = emptyMap()
+        inFlightRoomSends.values.forEach { it.cancel() }
         inFlightRoomSends.clear()
         _sendingRoomIds.value = emptySet()
+        _pendingRecoveryKey.value = null
+        _roomDrafts.value = emptyMap()
         _pendingQrVerification.value = PendingQrVerification()
     }
 }
