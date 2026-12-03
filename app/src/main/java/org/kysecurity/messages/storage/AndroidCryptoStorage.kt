@@ -1,11 +1,14 @@
 package org.kysecurity.messages.storage
 
 import android.content.Context
+import androidx.core.util.AtomicFile
 import org.json.JSONObject
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -38,8 +41,13 @@ class AndroidCryptoStorage(
 
     @Synchronized
     override fun pickleKey(): ByteArray {
-        if (keyFile.exists()) {
-            val raw = cipher.open(keyFile.readBytes(), keyAad)
+        val existing = try {
+            AtomicFile(keyFile).readFully()
+        } catch (_: FileNotFoundException) {
+            null
+        }
+        if (existing != null) {
+            val raw = cipher.open(existing, keyAad)
             if (raw.size == 32) return raw
         }
         val fresh = ByteArray(32).also { random.nextBytes(it) }
@@ -49,8 +57,12 @@ class AndroidCryptoStorage(
 
     @Synchronized
     override fun load(): CryptoSnapshot {
-        if (!stateFile.exists()) return CryptoSnapshot()
-        val raw = cipher.open(stateFile.readBytes(), stateAad)
+        val sealed = try {
+            AtomicFile(stateFile).readFully()
+        } catch (_: FileNotFoundException) {
+            return CryptoSnapshot()
+        }
+        val raw = cipher.open(sealed, stateAad)
         return try {
             CryptoSnapshot.fromJsonString(String(raw, StandardCharsets.UTF_8))
         } finally {
@@ -92,8 +104,8 @@ class AndroidCryptoStorage(
     @Synchronized
     override fun clear() {
         seenCache = null
-        if (stateFile.exists()) stateFile.delete()
-        if (keyFile.exists()) keyFile.delete()
+        AtomicFile(stateFile).delete()
+        AtomicFile(keyFile).delete()
         if (seenFile.exists()) seenFile.delete()
     }
 
@@ -125,12 +137,24 @@ class AndroidCryptoStorage(
         return map
     }
 
+    /**
+     * Writes [bytes] durably using [AtomicFile]: syncs the temporary file to storage before
+     * atomically replacing [target], preserving the previous file intact on failure.
+     */
     private fun writeAtomic(target: File, bytes: ByteArray) {
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeBytes(bytes)
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(bytes)
-            tmp.delete()
+        val atomic = AtomicFile(target)
+        val fos = atomic.startWrite()
+        try {
+            fos.write(bytes)
+            fos.flush()
+            fos.fd.sync()
+            atomic.finishWrite(fos)
+        } catch (e: IOException) {
+            atomic.failWrite(fos)
+            throw e
+        } catch (e: RuntimeException) {
+            atomic.failWrite(fos)
+            throw e
         }
     }
 }
