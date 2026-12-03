@@ -34,11 +34,13 @@ class AndroidChatStorage(
 
     private var lastMetaDigest: String? = null
     private val lastRoomDigestById = HashMap<String, String>()
+    private var needsFullRoomMigration = false
 
     @Synchronized
     override fun load(): ChatSnapshot {
         lastMetaDigest = null
         lastRoomDigestById.clear()
+        needsFullRoomMigration = false
         val metaRaw = readSealed(metaFile, metaAad)
         if (metaRaw != null) {
             return try {
@@ -75,7 +77,9 @@ class AndroidChatStorage(
         }
         val legacyRaw = readSealed(legacyFile, legacyAad) ?: return ChatSnapshot()
         return try {
-            ChatSnapshot.fromJsonString(legacyRaw)
+            ChatSnapshot.fromJsonString(legacyRaw).also {
+                needsFullRoomMigration = true
+            }
         } catch (_: Exception) {
             ChatSnapshot()
         }
@@ -83,11 +87,30 @@ class AndroidChatStorage(
 
     @Synchronized
     override fun save(snapshot: ChatSnapshot) {
+        saveInternal(snapshot, dirtyRoomIds = null)
+    }
+
+    @Synchronized
+    override fun saveMetadata(snapshot: ChatSnapshot) {
+        saveInternal(snapshot, dirtyRoomIds = emptySet())
+    }
+
+    @Synchronized
+    override fun saveRooms(snapshot: ChatSnapshot, dirtyRoomIds: Set<String>) {
+        saveInternal(snapshot, dirtyRoomIds = dirtyRoomIds)
+    }
+
+    private fun saveInternal(snapshot: ChatSnapshot, dirtyRoomIds: Set<String>?) {
         if (!accountDir.exists()) accountDir.mkdirs()
 
-        // Write only per-room message files whose content actually changed.
-        val currentRoomIds = snapshot.messagesByRoom.keys.toSet()
-        for ((roomId, _) in snapshot.messagesByRoom) {
+        val effectiveDirtyRooms: Set<String>? = if (needsFullRoomMigration) null else dirtyRoomIds
+        val roomsToCheck: Collection<String> = effectiveDirtyRooms ?: snapshot.messagesByRoom.keys
+        for (roomId in roomsToCheck) {
+            if (roomId !in snapshot.messagesByRoom) {
+                AtomicFile(roomFile(roomId)).delete()
+                lastRoomDigestById.remove(roomId)
+                continue
+            }
             val roomJson = snapshot.roomMessagesToJsonString(roomId)
             val digest = sha256Hex(roomJson)
             if (lastRoomDigestById[roomId] != digest) {
@@ -95,6 +118,7 @@ class AndroidChatStorage(
                 lastRoomDigestById[roomId] = digest
             }
         }
+        val currentRoomIds = snapshot.messagesByRoom.keys
         val removedRoomIds = lastRoomDigestById.keys.filter { it !in currentRoomIds }
         for (roomId in removedRoomIds) {
             AtomicFile(roomFile(roomId)).delete()
@@ -108,7 +132,10 @@ class AndroidChatStorage(
             writeSealed(metaFile, metaAad, metaJson)
             lastMetaDigest = metaDigest
         }
-        if (legacyFile.exists()) {
+        if (effectiveDirtyRooms == null) {
+            needsFullRoomMigration = false
+        }
+        if (!needsFullRoomMigration && legacyFile.exists()) {
             AtomicFile(legacyFile).delete()
         }
     }
@@ -117,6 +144,7 @@ class AndroidChatStorage(
     override fun clear() {
         lastMetaDigest = null
         lastRoomDigestById.clear()
+        needsFullRoomMigration = false
         accountDir.listFiles()?.forEach { AtomicFile(it).delete() }
         AtomicFile(legacyFile).delete()
     }

@@ -15,15 +15,21 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -62,10 +68,12 @@ class MainActivity : ComponentActivity() {
             if (!granted) return@registerForActivityResult
             val app = application as KyMessagesApp
             val active = app.signInController.account.value ?: return@registerForActivityResult
-            val engine = app.chatEngineFor(active)
             lifecycleScope.launch {
                 val unread = withContext(Dispatchers.IO) {
-                    runCatching { engine.cachedRooms().sumOf { it.unreadCount.coerceAtLeast(0) } }.getOrDefault(0)
+                    runCatching {
+                        val engine = app.chatEngineFor(active)
+                        engine.cachedRooms().sumOf { it.unreadCount.coerceAtLeast(0) }
+                    }.getOrDefault(0)
                 }
                 if (unread > 0) {
                     app.messageNotifier.showUnreadSummary(unread)
@@ -184,9 +192,31 @@ class MainActivity : ComponentActivity() {
                     )
 
                     else -> {
-                        val chatEngine = remember(active.origin, active.userId, active.sessionToken) {
-                            app.chatEngineFor(active)
+                        val loadedEngine by produceState<ChatEngine?>(
+                            initialValue = app.peekChatEngine(active),
+                            key1 = active.origin,
+                            key2 = active.userId,
+                            key3 = active.sessionToken,
+                        ) {
+                            val cached = app.peekChatEngine(active)
+                            if (cached != null) {
+                                value = cached
+                            } else {
+                                value = null
+                                value = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+                            }
                         }
+                        val chatEngine = loadedEngine
+                        if (chatEngine == null) {
+                            Surface(modifier = Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator()
+                                }
+                            }
+                        } else {
                         val pendingRecoveryKey by app.pendingRecoveryKey.collectAsState()
                         val roomDrafts by app.roomDrafts.collectAsState()
                         val sendingRoomIds by app.sendingRoomIds.collectAsState()
@@ -327,6 +357,7 @@ class MainActivity : ComponentActivity() {
                                 },
                             )
                         }
+                        }
                     }
                 }
             }
@@ -336,9 +367,9 @@ class MainActivity : ComponentActivity() {
     private fun uploadSelectedAttachment(uri: Uri, roomId: String, replyToId: String?) {
         val app = application as KyMessagesApp
         val active = app.signInController.account.value ?: return
-        val engine = app.chatEngineFor(active)
         lifecycleScope.launch {
             try {
+                val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
                 app.sendRoomAttachment(engine, roomId, uri, replyToId)
             } catch (e: CancellationException) {
                 throw e
@@ -355,10 +386,9 @@ class MainActivity : ComponentActivity() {
     private fun downloadAndSaveAttachmentById(uri: Uri, attachmentId: String) {
         val app = application as KyMessagesApp
         val active = app.signInController.account.value ?: return
-        val engine = app.chatEngineFor(active)
         lifecycleScope.launch {
             val descriptor = withContext(Dispatchers.IO) {
-                engine.findAttachmentDescriptor(attachmentId)
+                app.chatEngineFor(active).findAttachmentDescriptor(attachmentId)
             }
             if (descriptor == null) {
                 Toast.makeText(
@@ -375,10 +405,10 @@ class MainActivity : ComponentActivity() {
     private fun downloadAndSaveAttachment(uri: Uri, descriptor: FileAttachmentDescriptor) {
         val app = application as KyMessagesApp
         val active = app.signInController.account.value ?: return
-        val engine = app.chatEngineFor(active)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    val engine = app.chatEngineFor(active)
                     val plaintext = engine.downloadAndDecryptAttachment(descriptor)
                     contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(plaintext)

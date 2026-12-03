@@ -314,6 +314,19 @@ class ChatSnapshot(
 interface ChatStorage {
     fun load(): ChatSnapshot
     fun save(snapshot: ChatSnapshot)
+
+    /**
+     * Persists only room metadata, cursors, and DM pins (plus deleting any removed room files),
+     * without serializing, sorting, or hashing unchanged room message histories.
+     */
+    fun saveMetadata(snapshot: ChatSnapshot) = save(snapshot)
+
+    /**
+     * Persists metadata together with only the message histories in [dirtyRoomIds], avoiding
+     * serialization of unrelated cached rooms while the cache lock is held.
+     */
+    fun saveRooms(snapshot: ChatSnapshot, dirtyRoomIds: Set<String>) = save(snapshot)
+
     fun clear()
 }
 

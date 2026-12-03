@@ -87,10 +87,29 @@ class ChatEngine(
         block(snap)
     }
 
-    private fun <T> withCacheWrite(block: (ChatSnapshot) -> T): T =
-        withConditionalCacheWrite { snap -> block(snap) to true }
+    private fun persistSnapshotLocked(snap: ChatSnapshot, dirtyRoomIds: Set<String>?) {
+        try {
+            when {
+                dirtyRoomIds == null -> storage.save(snap)
+                dirtyRoomIds.isEmpty() -> storage.saveMetadata(snap)
+                else -> storage.saveRooms(snap, dirtyRoomIds)
+            }
+            cachedSnapshot = snap
+        } catch (t: Throwable) {
+            cachedSnapshot = null
+            throw t
+        }
+    }
 
-    private fun <T> withConditionalCacheWrite(block: (ChatSnapshot) -> Pair<T, Boolean>): T {
+    private fun <T> withCacheWrite(
+        dirtyRoomIds: Set<String>? = null,
+        block: (ChatSnapshot) -> T,
+    ): T = withConditionalCacheWrite(dirtyRoomIds) { snap -> block(snap) to true }
+
+    private fun <T> withConditionalCacheWrite(
+        dirtyRoomIds: Set<String>? = null,
+        block: (ChatSnapshot) -> Pair<T, Boolean>,
+    ): T {
         val (result, committed) = cacheLock.withLock {
             if (closed.get()) {
                 val snap = cachedSnapshot ?: storage.load()
@@ -99,13 +118,7 @@ class ChatEngine(
                 val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
                 val (out, dirty) = block(snap)
                 if (dirty) {
-                    try {
-                        storage.save(snap)
-                        cachedSnapshot = snap
-                    } catch (t: Throwable) {
-                        cachedSnapshot = null
-                        throw t
-                    }
+                    persistSnapshotLocked(snap, dirtyRoomIds)
                     out to true
                 } else {
                     out to false
@@ -159,13 +172,7 @@ class ChatEngine(
                 // server cannot clear an established DM binding by omitting and re-adding a room.
                 reconcileOlderCursorByRoom.keys.retainAll(activeIds)
                 if (dirty) {
-                    try {
-                        storage.save(snap)
-                        cachedSnapshot = snap
-                    } catch (t: Throwable) {
-                        cachedSnapshot = null
-                        throw t
-                    }
+                    persistSnapshotLocked(snap, dirtyRoomIds = emptySet())
                 }
                 snap.rooms.values.toList() to dirty
             }
@@ -178,7 +185,7 @@ class ChatEngine(
 
     fun createChannel(name: String, topic: String = "", isPrivate: Boolean = false, memberIds: List<String> = emptyList()): RoomSummary {
         val created = chatApi.createChannel(name, topic, isPrivate, memberIds)
-        withCacheWrite { snap ->
+        withCacheWrite(dirtyRoomIds = emptySet()) { snap ->
             localRoomCreations[created.id] = roomMutationVersion.incrementAndGet()
             snap.rooms[created.id] = created
         }
@@ -191,7 +198,7 @@ class ChatEngine(
         if (dm.kind != "dm") {
             throw IllegalStateException("Server returned non-DM room (${dm.kind}) for DM with $targetUserId.")
         }
-        withCacheWrite { snap ->
+        withCacheWrite(dirtyRoomIds = emptySet()) { snap ->
             val existingPeer = snap.dmPeerByRoom[dm.id]
             if (existingPeer != null && existingPeer != targetUserId) {
                 throw IllegalStateException(
@@ -334,7 +341,9 @@ class ChatEngine(
 
         val fetchedMinSeq = fetched.minOfOrNull { it.seq } ?: 0L
         val fetchedMaxSeq = fetched.maxOfOrNull { it.seq } ?: 0L
-        val writeResult = withConditionalCacheWrite { snap ->
+        val writeResult = withConditionalCacheWrite(
+            dirtyRoomIds = if (updates.isNotEmpty()) setOf(roomId) else emptySet(),
+        ) { snap ->
             var dirty = false
             val existingMap = snap.messagesByRoom[roomId]
             val map = if (updates.isNotEmpty()) {
@@ -386,7 +395,7 @@ class ChatEngine(
                 true
             }.getOrDefault(false)
             if (marked) {
-                withConditionalCacheWrite { snap ->
+                withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
                     val room = snap.rooms[roomId]
                     if (room == null) {
                         Unit to false
@@ -423,7 +432,7 @@ class ChatEngine(
                     ?: snap.messagesByRoom[roomId]?.values?.minOfOrNull { it.seq }
             }
             if (cursor == null || cursor <= 1L) {
-                val existing = withCacheWrite { snap ->
+                val existing = withCacheWrite(dirtyRoomIds = emptySet()) { snap ->
                     snap.hasMoreByRoom[roomId] = false
                     snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
                 }
@@ -434,7 +443,9 @@ class ChatEngine(
             val matched = page.messages.filter { it.roomId == roomId }
             val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
             val oldestFetched = matched.minOfOrNull { it.seq }
-            val merged = withCacheWrite { snap ->
+            val merged = withCacheWrite(
+                dirtyRoomIds = if (decrypted.isNotEmpty()) setOf(roomId) else emptySet(),
+            ) { snap ->
                 val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
                 for ((id, cached) in decrypted) {
                     applyCachedUpdate(roomId, map, id, cached)
@@ -483,7 +494,7 @@ class ChatEngine(
             throw IllegalStateException("Server returned a message for room ${wire.roomId}, expected $roomId.")
         }
         val cached = openWireMessage(roomId, wire)
-        withCacheWrite { snap ->
+        withCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
             snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }[wire.id] = cached
         }
         runCatching { crypto.flushBackup() }
@@ -533,7 +544,7 @@ class ChatEngine(
             throw IllegalStateException("Server returned a message for room ${wire.roomId}, expected $roomId.")
         }
         val cached = openWireMessage(roomId, wire)
-        withCacheWrite { snap ->
+        withCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
             snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }[wire.id] = cached
         }
         runCatching { crypto.flushBackup() }
@@ -575,7 +586,7 @@ class ChatEngine(
             throw IllegalStateException("Server returned an unexpected edit response for room ${wire.roomId}, message ${wire.id}.")
         }
         val cached = openWireMessage(roomId, wire)
-        withCacheWrite { snap ->
+        withCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             applyCachedUpdate(roomId, map, wire.id, cached)
         }
@@ -614,7 +625,7 @@ class ChatEngine(
             )
         }
         val inferredPeer = members.firstOrNull { it != userId } ?: userId
-        withConditionalCacheWrite { snap ->
+        withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
             if (snap.dmPeerByRoom[roomId] == null) {
                 snap.dmPeerByRoom[roomId] = inferredPeer
                 Unit to true
@@ -640,13 +651,7 @@ class ChatEngine(
                     filesJson = null,
                     rawEnvelope = null,
                 )
-                try {
-                    storage.save(snap)
-                    cachedSnapshot = snap
-                } catch (t: Throwable) {
-                    cachedSnapshot = null
-                    throw t
-                }
+                persistSnapshotLocked(snap, dirtyRoomIds = setOf(roomId))
                 true
             } else {
                 false
@@ -695,7 +700,7 @@ class ChatEngine(
                 val changed = cacheLock.withLock {
                     if (closed.get()) return@withLock false
                     val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
-                    var dirty = false
+                    val dirtyRooms = LinkedHashSet<String>()
                     for (hit in tombstoned) {
                         val current = snap.messagesByRoom[hit.roomId]?.get(hit.message.id)
                         if (current != null && current.state != DecryptState.DELETED) {
@@ -706,32 +711,26 @@ class ChatEngine(
                                 filesJson = null,
                                 rawEnvelope = null,
                             )
-                            dirty = true
+                            dirtyRooms += hit.roomId
                         }
                     }
                     for (hit in removed) {
                         val current = snap.messagesByRoom[hit.roomId]?.get(hit.message.id)
                         if (current != null && current.editedAtMs == hit.message.editedAtMs) {
                             snap.messagesByRoom[hit.roomId]?.remove(hit.message.id)
-                            dirty = true
+                            dirtyRooms += hit.roomId
                         }
                     }
                     for ((key, updated) in refreshed) {
                         val map = snap.messagesByRoom.getOrPut(key.first) { LinkedHashMap() }
                         if (applyCachedUpdate(key.first, map, key.second, updated)) {
-                            dirty = true
+                            dirtyRooms += key.first
                         }
                     }
-                    if (dirty) {
-                        try {
-                            storage.save(snap)
-                            cachedSnapshot = snap
-                        } catch (t: Throwable) {
-                            cachedSnapshot = null
-                            throw t
-                        }
+                    if (dirtyRooms.isNotEmpty()) {
+                        persistSnapshotLocked(snap, dirtyRoomIds = dirtyRooms)
                     }
-                    dirty
+                    dirtyRooms.isNotEmpty()
                 }
                 if (changed) notifyCacheListeners()
             }

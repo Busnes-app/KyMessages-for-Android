@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +28,7 @@ import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
 import org.kysecurity.messages.core.crypto.SetupIdentityResult
 import org.kysecurity.messages.notifications.MessageNotifier
+import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.PreferencesStore
@@ -395,17 +397,66 @@ class KyMessagesApp : Application() {
         signInController = SignInController(
             authApi = authApi,
             loadSession = { sessionStore.load() },
-            saveSession = { sessionStore.save(it) },
+            saveSession = {
+                sessionStore.save(it)
+                UnreadPollScheduler.schedule(this)
+            },
             clearSession = {
+                UnreadPollScheduler.cancel(this)
                 clearChatEngine()
                 sessionStore.clear()
             },
         )
+        if (signInController.account.value != null) {
+            UnreadPollScheduler.schedule(this)
+        }
+    }
+
+    /**
+     * Launches a background zero-plaintext unread count pull on [appScope] (IO dispatcher) for
+     * [org.kysecurity.messages.notifications.UnreadPollJobService].
+     */
+    fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
+        try {
+            val active = signInController.account.value ?: sessionStore.load()
+            if (active == null) {
+                UnreadPollScheduler.cancel(this@KyMessagesApp)
+                return@launch
+            }
+            val unread = runCatching {
+                chatEngineFor(active).pollUnreadNotificationCount()
+            }.getOrNull() ?: return@launch
+            // Skip posting if the user signed out or switched accounts while the pull was in flight.
+            val current = signInController.account.value
+            if (current != null &&
+                current.origin == active.origin &&
+                current.userId == active.userId &&
+                current.sessionToken == active.sessionToken
+            ) {
+                messageNotifier.showUnreadSummary(unread)
+            }
+        } finally {
+            onFinished()
+        }
+    }
+
+    private fun accountEngineKey(account: StoredAccount): String =
+        "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
+
+    /**
+     * Non-blocking lookup of an already initialized [ChatEngine] for [account]; returns `null`
+     * on a cache miss so UI composition can defer Keystore/native initialization to `Dispatchers.IO`.
+     */
+    @Synchronized
+    fun peekChatEngine(account: StoredAccount): ChatEngine? {
+        val key = accountEngineKey(account)
+        val existing = cachedChatEngine
+        return if (existing != null && cachedKey == key) existing else null
     }
 
     @Synchronized
     fun chatEngineFor(account: StoredAccount): ChatEngine {
-        val key = "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
+        val key = accountEngineKey(account)
         val existing = cachedChatEngine
         if (existing != null && cachedKey == key) return existing
         if (cachedKey != null && cachedKey != key) {

@@ -1470,4 +1470,66 @@ class ChatEngineTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun metadataAndSingleRoomUpdatesUseTargetedStorageSavesWithoutFullSerialization() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val chatApi = FakeChatServer()
+        val roomA = chatApi.createChannel("targeted-a")
+        val roomB = chatApi.createChannel("targeted-b")
+
+        val fullSaves = AtomicInteger(0)
+        val metadataSaves = AtomicInteger(0)
+        val roomSaves = ArrayList<Set<String>>()
+        val backing = InMemoryChatStorage()
+        val trackingStorage = object : ChatStorage {
+            override fun load(): ChatSnapshot = backing.load()
+
+            override fun save(snapshot: ChatSnapshot) {
+                fullSaves.incrementAndGet()
+                backing.save(snapshot)
+            }
+
+            override fun saveMetadata(snapshot: ChatSnapshot) {
+                metadataSaves.incrementAndGet()
+                backing.save(snapshot)
+            }
+
+            override fun saveRooms(snapshot: ChatSnapshot, dirtyRoomIds: Set<String>) {
+                roomSaves += dirtyRoomIds
+                backing.save(snapshot)
+            }
+
+            override fun clear() = backing.clear()
+        }
+
+        val engine = ChatEngine("usr_alice", chatApi, crypto, trackingStorage)
+        val writer = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+
+        // Metadata-only bootstrap refresh uses saveMetadata, never touching per-room history.
+        engine.syncBootstrap()
+        assertEquals(0, fullSaves.get())
+        assertEquals(1, metadataSaves.get())
+        assertTrue(roomSaves.isEmpty())
+
+        // Remote message in roomA -> syncRoomPage saves only roomA messages + metadata markRead.
+        writer.sendTextMessage(roomA.id, "hello room A")
+        metadataSaves.set(0)
+        roomSaves.clear()
+        engine.syncRoomPage(roomA.id)
+        assertEquals(0, fullSaves.get())
+        assertEquals(listOf(setOf(roomA.id)), roomSaves)
+        assertEquals(1, metadataSaves.get())
+
+        // Send, edit, and delete in roomB only ever dirty roomB (never roomA, zero full saves).
+        metadataSaves.set(0)
+        roomSaves.clear()
+        val msgB = engine.sendTextMessage(roomB.id, "hello room B")
+        engine.editMessage(roomB.id, msgB.id, "edited room B")
+        engine.deleteMessage(roomB.id, msgB.id)
+        assertEquals(0, fullSaves.get())
+        assertEquals(0, metadataSaves.get())
+        assertEquals(listOf(setOf(roomB.id), setOf(roomB.id), setOf(roomB.id)), roomSaves)
+    }
 }
