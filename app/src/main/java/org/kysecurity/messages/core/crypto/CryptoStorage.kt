@@ -57,6 +57,13 @@ data class PendingIdentitySetup(
     val recoverySecretBase64: String,
 )
 
+data class ContactPinRecord(
+    val fingerprint: String,
+    val n: Long = 1L,
+    val accepted: Boolean = false,
+    val prev: String? = null,
+)
+
 /**
  * Atomic on-disk E2EE state for one `(origin, userId)` account.
  * Persisted encrypted at rest under Android Keystore AES-256-GCM; all vodozemac sessions
@@ -78,6 +85,8 @@ class CryptoSnapshot(
     val backupQueue: MutableSet<String> = LinkedHashSet(),
     val seenIndices: MutableMap<String, String> = LinkedHashMap(),
     val devicePins: MutableMap<String, DevicePin> = LinkedHashMap(),
+    val pinRecords: MutableMap<String, ContactPinRecord> = LinkedHashMap(),
+    val pinsMarks: MutableMap<String, Long> = LinkedHashMap(),
     val trustState: TrustState = TrustState(),
 ) {
     fun toJsonString(): String {
@@ -149,6 +158,25 @@ class CryptoSnapshot(
                 for ((k, p) in devicePins) {
                     put(k, JSONObject().put("c", p.curve25519).put("e", p.ed25519))
                 }
+            },
+        )
+        root.put(
+            "pin_records",
+            JSONObject().apply {
+                for ((k, r) in pinRecords) {
+                    val obj = JSONObject()
+                        .put("fingerprint", r.fingerprint)
+                        .put("n", r.n)
+                        .put("accepted", r.accepted)
+                    if (!r.prev.isNullOrEmpty()) obj.put("prev", r.prev)
+                    put(k, obj)
+                }
+            },
+        )
+        root.put(
+            "pins_marks",
+            JSONObject().apply {
+                for ((k, v) in pinsMarks) put(k, v)
             },
         )
         root.put(
@@ -281,6 +309,30 @@ class CryptoSnapshot(
                     val k = keys.next()
                     val p = obj.optJSONObject(k) ?: continue
                     snap.devicePins[k] = DevicePin(p.optString("c", ""), p.optString("e", ""))
+                }
+            }
+            root.optJSONObject("pin_records")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val r = obj.optJSONObject(k) ?: continue
+                    val fp = r.optString("fingerprint", "")
+                    val n = r.optLong("n", 0L)
+                    if (fp.isNotEmpty() && n >= 1L) {
+                        snap.pinRecords[k] = ContactPinRecord(
+                            fingerprint = fp,
+                            n = n,
+                            accepted = r.optBoolean("accepted", false),
+                            prev = r.optString("prev", "").takeIf { it.isNotEmpty() },
+                        )
+                    }
+                }
+            }
+            root.optJSONObject("pins_marks")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    snap.pinsMarks[k] = obj.optLong(k, 0L)
                 }
             }
             root.optJSONObject("trust")?.let { t ->

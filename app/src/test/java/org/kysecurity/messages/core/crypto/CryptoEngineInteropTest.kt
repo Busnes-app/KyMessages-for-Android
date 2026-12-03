@@ -47,6 +47,7 @@ class CryptoEngineInteropTest {
 
         val observedToDeviceTypes = ArrayList<String>()
         var failSignDeviceCount = 0
+        var forceReserveEpoch: Long? = null
 
         fun clearClaimableKeys(userId: String, deviceId: String) {
             devices[userId]?.get(deviceId)?.let { sd ->
@@ -54,6 +55,15 @@ class CryptoEngineInteropTest {
                 sd.fallback = null
             }
         }
+
+        fun masterFor(userId: String): ServerMasterIdentity? = masters[userId]
+
+        fun setMasterFor(userId: String, master: ServerMasterIdentity) {
+            masters[userId] = master
+        }
+
+        fun mailboxSize(userId: String, deviceId: String): Int =
+            mailboxes["$userId\n$deviceId"]?.size ?: 0
 
         fun clientFor(userId: String): KeyServerClient = object : KeyServerClient {
             override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
@@ -206,6 +216,15 @@ class CryptoEngineInteropTest {
                 val m = masters[userId] ?: throw KeyServerConflictException("No master")
                 if (m.version != version || m.pinsCounter != expectedCounter) throw KeyServerConflictException("Pins conflict")
                 val next = expectedCounter + 1L
+                val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
+                val sealedBytes = E2eeId.decodeBase64(sealed)
+                require(
+                    pub.verify(
+                        E2eeId.DOMAIN_PINS_WRITE,
+                        E2eeId.pinsWriteMessage(tenantId, userId, version, next, sealedBytes),
+                        E2eeId.decodeBase64(signature),
+                    ),
+                ) { "Invalid pins-write signature" }
                 masters[userId] = m.copy(pinsCounter = next, pinsSealed = sealed)
                 return next
             }
@@ -257,7 +276,7 @@ class CryptoEngineInteropTest {
                         E2eeId.decodeBase64(signature),
                     ),
                 )
-                val nextEpoch = curEpoch + 1L
+                val nextEpoch = forceReserveEpoch ?: (curEpoch + 1L)
                 reservations[userId] = nextEpoch to digest
                 return ReserveDeviceListResponse(nextEpoch, 29_000L)
             }
@@ -594,5 +613,161 @@ class CryptoEngineInteropTest {
         val dec1 = alice3.decryptRoomMessage(SealedRoomMessage("m1", "rm_hist", "usr_alice", env1))
         assertTrue(dec1 is DecryptedMessageResult.Decrypted)
         assertEquals("later message", (dec1 as DecryptedMessageResult.Decrypted).inner.body)
+    }
+
+    @Test
+    fun recoveredAndQrVerifiedDevicesBlockSubstitutedContactPinnedOnOriginalDevice() {
+        val server = FakeKeyServer()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val bob1 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val aliceSetup = alice1.setupIdentity()
+        val bobOrig = bob1.setupIdentity()
+
+        // Alice1 pins Bob's original identity and publishes the authenticated sealed pin set.
+        alice1.encryptRoomMessage("rm_pin", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_pin", "text", "hi bob"))
+        val masterAfterPin = server.masterFor("usr_alice")!!
+        assertEquals(1L, masterAfterPin.pinsCounter)
+        assertTrue(masterAfterPin.pinsSealed.isNotBlank())
+
+        // Alice2 recovers via recovery key; Alice3 verifies via QR from Alice1.
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        alice2.restoreWithRecoveryKey(aliceSetup.recoveryKey)
+
+        val alice3 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val offer = alice1.offerQrVerification()
+        val join = alice3.joinQrVerification(offer.qrText)
+        val peer = alice1.pollQrVerification(offer)!!
+        alice1.approveQrVerification(offer, peer)
+        assertNotNull(alice3.pollAndFinishQrVerification(join))
+
+        // Malicious key server substitutes Bob's master key with an imposter identity & device.
+        val bobImposter = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val bobSub = bobImposter.setupIdentity(reset = true)
+        assertNotEquals(bobOrig.fingerprintHex, bobSub.fingerprintHex)
+
+        // Both recovered Alice2 and QR-verified Alice3 must block the substituted Bob and send zero room keys to him.
+        alice2.encryptRoomMessage("rm_pin", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_pin", "text", "from alice2"))
+        assertEquals(0, server.mailboxSize("usr_bob", bobImposter.deviceId))
+        val pending2 = alice2.identityStatus().pendingChanges
+        assertEquals(1, pending2.size)
+        assertEquals("usr_bob", pending2[0].userId)
+        assertEquals(bobOrig.fingerprintHex, pending2[0].pinnedFingerprint)
+        assertEquals(bobSub.fingerprintHex, pending2[0].candidateFingerprint)
+
+        alice3.encryptRoomMessage("rm_pin", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_pin", "text", "from alice3"))
+        assertEquals(0, server.mailboxSize("usr_bob", bobImposter.deviceId))
+        val pending3 = alice3.identityStatus().pendingChanges
+        assertEquals(1, pending3.size)
+        assertEquals(bobOrig.fingerprintHex, pending3[0].pinnedFingerprint)
+        assertEquals(bobSub.fingerprintHex, pending3[0].candidateFingerprint)
+
+        // Explicit acceptance updates the synced pin set and lets Alice2 communicate with Bob's new identity.
+        alice2.acceptIdentityChange("usr_bob", bobOrig.fingerprintHex, bobSub.fingerprintHex)
+        assertEquals(2L, server.masterFor("usr_alice")!!.pinsCounter)
+        assertTrue(alice2.identityStatus().pendingChanges.isEmpty())
+        alice2.encryptRoomMessage("rm_pin", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_pin", "text", "accepted"))
+        assertTrue(server.mailboxSize("usr_bob", bobImposter.deviceId) > 0)
+    }
+
+    @Test
+    fun recoveryRejectsRolledBackPinsCounter() {
+        val server = FakeKeyServer()
+        val aliceStorage = InMemoryCryptoStorage()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
+        val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val setup = alice1.setupIdentity()
+        bob.setupIdentity()
+
+        alice1.encryptRoomMessage("rm_rb", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rb", "text", "pin bob"))
+        val currentMaster = server.masterFor("usr_alice")!!
+        assertEquals(1L, currentMaster.pinsCounter)
+
+        // Malicious server rolls pins back to counter 0 (empty pin set).
+        server.setMasterFor("usr_alice", currentMaster.copy(pinsCounter = 0L, pinsSealed = ""))
+        try {
+            alice1.restoreWithRecoveryKey(setup.recoveryKey)
+            fail("Expected pins counter rollback rejection")
+        } catch (_: IdentityMismatchException) {
+            // expected
+        }
+        assertEquals(bob.identityStatus().fingerprintHex, aliceStorage.load().trustState.pinnedMasters["usr_bob"])
+    }
+
+    @Test
+    fun recoveryRejectsRolledBackOrForkedDeviceListAndPreservesHighWaterMark() {
+        val server = FakeKeyServer()
+        val alice1Storage = InMemoryCryptoStorage()
+        val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), alice1Storage)
+        val setup = alice1.setupIdentity()
+
+        // Enlist Alice2 at epoch 2, then snapshot that older signed list (which contains Alice2).
+        val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        alice2.restoreWithRecoveryKey(setup.recoveryKey)
+        val olderMasterEpoch2 = server.masterFor("usr_alice")!!
+        val olderListEpoch2 = olderMasterEpoch2.deviceList!!
+        assertEquals(2L, olderListEpoch2.epoch)
+        assertTrue(alice2.deviceId in olderListEpoch2.deviceIds)
+
+        // Publish epoch 3 removing Alice2 (signed by Alice's real master key).
+        val local = alice1Storage.load().localIdentity!!
+        val masterPriv = E2eeId.masterFromSeed(E2eeId.decodeBase64(local.masterSeedBase64))
+        val epoch3Ids = listOf(alice1.deviceId)
+        val epoch3Sig = masterPriv.sign(
+            E2eeId.DOMAIN_DEVICE_LIST,
+            E2eeId.deviceListMessage(local.tenantId, "usr_alice", local.version, 3L, epoch3Ids),
+        )
+        val epoch3List = SignedDeviceList(3L, epoch3Ids, E2eeId.encodeBase64(epoch3Sig))
+        server.setMasterFor("usr_alice", olderMasterEpoch2.copy(deviceList = epoch3List))
+
+        // Alice1 observes epoch 3 during a normal send so its high-water mark advances to epoch 3.
+        alice1.encryptRoomMessage("rm_hwm", listOf("usr_alice"), RoomMessageInner("rm_hwm", "text", "after removal"))
+        val markKey = "${local.tenantId}\nusr_alice\n${local.fingerprintHex}\n${local.version}"
+        val markEpoch3 = alice1Storage.load().trustState.listMarks[markKey]!!
+        assertEquals(3L, markEpoch3.epoch)
+        assertFalse(markEpoch3.forked)
+
+        // Malicious server serves the older validly-signed epoch 2 list (containing removed Alice2) during recovery.
+        server.setMasterFor("usr_alice", olderMasterEpoch2)
+        try {
+            alice1.restoreWithRecoveryKey(setup.recoveryKey)
+            fail("Expected device-list rollback rejection during recovery")
+        } catch (_: IdentityMismatchException) {
+            // expected
+        }
+        // Existing high-water mark must remain at epoch 3 (not overwritten to epoch 2).
+        val markAfterRollback = alice1Storage.load().trustState.listMarks[markKey]!!
+        assertEquals(3L, markAfterRollback.epoch)
+        assertEquals(markEpoch3.digest, markAfterRollback.digest)
+        assertFalse(markAfterRollback.forked)
+
+        // Malicious server serves a forked epoch 3 list containing Alice2: must reject and persist forked=true.
+        val forkIds = listOf(alice1.deviceId, alice2.deviceId).sorted()
+        val forkSig = masterPriv.sign(
+            E2eeId.DOMAIN_DEVICE_LIST,
+            E2eeId.deviceListMessage(local.tenantId, "usr_alice", local.version, 3L, forkIds),
+        )
+        server.setMasterFor("usr_alice", olderMasterEpoch2.copy(deviceList = SignedDeviceList(3L, forkIds, E2eeId.encodeBase64(forkSig))))
+        try {
+            alice1.restoreWithRecoveryKey(setup.recoveryKey)
+            fail("Expected device-list fork rejection during recovery")
+        } catch (_: IdentityMismatchException) {
+            // expected
+        }
+        val markAfterFork = alice1Storage.load().trustState.listMarks[markKey]!!
+        assertEquals(3L, markAfterFork.epoch)
+        assertTrue(markAfterFork.forked)
+
+        // Non-monotonic reserve grant epoch on a fresh device must also be rejected.
+        server.setMasterFor("usr_alice", olderMasterEpoch2.copy(deviceList = epoch3List))
+        server.forceReserveEpoch = 3L
+        val alice3 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        try {
+            alice3.restoreWithRecoveryKey(setup.recoveryKey)
+            fail("Expected non-monotonic reserved epoch rejection")
+        } catch (_: IdentityMismatchException) {
+            // expected
+        } finally {
+            server.forceReserveEpoch = null
+        }
     }
 }

@@ -507,8 +507,17 @@ object TrustEvaluator {
         list: SignedDeviceList,
         pub: HybridSig.PublicKey,
     ): Boolean = try {
-        val msg = E2eeId.deviceListMessage(tenantId, userId, version, list.epoch, list.deviceIds)
-        pub.verify(E2eeId.DOMAIN_DEVICE_LIST, msg, E2eeId.decodeBase64(list.signature))
+        if (list.epoch < 1L) {
+            false
+        } else if (list.deviceIds.indices.any { i ->
+                list.deviceIds[i].isEmpty() || (i > 0 && list.deviceIds[i - 1] >= list.deviceIds[i])
+            }
+        ) {
+            false
+        } else {
+            val msg = E2eeId.deviceListMessage(tenantId, userId, version, list.epoch, list.deviceIds)
+            pub.verify(E2eeId.DOMAIN_DEVICE_LIST, msg, E2eeId.decodeBase64(list.signature))
+        }
     } catch (_: Exception) {
         false
     }
