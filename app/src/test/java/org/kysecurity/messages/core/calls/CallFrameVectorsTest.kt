@@ -54,6 +54,7 @@ class CallFrameVectorsTest {
             val callKey = hexToBytes(v.getString("call_key"))
             val expectedFrameKey = v.getString("frame_key")
             val iv = hexToBytes(v.getString("iv"))
+            assertEquals("IV must be ${CallFrameFormat.IV_BYTES} bytes for $name", CallFrameFormat.IV_BYTES, iv.size)
             val plaintext = hexToBytes(v.getString("plaintext"))
             val expectedFrame = hexToBytes(v.getString("frame"))
 

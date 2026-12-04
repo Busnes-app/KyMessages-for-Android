@@ -15,10 +15,12 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
 import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -106,21 +108,27 @@ class AndroidCallMediaBackend(
     val renderState: StateFlow<CallVideoRenderState> = _renderState.asStateFlow()
 
     // --- SFU state ---
+    @Volatile
     private var sfuRoom: Room? = null
     private var sfuEventsJob: Job? = null
+    @Volatile
     private var sfuKeyProvider: RawCallKeyProvider? = null
     private var sfuFanout: KeyFanout? = null
     private var sfuSelfPeerId: String = ""
 
     // --- P2P state ---
     private var peerFactory: PeerConnectionFactory? = null
+    @Volatile
     private var p2pKeyProvider: RawCallKeyProvider? = null
     private var p2pFanout: KeyFanout? = null
     private var p2pSelfPeerId: String = ""
     private var p2pAudioSource: AudioSource? = null
+    @Volatile
     private var p2pAudioTrack: AudioTrack? = null
     private var p2pVideoSource: VideoSource? = null
+    @Volatile
     private var p2pVideoTrack: VideoTrack? = null
+    @Volatile
     private var p2pCapturer: CameraVideoCapturer? = null
     private var p2pSurfaceHelper: SurfaceTextureHelper? = null
     private var p2pAudioEnabled: Boolean = true
@@ -145,7 +153,7 @@ class AndroidCallMediaBackend(
         val negotiationMutex: Mutex = Mutex(),
         var guarded: Boolean = false,
         var disconnectTimer: Job? = null,
-        var remoteVideoTrack: VideoTrack? = null,
+        val remoteVideoTracks: MutableList<VideoTrack> = CopyOnWriteArrayList(),
     )
 
     private val p2pLinks = ConcurrentHashMap<String, P2PLink>()
@@ -327,7 +335,7 @@ class AndroidCallMediaBackend(
             it.copy(
                 localVideoTrack = p2pVideoTrack.takeIf { p2pVideoEnabled },
                 remoteVideoTracks = collectP2PRemoteTracks(),
-                remoteScreenTracks = emptyMap(),
+                remoteScreenTracks = collectP2PRemoteScreenTracks(),
             )
         }
     }
@@ -706,7 +714,11 @@ class AndroidCallMediaBackend(
                         runCatching { guardP2PLink(link) }.onFailure { return }
                     }
                     if (track is VideoTrack) {
-                        link.remoteVideoTrack = track
+                        val tid = track.id()
+                        link.remoteVideoTracks.removeAll {
+                            it.id() == tid || runCatching { it.state() == MediaStreamTrack.State.ENDED }.getOrDefault(false)
+                        }
+                        link.remoteVideoTracks.add(track)
                         updateP2PRenderState()
                     }
                 }
@@ -874,10 +886,38 @@ class AndroidCallMediaBackend(
         updateP2PRenderState()
     }
 
+    private fun isLikelyScreenTrack(track: VideoTrack): Boolean {
+        val id = track.id().lowercase()
+        return id.contains("screen") || id.contains("display")
+    }
+
+    private fun splitP2PRemoteVideo(link: P2PLink): Pair<VideoTrack?, VideoTrack?> {
+        val live = link.remoteVideoTracks.filter {
+            runCatching { it.state() != MediaStreamTrack.State.ENDED }.getOrDefault(true)
+        }
+        if (live.isEmpty()) return null to null
+        val explicitScreen = live.lastOrNull { isLikelyScreenTrack(it) }
+        if (explicitScreen != null) {
+            val cam = live.firstOrNull { it !== explicitScreen }
+            return cam to explicitScreen
+        }
+        // When a P2P peer publishes two concurrent video tracks (camera + screen share added on
+        // renegotiation), keep the first track as camera and expose the second as screen share.
+        return if (live.size >= 2) live.first() to live.last() else live.first() to null
+    }
+
     private fun collectP2PRemoteTracks(): Map<String, VideoTrack> {
         val out = LinkedHashMap<String, VideoTrack>()
         for ((pid, link) in p2pLinks) {
-            link.remoteVideoTrack?.let { out[pid] = it }
+            splitP2PRemoteVideo(link).first?.let { out[pid] = it }
+        }
+        return out
+    }
+
+    private fun collectP2PRemoteScreenTracks(): Map<String, VideoTrack> {
+        val out = LinkedHashMap<String, VideoTrack>()
+        for ((pid, link) in p2pLinks) {
+            splitP2PRemoteVideo(link).second?.let { out[pid] = it }
         }
         return out
     }
@@ -888,8 +928,25 @@ class AndroidCallMediaBackend(
             it.copy(
                 localVideoTrack = p2pVideoTrack.takeIf { p2pVideoEnabled },
                 remoteVideoTracks = collectP2PRemoteTracks(),
-                remoteScreenTracks = emptyMap(),
+                remoteScreenTracks = collectP2PRemoteScreenTracks(),
             )
+        }
+    }
+
+    override fun stopCaptureImmediately() {
+        // Immediately revoke send keys and stop mic/camera capture without waiting on mediaMutex.
+        runCatching { sfuKeyProvider?.suspendSend() }
+        runCatching { p2pKeyProvider?.suspendSend() }
+        runCatching { p2pAudioTrack?.setEnabled(false) }
+        runCatching { p2pVideoTrack?.setEnabled(false) }
+        runCatching { p2pCapturer?.stopCapture() }
+        sfuRoom?.localParticipant?.let { lp ->
+            for ((_, track) in lp.audioTrackPublications) {
+                runCatching { (track as? LocalAudioTrack)?.rtcTrack?.setEnabled(false) }
+            }
+            for ((_, track) in lp.videoTrackPublications) {
+                runCatching { (track as? LocalVideoTrack)?.rtcTrack?.setEnabled(false) }
+            }
         }
     }
 

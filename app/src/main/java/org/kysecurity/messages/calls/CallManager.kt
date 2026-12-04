@@ -273,6 +273,7 @@ class CallManager(
     private suspend fun leaveCallLocked() {
         val activeRoomId = _activeCall.value?.roomId
         val coord = coordinator
+        val media = backend
         coordinator = null
         renderCollectorJob?.cancel()
         renderCollectorJob = null
@@ -280,7 +281,13 @@ class CallManager(
         _activeCall.value = null
         _renderState.value = null
         CallForegroundService.stop(appContext)
+        // Stop mic/camera capture and revoke keys synchronously before awaiting disposal.
+        runCatching { coord?.abortImmediately() }
+        runCatching { media?.stopCaptureImmediately() }
         runCatching { coord?.dispose() }
+        if (coord == null && media != null) {
+            runCatching { media.close() }
+        }
         if (!activeRoomId.isNullOrBlank()) {
             runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(activeRoomId) } }
             refreshRoomCallState(activeRoomId)
@@ -289,6 +296,7 @@ class CallManager(
 
     private suspend fun cleanupEndedCallLocked() {
         val coord = coordinator
+        val media = backend
         coordinator = null
         renderCollectorJob?.cancel()
         renderCollectorJob = null
@@ -296,7 +304,12 @@ class CallManager(
         _activeCall.value = null
         _renderState.value = null
         CallForegroundService.stop(appContext)
+        runCatching { coord?.abortImmediately() }
+        runCatching { media?.stopCaptureImmediately() }
         runCatching { coord?.dispose() }
+        if (coord == null && media != null) {
+            runCatching { media.close() }
+        }
     }
 
     suspend fun allowWithoutE2EE() {
@@ -362,14 +375,33 @@ class CallManager(
             sharedSocket = null
             current
         }
-        // Close the shared socket immediately to unblock any pending awaitConnected() call, then
-        // serialize full coordinator/service teardown with opMutex so an in-flight startOrJoinCall
-        // cannot install a backend/coordinator after sign-out.
+        // Immediately revoke capture, keys, signalling, and in-flight work synchronously before
+        // awaiting opMutex so peers cannot receive media while a transition or network call unwinds.
+        val activeRoomId = _activeCall.value?.roomId
+        val coord = coordinator
+        val media = backend
+        coordinator = null
+        backend = null
+        renderCollectorJob?.cancel()
+        renderCollectorJob = null
+        _activeCall.value = null
+        _renderState.value = null
+        CallForegroundService.stop(appContext)
         runCatching { sock?.close() }
+        runCatching { coord?.abortImmediately() }
+        runCatching { media?.stopCaptureImmediately() }
+        scope.cancel()
+
         CoroutineScope(Dispatchers.IO).launch {
+            runCatching { coord?.dispose() }
+            if (coord == null && media != null) {
+                runCatching { media.close() }
+            }
+            if (!activeRoomId.isNullOrBlank()) {
+                runCatching { callApi.leaveCall(activeRoomId) }
+            }
             opMutex.withLock {
                 leaveCallLocked()
-                scope.cancel()
             }
         }
     }

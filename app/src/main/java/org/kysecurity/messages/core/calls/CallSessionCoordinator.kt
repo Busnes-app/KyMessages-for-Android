@@ -89,6 +89,13 @@ interface CallMediaBackend {
     suspend fun setLocalVideoEnabled(enabled: Boolean)
     suspend fun switchCamera()
     fun setSpeakerphoneEnabled(enabled: Boolean)
+
+    /**
+     * Synchronously stops local mic/camera capture and revokes send keys without waiting on any
+     * in-flight media transition mutex. Called immediately on leave or sign-out teardown.
+     */
+    fun stopCaptureImmediately() = Unit
+
     suspend fun close()
 }
 
@@ -124,8 +131,8 @@ class CallSessionCoordinator(
 ) {
     private val stateLock = ReentrantLock()
     private val transitionMutex = Mutex()
-    private val ownedScope = parentScope == null
-    private val scope = parentScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coordJob = SupervisorJob(parentScope?.coroutineContext?.get(Job))
+    private val scope = CoroutineScope(coordJob + Dispatchers.IO)
 
     private var callId = ""
     private var roomId = ""
@@ -717,15 +724,12 @@ class CallSessionCoordinator(
         emit()
     }
 
-    suspend fun dispose() {
-        transitionMutex.withLock {
-            disposeInternal()
-        }
-    }
-
-    private suspend fun disposeInternal() {
+    /**
+     * Immediately revokes call keys, closes signalling, cancels in-flight coordinator coroutines,
+     * and stops local mic/camera capture without waiting on [transitionMutex].
+     */
+    fun abortImmediately() {
         val (keysToClose, sockToClose) = stateLock.withLock {
-            if (disposed) return
             disposed = true
             heldRelay = null
             heldGuests.clear()
@@ -736,13 +740,26 @@ class CallSessionCoordinator(
             k to s
         }
         clearProtectIpTimer()
-        keysToClose?.close()
-        sockToClose?.close()
+        runCatching { keysToClose?.close() }
+        runCatching { sockToClose?.close() }
+        runCatching { media.stopCaptureImmediately() }
+        coordJob.cancel()
+    }
+
+    suspend fun dispose() {
+        // Revoke capture and keys immediately before waiting for any in-flight transition.
+        abortImmediately()
+        transitionMutex.withLock {
+            disposeInternal()
+        }
+    }
+
+    private suspend fun disposeInternal() {
+        abortImmediately()
         runCatching { media.close() }
-        sfuConnected = false
-        relayE2EE = false
-        if (ownedScope) {
-            scope.cancel()
+        stateLock.withLock {
+            sfuConnected = false
+            relayE2EE = false
         }
     }
 

@@ -1,5 +1,9 @@
 package org.kysecurity.messages.core.calls
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -33,6 +37,10 @@ class CallSessionCoordinatorTest {
         var lastForceOfferPeers: Set<String> = emptySet()
         var p2pSignalsHandled = 0
         var guarded = true
+        var immediateStops = 0
+        var sfuBlock: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        var sfuEntered: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        var attachedFanout: KeyFanout? = null
 
         override suspend fun connectSfu(
             url: String,
@@ -46,6 +54,9 @@ class CallSessionCoordinatorTest {
         ) {
             if (e2ee) assertNotNull("Encrypted SFU call must attach keyFanout", keyFanout)
             else assertNull("Unencrypted guest SFU call must not attach keyFanout", keyFanout)
+            attachedFanout = keyFanout
+            sfuEntered?.complete(Unit)
+            sfuBlock?.await()
             sfuConnects += e2ee
         }
 
@@ -95,6 +106,9 @@ class CallSessionCoordinatorTest {
         override suspend fun setLocalVideoEnabled(enabled: Boolean) = Unit
         override suspend fun switchCamera() = Unit
         override fun setSpeakerphoneEnabled(enabled: Boolean) = Unit
+        override fun stopCaptureImmediately() {
+            immediateStops++
+        }
         override suspend fun close() = Unit
     }
 
@@ -433,5 +447,72 @@ class CallSessionCoordinatorTest {
             CallSocket.validateLiveKitUrl("ws://127.0.0.1:7880", allowLoopbackHttp = true),
         )
         assertFalse(E2eeId.encodeBase64(ByteArray(32) { 1 }).isEmpty())
+    }
+
+    @Test
+    fun disposeStopsCaptureAndRevokesKeysBeforeBlockedTransitionCompletes() = runBlocking {
+        val media = RecordingMediaBackend()
+        val sfuEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val sfuRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+        media.sfuEntered = sfuEntered
+        media.sfuBlock = sfuRelease
+
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_close_during_sfu",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.SFU_LIVEKIT,
+            epoch = 1,
+            sfuSticky = true,
+            iceServers = emptyList(),
+            livekitUrl = "wss://rtc.example.com",
+            livekitToken = "tok",
+            livekitRoom = "lk_room",
+            peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+        )
+
+        // Start SFU join in background; it holds transitionMutex while blocked inside connectSfu.
+        val startJob = launch(Dispatchers.Default) {
+            coord.start(join, InitialCallMedia(audio = true, video = true))
+        }
+        sfuEntered.await()
+        val probeCipher = CallFrameCipher()
+        media.attachedFanout?.attach(probeCipher)
+
+        // Dispose concurrently while transitionMutex is still held by startJob.
+        val disposeJob = launch(Dispatchers.Default) {
+            coord.dispose()
+        }
+
+        // Capture stop and key revocation must occur IMMEDIATELY before sfuRelease completes.
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (media.immediateStops == 0 && System.currentTimeMillis() < deadline) {
+            delay(10)
+        }
+        assertTrue(
+            "Expected stopCaptureImmediately() before blocked SFU transition completed",
+            media.immediateStops >= 1,
+        )
+        assertNull(
+            "Expected send key revoked immediately before blocked SFU transition completed",
+            probeCipher.encryptOutgoing(CallMediaKind.AUDIO, ByteArray(16) { 1 }),
+        )
+
+        sfuRelease.complete(Unit)
+        startJob.join()
+        disposeJob.join()
     }
 }
