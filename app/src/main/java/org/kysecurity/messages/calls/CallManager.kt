@@ -75,6 +75,7 @@ class CallManager(
 
     @Volatile
     private var sharedSocket: CallSocket? = null
+    private val socketLock = Any()
 
     @Volatile
     private var closed = false
@@ -89,17 +90,24 @@ class CallManager(
 
     /** Ensures the shared `/api/v1/ws` socket is connected for live `call.state` / P2P signalling. */
     fun ensureSocketConnected() {
-        if (closed || sharedSocket != null) return
-        val client = runCatching { okHttpForUrl(account.origin) }.getOrNull() ?: return
-        val sock = CallSocket(
-            client = client,
-            origin = account.origin,
-            sessionToken = account.sessionToken,
-            wsPath = "/api/v1/ws",
-            allowLoopbackHttp = allowLoopbackForTest,
-            onEvent = { event -> dispatchSharedEvent(event) },
-        )
-        sharedSocket = sock
+        val sock = synchronized(socketLock) {
+            if (closed || sharedSocket != null) return
+            val client = runCatching { okHttpForUrl(account.origin) }.getOrNull() ?: return
+            CallSocket(
+                client = client,
+                origin = account.origin,
+                sessionToken = account.sessionToken,
+                wsPath = "/api/v1/ws",
+                allowLoopbackHttp = allowLoopbackForTest,
+                onEvent = { event -> dispatchSharedEvent(event) },
+                onReconnect = {
+                    val activeCoord = coordinator
+                    if (!closed && activeCoord != null) {
+                        scope.launch { activeCoord.handleSharedSocketReconnect() }
+                    }
+                },
+            ).also { sharedSocket = it }
+        }
         sock.connect()
     }
 
@@ -144,8 +152,10 @@ class CallManager(
             leaveCallLocked()
         }
 
+        var joinedOnServer = false
         try {
             val stateResp = runCatching { withContext(Dispatchers.IO) { callApi.getCallState(roomId) } }.getOrNull()
+            if (closed) return@withLock
             val sfuAvail = (stateResp?.sfuAvailable == true) || _sfuAvailable.value
             if (sfuAvail) _sfuAvailable.value = true
 
@@ -157,6 +167,22 @@ class CallManager(
                     screenShare = false,
                     protectIp = protectIp,
                 )
+            }
+            joinedOnServer = true
+            if (closed) {
+                runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
+                return@withLock
+            }
+
+            if (joinResp.callWsPath.isNullOrBlank()) {
+                val connected = sharedSocket?.awaitConnected(timeoutMs = 10_000L) == true
+                if (closed) {
+                    runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
+                    return@withLock
+                }
+                if (!connected) {
+                    throw IllegalStateException("Call signalling connection unavailable; try again.")
+                }
             }
 
             val media = AndroidCallMediaBackend(
@@ -205,7 +231,7 @@ class CallManager(
                 },
                 onChange = { snap ->
                     val origin = createdCoord
-                    if (origin != null && coordinator === origin) {
+                    if (!closed && origin != null && coordinator === origin) {
                         _activeCall.value = snap
                         CallForegroundService.start(appContext, cameraActive = snap.video)
                     }
@@ -226,10 +252,17 @@ class CallManager(
             coordinator = coord
             CallForegroundService.start(appContext, cameraActive = video)
             coord.start(joinResp, InitialCallMedia(audio = true, video = video, protectIp = protectIp))
+            if (closed) {
+                leaveCallLocked()
+            }
         } catch (e: Throwable) {
             cleanupEndedCallLocked()
-            runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
-            _callError.value = e.message ?: "Could not start encrypted call."
+            if (joinedOnServer) {
+                runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
+            }
+            if (!closed) {
+                _callError.value = e.message ?: "Could not start encrypted call."
+            }
         }
     }
 
@@ -322,21 +355,22 @@ class CallManager(
     }
 
     fun close() {
-        if (closed) return
-        closed = true
-        sharedSocket?.close()
-        sharedSocket = null
-        val coord = coordinator
-        coordinator = null
-        renderCollectorJob?.cancel()
-        renderCollectorJob = null
-        backend = null
-        _activeCall.value = null
-        _renderState.value = null
-        CallForegroundService.stop(appContext)
-        scope.launch {
-            runCatching { coord?.dispose() }
-            scope.cancel()
+        val sock = synchronized(socketLock) {
+            if (closed) return
+            closed = true
+            val current = sharedSocket
+            sharedSocket = null
+            current
+        }
+        // Close the shared socket immediately to unblock any pending awaitConnected() call, then
+        // serialize full coordinator/service teardown with opMutex so an in-flight startOrJoinCall
+        // cannot install a backend/coordinator after sign-out.
+        runCatching { sock?.close() }
+        CoroutineScope(Dispatchers.IO).launch {
+            opMutex.withLock {
+                leaveCallLocked()
+                scope.cancel()
+            }
         }
     }
 }

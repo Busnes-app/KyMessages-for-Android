@@ -1,5 +1,7 @@
 package org.kysecurity.messages.core.calls
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -59,6 +61,16 @@ class CallSocket(
     private var ws: WebSocket? = null
     private var pingFuture: ScheduledFuture<*>? = null
     private var reconnectFuture: ScheduledFuture<*>? = null
+    private var liveReady: CompletableDeferred<Boolean> = CompletableDeferred()
+
+    /** Suspends until this socket is open (LIVE), closed/revoked (false), or [timeoutMs] elapses. */
+    suspend fun awaitConnected(timeoutMs: Long = 10_000L): Boolean {
+        val deferred = lock.withLock {
+            if (closed.get() || revoked.get()) return false
+            liveReady
+        }
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } == true
+    }
 
     fun connect() {
         if (closed.get() || revoked.get()) return
@@ -85,6 +97,7 @@ class CallSocket(
                     val re = hasConnectedOnce
                     hasConnectedOnce = true
                     attempt = 0
+                    liveReady.complete(true)
                     startPingLocked()
                     re
                 }
@@ -99,6 +112,7 @@ class CallSocket(
                 val event = parseServerFrame(text) ?: return
                 if (event is CallWireEvent.AuthRevoked) {
                     revoked.set(true)
+                    lock.withLock { liveReady.complete(false) }
                     onStatus(CallSocketStatus.REVOKED)
                 }
                 onEvent(event)
@@ -183,6 +197,7 @@ class CallSocket(
             stopPingLocked()
             reconnectFuture?.cancel(false)
             reconnectFuture = null
+            liveReady.complete(false)
             val current = ws
             ws = null
             current
@@ -202,7 +217,15 @@ class CallSocket(
             if (ws !== socket) return@withLock false
             ws = null
             stopPingLocked()
-            !closed.get() && !revoked.get()
+            val canReconnect = !closed.get() && !revoked.get()
+            if (canReconnect) {
+                if (liveReady.isCompleted) {
+                    liveReady = CompletableDeferred()
+                }
+            } else {
+                liveReady.complete(false)
+            }
+            canReconnect
         }
         if (shouldReconnect) {
             scheduleReconnect()

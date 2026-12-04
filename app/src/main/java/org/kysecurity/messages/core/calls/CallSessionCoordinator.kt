@@ -286,6 +286,13 @@ class CallSessionCoordinator(
         }
     }
 
+    /** Recovers signalling and media when a shared `/api/v1/ws` socket reconnects mid-call. */
+    suspend fun handleSharedSocketReconnect() {
+        val usesShared = stateLock.withLock { !disposed && roomSocket == null && callId.isNotEmpty() }
+        if (!usesShared) return
+        recoverRoom()
+    }
+
     private suspend fun recoverRoom() {
         val rejoinFn = rejoin ?: return
         transitionMutex.withLock {
@@ -323,6 +330,7 @@ class CallSessionCoordinator(
                     notice = ""
                 }
                 syncPeersMeta(resp.peers)
+                stateLock.withLock { callKeys }?.resendDeviceHellos()
                 if (resp.mode == CallMode.SFU_LIVEKIT &&
                     !resp.livekitUrl.isNullOrBlank() &&
                     !resp.livekitToken.isNullOrBlank()

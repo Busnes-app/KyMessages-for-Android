@@ -362,6 +362,16 @@ class CallKeys(
         return scope.launch {}
     }
 
+    fun resendDeviceHellos() {
+        val pendingPeers = lock.withLock {
+            if (closed) return
+            members.keys.filter { it !in devices }
+        }
+        for (peer in pendingPeers) {
+            sendSignal(peer, CallKeyWire.Device(crypto.deviceId))
+        }
+    }
+
     fun close() {
         lock.withLock {
             if (closed) return
@@ -460,9 +470,11 @@ class CallKeys(
             val sealed = withContext(Dispatchers.IO) {
                 crypto.seal(to.userId, to.deviceId, keyObj)
             }
-            if (sealed != null && isCurrent()) {
-                sendSignal(peer, CallKeyWire.SealedKey(sealed))
+            if (!isCurrent()) return
+            if (sealed == null) {
+                throw IllegalStateException("Could not claim a one-time key to encrypt the call key for a participant.")
             }
+            sendSignal(peer, CallKeyWire.SealedKey(sealed))
         } catch (e: Throwable) {
             if (tries > 1 && isCurrent()) {
                 delay(retryDelayMs)
@@ -472,7 +484,9 @@ class CallKeys(
                 }
                 return
             }
-            onError(e)
+            if (isCurrent()) {
+                onError(e)
+            }
         }
     }
 }

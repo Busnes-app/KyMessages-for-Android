@@ -369,4 +369,68 @@ class CallKeysTest {
             fanout.detach(lateCipher)
         }
     }
+
+    @Test
+    fun nullSealRetriesAndReportsErrorWhenExhausted() = runBlocking {
+        // Case 1: seal() returns null twice then succeeds on the 3rd attempt.
+        var attempts = 0
+        val delivered = CopyOnWriteArrayList<CallKeyWire>()
+        val errors1 = CopyOnWriteArrayList<Throwable>()
+        val transientCrypto = object : CallCrypto {
+            override val deviceId: String = "DEV_ALICE_RETRY"
+            override fun seal(userId: String, deviceId: String, key: CallKey): String? {
+                attempts++
+                return if (attempts < 3) null else "sealed-on-attempt-$attempts"
+            }
+
+            override fun open(fromUserId: String, sealed: String): CallKey = error("not used")
+        }
+        val keys1 = CallKeys(
+            callId = "call_retry_ok",
+            roomId = "room_1",
+            crypto = transientCrypto,
+            sink = CallFrameCipher(),
+            sendSignal = { _, wire -> delivered += wire },
+            onError = { errors1 += it },
+            retryDelayMs = 5L,
+        )
+        keys1.start().join()
+        keys1.setMembers(mapOf("p_bob" to "bob")).join()
+        keys1.onSignal("p_bob", CallKeyWire.Device("DEV_BOB_RETRY").toJson()).join()
+        assertEquals(3, attempts)
+        assertTrue(
+            "Expected sealed key delivered on 3rd attempt, got $delivered",
+            delivered.any { it is CallKeyWire.SealedKey && it.sealed == "sealed-on-attempt-3" },
+        )
+        assertTrue("Unexpected errors after eventual success: $errors1", errors1.isEmpty())
+        keys1.close()
+
+        // Case 2: seal() always returns null -> retries 3 times then invokes onError.
+        var exhaustedAttempts = 0
+        val errors2 = CopyOnWriteArrayList<Throwable>()
+        val alwaysNullCrypto = object : CallCrypto {
+            override val deviceId: String = "DEV_ALICE_FAIL"
+            override fun seal(userId: String, deviceId: String, key: CallKey): String? {
+                exhaustedAttempts++
+                return null
+            }
+
+            override fun open(fromUserId: String, sealed: String): CallKey = error("not used")
+        }
+        val keys2 = CallKeys(
+            callId = "call_retry_fail",
+            roomId = "room_1",
+            crypto = alwaysNullCrypto,
+            sink = CallFrameCipher(),
+            sendSignal = { _, _ -> },
+            onError = { errors2 += it },
+            retryDelayMs = 5L,
+        )
+        keys2.start().join()
+        keys2.setMembers(mapOf("p_bob" to "bob")).join()
+        keys2.onSignal("p_bob", CallKeyWire.Device("DEV_BOB_FAIL").toJson()).join()
+        assertEquals(3, exhaustedAttempts)
+        assertEquals("Expected one actionable error after exhausting null seal retries", 1, errors2.size)
+        keys2.close()
+    }
 }
