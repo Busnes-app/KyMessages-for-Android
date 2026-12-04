@@ -311,6 +311,18 @@ class AndroidCallMediaBackend(
         runCatching { r?.disconnect() }
         runCatching { r?.release() }
         kp?.dispose()
+        // If stepping down from SFU back to P2P with video enabled, ensure P2P camera capture
+        // is running now that LiveKit has released the camera sensor.
+        if (p2pLinks.isNotEmpty() && p2pVideoEnabled && hasPermission(Manifest.permission.CAMERA)) {
+            val factory = peerFactory
+            if (p2pVideoTrack == null && factory != null) {
+                startP2PCameraLocked(factory)
+                p2pVideoTrack?.let { attachP2PVideoToMissingLinksLocked(it) }
+            } else if (p2pCapturer == null && p2pVideoSource != null) {
+                restartP2PCameraCapturerLocked()
+            }
+            p2pVideoTrack?.setEnabled(true)
+        }
         _renderState.update {
             it.copy(
                 localVideoTrack = p2pVideoTrack.takeIf { p2pVideoEnabled },
@@ -371,6 +383,12 @@ class AndroidCallMediaBackend(
         p2pSendSignal = sendSignal
         p2pIceServers = iceServers
         p2pOnIceFailed = onIceFailed
+        // Release the LiveKit SFU camera before opening the P2P Camera2 capturer on step-down.
+        if (videoEnabled) {
+            sfuRoom?.let { activeSfu ->
+                runCatching { activeSfu.localParticipant.setCameraEnabled(false) }
+            }
+        }
         ensurePeerFactoryLocked(myPeerId, keyFanout)
         ensureP2PLocalMediaLocked(audioEnabled, videoEnabled)
 
@@ -538,6 +556,9 @@ class AndroidCallMediaBackend(
         if (videoEnabled && p2pVideoTrack == null && hasPermission(Manifest.permission.CAMERA)) {
             startP2PCameraLocked(factory)
         } else {
+            if (videoEnabled && p2pCapturer == null && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+                restartP2PCameraCapturerLocked()
+            }
             p2pVideoTrack?.setEnabled(videoEnabled)
         }
         applyAudioRoute(speakerphoneEnabled)
@@ -552,13 +573,20 @@ class AndroidCallMediaBackend(
         val helper = SurfaceTextureHelper.create("KyMessagesCapture", eglBase.eglBaseContext)
         val src = factory.createVideoSource(capturer.isScreencast)
         capturer.initialize(helper, appContext, src.capturerObserver)
-        runCatching { capturer.startCapture(640, 480, 24) }
+        val started = runCatching { capturer.startCapture(640, 480, 24) }.isSuccess
         val track = factory.createVideoTrack("kymessages-video", src)
         track.setEnabled(true)
-        p2pCapturer = capturer
-        p2pSurfaceHelper = helper
         p2pVideoSource = src
         p2pVideoTrack = track
+        if (started) {
+            p2pCapturer = capturer
+            p2pSurfaceHelper = helper
+        } else {
+            runCatching { capturer.dispose() }
+            runCatching { helper.dispose() }
+            p2pCapturer = null
+            p2pSurfaceHelper = null
+        }
     }
 
     private fun releaseP2PCameraCapturerLocked() {
@@ -578,9 +606,13 @@ class AndroidCallMediaBackend(
         val capturer = enumerator.createCapturer(deviceName, null) ?: return
         val helper = SurfaceTextureHelper.create("KyMessagesCapture", eglBase.eglBaseContext)
         capturer.initialize(helper, appContext, src.capturerObserver)
-        runCatching { capturer.startCapture(640, 480, 24) }
-        p2pCapturer = capturer
-        p2pSurfaceHelper = helper
+        if (runCatching { capturer.startCapture(640, 480, 24) }.isSuccess) {
+            p2pCapturer = capturer
+            p2pSurfaceHelper = helper
+        } else {
+            runCatching { capturer.dispose() }
+            runCatching { helper.dispose() }
+        }
     }
 
     private fun ensureP2PLinkLocked(
@@ -868,6 +900,20 @@ class AndroidCallMediaBackend(
         }
     }
 
+    private fun attachP2PVideoToMissingLinksLocked(track: VideoTrack) {
+        val sendSig = p2pSendSignal
+        for (link in p2pLinks.values) {
+            val hasVideoSender = link.pc.senders.any { it.track()?.id() == track.id() }
+            if (!hasVideoSender) {
+                link.pc.addTrack(track, listOf("kymessages-stream"))
+                if (link.framed) runCatching { guardP2PLink(link) }
+                if (sendSig != null) {
+                    scope.launch { renegotiateP2PLink(link, resendUnanswered = false, sendSignal = sendSig) }
+                }
+            }
+        }
+    }
+
     override suspend fun setLocalVideoEnabled(enabled: Boolean) = mediaMutex.withLock {
         p2pVideoEnabled = enabled
         val room = sfuRoom
@@ -881,21 +927,18 @@ class AndroidCallMediaBackend(
             }
         } else {
             val factory = peerFactory
-            if (enabled && p2pVideoTrack == null && factory != null && hasPermission(Manifest.permission.CAMERA)) {
-                startP2PCameraLocked(factory)
-                val track = p2pVideoTrack
-                val sendSig = p2pSendSignal
-                if (track != null) {
-                    for (link in p2pLinks.values) {
-                        link.pc.addTrack(track, listOf("kymessages-stream"))
-                        if (link.framed) runCatching { guardP2PLink(link) }
-                        if (sendSig != null) {
-                            scope.launch { renegotiateP2PLink(link, resendUnanswered = false, sendSignal = sendSig) }
-                        }
-                    }
+            if (enabled) {
+                if (p2pVideoTrack == null && factory != null && hasPermission(Manifest.permission.CAMERA)) {
+                    startP2PCameraLocked(factory)
+                } else if (p2pCapturer == null && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+                    restartP2PCameraCapturerLocked()
+                }
+                p2pVideoTrack?.let { track ->
+                    track.setEnabled(true)
+                    attachP2PVideoToMissingLinksLocked(track)
                 }
             } else {
-                p2pVideoTrack?.setEnabled(enabled)
+                p2pVideoTrack?.setEnabled(false)
             }
             updateP2PRenderState()
         }

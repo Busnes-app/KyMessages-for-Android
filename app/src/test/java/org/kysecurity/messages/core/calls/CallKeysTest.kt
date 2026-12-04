@@ -160,8 +160,6 @@ class CallKeysTest {
 
         lateinit var aliceKeys: CallKeys
         lateinit var bobKeys: CallKeys
-        val queuedToAlice = CopyOnWriteArrayList<Pair<String, JSONObject>>()
-        var holdBobToAlice = false
 
         aliceKeys = CallKeys(
             callId = "call_barrier",
@@ -183,11 +181,7 @@ class CallKeysTest {
             sink = bobCipher,
             sendSignal = { peer, wire ->
                 if (peer == "p_alice") {
-                    if (holdBobToAlice) {
-                        queuedToAlice += "p_bob" to wire.toJson()
-                    } else {
-                        aliceKeys.onSignal("p_bob", wire.toJson())
-                    }
+                    aliceKeys.onSignal("p_bob", wire.toJson())
                 }
             },
             onError = { errors += it },
@@ -200,13 +194,25 @@ class CallKeysTest {
         // Alice, Bob, and Carol are all in the call initially.
         aliceKeys.setMembers(mapOf("p_bob" to "bob", "p_carol" to "carol")).join()
         bobKeys.setMembers(mapOf("p_alice" to "alice", "p_carol" to "carol")).join()
-        // Allow async key delivery signals to settle.
-        kotlinx.coroutines.delay(250)
 
         val plain = ByteArray(32) { (it + 11).toByte() }
-        val bobFrame1 = bobCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
-        assertNotNull("Bob should have send key", bobFrame1)
-        assertArrayEquals(plain, aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, bobFrame1!!))
+        var bobFrame1: ByteArray? = null
+        var openedInitial: ByteArray? = null
+        val initialDeadline = System.currentTimeMillis() + 10_000L
+        while (System.currentTimeMillis() < initialDeadline) {
+            val f = bobCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
+            if (f != null) {
+                val dec = aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, f)
+                if (dec != null) {
+                    bobFrame1 = f
+                    openedInitial = dec
+                    break
+                }
+            }
+            kotlinx.coroutines.delay(25)
+        }
+        assertNotNull("Bob should have send key and Alice should receive it before departure", bobFrame1)
+        assertArrayEquals(plain, openedInitial)
 
         // Now Carol leaves on Alice's side, while Bob hasn't seen Carol leave yet.
         aliceKeys.setMembers(mapOf("p_bob" to "bob")).join()
@@ -215,19 +221,28 @@ class CallKeysTest {
         // Alice MUST NOT open Bob's frames encrypted under the old key that Carol held!
         assertNull(
             "Alice must drop Bob's frames until Bob excludes departed p_carol",
-            aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, bobFrame1),
+            aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, bobFrame1!!),
         )
 
         // Now Bob also learns Carol left -> Bob rotates, names p_carol in `gone`, sends new key -> Alice opens again!
         bobKeys.setMembers(mapOf("p_alice" to "alice")).join()
-        kotlinx.coroutines.delay(300)
-
-        val bobFrame2 = bobCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
-        assertNotNull(bobFrame2)
+        var openedRotated: ByteArray? = null
+        val rotatedDeadline = System.currentTimeMillis() + 10_000L
+        while (System.currentTimeMillis() < rotatedDeadline) {
+            val f2 = bobCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
+            if (f2 != null) {
+                val dec2 = aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, f2)
+                if (dec2 != null) {
+                    openedRotated = dec2
+                    break
+                }
+            }
+            kotlinx.coroutines.delay(25)
+        }
         assertArrayEquals(
             "Alice should open Bob's rotated key once p_carol is excluded",
             plain,
-            aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, bobFrame2!!),
+            openedRotated,
         )
 
         aliceKeys.close()

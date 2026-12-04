@@ -110,6 +110,11 @@ class CallSocket(
                     handleDisconnect(webSocket)
                 }
 
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    runCatching { webSocket.close(code, reason) }
+                    handleDisconnect(webSocket)
+                }
+
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     handleDisconnect(webSocket)
                 }
@@ -196,10 +201,9 @@ class CallSocket(
 
     private fun handleDisconnect(socket: WebSocket) {
         val shouldReconnect = lock.withLock {
-            if (ws === socket) {
-                ws = null
-                stopPingLocked()
-            }
+            if (ws !== socket) return@withLock false
+            ws = null
+            stopPingLocked()
             !closed.get() && !revoked.get()
         }
         if (shouldReconnect) {
