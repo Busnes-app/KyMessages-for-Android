@@ -1795,4 +1795,60 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun stepDownMigrationSynchronizesUpdatedRosterBeforeReconcilingP2P() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_mig_roster",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk1.example",
+                livekitToken = "tok1",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+
+            // Step-down migration arrives BEFORE CallState with a new roster (Bob left, Carol joined).
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_mig_roster",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "step_down",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("carol", "Carol")),
+                ),
+            )
+
+            assertEquals(CallMode.P2P_MESH, coord.currentSnapshot().mode)
+            assertEquals("P2P reconciliation must use the migration's updated roster", setOf("carol"), media.lastFramedPeers)
+            assertEquals("Snapshot must reflect the migration's updated roster", setOf("alice", "carol"), coord.currentSnapshot().tiles.map { it.id }.toSet())
+        } finally {
+            coord.dispose()
+        }
+    }
 }

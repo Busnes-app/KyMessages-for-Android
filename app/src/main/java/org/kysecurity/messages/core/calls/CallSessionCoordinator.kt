@@ -672,6 +672,9 @@ class CallSessionCoordinator(
                 disconnectSfuInternal()
             }
             if (disposed) return
+            if (mig.peers.isNotEmpty()) {
+                syncPeersMeta(mig.peers)
+            }
 
             val retryMig: suspend () -> Unit = { applyMigration(mig) }
             val mustHold = stateLock.withLock { !mayDropE2EELocked() && !sfuE2EELocked() }
@@ -743,12 +746,19 @@ class CallSessionCoordinator(
                 val prot = protectIp || protectIpPending
                 Data5(p2p, prot, myPeerId, roomId, callId)
             }
+            if (mig.peers.isNotEmpty()) {
+                syncPeersMeta(mig.peers)
+            }
             if (wasP2P) {
+                if (mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
+                    reconcileP2PLinks()
+                }
                 if (mig.reason == "peer_signaling_ready") {
                     media.resendUnansweredP2POffers(selfId, mig.peers) { to, kind, data ->
                         signalSocket()?.sendCallSignal(rId, cId, to, kind, data)
                     }
                 }
+                if (!stateLock.withLock { disposed }) emit()
                 return
             }
             clearProtectIpTimer()
