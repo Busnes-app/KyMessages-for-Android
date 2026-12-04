@@ -166,6 +166,7 @@ class CallSessionCoordinator(
     private var notice = ""
     private var startedAtMs = clockMs()
     private var epoch = 0
+    private var appliedSfuEpoch = 0
 
     private var audioEnabled = true
     private var videoEnabled = false
@@ -267,6 +268,7 @@ class CallSessionCoordinator(
 
             stateLock.withLock {
                 epoch = effectiveJoin.epoch
+                appliedSfuEpoch = 0
                 callId = effectiveJoin.callId
                 roomId = effectiveJoin.roomId
                 myPeerId = effectiveJoin.peerId.ifBlank { localUserId }
@@ -289,7 +291,8 @@ class CallSessionCoordinator(
             ) {
                 val url = effectiveJoin.livekitUrl
                 val token = effectiveJoin.livekitToken
-                relayOrHold { connectSfuForCurrentCall(url, token) }
+                val targetEpoch = effectiveJoin.epoch
+                relayOrHold { connectSfuForCurrentCall(url, token, targetEpoch) }
             } else {
                 if (stateLock.withLock { protectIpPending }) {
                     scheduleProtectIpTimeout()
@@ -395,6 +398,7 @@ class CallSessionCoordinator(
                     callId = resp.callId
                     myPeerId = resp.peerId.ifBlank { localUserId }
                     epoch = resp.epoch
+                    if (!hasRelayAccess) appliedSfuEpoch = 0
                     mode = resp.mode
                     sfuSticky = resp.sfuSticky
                     if (resp.iceServers.isNotEmpty()) iceServers = resp.iceServers
@@ -412,7 +416,8 @@ class CallSessionCoordinator(
                 syncPeersMeta(resp.peers)
                 stateLock.withLock { callKeys }?.resyncAfterReconnect()
                 if (hasRelayAccess) {
-                    relayOrHold { connectSfuForCurrentCall(lkUrl, lkToken) }
+                    val targetEpoch = resp.epoch
+                    relayOrHold { connectSfuForCurrentCall(lkUrl, lkToken, targetEpoch) }
                 } else {
                     if (stateLock.withLock { protectIpPending }) {
                         scheduleProtectIpTimeout()
@@ -681,7 +686,7 @@ class CallSessionCoordinator(
         ) {
             val alreadySfu = stateLock.withLock { mode == CallMode.SFU_LIVEKIT && sfuConnected }
             if (alreadySfu) {
-                val older = stateLock.withLock { mig.epoch <= epoch }
+                val older = stateLock.withLock { mig.epoch <= appliedSfuEpoch }
                 if (older) return
                 disconnectSfuInternal()
             }
@@ -697,7 +702,7 @@ class CallSessionCoordinator(
             }
 
             stateLock.withLock {
-                epoch = mig.epoch
+                if (mig.epoch > epoch) epoch = mig.epoch
                 migrating = true
                 migrationReason = mig.reason.ifBlank { "escalating" }
                 heldRelay = null
@@ -706,7 +711,7 @@ class CallSessionCoordinator(
             emit()
             try {
                 // Make-before-break: connect SFU first, then tear down P2P links.
-                connectSfuForCurrentCall(mig.livekitUrl, mig.livekitToken)
+                connectSfuForCurrentCall(mig.livekitUrl, mig.livekitToken, mig.epoch)
                 if (disposed) return
                 val reheldByNewGuest = stateLock.withLock { heldRelay != null }
                 if (reheldByNewGuest) {
@@ -774,6 +779,7 @@ class CallSessionCoordinator(
             try {
                 stateLock.withLock {
                     mode = CallMode.P2P_MESH
+                    appliedSfuEpoch = 0
                     protectIp = false
                     protectIpPending = false
                     if (wasProtectIp) {
@@ -1025,9 +1031,11 @@ class CallSessionCoordinator(
         }
         if (!needReconnect || access == null) return
         val reconnect: suspend () -> Unit = {
-            val stillMismatch = stateLock.withLock { sfuConnected && relayE2EE != sfuE2EELocked() }
+            val (stillMismatch, targetEpoch) = stateLock.withLock {
+                (sfuConnected && relayE2EE != sfuE2EELocked()) to appliedSfuEpoch.coerceAtLeast(epoch)
+            }
             if (stillMismatch) {
-                connectSfuForCurrentCall(access.first, access.second)
+                connectSfuForCurrentCall(access.first, access.second, targetEpoch)
             }
         }
         if (!wantE2EE && !mayDrop) {
@@ -1047,7 +1055,7 @@ class CallSessionCoordinator(
         }
     }
 
-    private suspend fun connectSfuForCurrentCall(url: String, token: String) {
+    private suspend fun connectSfuForCurrentCall(url: String, token: String, targetEpoch: Int) {
         val targetCallId = stateLock.withLock {
             if (disposed) return
             relayCall = callId
@@ -1059,7 +1067,7 @@ class CallSessionCoordinator(
             if (gone()) return
 
             // Recheck roster RIGHT BEFORE building the SFU connection (security fix from KyMessages-Native #92).
-            val retrySfu: suspend () -> Unit = { connectSfuForCurrentCall(url, token) }
+            val retrySfu: suspend () -> Unit = { connectSfuForCurrentCall(url, token, targetEpoch) }
             val (e2ee, mayDrop, selfId, ice, fanout, a, v) = stateLock.withLock {
                 Data7(sfuE2EELocked(), mayDropE2EELocked(), myPeerId, iceServers, keyFanout, audioEnabled, videoEnabled)
             }
@@ -1091,6 +1099,7 @@ class CallSessionCoordinator(
             // Recheck roster AFTER connect in case a guest joined mid-handshake.
             val guestJoinedDuringConnect = stateLock.withLock {
                 sfuConnected = true
+                if (targetEpoch > appliedSfuEpoch) appliedSfuEpoch = targetEpoch
                 !sfuE2EELocked() && !mayDropE2EELocked() && e2ee
             }
             if (guestJoinedDuringConnect) {

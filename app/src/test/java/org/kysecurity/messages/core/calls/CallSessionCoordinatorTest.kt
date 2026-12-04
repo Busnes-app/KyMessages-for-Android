@@ -1522,4 +1522,96 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun callStateBeforeSfuReplacementMigrationStillAppliesReplacement() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_state_before_mig",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk1.example",
+                livekitToken = "tok1",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            assertEquals(listOf("wss://lk1.example" to "tok1"), media.sfuEndpoints.toList())
+
+            // Deliver newer CallState (epoch 2) BEFORE its SFU replacement migration (epoch 2).
+            coord.handleCallStateSync(
+                CallState(
+                    callId = "call_state_before_mig",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 2,
+                    sfuSticky = true,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk2.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+
+            // The epoch-2 SFU replacement migration has not been applied yet and MUST reconnect to lk2.
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_state_before_mig",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.SFU_LIVEKIT,
+                    reason = "relay_replacement",
+                    livekitUrl = "wss://lk2.example",
+                    livekitToken = "tok2",
+                    livekitRoom = "r2",
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals(
+                listOf("wss://lk1.example" to "tok1", "wss://lk2.example" to "tok2"),
+                media.sfuEndpoints.toList(),
+            )
+
+            // A duplicate epoch-2 migration AFTER it was applied must be ignored.
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_state_before_mig",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.SFU_LIVEKIT,
+                    reason = "duplicate_after_apply",
+                    livekitUrl = "wss://lk-dup.example",
+                    livekitToken = "tok-dup",
+                    livekitRoom = "r2",
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals(
+                listOf("wss://lk1.example" to "tok1", "wss://lk2.example" to "tok2"),
+                media.sfuEndpoints.toList(),
+            )
+        } finally {
+            coord.dispose()
+        }
+    }
 }

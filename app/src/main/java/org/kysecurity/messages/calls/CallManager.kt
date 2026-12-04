@@ -296,9 +296,11 @@ class CallManager internal constructor(
                     },
                     onChange = { snap ->
                         val origin = createdCoord
-                        if (!closed && callEpoch.get() == myEpoch && origin != null && coordinator === origin) {
-                            _activeCall.value = snap
-                            startForegroundService(cameraActive = snap.video)
+                        synchronized(callStateLock) {
+                            if (!closed && callEpoch.get() == myEpoch && origin != null && coordinator === origin) {
+                                _activeCall.value = snap
+                                startForegroundService(cameraActive = snap.video)
+                            }
                         }
                     },
                     onEnded = {
@@ -326,14 +328,17 @@ class CallManager internal constructor(
                         renderCollectorJob = if (media is AndroidCallMediaBackend) {
                             scope.launch {
                                 media.renderState.collect { st ->
-                                    if (!closed && callEpoch.get() == myEpoch && backend === media) {
-                                        _renderState.value = st
+                                    synchronized(callStateLock) {
+                                        if (!closed && callEpoch.get() == myEpoch && backend === media) {
+                                            _renderState.value = st
+                                        }
                                     }
                                 }
                             }
                         } else {
                             null
                         }
+                        startForegroundService(cameraActive = video)
                         true
                     }
                 }
@@ -347,7 +352,6 @@ class CallManager internal constructor(
                     return@withLock
                 }
 
-                startForegroundService(cameraActive = video)
                 coord.start(joinResp, InitialCallMedia(audio = true, video = video, protectIp = protectIp))
                 if (closed || callEpoch.get() != myEpoch) {
                     withContext(NonCancellable) {
@@ -417,11 +421,11 @@ class CallManager internal constructor(
                 job.invokeOnCompletion { pendingLeaveByRoom.remove(room, job) }
                 leaveHttpJob = job
             }
+            _activeCall.value = null
+            _renderState.value = null
+            stopForegroundService()
             CallTeardownTarget(epochNow, room, coord, media)
         }
-        _activeCall.value = null
-        _renderState.value = null
-        stopForegroundService()
         runCatching { immediateCoord?.abortImmediately() }
         runCatching { immediateMedia?.stopCaptureImmediately() }
         leaveHttpJob?.start()
@@ -453,11 +457,11 @@ class CallManager internal constructor(
             renderCollectorJob?.cancel()
             renderCollectorJob = null
             backend = null
+            _activeCall.value = null
+            _renderState.value = null
+            stopForegroundService()
             Triple(room, c, m)
         }
-        _activeCall.value = null
-        _renderState.value = null
-        stopForegroundService()
         // Stop mic/camera capture and revoke keys synchronously before awaiting disposal.
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
@@ -479,11 +483,11 @@ class CallManager internal constructor(
             renderCollectorJob?.cancel()
             renderCollectorJob = null
             backend = null
+            _activeCall.value = null
+            _renderState.value = null
+            stopForegroundService()
             c to m
         }
-        _activeCall.value = null
-        _renderState.value = null
-        stopForegroundService()
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
         runCatching { coord?.dispose() }
@@ -566,11 +570,11 @@ class CallManager internal constructor(
             backend = null
             renderCollectorJob?.cancel()
             renderCollectorJob = null
+            _activeCall.value = null
+            _renderState.value = null
+            stopForegroundService()
             CallTeardownTarget(epochNow, room, c, m)
         }
-        _activeCall.value = null
-        _renderState.value = null
-        stopForegroundService()
         runCatching { sock?.close() }
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
