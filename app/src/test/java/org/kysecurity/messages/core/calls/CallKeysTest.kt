@@ -433,4 +433,107 @@ class CallKeysTest {
         assertEquals("Expected one actionable error after exhausting null seal retries", 1, errors2.size)
         keys2.close()
     }
+
+    @Test
+    fun resyncAfterReconnectRedeliversDroppedKeyWithoutMembershipChange() = runBlocking {
+        val server = CryptoEngineInteropTest.FakeKeyServer()
+        val aliceCrypto = CryptoEngine.open("alice", server.clientFor("alice"), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        val bobCrypto = CryptoEngine.open("bob", server.clientFor("bob"), InMemoryCryptoStorage()).also { it.setupIdentity() }
+
+        val aliceCipher = CallFrameCipher()
+        val bobCipher = CallFrameCipher()
+        val errors = CopyOnWriteArrayList<Throwable>()
+        var dropKeySignals = false
+
+        lateinit var aliceKeys: CallKeys
+        lateinit var bobKeys: CallKeys
+
+        aliceKeys = CallKeys(
+            callId = "call_reconnect_resync",
+            roomId = "room_1",
+            crypto = CryptoEngineCallCrypto(aliceCrypto),
+            sink = aliceCipher,
+            sendSignal = { peer, wire ->
+                if (peer == "p_bob") {
+                    if (dropKeySignals && wire is CallKeyWire.SealedKey) return@CallKeys
+                    bobKeys.onSignal("p_alice", wire.toJson())
+                }
+            },
+            onError = { errors += it },
+            retryDelayMs = 10L,
+        )
+        bobKeys = CallKeys(
+            callId = "call_reconnect_resync",
+            roomId = "room_1",
+            crypto = CryptoEngineCallCrypto(bobCrypto),
+            sink = bobCipher,
+            sendSignal = { peer, wire ->
+                if (peer == "p_alice") {
+                    if (dropKeySignals && wire is CallKeyWire.SealedKey) return@CallKeys
+                    aliceKeys.onSignal("p_bob", wire.toJson())
+                }
+            },
+            onError = { errors += it },
+            retryDelayMs = 10L,
+        )
+
+        aliceKeys.start().join()
+        bobKeys.start().join()
+
+        // Establish initial devices & keys between Alice and Bob.
+        aliceKeys.setMembers(mapOf("p_bob" to "bob")).join()
+        bobKeys.setMembers(mapOf("p_alice" to "alice")).join()
+
+        val plain = ByteArray(32) { (it * 3 + 7).toByte() }
+        val initDeadline = System.currentTimeMillis() + 10_000L
+        var openedInitial = false
+        while (System.currentTimeMillis() < initDeadline) {
+            val f = aliceCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
+            if (f != null && bobCipher.decryptIncoming("p_alice", CallMediaKind.AUDIO, f) != null) {
+                openedInitial = true
+                break
+            }
+            kotlinx.coroutines.delay(25)
+        }
+        assertTrue("Expected initial key exchange to succeed", openedInitial)
+
+        // Simulate signalling interruption: Carol joins and departs while SealedKey frames are dropped,
+        // so Alice rotates to a new key that Bob never receives, and Bob drops Alice's old key.
+        dropKeySignals = true
+        aliceKeys.setMembers(mapOf("p_bob" to "bob", "p_carol" to "carol")).join()
+        aliceKeys.setMembers(mapOf("p_bob" to "bob")).join()
+        bobKeys.setMembers(mapOf("p_alice" to "alice", "p_carol" to "carol")).join()
+        bobKeys.setMembers(mapOf("p_alice" to "alice")).join()
+
+        val rotatedFrame = aliceCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
+        assertNotNull(rotatedFrame)
+        assertNull(
+            "Bob must not decrypt Alice's rotated frame while key signal was dropped",
+            bobCipher.decryptIncoming("p_alice", CallMediaKind.AUDIO, rotatedFrame!!),
+        )
+
+        // Signalling reconnects with the SAME peer roster (no membership change): resync recovers keys!
+        dropKeySignals = false
+        aliceKeys.resyncAfterReconnect().join()
+        bobKeys.resyncAfterReconnect().join()
+
+        var recovered: ByteArray? = null
+        val recDeadline = System.currentTimeMillis() + 10_000L
+        while (System.currentTimeMillis() < recDeadline) {
+            val f = aliceCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
+            if (f != null) {
+                val dec = bobCipher.decryptIncoming("p_alice", CallMediaKind.AUDIO, f)
+                if (dec != null) {
+                    recovered = dec
+                    break
+                }
+            }
+            kotlinx.coroutines.delay(25)
+        }
+        assertArrayEquals("Bob must decrypt Alice's frames after resyncAfterReconnect", plain, recovered)
+
+        aliceKeys.close()
+        bobKeys.close()
+        assertTrue("Unexpected errors: $errors", errors.isEmpty())
+    }
 }

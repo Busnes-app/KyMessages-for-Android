@@ -330,7 +330,7 @@ class CallSessionCoordinator(
                     notice = ""
                 }
                 syncPeersMeta(resp.peers)
-                stateLock.withLock { callKeys }?.resendDeviceHellos()
+                stateLock.withLock { callKeys }?.resyncAfterReconnect()
                 if (resp.mode == CallMode.SFU_LIVEKIT &&
                     !resp.livekitUrl.isNullOrBlank() &&
                     !resp.livekitToken.isNullOrBlank()

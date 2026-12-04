@@ -285,7 +285,7 @@ class AndroidCallMediaBackend(
             applyAudioRoute(speakerphoneEnabled)
         } catch (e: Throwable) {
             disconnectSfuLocked()
-            if (releasedP2PCamera && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+            if (releasedP2PCamera && p2pCapturer == null && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
                 restartP2PCameraCapturerLocked()
             }
             throw e
@@ -611,6 +611,7 @@ class AndroidCallMediaBackend(
     }
 
     private fun restartP2PCameraCapturerLocked() {
+        if (p2pCapturer != null) return
         val src = p2pVideoSource ?: return
         val enumerator = Camera2Enumerator(appContext)
         val deviceName = enumerator.deviceNames.firstOrNull { name ->

@@ -362,13 +362,22 @@ class CallKeys(
         return scope.launch {}
     }
 
-    fun resendDeviceHellos() {
-        val pendingPeers = lock.withLock {
-            if (closed) return
-            members.keys.filter { it !in devices }
+    /**
+     * Re-announces this device to every current member and re-delivers our active send key to
+     * known devices after a signalling reconnection so any lost `e2ee_key` signal recovers
+     * without waiting for a membership change.
+     */
+    fun resyncAfterReconnect(): Job {
+        val (allMembers, knownDevices) = lock.withLock {
+            if (closed) return scope.launch {}
+            members.keys.toList() to devices.keys.toList()
         }
-        for (peer in pendingPeers) {
+        for (peer in allMembers) {
             sendSignal(peer, CallKeyWire.Device(crypto.deviceId))
+        }
+        return scope.launch {
+            val jobs = knownDevices.map { p -> launch { deliver(p, tries = 3, answer = null) } }
+            for (j in jobs) j.join()
         }
     }
 
