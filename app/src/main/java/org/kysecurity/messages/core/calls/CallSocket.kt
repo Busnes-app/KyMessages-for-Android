@@ -75,58 +75,56 @@ class CallSocket(
             .header("Origin", origin.trimEnd('/'))
             .build()
 
-        val socket = client.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    val isReconnect = lock.withLock {
-                        if (closed.get() || ws !== webSocket) {
-                            webSocket.close(1000, "superseded")
-                            return
-                        }
-                        val re = hasConnectedOnce
-                        hasConnectedOnce = true
-                        attempt = 0
-                        startPingLocked()
-                        re
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val isReconnect = lock.withLock {
+                    if (closed.get() || ws !== webSocket) {
+                        webSocket.close(1000, "superseded")
+                        return
                     }
-                    onStatus(CallSocketStatus.LIVE)
-                    if (isReconnect) {
-                        onReconnect()
-                    }
+                    val re = hasConnectedOnce
+                    hasConnectedOnce = true
+                    attempt = 0
+                    startPingLocked()
+                    re
                 }
-
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (closed.get()) return
-                    val event = parseServerFrame(text) ?: return
-                    if (event is CallWireEvent.AuthRevoked) {
-                        revoked.set(true)
-                        onStatus(CallSocketStatus.REVOKED)
-                    }
-                    onEvent(event)
+                onStatus(CallSocketStatus.LIVE)
+                if (isReconnect) {
+                    onReconnect()
                 }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    handleDisconnect(webSocket)
-                }
-
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    runCatching { webSocket.close(code, reason) }
-                    handleDisconnect(webSocket)
-                }
-
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    handleDisconnect(webSocket)
-                }
-            },
-        )
-        lock.withLock {
-            if (closed.get()) {
-                socket.close(1000, "closed")
-                return
             }
-            ws = socket
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (closed.get()) return
+                val event = parseServerFrame(text) ?: return
+                if (event is CallWireEvent.AuthRevoked) {
+                    revoked.set(true)
+                    onStatus(CallSocketStatus.REVOKED)
+                }
+                onEvent(event)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                handleDisconnect(webSocket)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                runCatching { webSocket.close(code, reason) }
+                handleDisconnect(webSocket)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                handleDisconnect(webSocket)
+            }
         }
+        val replaced = lock.withLock {
+            if (closed.get() || revoked.get()) return
+            val prev = ws
+            // Assign ws under lock together with newWebSocket so fast callbacks never observe ws == null.
+            ws = client.newWebSocket(request, listener)
+            prev
+        }
+        runCatching { replaced?.close(1000, "superseded") }
     }
 
     override fun sendCallSignal(

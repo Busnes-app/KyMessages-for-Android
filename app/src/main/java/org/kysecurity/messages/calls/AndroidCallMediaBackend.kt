@@ -451,7 +451,17 @@ class AndroidCallMediaBackend(
                     val sdp = obj.optString("sdp", "")
                     if (sdp.isEmpty()) return@withLock
                     if (link.pc.signalingState() != PeerConnection.SignalingState.STABLE) {
-                        runCatching { setLocalDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.ROLLBACK, "")) }
+                        // Deterministic glare resolution: the polite peer (higher peerId) rolls
+                        // back its local offer and accepts the incoming offer; the impolite peer
+                        // (lower peerId) ignores the colliding offer so its own offer wins.
+                        val polite = p2pSelfPeerId > fromPeerId
+                        if (!polite) return@withLock
+                        runCatching {
+                            setLocalDescriptionSuspend(
+                                link.pc,
+                                SessionDescription(SessionDescription.Type.ROLLBACK, ""),
+                            )
+                        }
                     }
                     setRemoteDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.OFFER, sdp))
                     // Guard every transceiver (including newly created remote ones) BEFORE creating the answer.
