@@ -28,14 +28,14 @@ class SourceRulesTest {
         val kyMsg = kyJson.getJSONObject("products").getJSONObject("kymessage").getJSONObject("native")
         assertEquals("KyMessages", kyMsg.getString("name"))
         assertEquals("KyMessages", kyMsg.getString("launcherLabel"))
-        assertEquals("Built on Ky Technologies.", kyJson.getJSONObject("strings").getString("operatorLine"))
+        assertEquals("Built on Ky\u00a0Technologies.", kyJson.getJSONObject("strings").getString("operatorLine"))
 
         val krotriJson = JSONObject(File("brand-build-krotri.json").readText())
         val krotriMsg = krotriJson.getJSONObject("products").getJSONObject("kymessage").getJSONObject("native")
         assertEquals("Krotri Chat", krotriMsg.getString("name"))
         assertEquals("Chat", krotriMsg.getString("launcherLabel"))
         assertEquals(
-            "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+            "Krotri is operated by busnes.app\u00a0LLC. Built on Ky\u00a0Technologies.",
             krotriJson.getJSONObject("strings").getString("operatorLine"),
         )
         assertEquals("heather-pair", krotriJson.getString("defaultTheme"))
@@ -49,7 +49,7 @@ class SourceRulesTest {
             assertEquals("Krotri Account", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("heather-pair", BuildConfig.DEFAULT_THEME_PAIR)
             assertEquals(
-                "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+                "Krotri is operated by busnes.app\u00a0LLC. Built on Ky\u00a0Technologies.",
                 BuildConfig.OPERATOR_LINE,
             )
         } else {
@@ -57,7 +57,7 @@ class SourceRulesTest {
             assertEquals("KyMessages", BuildConfig.BRAND_NAME)
             assertEquals("KyIdentity", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("busnes-pair", BuildConfig.DEFAULT_THEME_PAIR)
-            assertEquals("Built on Ky Technologies.", BuildConfig.OPERATOR_LINE)
+            assertEquals("Built on Ky\u00a0Technologies.", BuildConfig.OPERATOR_LINE)
         }
     }
 

@@ -95,6 +95,12 @@ class SignInFooterTest {
                 for (i in 0 until layout.lineCount) {
                     assertTrue("operator line row $i is clipped", layout.getLineRight(i) - layout.getLineLeft(i) <= layout.size.width + 0.5f)
                 }
+                // Owner, 4 Dec: "busnes.app" and "LLC" never on two lines; nor "Ky" and "Technologies".
+                for (phrase in listOfNotNull("busnes.app\u00a0LLC".takeIf { krotri }, "Ky\u00a0Technologies")) {
+                    val start = BuildConfig.OPERATOR_LINE.indexOf(phrase)
+                    assertTrue("\"$phrase\" is not in the operator line", start >= 0)
+                    assertEquals("\"$phrase\" splits across rows", layout.getLineForOffset(start), layout.getLineForOffset(start + phrase.length - 1))
+                }
                 assertTrue("operator line is wider than the screen: $row", row.left >= screen.left && row.right <= screen.right)
                 val bottomGap = screen.bottom - navBar - row.bottom
                 val density = instrumentation.targetContext.resources.displayMetrics.density
