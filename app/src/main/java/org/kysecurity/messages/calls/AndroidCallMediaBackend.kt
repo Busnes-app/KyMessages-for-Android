@@ -347,8 +347,8 @@ class AndroidCallMediaBackend(
         runCatching { r?.disconnect() }
         runCatching { r?.release() }
         kp?.dispose()
-        // If stepping down from SFU back to P2P with video enabled, ensure P2P camera capture
-        // is running now that LiveKit has released the camera sensor.
+        // Reconcile P2P track states now that LiveKit has disconnected and released the camera sensor.
+        p2pAudioTrack?.setEnabled(p2pAudioEnabled && !stopped.get())
         if (!stopped.get() && p2pLinks.isNotEmpty() && p2pVideoEnabled && hasPermission(Manifest.permission.CAMERA)) {
             val factory = peerFactory
             if (p2pVideoTrack == null && factory != null) {
@@ -358,6 +358,9 @@ class AndroidCallMediaBackend(
                 restartP2PCameraCapturerLocked()
             }
             p2pVideoTrack?.setEnabled(true)
+        } else {
+            p2pVideoTrack?.setEnabled(false)
+            releaseP2PCameraCapturerLocked()
         }
         _renderState.update {
             if (stopped.get()) {
@@ -1109,9 +1112,10 @@ class AndroidCallMediaBackend(
                         RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
                     }
                 }
-            } else {
-                p2pAudioTrack?.setEnabled(enabled)
             }
+            // Also update any existing P2P audio track so mutes/unmutes during SFU↔P2P handoff
+            // apply to both transports before the previous transport disconnects.
+            p2pAudioTrack?.setEnabled(enabled)
         }
     }
 
@@ -1141,6 +1145,12 @@ class AndroidCallMediaBackend(
                     RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
                 }
                 syncSfuRenderTracks(room)
+            }
+            // When disabling video during an SFU↔P2P handoff, also disable the P2P track and
+            // stop any P2P camera capturer immediately so P2P cannot leak frames after handoff.
+            if (!enabled) {
+                p2pVideoTrack?.setEnabled(false)
+                releaseP2PCameraCapturerLocked()
             }
         } else {
             val factory = peerFactory

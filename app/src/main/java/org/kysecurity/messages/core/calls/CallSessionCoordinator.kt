@@ -464,7 +464,10 @@ class CallSessionCoordinator(
             if (disposed || (roomId.isNotEmpty() && state.roomId != roomId)) {
                 return PreStateAction.CONTINUE
             }
-            if (roomSocket != null && (state.callId != callId || state.epoch < epoch)) {
+            if (roomSocket != null && state.callId != callId) {
+                return PreStateAction.CONTINUE
+            }
+            if (callId.isNotEmpty() && state.callId == callId && state.epoch < epoch) {
                 return PreStateAction.CONTINUE
             }
             val relayedUnencryptedOrHeld = crypto != null &&
@@ -546,7 +549,10 @@ class CallSessionCoordinator(
             if (disposed || (roomId.isNotEmpty() && state.roomId != roomId)) {
                 return@withLock true to false
             }
-            if (roomSocket != null && (state.callId != callId || state.epoch < epoch)) {
+            if (roomSocket != null && state.callId != callId) {
+                return@withLock true to false
+            }
+            if (callId.isNotEmpty() && state.callId == callId && state.epoch < epoch) {
                 return@withLock true to false
             }
             val relayedUnencryptedOrHeld = crypto != null &&
@@ -562,7 +568,12 @@ class CallSessionCoordinator(
             return
         }
         stateLock.withLock {
-            callId = state.callId
+            if (state.callId != callId) {
+                callId = state.callId
+                epoch = state.epoch
+            } else if (state.epoch > epoch) {
+                epoch = state.epoch
+            }
             sfuSticky = state.sfuSticky
             if (state.sfuAvailable) sfuAvailable = true
         }
@@ -657,7 +668,8 @@ class CallSessionCoordinator(
     private suspend fun applyMigration(mig: CallMigratePayload) {
         val shouldIgnore = stateLock.withLock {
             if (disposed || mig.roomId != roomId) return@withLock true
-            if (roomSocket != null && (mig.callId != callId || mig.epoch < epoch)) return@withLock true
+            if (roomSocket != null && mig.callId != callId) return@withLock true
+            if (callId.isNotEmpty() && mig.callId == callId && mig.epoch < epoch) return@withLock true
             if (mig.iceServers.isNotEmpty()) iceServers = mig.iceServers
             false
         }
@@ -771,6 +783,9 @@ class CallSessionCoordinator(
                 reconcileP2PLinks()
                 disconnectSfuInternal()
                 if (stateLock.withLock { disposed }) return
+                // Reapply latest desired audio/video flags after SFU disconnects so any toggle
+                // applied while both transports were active is reflected on P2P tracks too.
+                reapplyCurrentMediaState()
                 signalSocket()?.sendCallMigrated(rId, cId, mig.epoch)
             } finally {
                 stateLock.withLock {
@@ -1104,6 +1119,18 @@ class CallSessionCoordinator(
             if (wantVideo != appliedVideo) {
                 media.setLocalVideoEnabled(wantVideo)
             }
+        }
+    }
+
+    private suspend fun reapplyCurrentMediaState() {
+        mediaToggleMutex.withLock {
+            val (gone, wantAudio, wantVideo) = stateLock.withLock {
+                Triple(disposed, audioEnabled, videoEnabled)
+            }
+            if (gone) return@withLock
+            media.setLocalAudioEnabled(wantAudio)
+            if (stateLock.withLock { disposed }) return@withLock
+            media.setLocalVideoEnabled(wantVideo)
         }
     }
 
