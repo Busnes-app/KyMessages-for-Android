@@ -253,6 +253,7 @@ class AndroidCallMediaBackend(
             }
         }
 
+        var releasedP2PCamera = false
         try {
             room.connect(validatedUrl, token, connectOptions)
             if (keyProvider != null) {
@@ -266,7 +267,12 @@ class AndroidCallMediaBackend(
                 runCatching { room.localParticipant.setMicrophoneEnabled(audioEnabled) }
             }
             if (videoEnabled && hasPermission(Manifest.permission.CAMERA)) {
-                runCatching { room.localParticipant.setCameraEnabled(true) }
+                // Release any active P2P Camera2 capturer before LiveKit opens the same camera sensor.
+                if (p2pCapturer != null) {
+                    releaseP2PCameraCapturerLocked()
+                    releasedP2PCamera = true
+                }
+                room.localParticipant.setCameraEnabled(true)
             }
             if (keyProvider != null) {
                 RawCallKeyProvider.syncRoomLocalSendKeyIndex(
@@ -279,6 +285,9 @@ class AndroidCallMediaBackend(
             applyAudioRoute(speakerphoneEnabled)
         } catch (e: Throwable) {
             disconnectSfuLocked()
+            if (releasedP2PCamera && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+                restartP2PCameraCapturerLocked()
+            }
             throw e
         }
     }
@@ -550,6 +559,28 @@ class AndroidCallMediaBackend(
         p2pSurfaceHelper = helper
         p2pVideoSource = src
         p2pVideoTrack = track
+    }
+
+    private fun releaseP2PCameraCapturerLocked() {
+        runCatching { p2pCapturer?.stopCapture() }
+        runCatching { p2pCapturer?.dispose() }
+        p2pCapturer = null
+        runCatching { p2pSurfaceHelper?.dispose() }
+        p2pSurfaceHelper = null
+    }
+
+    private fun restartP2PCameraCapturerLocked() {
+        val src = p2pVideoSource ?: return
+        val enumerator = Camera2Enumerator(appContext)
+        val deviceName = enumerator.deviceNames.firstOrNull { name ->
+            if (usingFrontCamera) enumerator.isFrontFacing(name) else enumerator.isBackFacing(name)
+        } ?: enumerator.deviceNames.firstOrNull() ?: return
+        val capturer = enumerator.createCapturer(deviceName, null) ?: return
+        val helper = SurfaceTextureHelper.create("KyMessagesCapture", eglBase.eglBaseContext)
+        capturer.initialize(helper, appContext, src.capturerObserver)
+        runCatching { capturer.startCapture(640, 480, 24) }
+        p2pCapturer = capturer
+        p2pSurfaceHelper = helper
     }
 
     private fun ensureP2PLinkLocked(

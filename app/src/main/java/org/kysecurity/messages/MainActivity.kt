@@ -86,14 +86,14 @@ class MainActivity : ComponentActivity() {
     private var inPictureInPicture by mutableStateOf(false)
     private var showCallScreen by mutableStateOf(true)
     private var pendingCallLaunch: Pair<String, Boolean>? = null
-    private var pendingEnableVideoCallManager: CallManager? = null
+    private var pendingEnableVideo = false
 
     private val callPermissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
             val pending = pendingCallLaunch
-            val videoMgr = pendingEnableVideoCallManager
+            val enableVideoAfterGrant = pendingEnableVideo
             pendingCallLaunch = null
-            pendingEnableVideoCallManager = null
+            pendingEnableVideo = false
 
             if (pending != null) {
                 val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
@@ -111,11 +111,17 @@ class MainActivity : ComponentActivity() {
                 startCallWithPermissions(pending.first, wantVideo)
                 return@registerForActivityResult
             }
-            if (videoMgr != null) {
+            if (enableVideoAfterGrant) {
                 val camGranted = results[Manifest.permission.CAMERA] == true ||
                     ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
                 if (camGranted) {
-                    lifecycleScope.launch { videoMgr.toggleVideo() }
+                    val app = application as KyMessagesApp
+                    val active = app.signInController.account.value ?: return@registerForActivityResult
+                    lifecycleScope.launch {
+                        val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+                        val mgr = app.callManagerFor(active, engine)
+                        mgr.toggleVideo()
+                    }
                 } else {
                     Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
                 }
@@ -183,6 +189,11 @@ class MainActivity : ComponentActivity() {
         }
         outState.putBoolean(STATE_NOTIFICATION_PERM_REQUESTED, notificationPermissionRequested)
         outState.putBoolean(STATE_SHOW_CALL_SCREEN, showCallScreen)
+        pendingCallLaunch?.let { (roomId, video) ->
+            outState.putString(STATE_PENDING_CALL_ROOM, roomId)
+            outState.putBoolean(STATE_PENDING_CALL_VIDEO, video)
+        }
+        outState.putBoolean(STATE_PENDING_ENABLE_VIDEO, pendingEnableVideo)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -204,6 +215,11 @@ class MainActivity : ComponentActivity() {
             pendingDownloadAttachmentId = state.getString(STATE_PENDING_DOWNLOAD_ATTACHMENT_ID)
             notificationPermissionRequested = state.getBoolean(STATE_NOTIFICATION_PERM_REQUESTED, false)
             showCallScreen = state.getBoolean(STATE_SHOW_CALL_SCREEN, true)
+            val callRoom = state.getString(STATE_PENDING_CALL_ROOM)
+            if (!callRoom.isNullOrBlank()) {
+                pendingCallLaunch = callRoom to state.getBoolean(STATE_PENDING_CALL_VIDEO, false)
+            }
+            pendingEnableVideo = state.getBoolean(STATE_PENDING_ENABLE_VIDEO, false)
         }
 
         val app = application as KyMessagesApp
@@ -415,7 +431,7 @@ class MainActivity : ComponentActivity() {
                                         ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) !=
                                         PackageManager.PERMISSION_GRANTED
                                     ) {
-                                        pendingEnableVideoCallManager = callManager
+                                        pendingEnableVideo = true
                                         callPermissionsLauncher.launch(arrayOf(Manifest.permission.CAMERA))
                                     } else {
                                         lifecycleScope.launch { callManager.toggleVideo() }
@@ -698,6 +714,9 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_DOWNLOAD_ATTACHMENT_ID = "pending_download_attachment_id"
         const val STATE_NOTIFICATION_PERM_REQUESTED = "notification_perm_requested"
         const val STATE_SHOW_CALL_SCREEN = "show_call_screen"
+        const val STATE_PENDING_CALL_ROOM = "pending_call_room"
+        const val STATE_PENDING_CALL_VIDEO = "pending_call_video"
+        const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }
 }

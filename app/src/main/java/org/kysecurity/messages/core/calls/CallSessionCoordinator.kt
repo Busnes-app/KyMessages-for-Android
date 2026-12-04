@@ -169,7 +169,7 @@ class CallSessionCoordinator(
     private fun signalSocket(): CallSignalTransport? = stateLock.withLock { roomSocket } ?: sharedSocket()
 
     private fun isSelfPeer(peer: CallPeer): Boolean =
-        peer.peerKey == myPeerId || peer.userId == localUserId
+        if (myPeerId.isNotEmpty()) peer.peerKey == myPeerId else peer.userId == localUserId
 
     private fun hasGuestsLocked(): Boolean =
         peersMeta.values.any { it.isGuest && !isSelfPeer(it) }

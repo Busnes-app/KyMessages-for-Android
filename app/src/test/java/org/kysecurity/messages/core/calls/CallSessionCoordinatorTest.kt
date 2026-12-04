@@ -328,6 +328,76 @@ class CallSessionCoordinatorTest {
     }
 
     @Test
+    fun secondDeviceOfSameAccountIsNotExcludedAsSelfPeer() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        var latest: CallSnapshot? = null
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { latest = it },
+        )
+
+        val selfPeer = CallPeer(
+            peerId = "peer_alice_phone",
+            userId = "alice",
+            displayName = "Alice",
+            isGuest = false,
+            audio = true,
+            video = false,
+            screenShare = false,
+            protectIp = false,
+            joinedAtMs = 1L,
+        )
+        val otherDevicePeer = CallPeer(
+            peerId = "peer_alice_desktop",
+            userId = "alice",
+            displayName = "Alice",
+            isGuest = false,
+            audio = true,
+            video = true,
+            screenShare = false,
+            protectIp = false,
+            joinedAtMs = 2L,
+        )
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_multi_dev",
+            roomId = "room_1",
+            peerId = "peer_alice_phone",
+            mode = CallMode.P2P_MESH,
+            epoch = 1,
+            sfuSticky = false,
+            iceServers = emptyList(),
+            livekitUrl = null,
+            livekitToken = null,
+            livekitRoom = null,
+            peers = listOf(selfPeer, otherDevicePeer),
+        )
+        coord.start(join, InitialCallMedia(audio = true, video = false))
+
+        assertEquals(2, latest?.tiles?.size)
+        assertTrue(
+            "Expected second device of same user in tiles, got ${latest?.tiles}",
+            latest?.tiles?.any { !it.isLocal && it.id == "peer_alice_desktop" } == true,
+        )
+        assertTrue(
+            "Expected P2P framed reconciliation for second device of same user",
+            media.lastFramedPeers.contains("peer_alice_desktop"),
+        )
+        assertTrue(
+            "Expected key-exchange device hello sent to second device of same user",
+            transport.sentSignals.any { it.first == "peer_alice_desktop" && it.second == CallSignalKind.E2EE_KEY },
+        )
+        coord.dispose()
+    }
+
+    @Test
     fun socketAndLiveKitUrlValidationRefusesCleartextAndUserinfo() {
         assertEquals(
             "wss://chat.krotri.app/api/v1/ws",
