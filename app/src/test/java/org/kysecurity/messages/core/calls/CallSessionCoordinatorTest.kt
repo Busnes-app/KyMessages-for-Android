@@ -1614,4 +1614,62 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun delayedTerminationForPreviousCallIdDoesNotAbortCurrentCall() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        var endedCount = 0
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+            onEnded = { endedCount++ },
+        )
+        try {
+            val replacementJoin = CallJoinResponse(
+                callWsPath = null, // shared socket
+                callId = "call_new_2",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(replacementJoin, InitialCallMedia(audio = true, video = false))
+
+            // Deliver a delayed termination event from the previous call in the same room.
+            coord.handleCallStateSync(
+                CallState(
+                    callId = "call_old_1",
+                    roomId = "room_1",
+                    active = false,
+                    mode = CallMode.P2P_MESH,
+                    epoch = 5,
+                    sfuSticky = false,
+                    sfuAvailable = false,
+                    livekitUrl = null,
+                    ended = true,
+                    peers = emptyList(),
+                ),
+            )
+
+            assertEquals("Delayed termination for previous call must not end current call", 0, endedCount)
+            assertEquals("Delayed termination for previous call must not stop capture", 0, media.immediateStops)
+            assertEquals("Delayed termination for previous call must not close media", 0, media.closes)
+            assertEquals("call_new_2", coord.currentSnapshot().callId)
+        } finally {
+            coord.dispose()
+        }
+    }
 }

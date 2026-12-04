@@ -149,10 +149,13 @@ class AndroidCallMediaBackend(
         val framed: Boolean,
         var configuredIceServers: List<CallIceServer> = emptyList(),
         val pendingCandidates: MutableList<IceCandidate> = ArrayList(),
+        // Serializes senderCryptors/receiverCryptors creation, send-key index rotation, and disposal.
+        val cryptorLock: Any = Any(),
         val senderCryptors: MutableMap<String, FrameCryptor> = LinkedHashMap(),
         val receiverCryptors: MutableMap<String, FrameCryptor> = LinkedHashMap(),
+        var disposed: Boolean = false,
         val negotiationMutex: Mutex = Mutex(),
-        var guarded: Boolean = false,
+        @Volatile var guarded: Boolean = false,
         var disconnectTimer: Job? = null,
         val remoteVideoTracks: MutableList<VideoTrack> = CopyOnWriteArrayList(),
     )
@@ -621,8 +624,12 @@ class AndroidCallMediaBackend(
             val kp = RawCallKeyProvider(selfPeerId = myPeerId) { newSlot ->
                 for (link in p2pLinks.values) {
                     if (link.framed) {
-                        for (fc in link.senderCryptors.values) {
-                            runCatching { fc.setKeyIndex(newSlot) }
+                        synchronized(link.cryptorLock) {
+                            if (!link.disposed) {
+                                for (fc in link.senderCryptors.values) {
+                                    runCatching { fc.setKeyIndex(newSlot) }
+                                }
+                            }
                         }
                     }
                 }
@@ -843,7 +850,6 @@ class AndroidCallMediaBackend(
         if (!link.framed) return
         val factory = peerFactory ?: error("PeerConnectionFactory missing for FrameCryptor")
         val kp = p2pKeyProvider ?: error("RawCallKeyProvider missing for FrameCryptor")
-        link.guarded = false
         val vp8Codecs = factory.getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
             ?.codecs
             ?.filter { codec ->
@@ -855,40 +861,44 @@ class AndroidCallMediaBackend(
             .orEmpty()
         val hasVp8 = vp8Codecs.any { it.mimeType.equals("video/VP8", ignoreCase = true) }
 
-        for (t in link.pc.transceivers) {
-            if (t.isStopped) continue
-            val sender = t.sender
-            val receiver = t.receiver
-            if (t.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && hasVp8 && sender.id() !in link.senderCryptors) {
-                t.setCodecPreferences(vp8Codecs)
+        synchronized(link.cryptorLock) {
+            if (link.disposed) return
+            link.guarded = false
+            for (t in link.pc.transceivers) {
+                if (t.isStopped) continue
+                val sender = t.sender
+                val receiver = t.receiver
+                val senderKey = sender.id().ifBlank { "sender-${System.identityHashCode(sender)}" }
+                if (t.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && hasVp8 && senderKey !in link.senderCryptors) {
+                    t.setCodecPreferences(vp8Codecs)
+                }
+                if (senderKey !in link.senderCryptors) {
+                    val fc = FrameCryptorFactory.createFrameCryptorForRtpSender(
+                        factory,
+                        sender,
+                        p2pSelfPeerId,
+                        FrameCryptorAlgorithm.AES_GCM,
+                        kp.rtcKeyProvider,
+                    ) ?: error("Failed to create sender FrameCryptor")
+                    fc.setKeyIndex(kp.currentSendIndex())
+                    fc.setEnabled(true)
+                    link.senderCryptors[senderKey] = fc
+                }
+                val receiverKey = receiver.id().ifBlank { "receiver-${System.identityHashCode(receiver)}" }
+                if (receiverKey !in link.receiverCryptors) {
+                    val fc = FrameCryptorFactory.createFrameCryptorForRtpReceiver(
+                        factory,
+                        receiver,
+                        link.peerId,
+                        FrameCryptorAlgorithm.AES_GCM,
+                        kp.rtcKeyProvider,
+                    ) ?: error("Failed to create receiver FrameCryptor")
+                    fc.setEnabled(true)
+                    link.receiverCryptors[receiverKey] = fc
+                }
             }
-            val senderKey = sender.id().ifBlank { "sender-${System.identityHashCode(sender)}" }
-            if (senderKey !in link.senderCryptors) {
-                val fc = FrameCryptorFactory.createFrameCryptorForRtpSender(
-                    factory,
-                    sender,
-                    p2pSelfPeerId,
-                    FrameCryptorAlgorithm.AES_GCM,
-                    kp.rtcKeyProvider,
-                ) ?: error("Failed to create sender FrameCryptor")
-                fc.setKeyIndex(kp.currentSendIndex())
-                fc.setEnabled(true)
-                link.senderCryptors[senderKey] = fc
-            }
-            val receiverKey = receiver.id().ifBlank { "receiver-${System.identityHashCode(receiver)}" }
-            if (receiverKey !in link.receiverCryptors) {
-                val fc = FrameCryptorFactory.createFrameCryptorForRtpReceiver(
-                    factory,
-                    receiver,
-                    link.peerId,
-                    FrameCryptorAlgorithm.AES_GCM,
-                    kp.rtcKeyProvider,
-                ) ?: error("Failed to create receiver FrameCryptor")
-                fc.setEnabled(true)
-                link.receiverCryptors[receiverKey] = fc
-            }
+            link.guarded = true
         }
-        link.guarded = true
     }
 
     private suspend fun renegotiateP2PLink(
@@ -933,10 +943,13 @@ class AndroidCallMediaBackend(
     private fun disposeP2PLinkLocked(link: P2PLink) {
         link.disconnectTimer?.cancel()
         link.disconnectTimer = null
-        for (fc in link.senderCryptors.values) runCatching { fc.dispose() }
-        for (fc in link.receiverCryptors.values) runCatching { fc.dispose() }
-        link.senderCryptors.clear()
-        link.receiverCryptors.clear()
+        synchronized(link.cryptorLock) {
+            link.disposed = true
+            for (fc in link.senderCryptors.values) runCatching { fc.dispose() }
+            for (fc in link.receiverCryptors.values) runCatching { fc.dispose() }
+            link.senderCryptors.clear()
+            link.receiverCryptors.clear()
+        }
         runCatching { link.pc.close() }
         runCatching { link.pc.dispose() }
     }

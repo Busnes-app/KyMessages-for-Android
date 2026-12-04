@@ -475,6 +475,9 @@ class CallSessionCoordinator(
             if (callId.isNotEmpty() && state.callId == callId && state.epoch < epoch) {
                 return PreStateAction.CONTINUE
             }
+            if (callId.isNotEmpty() && state.callId != callId && (state.ended || !state.active)) {
+                return PreStateAction.CONTINUE
+            }
             val relayedUnencryptedOrHeld = crypto != null &&
                 callId.isNotEmpty() &&
                 state.callId != callId &&
@@ -558,6 +561,9 @@ class CallSessionCoordinator(
                 return@withLock true to false
             }
             if (callId.isNotEmpty() && state.callId == callId && state.epoch < epoch) {
+                return@withLock true to false
+            }
+            if (callId.isNotEmpty() && state.callId != callId && (state.ended || !state.active)) {
                 return@withLock true to false
             }
             val relayedUnencryptedOrHeld = crypto != null &&
