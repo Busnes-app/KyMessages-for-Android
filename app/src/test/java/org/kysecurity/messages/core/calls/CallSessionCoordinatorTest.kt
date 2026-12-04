@@ -3309,4 +3309,90 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun heldSfuMigrationProceedsEncryptedWithoutRestoringDepartedGuestWhenLastGuestLeaves() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_held_mig_guest_leaves",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+
+            // SFU migration arrives with a guest in mig.peers; without consent it must be held.
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_held_mig_guest_leaves",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.SFU_LIVEKIT,
+                    reason = "escalating",
+                    livekitUrl = "wss://lk.example",
+                    livekitToken = "tok",
+                    livekitRoom = "r1",
+                    iceServers = emptyList(),
+                    peers = listOf(
+                        peer("alice", "Alice"),
+                        peer("bob", "Bob"),
+                        peer("guest_1", "Guest", guest = true),
+                    ),
+                ),
+            )
+            assertEquals(CallMode.P2P_MESH, coord.currentSnapshot().mode)
+            assertEquals(CallConsent.RELAY, coord.currentSnapshot().consent)
+            assertTrue("Expected SFU connection to be held before consent", media.sfuConnects.isEmpty())
+
+            // Last guest leaves before the user gives consent -> held migration MUST retry
+            // encrypted with the guest-free roster and MUST NOT restore guest_1.
+            coord.handleCallStateSync(
+                CallState(
+                    callId = "call_held_mig_guest_leaves",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 3,
+                    sfuSticky = true,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+
+            val snap = coord.currentSnapshot()
+            assertEquals("Call must switch automatically to SFU once last guest leaves", CallMode.SFU_LIVEKIT, snap.mode)
+            assertEquals("SFU must connect with E2EE enabled", listOf(true), media.sfuConnects.toList())
+            assertEquals(CallEncryption.E2EE, snap.encryption)
+            assertNull("Consent banner must clear once last guest left", snap.consent)
+            assertEquals(
+                "Departed guest must not be restored from held migration payload",
+                setOf("alice", "bob"),
+                snap.tiles.map { it.id }.toSet(),
+            )
+        } finally {
+            coord.dispose()
+        }
+    }
 }

@@ -948,11 +948,11 @@ class CallSessionCoordinator(
         }
     }
 
-    private suspend fun applyMigration(mig: CallMigratePayload): Job? {
+    private suspend fun applyMigration(mig: CallMigratePayload, fromHeldRetry: Boolean = false): Job? {
         val shouldIgnore = stateLock.withLock {
             if (disposed || mig.roomId != roomId) return@withLock true
             if (callId.isEmpty() || mig.callId != callId) return@withLock true
-            if (mig.epoch < epoch) return@withLock true
+            if (!fromHeldRetry && mig.epoch < epoch) return@withLock true
             if (mig.iceServers.isNotEmpty()) iceServers = mig.iceServers
             false
         }
@@ -992,7 +992,11 @@ class CallSessionCoordinator(
                 syncPeersMeta(mig.peers)
             }
 
-            val retryMig: suspend () -> Unit = { applyMigration(mig) }
+            // Preserve the current live roster when retrying a consent-held migration so a guest
+            // who left before consent is never restored from the original migration payload.
+            val retryMig: suspend () -> Unit = {
+                applyMigration(mig.copy(peers = emptyList()), fromHeldRetry = true)
+            }
             val mustHold = stateLock.withLock { !mayDropE2EELocked() && !sfuE2EELocked() }
             if (mustHold) {
                 clearProtectIpTimer()
