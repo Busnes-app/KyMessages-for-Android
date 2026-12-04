@@ -1,15 +1,18 @@
 package org.kysecurity.messages.core.calls
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import java.util.concurrent.locks.ReentrantLock
@@ -132,7 +135,7 @@ class CallSessionCoordinator(
     private val stateLock = ReentrantLock()
     private val transitionMutex = Mutex()
     private val coordJob = SupervisorJob(parentScope?.coroutineContext?.get(Job))
-    private val scope = CoroutineScope(coordJob + Dispatchers.IO)
+    private val scope = CoroutineScope(coordJob + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
 
     private var callId = ""
     private var roomId = ""
@@ -238,6 +241,9 @@ class CallSessionCoordinator(
                 val token = effectiveJoin.livekitToken
                 relayOrHold { connectSfuForCurrentCall(url, token) }
             } else {
+                if (stateLock.withLock { protectIpPending }) {
+                    scheduleProtectIpTimeout()
+                }
                 reconcileP2PLinks()
             }
             if (!disposed) emit()
@@ -429,10 +435,14 @@ class CallSessionCoordinator(
 
     private suspend fun applySignal(signal: CallSignal) {
         val (valid, activeMode, rId, cId, keys) = stateLock.withLock {
+            val isSelf = if (myPeerId.isNotEmpty()) {
+                signal.fromPeerId == myPeerId
+            } else {
+                signal.fromPeerId == localUserId
+            }
             val ok = !disposed &&
                 signal.callId == callId &&
-                signal.fromPeerId != myPeerId &&
-                signal.fromPeerId != localUserId
+                !isSelf
             Data5(ok, mode, roomId, callId, callKeys)
         }
         if (!valid) return
@@ -458,13 +468,19 @@ class CallSessionCoordinator(
             emit()
             return
         }
-        media.handleP2PSignal(
-            fromPeerId = signal.fromPeerId,
-            kind = signal.kind,
-            payload = signal.payload,
-            framed = framed,
-            sendSignal = { to, kind, data -> signalSocket()?.sendCallSignal(rId, cId, to, kind, data) },
-        )
+        try {
+            media.handleP2PSignal(
+                fromPeerId = signal.fromPeerId,
+                kind = signal.kind,
+                payload = signal.payload,
+                framed = framed,
+                sendSignal = { to, kind, data -> signalSocket()?.sendCallSignal(rId, cId, to, kind, data) },
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Contain malformed peer SDP / ICE errors so a peer cannot crash the client process.
+        }
     }
 
     fun handleMigrate(mig: CallMigratePayload) {
@@ -704,24 +720,29 @@ class CallSessionCoordinator(
         clearProtectIpTimer()
         sendMediaUpdate()
         if (enable && !alreadyOnSfu) {
-            protectIpTimerJob = scope.launch {
-                delay(protectIpTimeoutMs)
-                val timedOut = stateLock.withLock {
-                    if (!disposed && protectIpPending && mode != CallMode.SFU_LIVEKIT) {
-                        protectIpPending = false
-                        notice = "Could not switch to relay — staying on direct connection."
-                        true
-                    } else {
-                        false
-                    }
-                }
-                if (timedOut) {
-                    sendMediaUpdate()
-                    emit()
-                }
-            }
+            scheduleProtectIpTimeout()
         }
         emit()
+    }
+
+    private fun scheduleProtectIpTimeout() {
+        clearProtectIpTimer()
+        protectIpTimerJob = scope.launch {
+            delay(protectIpTimeoutMs)
+            val timedOut = stateLock.withLock {
+                if (!disposed && protectIpPending && mode != CallMode.SFU_LIVEKIT) {
+                    protectIpPending = false
+                    notice = "Could not switch to relay — staying on direct connection."
+                    true
+                } else {
+                    false
+                }
+            }
+            if (timedOut) {
+                sendMediaUpdate()
+                emit()
+            }
+        }
     }
 
     /**
@@ -747,10 +768,13 @@ class CallSessionCoordinator(
     }
 
     suspend fun dispose() {
-        // Revoke capture and keys immediately before waiting for any in-flight transition.
+        // Revoke capture and keys immediately before waiting for any in-flight transition,
+        // and guarantee media.close() completes even if the caller coroutine is cancelled.
         abortImmediately()
-        transitionMutex.withLock {
-            disposeInternal()
+        withContext(NonCancellable) {
+            transitionMutex.withLock {
+                disposeInternal()
+            }
         }
     }
 

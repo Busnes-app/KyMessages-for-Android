@@ -21,6 +21,7 @@ import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -453,17 +454,68 @@ class AndroidCallMediaBackend(
             }
         }
         link.negotiationMutex.withLock {
-            when (kind) {
-                CallSignalKind.OFFER -> {
-                    val obj = payload as? JSONObject ?: return@withLock
-                    val sdp = obj.optString("sdp", "")
-                    if (sdp.isEmpty()) return@withLock
+            try {
+                when (kind) {
+                    CallSignalKind.OFFER -> {
+                        val obj = payload as? JSONObject ?: return@withLock
+                        val sdp = obj.optString("sdp", "")
+                        if (sdp.isEmpty()) return@withLock
+                        if (link.pc.signalingState() != PeerConnection.SignalingState.STABLE) {
+                            // Deterministic glare resolution: the polite peer (higher peerId) rolls
+                            // back its local offer and accepts the incoming offer; the impolite peer
+                            // (lower peerId) ignores the colliding offer so its own offer wins.
+                            val polite = p2pSelfPeerId > fromPeerId
+                            if (!polite) return@withLock
+                            runCatching {
+                                setLocalDescriptionSuspend(
+                                    link.pc,
+                                    SessionDescription(SessionDescription.Type.ROLLBACK, ""),
+                                )
+                            }
+                        }
+                        setRemoteDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.OFFER, sdp))
+                        // Guard every transceiver (including newly created remote ones) BEFORE creating the answer.
+                        guardP2PLink(link)
+                        flushP2PCandidates(link)
+                        val answer = createAnswerSuspend(link.pc)
+                        setLocalDescriptionSuspend(link.pc, answer)
+                        sendSignal(
+                            fromPeerId,
+                            CallSignalKind.ANSWER,
+                            JSONObject().put("type", "answer").put("sdp", answer.description),
+                        )
+                    }
+                    CallSignalKind.ANSWER -> {
+                        if (link.pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                            val obj = payload as? JSONObject ?: return@withLock
+                            val sdp = obj.optString("sdp", "")
+                            if (sdp.isEmpty()) return@withLock
+                            setRemoteDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.ANSWER, sdp))
+                            flushP2PCandidates(link)
+                        }
+                    }
+                    CallSignalKind.ICE -> {
+                        val obj = payload as? JSONObject ?: return@withLock
+                        val candStr = obj.optString("candidate", "")
+                        if (candStr.isEmpty()) return@withLock
+                        val sdpMid = obj.optString("sdpMid", "")
+                        val mLine = obj.optInt("sdpMLineIndex", 0)
+                        val cand = IceCandidate(sdpMid, mLine, candStr)
+                        if (link.pc.remoteDescription != null) {
+                            link.pc.addIceCandidate(cand)
+                        } else {
+                            link.pendingCandidates += cand
+                        }
+                    }
+                    CallSignalKind.E2EE_KEY -> Unit
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Reject malformed peer SDP/ICE negotiation without crashing the process and
+                // roll back any unstable local offer/answer state on the affected link.
+                if (kind == CallSignalKind.OFFER || kind == CallSignalKind.ANSWER) {
                     if (link.pc.signalingState() != PeerConnection.SignalingState.STABLE) {
-                        // Deterministic glare resolution: the polite peer (higher peerId) rolls
-                        // back its local offer and accepts the incoming offer; the impolite peer
-                        // (lower peerId) ignores the colliding offer so its own offer wins.
-                        val polite = p2pSelfPeerId > fromPeerId
-                        if (!polite) return@withLock
                         runCatching {
                             setLocalDescriptionSuspend(
                                 link.pc,
@@ -471,41 +523,7 @@ class AndroidCallMediaBackend(
                             )
                         }
                     }
-                    setRemoteDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.OFFER, sdp))
-                    // Guard every transceiver (including newly created remote ones) BEFORE creating the answer.
-                    guardP2PLink(link)
-                    flushP2PCandidates(link)
-                    val answer = createAnswerSuspend(link.pc)
-                    setLocalDescriptionSuspend(link.pc, answer)
-                    sendSignal(
-                        fromPeerId,
-                        CallSignalKind.ANSWER,
-                        JSONObject().put("type", "answer").put("sdp", answer.description),
-                    )
                 }
-                CallSignalKind.ANSWER -> {
-                    if (link.pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
-                        val obj = payload as? JSONObject ?: return@withLock
-                        val sdp = obj.optString("sdp", "")
-                        if (sdp.isEmpty()) return@withLock
-                        setRemoteDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.ANSWER, sdp))
-                        flushP2PCandidates(link)
-                    }
-                }
-                CallSignalKind.ICE -> {
-                    val obj = payload as? JSONObject ?: return@withLock
-                    val candStr = obj.optString("candidate", "")
-                    if (candStr.isEmpty()) return@withLock
-                    val sdpMid = obj.optString("sdpMid", "")
-                    val mLine = obj.optInt("sdpMLineIndex", 0)
-                    val cand = IceCandidate(sdpMid, mLine, candStr)
-                    if (link.pc.remoteDescription != null) {
-                        link.pc.addIceCandidate(cand)
-                    } else {
-                        link.pendingCandidates += cand
-                    }
-                }
-                CallSignalKind.E2EE_KEY -> Unit
             }
         }
     }

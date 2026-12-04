@@ -2,6 +2,7 @@ package org.kysecurity.messages.core.calls
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -38,8 +39,10 @@ class CallSessionCoordinatorTest {
         var p2pSignalsHandled = 0
         var guarded = true
         var immediateStops = 0
-        var sfuBlock: kotlinx.coroutines.CompletableDeferred<Unit>? = null
-        var sfuEntered: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        var closes = 0
+        var throwOnNextP2PSignal: Throwable? = null
+        var sfuBlock: CompletableDeferred<Unit>? = null
+        var sfuEntered: CompletableDeferred<Unit>? = null
         var attachedFanout: KeyFanout? = null
 
         override suspend fun connectSfu(
@@ -91,6 +94,11 @@ class CallSessionCoordinatorTest {
             framed: Boolean,
             sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
         ) {
+            val err = throwOnNextP2PSignal
+            if (err != null) {
+                throwOnNextP2PSignal = null
+                throw err
+            }
             p2pSignalsHandled++
         }
 
@@ -109,7 +117,9 @@ class CallSessionCoordinatorTest {
         override fun stopCaptureImmediately() {
             immediateStops++
         }
-        override suspend fun close() = Unit
+        override suspend fun close() {
+            closes++
+        }
     }
 
     private class FakeTransport : CallSignalTransport {
@@ -514,5 +524,186 @@ class CallSessionCoordinatorTest {
         sfuRelease.complete(Unit)
         startJob.join()
         disposeJob.join()
+        assertTrue("Expected media.close() to complete after transition released", media.closes >= 1)
+    }
+
+    @Test
+    fun disposeSurvivesCallerCancellationWhileTransitionBlocked() = runBlocking {
+        val media = RecordingMediaBackend()
+        val sfuEntered = CompletableDeferred<Unit>()
+        val sfuRelease = CompletableDeferred<Unit>()
+        media.sfuEntered = sfuEntered
+        media.sfuBlock = sfuRelease
+
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_cancel_dispose",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.SFU_LIVEKIT,
+            epoch = 1,
+            sfuSticky = true,
+            iceServers = emptyList(),
+            livekitUrl = "wss://rtc.example.com",
+            livekitToken = "tok",
+            livekitRoom = "lk_room",
+            peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+        )
+
+        val startJob = launch(Dispatchers.Default) {
+            coord.start(join, InitialCallMedia(audio = true, video = true))
+        }
+        sfuEntered.await()
+
+        // Launch hang-up disposal, wait until immediate capture stop runs, then cancel the caller
+        // (simulating Activity recreation) while transitionMutex is still held.
+        val callerJob = launch(Dispatchers.Default) {
+            coord.dispose()
+        }
+        val stopDeadline = System.currentTimeMillis() + 5_000L
+        while (media.immediateStops == 0 && System.currentTimeMillis() < stopDeadline) {
+            delay(10)
+        }
+        assertTrue("Expected immediate capture stop before caller cancellation", media.immediateStops >= 1)
+
+        callerJob.cancel()
+        sfuRelease.complete(Unit)
+        startJob.join()
+        callerJob.join()
+
+        // Because dispose() runs its mutex-protected close in NonCancellable, media.close() must still run.
+        val closeDeadline = System.currentTimeMillis() + 5_000L
+        while (media.closes == 0 && System.currentTimeMillis() < closeDeadline) {
+            delay(10)
+        }
+        assertTrue("Expected media.close() to complete despite caller cancellation", media.closes >= 1)
+    }
+
+    @Test
+    fun malformedP2PSignalExceptionIsContainedAndSubsequentSignallingWorks() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val parentScope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() +
+                Dispatchers.Default +
+                kotlinx.coroutines.CoroutineExceptionHandler { _, t -> uncaught += t },
+        )
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+            parentScope = parentScope,
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_bad_sdp",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+
+            // First incoming signal triggers a WebRTC SDP negotiation exception.
+            media.throwOnNextP2PSignal = IllegalStateException("Malformed SDP rejected by WebRTC")
+            coord.handleSignal(
+                CallSignal(
+                    callId = "call_bad_sdp",
+                    roomId = "room_1",
+                    fromPeerId = "bob",
+                    toPeerId = "alice",
+                    kind = CallSignalKind.OFFER,
+                    payload = JSONObject().put("sdp", "v=invalid"),
+                ),
+            )
+            // Subsequent valid signal must still be delivered and handled cleanly.
+            coord.handleSignal(
+                CallSignal(
+                    callId = "call_bad_sdp",
+                    roomId = "room_1",
+                    fromPeerId = "bob",
+                    toPeerId = "alice",
+                    kind = CallSignalKind.ICE,
+                    payload = JSONObject().put("candidate", "candidate:1 1 udp 1 127.0.0.1 9 typ host"),
+                ),
+            )
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (media.p2pSignalsHandled < 1 && System.currentTimeMillis() < deadline) {
+                delay(15)
+            }
+            assertEquals("Expected subsequent valid signal to succeed after malformed SDP", 1, media.p2pSignalsHandled)
+            assertTrue("No uncaught exception should escape handleSignal: $uncaught", uncaught.isEmpty())
+        } finally {
+            coord.dispose()
+            parentScope.cancel()
+        }
+    }
+
+    @Test
+    fun initialProtectIpJoinInP2PStartsTimeoutAndClearsPending() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        var latest: CallSnapshot? = null
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { latest = it },
+            protectIpTimeoutMs = 50L,
+        )
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_hideip_timeout",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.P2P_MESH,
+            epoch = 1,
+            sfuSticky = false,
+            iceServers = emptyList(),
+            livekitUrl = null,
+            livekitToken = null,
+            livekitRoom = null,
+            peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+        )
+        coord.start(join, InitialCallMedia(audio = true, video = false, protectIp = true))
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (latest?.protectIpPending == true && System.currentTimeMillis() < deadline) {
+            delay(15)
+        }
+        assertFalse("Expected protectIpPending to clear after timeout", latest?.protectIpPending == true)
+        assertTrue(
+            "Expected timeout notice when relay migration never arrived, got '${latest?.notice}'",
+            latest?.notice?.contains("Could not switch to relay") == true,
+        )
+        coord.dispose()
     }
 }
