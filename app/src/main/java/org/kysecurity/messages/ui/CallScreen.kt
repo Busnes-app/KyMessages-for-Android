@@ -210,11 +210,9 @@ fun CallScreen(
                 if (remoteTiles.size == 1 && localTile != null) {
                     // One-to-one layout: large remote tile + inset self preview.
                     val remote = remoteTiles.first()
-                    val remoteTrack = renderState?.remoteScreenTracks?.get(remote.id)
-                        ?: renderState?.remoteVideoTracks?.get(remote.id)
                     ParticipantTileCard(
                         tile = remote,
-                        videoTrack = remoteTrack,
+                        videoTrack = selectTileVideoTrack(remote, renderState),
                         eglBaseContext = renderState?.eglBaseContext,
                         mirror = false,
                         modifier = Modifier.fillMaxSize(),
@@ -227,7 +225,7 @@ fun CallScreen(
                     ) {
                         ParticipantTileCard(
                             tile = localTile,
-                            videoTrack = renderState?.localVideoTrack.takeIf { localTile.video },
+                            videoTrack = selectTileVideoTrack(localTile, renderState),
                             eglBaseContext = renderState?.eglBaseContext,
                             mirror = renderState?.usingFrontCamera != false,
                             modifier = Modifier.fillMaxSize(),
@@ -242,15 +240,9 @@ fun CallScreen(
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         items(snapshot.tiles, key = { it.id }) { tile ->
-                            val track = if (tile.isLocal) {
-                                renderState?.localVideoTrack.takeIf { tile.video }
-                            } else {
-                                renderState?.remoteScreenTracks?.get(tile.id)
-                                    ?: renderState?.remoteVideoTracks?.get(tile.id)
-                            }
                             ParticipantTileCard(
                                 tile = tile,
-                                videoTrack = track,
+                                videoTrack = selectTileVideoTrack(tile, renderState),
                                 eglBaseContext = renderState?.eglBaseContext,
                                 mirror = tile.isLocal && (renderState?.usingFrontCamera != false),
                                 modifier = Modifier
@@ -265,18 +257,26 @@ fun CallScreen(
     }
 }
 
+private fun selectTileVideoTrack(
+    tile: CallParticipantTile,
+    renderState: CallVideoRenderState?,
+): VideoTrack? {
+    if (renderState == null) return null
+    if (tile.isLocal) {
+        return renderState.localVideoTrack.takeIf { tile.video }
+    }
+    val screen = renderState.remoteScreenTracks[tile.id].takeIf { tile.screenShare }
+    val camera = renderState.remoteVideoTracks[tile.id].takeIf { tile.video }
+    return screen ?: camera
+}
+
 @Composable
 private fun PipCallContent(
     snapshot: CallSnapshot,
     renderState: CallVideoRenderState?,
 ) {
     val primary = snapshot.tiles.firstOrNull { !it.isLocal } ?: snapshot.tiles.firstOrNull()
-    val track = when {
-        primary == null -> null
-        primary.isLocal -> renderState?.localVideoTrack.takeIf { primary.video }
-        else -> renderState?.remoteScreenTracks?.get(primary.id)
-            ?: renderState?.remoteVideoTracks?.get(primary.id)
-    }
+    val track = primary?.let { selectTileVideoTrack(it, renderState) }
     Box(
         modifier = Modifier
             .fillMaxSize()

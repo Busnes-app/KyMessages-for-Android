@@ -18,8 +18,11 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import org.kysecurity.messages.DeviceTls
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.calls.CallCrypto
+import org.kysecurity.messages.core.calls.CallMediaBackend
 import org.kysecurity.messages.core.calls.CallServerClient
 import org.kysecurity.messages.core.calls.CallSessionCoordinator
+import org.kysecurity.messages.core.calls.CallSignalTransport
 import org.kysecurity.messages.core.calls.CallSnapshot
 import org.kysecurity.messages.core.calls.CallSocket
 import org.kysecurity.messages.core.calls.CallState
@@ -37,27 +40,46 @@ import java.util.concurrent.atomic.AtomicReference
  * Account-scoped call manager bridging [CallSocket] (`/api/v1/ws`), [HttpCallServerClient],
  * [CallSessionCoordinator], [AndroidCallMediaBackend], and [CallForegroundService].
  */
-class CallManager(
-    private val appContext: Context,
+class CallManager internal constructor(
+    private val appContext: Context?,
     private val account: StoredAccount,
-    authApi: AuthApi,
-    private val crypto: CryptoEngine,
+    private val callApi: CallServerClient,
+    private val callCrypto: CallCrypto,
     private val allowLoopbackForTest: Boolean = false,
     private val customOkHttpFactory: ((host: String, pin: String?) -> OkHttpClient)? = null,
+    private val mediaBackendFactory: (() -> CallMediaBackend)? = null,
+    private val onForegroundService: ((active: Boolean, cameraActive: Boolean) -> Unit)? = null,
+    private val sharedSocketOverride: CallSignalTransport? = null,
 ) {
+    constructor(
+        appContext: Context,
+        account: StoredAccount,
+        authApi: AuthApi,
+        crypto: CryptoEngine,
+        allowLoopbackForTest: Boolean = false,
+        customOkHttpFactory: ((host: String, pin: String?) -> OkHttpClient)? = null,
+    ) : this(
+        appContext = appContext,
+        account = account,
+        callApi = HttpCallServerClient(
+            authApi = authApi,
+            origin = account.origin,
+            sessionToken = account.sessionToken,
+            pin = account.pin,
+        ),
+        callCrypto = CryptoEngineCallCrypto(crypto),
+        allowLoopbackForTest = allowLoopbackForTest,
+        customOkHttpFactory = customOkHttpFactory,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Dedicated scope for hang-up and sign-out teardown so Activity recreation cannot cancel
     // media disposal or server leave notification.
     private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val opMutex = Mutex()
+    private val callStateLock = Any()
     private val callEpoch = AtomicLong(0L)
     private val inFlightRoomId = AtomicReference<String?>(null)
-    private val callApi: CallServerClient = HttpCallServerClient(
-        authApi = authApi,
-        origin = account.origin,
-        sessionToken = account.sessionToken,
-        pin = account.pin,
-    )
 
     private val _activeCall = MutableStateFlow<CallSnapshot?>(null)
     val activeCall: StateFlow<CallSnapshot?> = _activeCall.asStateFlow()
@@ -78,7 +100,7 @@ class CallManager(
     private var coordinator: CallSessionCoordinator? = null
 
     @Volatile
-    private var backend: AndroidCallMediaBackend? = null
+    private var backend: CallMediaBackend? = null
     private var renderCollectorJob: Job? = null
 
     @Volatile
@@ -90,6 +112,16 @@ class CallManager(
 
     private val originHost: String = runCatching { URI(account.origin).host?.lowercase().orEmpty() }.getOrDefault("")
 
+    private fun startForegroundService(cameraActive: Boolean) {
+        onForegroundService?.invoke(true, cameraActive)
+            ?: appContext?.let { CallForegroundService.start(it, cameraActive = cameraActive) }
+    }
+
+    private fun stopForegroundService() {
+        onForegroundService?.invoke(false, false)
+            ?: appContext?.let { CallForegroundService.stop(it) }
+    }
+
     private fun okHttpForUrl(rawUrl: String): OkHttpClient {
         val host = URI(rawUrl).host?.lowercase().orEmpty()
         val pin = if (host.isNotEmpty() && host == originHost) account.pin else null
@@ -98,6 +130,7 @@ class CallManager(
 
     /** Ensures the shared `/api/v1/ws` socket is connected for live `call.state` / P2P signalling. */
     fun ensureSocketConnected() {
+        if (sharedSocketOverride != null) return
         val sock = synchronized(socketLock) {
             if (closed || sharedSocket != null) return
             val client = runCatching { okHttpForUrl(account.origin) }.getOrNull() ?: return
@@ -151,8 +184,10 @@ class CallManager(
         video: Boolean,
         protectIp: Boolean = false,
     ) {
-        val myEpoch = callEpoch.incrementAndGet()
-        inFlightRoomId.set(roomId)
+        val myEpoch = synchronized(callStateLock) {
+            if (closed) return
+            callEpoch.incrementAndGet().also { inFlightRoomId.set(roomId) }
+        }
         opMutex.withLock {
             if (closed || callEpoch.get() != myEpoch) return@withLock
             _callError.value = null
@@ -165,6 +200,8 @@ class CallManager(
             if (closed || callEpoch.get() != myEpoch) return@withLock
 
             var joinedOnServer = false
+            var localCoord: CallSessionCoordinator? = null
+            var localMedia: CallMediaBackend? = null
             try {
                 val stateResp = runCatching { withContext(Dispatchers.IO) { callApi.getCallState(roomId) } }.getOrNull()
                 if (closed || callEpoch.get() != myEpoch) return@withLock
@@ -188,7 +225,7 @@ class CallManager(
                     return@withLock
                 }
 
-                if (joinResp.callWsPath.isNullOrBlank()) {
+                if (joinResp.callWsPath.isNullOrBlank() && sharedSocketOverride == null) {
                     val connected = sharedSocket?.awaitConnected(timeoutMs = 10_000L) == true
                     if (closed || callEpoch.get() != myEpoch) {
                         withContext(NonCancellable) {
@@ -201,20 +238,12 @@ class CallManager(
                     }
                 }
 
-                val media = AndroidCallMediaBackend(
-                    appContext = appContext,
+                val media: CallMediaBackend = mediaBackendFactory?.invoke() ?: AndroidCallMediaBackend(
+                    appContext = requireNotNull(appContext) { "appContext required for AndroidCallMediaBackend" },
                     okHttpForLiveKitUrl = { url -> okHttpForUrl(url) },
                     allowLoopbackLiveKit = allowLoopbackForTest,
                 )
-                backend = media
-                renderCollectorJob?.cancel()
-                renderCollectorJob = scope.launch {
-                    media.renderState.collect { st ->
-                        if (!closed && callEpoch.get() == myEpoch && backend === media) {
-                            _renderState.value = st
-                        }
-                    }
-                }
+                localMedia = media
 
                 val displayName = account.displayName.ifBlank { account.username.ifBlank { account.userId } }
                 var createdCoord: CallSessionCoordinator? = null
@@ -223,9 +252,9 @@ class CallManager(
                     localDisplayName = displayName,
                     isGuest = false,
                     sfuAvailableInitial = sfuAvail,
-                    crypto = CryptoEngineCallCrypto(crypto),
+                    crypto = callCrypto,
                     media = media,
-                    sharedSocket = { sharedSocket },
+                    sharedSocket = { sharedSocketOverride ?: sharedSocket },
                     openRoomSocketFactory = { path, onEvent, onReconnect, onRevoked ->
                         val roomSock = CallSocket(
                             client = okHttpForUrl(account.origin),
@@ -253,7 +282,7 @@ class CallManager(
                         val origin = createdCoord
                         if (!closed && callEpoch.get() == myEpoch && origin != null && coordinator === origin) {
                             _activeCall.value = snap
-                            CallForegroundService.start(appContext, cameraActive = snap.video)
+                            startForegroundService(cameraActive = snap.video)
                         }
                     },
                     onEnded = {
@@ -269,24 +298,65 @@ class CallManager(
                     parentScope = scope,
                 )
                 createdCoord = coord
-                if (closed || callEpoch.get() != myEpoch) {
+                localCoord = coord
+
+                val installed = synchronized(callStateLock) {
+                    if (closed || callEpoch.get() != myEpoch) {
+                        false
+                    } else {
+                        backend = media
+                        coordinator = coord
+                        renderCollectorJob?.cancel()
+                        renderCollectorJob = if (media is AndroidCallMediaBackend) {
+                            scope.launch {
+                                media.renderState.collect { st ->
+                                    if (!closed && callEpoch.get() == myEpoch && backend === media) {
+                                        _renderState.value = st
+                                    }
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        true
+                    }
+                }
+                if (!installed) {
                     withContext(NonCancellable) {
-                        coord.dispose()
+                        runCatching { coord.abortImmediately() }
+                        runCatching { media.stopCaptureImmediately() }
+                        runCatching { coord.dispose() }
                         runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                     }
                     return@withLock
                 }
-                coordinator = coord
-                CallForegroundService.start(appContext, cameraActive = video)
+
+                startForegroundService(cameraActive = video)
                 coord.start(joinResp, InitialCallMedia(audio = true, video = video, protectIp = protectIp))
                 if (closed || callEpoch.get() != myEpoch) {
                     withContext(NonCancellable) {
-                        leaveCallLocked(fallbackRoomId = roomId)
+                        runCatching { coord.abortImmediately() }
+                        runCatching { media.stopCaptureImmediately() }
+                        runCatching { coord.dispose() }
+                        if (callEpoch.get() == myEpoch) {
+                            leaveCallLocked(fallbackRoomId = roomId)
+                        } else {
+                            runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
+                        }
                     }
                 }
             } catch (e: Throwable) {
                 withContext(NonCancellable) {
-                    cleanupEndedCallLocked()
+                    if (callEpoch.get() == myEpoch) {
+                        cleanupEndedCallLocked()
+                    } else {
+                        runCatching { localCoord?.abortImmediately() }
+                        runCatching { localMedia?.stopCaptureImmediately() }
+                        runCatching { localCoord?.dispose() }
+                        if (localCoord == null && localMedia != null) {
+                            runCatching { localMedia.close() }
+                        }
+                    }
                     if (joinedOnServer) {
                         runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                     }
@@ -301,20 +371,24 @@ class CallManager(
     }
 
     suspend fun leaveCall() {
-        // Immediately bump callEpoch and abort any active or in-flight call BEFORE waiting on
-        // opMutex so a stalled SFU/P2P handshake cannot block hang-up, and run full disposal on
-        // manager-owned teardownScope so Activity recreation cannot cancel media cleanup.
-        callEpoch.incrementAndGet()
-        val immediateRoomId = _activeCall.value?.roomId ?: inFlightRoomId.getAndSet(null)
-        val immediateCoord = coordinator
-        val immediateMedia = backend
-        coordinator = null
-        backend = null
-        renderCollectorJob?.cancel()
-        renderCollectorJob = null
+        // Atomically bump callEpoch and detach any active or in-flight call BEFORE waiting on
+        // opMutex so a stalled SFU/P2P handshake cannot block hang-up, and restrict subsequent
+        // serialized manager cleanup to leaveEpoch so a newer call started right after leaveCall()
+        // is never torn down by the old teardown job.
+        val (leaveEpoch, immediateRoomId, immediateCoord, immediateMedia) = synchronized(callStateLock) {
+            val epochNow = callEpoch.incrementAndGet()
+            val room = _activeCall.value?.roomId ?: inFlightRoomId.getAndSet(null)
+            val coord = coordinator
+            val media = backend
+            coordinator = null
+            backend = null
+            renderCollectorJob?.cancel()
+            renderCollectorJob = null
+            CallTeardownTarget(epochNow, room, coord, media)
+        }
         _activeCall.value = null
         _renderState.value = null
-        CallForegroundService.stop(appContext)
+        stopForegroundService()
         runCatching { immediateCoord?.abortImmediately() }
         runCatching { immediateMedia?.stopCaptureImmediately() }
 
@@ -323,28 +397,36 @@ class CallManager(
             if (immediateCoord == null && immediateMedia != null) {
                 runCatching { immediateMedia.close() }
             }
-            if (!immediateRoomId.isNullOrBlank()) {
+            if (!immediateRoomId.isNullOrBlank() &&
+                (callEpoch.get() == leaveEpoch ||
+                    (_activeCall.value?.roomId != immediateRoomId && inFlightRoomId.get() != immediateRoomId))
+            ) {
                 runCatching { callApi.leaveCall(immediateRoomId) }
                 refreshRoomCallState(immediateRoomId)
             }
             opMutex.withLock {
-                leaveCallLocked()
+                if (callEpoch.get() == leaveEpoch) {
+                    leaveCallLocked()
+                }
             }
         }
         job.join()
     }
 
     private suspend fun leaveCallLocked(fallbackRoomId: String? = null) = withContext(NonCancellable) {
-        val activeRoomId = _activeCall.value?.roomId ?: fallbackRoomId
-        val coord = coordinator
-        val media = backend
-        coordinator = null
-        renderCollectorJob?.cancel()
-        renderCollectorJob = null
-        backend = null
+        val (activeRoomId, coord, media) = synchronized(callStateLock) {
+            val room = _activeCall.value?.roomId ?: fallbackRoomId
+            val c = coordinator
+            val m = backend
+            coordinator = null
+            renderCollectorJob?.cancel()
+            renderCollectorJob = null
+            backend = null
+            Triple(room, c, m)
+        }
         _activeCall.value = null
         _renderState.value = null
-        CallForegroundService.stop(appContext)
+        stopForegroundService()
         // Stop mic/camera capture and revoke keys synchronously before awaiting disposal.
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
@@ -359,15 +441,18 @@ class CallManager(
     }
 
     private suspend fun cleanupEndedCallLocked() = withContext(NonCancellable) {
-        val coord = coordinator
-        val media = backend
-        coordinator = null
-        renderCollectorJob?.cancel()
-        renderCollectorJob = null
-        backend = null
+        val (coord, media) = synchronized(callStateLock) {
+            val c = coordinator
+            val m = backend
+            coordinator = null
+            renderCollectorJob?.cancel()
+            renderCollectorJob = null
+            backend = null
+            c to m
+        }
         _activeCall.value = null
         _renderState.value = null
-        CallForegroundService.stop(appContext)
+        stopForegroundService()
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
         runCatching { coord?.dispose() }
@@ -419,12 +504,12 @@ class CallManager(
             is CallWireEvent.CallSignalEvent -> coordinator?.handleSignal(event.signal)
             is CallWireEvent.CallMigrateEvent -> coordinator?.handleMigrate(event.migrate)
             is CallWireEvent.AuthRevoked -> {
-                scope.launch { opMutex.withLock { leaveCallLocked() } }
+                teardownScope.launch { leaveCall() }
             }
             is CallWireEvent.RoomClosed -> {
                 _activeCallsByRoom.update { it - event.roomId }
-                if (_activeCall.value?.roomId == event.roomId) {
-                    scope.launch { opMutex.withLock { leaveCallLocked() } }
+                if (_activeCall.value?.roomId == event.roomId || inFlightRoomId.get() == event.roomId) {
+                    teardownScope.launch { leaveCall() }
                 }
             }
             else -> Unit
@@ -439,19 +524,22 @@ class CallManager(
             sharedSocket = null
             current
         }
-        callEpoch.incrementAndGet()
         // Immediately revoke capture, keys, signalling, and in-flight work synchronously before
         // awaiting opMutex so peers cannot receive media while a transition or network call unwinds.
-        val activeRoomId = _activeCall.value?.roomId ?: inFlightRoomId.getAndSet(null)
-        val coord = coordinator
-        val media = backend
-        coordinator = null
-        backend = null
-        renderCollectorJob?.cancel()
-        renderCollectorJob = null
+        val (_, activeRoomId, coord, media) = synchronized(callStateLock) {
+            val epochNow = callEpoch.incrementAndGet()
+            val room = _activeCall.value?.roomId ?: inFlightRoomId.getAndSet(null)
+            val c = coordinator
+            val m = backend
+            coordinator = null
+            backend = null
+            renderCollectorJob?.cancel()
+            renderCollectorJob = null
+            CallTeardownTarget(epochNow, room, c, m)
+        }
         _activeCall.value = null
         _renderState.value = null
-        CallForegroundService.stop(appContext)
+        stopForegroundService()
         runCatching { sock?.close() }
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
@@ -471,4 +559,11 @@ class CallManager(
             teardownScope.cancel()
         }
     }
+
+    private data class CallTeardownTarget(
+        val epoch: Long,
+        val roomId: String?,
+        val coord: CallSessionCoordinator?,
+        val media: CallMediaBackend?,
+    )
 }

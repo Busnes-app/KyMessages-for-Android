@@ -158,6 +158,10 @@ class AndroidCallMediaBackend(
     )
 
     private val p2pLinks = ConcurrentHashMap<String, P2PLink>()
+    private val revokedLinks = CopyOnWriteArrayList<P2PLink>()
+    // Terminal stop latch set synchronously by stopCaptureImmediately()/close() so no in-flight
+    // connect/reconcile/toggle coroutine can create, enable, or publish tracks after teardown.
+    private val stopped = AtomicBoolean(false)
 
     init {
         configureCallAudioSession()
@@ -195,7 +199,9 @@ class AndroidCallMediaBackend(
         audioEnabled: Boolean,
         videoEnabled: Boolean,
     ) = mediaMutex.withLock {
+        if (stopped.get()) return@withLock
         disconnectSfuLocked()
+        if (stopped.get()) return@withLock
         val validatedUrl = CallSocket.validateLiveKitUrl(url, allowLoopbackLiveKit)
         val okHttp = okHttpForLiveKitUrl(validatedUrl)
 
@@ -225,6 +231,10 @@ class AndroidCallMediaBackend(
         sfuKeyProvider = keyProvider
         sfuFanout = keyFanout
         sfuSelfPeerId = myPeerId
+        if (stopped.get()) {
+            disconnectSfuLocked()
+            return@withLock
+        }
 
         if (keyProvider != null) {
             // Enable E2EE BEFORE connecting or publishing any track so no plaintext frame ever leaves.
@@ -240,6 +250,7 @@ class AndroidCallMediaBackend(
 
         sfuEventsJob = scope.launch {
             room.events.collect { event ->
+                if (stopped.get()) return@collect
                 when (event) {
                     is RoomEvent.TrackSubscribed,
                     is RoomEvent.TrackUnsubscribed,
@@ -265,6 +276,10 @@ class AndroidCallMediaBackend(
         var releasedP2PCamera = false
         try {
             room.connect(validatedUrl, token, connectOptions)
+            if (stopped.get()) {
+                disconnectSfuLocked()
+                return@withLock
+            }
             if (keyProvider != null) {
                 val mgr = room.e2eeManager
                     ?: throw IllegalStateException("LiveKit E2EEManager was not initialized for encrypted SFU call.")
@@ -272,16 +287,28 @@ class AndroidCallMediaBackend(
                     mgr.enableE2EE(true)
                 }
             }
-            if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                runCatching { room.localParticipant.setMicrophoneEnabled(audioEnabled) }
+            if (audioEnabled && !stopped.get() && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                runCatching { room.localParticipant.setMicrophoneEnabled(true) }
             }
-            if (videoEnabled && hasPermission(Manifest.permission.CAMERA)) {
+            if (stopped.get()) {
+                disconnectSfuLocked()
+                return@withLock
+            }
+            if (videoEnabled && !stopped.get() && hasPermission(Manifest.permission.CAMERA)) {
                 // Release any active P2P Camera2 capturer before LiveKit opens the same camera sensor.
                 if (p2pCapturer != null) {
                     releaseP2PCameraCapturerLocked()
                     releasedP2PCamera = true
                 }
+                if (stopped.get()) {
+                    disconnectSfuLocked()
+                    return@withLock
+                }
                 room.localParticipant.setCameraEnabled(true)
+            }
+            if (stopped.get()) {
+                disconnectSfuLocked()
+                return@withLock
             }
             if (keyProvider != null) {
                 RawCallKeyProvider.syncRoomLocalSendKeyIndex(
@@ -294,7 +321,7 @@ class AndroidCallMediaBackend(
             applyAudioRoute(speakerphoneEnabled)
         } catch (e: Throwable) {
             disconnectSfuLocked()
-            if (releasedP2PCamera && p2pCapturer == null && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+            if (!stopped.get() && releasedP2PCamera && p2pCapturer == null && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
                 restartP2PCameraCapturerLocked()
             }
             throw e
@@ -322,7 +349,7 @@ class AndroidCallMediaBackend(
         kp?.dispose()
         // If stepping down from SFU back to P2P with video enabled, ensure P2P camera capture
         // is running now that LiveKit has released the camera sensor.
-        if (p2pLinks.isNotEmpty() && p2pVideoEnabled && hasPermission(Manifest.permission.CAMERA)) {
+        if (!stopped.get() && p2pLinks.isNotEmpty() && p2pVideoEnabled && hasPermission(Manifest.permission.CAMERA)) {
             val factory = peerFactory
             if (p2pVideoTrack == null && factory != null) {
                 startP2PCameraLocked(factory)
@@ -333,23 +360,42 @@ class AndroidCallMediaBackend(
             p2pVideoTrack?.setEnabled(true)
         }
         _renderState.update {
-            it.copy(
-                localVideoTrack = p2pVideoTrack.takeIf { p2pVideoEnabled },
-                remoteVideoTracks = collectP2PRemoteTracks(),
-                remoteScreenTracks = collectP2PRemoteScreenTracks(),
-            )
+            if (stopped.get()) {
+                it.copy(
+                    localVideoTrack = null,
+                    remoteVideoTracks = emptyMap(),
+                    remoteScreenTracks = emptyMap(),
+                )
+            } else {
+                it.copy(
+                    localVideoTrack = p2pVideoTrack.takeIf { p2pVideoEnabled },
+                    remoteVideoTracks = collectP2PRemoteTracks(),
+                    remoteScreenTracks = collectP2PRemoteScreenTracks(),
+                )
+            }
         }
     }
 
     private fun syncSfuRenderTracks(room: Room) {
+        if (stopped.get()) {
+            _renderState.update {
+                it.copy(
+                    localVideoTrack = null,
+                    remoteVideoTracks = emptyMap(),
+                    remoteScreenTracks = emptyMap(),
+                )
+            }
+            return
+        }
         val localCam = room.localParticipant.videoTrackPublications
-            .firstOrNull { (pub, _) -> pub.source == Track.Source.CAMERA }
+            .firstOrNull { (pub, _) -> pub.source == Track.Source.CAMERA && !pub.muted }
             ?.second as? LocalVideoTrack
         val remoteCam = LinkedHashMap<String, VideoTrack>()
         val remoteScreen = LinkedHashMap<String, VideoTrack>()
         for ((_, participant) in room.remoteParticipants) {
             val pid = participant.identity?.value ?: continue
             for ((pub, track) in participant.videoTrackPublications) {
+                if (pub.muted) continue
                 val rvt = track as? RemoteVideoTrack ?: continue
                 if (pub.source == Track.Source.SCREEN_SHARE) {
                     remoteScreen[pid] = rvt.rtcTrack
@@ -386,6 +432,8 @@ class AndroidCallMediaBackend(
         sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
         onIceFailed: () -> Unit,
     ) = mediaMutex.withLock {
+        drainRevokedLinksLocked()
+        if (stopped.get()) return@withLock
         p2pSelfPeerId = myPeerId
         p2pAudioEnabled = audioEnabled
         p2pVideoEnabled = videoEnabled
@@ -398,8 +446,10 @@ class AndroidCallMediaBackend(
                 runCatching { activeSfu.localParticipant.setCameraEnabled(false) }
             }
         }
+        if (stopped.get()) return@withLock
         ensurePeerFactoryLocked(myPeerId, keyFanout)
         ensureP2PLocalMediaLocked(audioEnabled, videoEnabled)
+        if (stopped.get()) return@withLock
 
         val desired = framedPeerIds + unencryptedPeerIds
         for (existingPeer in p2pLinks.keys.toList()) {
@@ -436,7 +486,9 @@ class AndroidCallMediaBackend(
         framed: Boolean,
         sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
     ) {
+        if (stopped.get()) return
         val link = mediaMutex.withLock {
+            if (stopped.get()) return
             val existing = p2pLinks[fromPeerId]
             if (existing != null && existing.framed == framed) {
                 existing
@@ -579,23 +631,24 @@ class AndroidCallMediaBackend(
     }
 
     private fun ensureP2PLocalMediaLocked(audioEnabled: Boolean, videoEnabled: Boolean) {
+        if (stopped.get()) return
         val factory = peerFactory ?: return
         if (p2pAudioTrack == null && hasPermission(Manifest.permission.RECORD_AUDIO)) {
             val src = factory.createAudioSource(MediaConstraints())
             val track = factory.createAudioTrack("kymessages-audio", src)
-            track.setEnabled(audioEnabled)
+            track.setEnabled(audioEnabled && !stopped.get())
             p2pAudioSource = src
             p2pAudioTrack = track
         } else {
-            p2pAudioTrack?.setEnabled(audioEnabled)
+            p2pAudioTrack?.setEnabled(audioEnabled && !stopped.get())
         }
-        if (videoEnabled && p2pVideoTrack == null && hasPermission(Manifest.permission.CAMERA)) {
+        if (videoEnabled && !stopped.get() && p2pVideoTrack == null && hasPermission(Manifest.permission.CAMERA)) {
             startP2PCameraLocked(factory)
-        } else if (videoEnabled) {
+        } else if (videoEnabled && !stopped.get()) {
             if (p2pCapturer == null && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
                 restartP2PCameraCapturerLocked()
             }
-            p2pVideoTrack?.setEnabled(true)
+            p2pVideoTrack?.setEnabled(!stopped.get())
         } else {
             p2pVideoTrack?.setEnabled(false)
             releaseP2PCameraCapturerLocked()
@@ -604,6 +657,7 @@ class AndroidCallMediaBackend(
     }
 
     private fun startP2PCameraLocked(factory: PeerConnectionFactory) {
+        if (stopped.get()) return
         val enumerator = Camera2Enumerator(appContext)
         val deviceName = enumerator.deviceNames.firstOrNull { name ->
             if (usingFrontCamera) enumerator.isFrontFacing(name) else enumerator.isBackFacing(name)
@@ -612,7 +666,14 @@ class AndroidCallMediaBackend(
         val helper = SurfaceTextureHelper.create("KyMessagesCapture", eglBase.eglBaseContext)
         val src = factory.createVideoSource(capturer.isScreencast)
         capturer.initialize(helper, appContext, src.capturerObserver)
-        val started = runCatching { capturer.startCapture(640, 480, 24) }.isSuccess
+        val started = !stopped.get() && runCatching { capturer.startCapture(640, 480, 24) }.isSuccess
+        if (stopped.get()) {
+            runCatching { capturer.stopCapture() }
+            runCatching { capturer.dispose() }
+            runCatching { helper.dispose() }
+            runCatching { src.dispose() }
+            return
+        }
         val track = factory.createVideoTrack("kymessages-video", src)
         track.setEnabled(true)
         p2pVideoSource = src
@@ -637,7 +698,7 @@ class AndroidCallMediaBackend(
     }
 
     private fun restartP2PCameraCapturerLocked() {
-        if (p2pCapturer != null) return
+        if (stopped.get() || p2pCapturer != null) return
         val src = p2pVideoSource ?: return
         val enumerator = Camera2Enumerator(appContext)
         val deviceName = enumerator.deviceNames.firstOrNull { name ->
@@ -646,7 +707,13 @@ class AndroidCallMediaBackend(
         val capturer = enumerator.createCapturer(deviceName, null) ?: return
         val helper = SurfaceTextureHelper.create("KyMessagesCapture", eglBase.eglBaseContext)
         capturer.initialize(helper, appContext, src.capturerObserver)
-        if (runCatching { capturer.startCapture(640, 480, 24) }.isSuccess) {
+        if (!stopped.get() && runCatching { capturer.startCapture(640, 480, 24) }.isSuccess) {
+            if (stopped.get()) {
+                runCatching { capturer.stopCapture() }
+                runCatching { capturer.dispose() }
+                runCatching { helper.dispose() }
+                return
+            }
             p2pCapturer = capturer
             p2pSurfaceHelper = helper
         } else {
@@ -826,8 +893,9 @@ class AndroidCallMediaBackend(
         resendUnanswered: Boolean,
         sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
     ) {
+        if (stopped.get()) return
         link.negotiationMutex.withLock {
-            if (p2pLinks[link.peerId] !== link) return@withLock
+            if (stopped.get() || p2pLinks[link.peerId] !== link) return@withLock
             if (resendUnanswered && link.pc.remoteDescription != null) return@withLock
             try {
                 guardP2PLink(link)
@@ -859,8 +927,7 @@ class AndroidCallMediaBackend(
         }
     }
 
-    private fun closeP2PLinkLocked(peerId: String) {
-        val link = p2pLinks.remove(peerId) ?: return
+    private fun disposeP2PLinkLocked(link: P2PLink) {
         link.disconnectTimer?.cancel()
         link.disconnectTimer = null
         for (fc in link.senderCryptors.values) runCatching { fc.dispose() }
@@ -871,7 +938,24 @@ class AndroidCallMediaBackend(
         runCatching { link.pc.dispose() }
     }
 
+    private fun closeP2PLinkLocked(peerId: String) {
+        val link = p2pLinks.remove(peerId) ?: return
+        disposeP2PLinkLocked(link)
+    }
+
+    private fun drainRevokedLinksLocked() {
+        val toDispose = ArrayList<P2PLink>()
+        while (revokedLinks.isNotEmpty()) {
+            val link = runCatching { revokedLinks.removeAt(0) }.getOrNull() ?: break
+            toDispose += link
+        }
+        for (link in toDispose) {
+            disposeP2PLinkLocked(link)
+        }
+    }
+
     private fun closeAllP2PLocked() {
+        drainRevokedLinksLocked()
         for (pid in p2pLinks.keys.toList()) {
             closeP2PLinkLocked(pid)
         }
@@ -941,6 +1025,16 @@ class AndroidCallMediaBackend(
     }
 
     private fun updateP2PRenderState() {
+        if (stopped.get()) {
+            _renderState.update {
+                it.copy(
+                    localVideoTrack = null,
+                    remoteVideoTracks = emptyMap(),
+                    remoteScreenTracks = emptyMap(),
+                )
+            }
+            return
+        }
         if (sfuRoom != null) return
         _renderState.update {
             it.copy(
@@ -952,12 +1046,20 @@ class AndroidCallMediaBackend(
     }
 
     override fun stopCaptureImmediately() {
-        // Immediately revoke send keys and stop mic/camera capture without waiting on mediaMutex.
+        // Latch terminal stopped state FIRST so any concurrent connect/reconcile/toggle refuses
+        // to create, enable, or publish tracks; then immediately revoke send keys and stop capture.
+        stopped.set(true)
+        runCatching { sfuEventsJob?.cancel() }
         runCatching { sfuKeyProvider?.suspendSend() }
         runCatching { p2pKeyProvider?.suspendSend() }
         runCatching { p2pAudioTrack?.setEnabled(false) }
         runCatching { p2pVideoTrack?.setEnabled(false) }
         runCatching { p2pCapturer?.stopCapture() }
+        for (link in p2pLinks.values) {
+            link.disconnectTimer?.cancel()
+            link.disconnectTimer = null
+            runCatching { link.pc.close() }
+        }
         sfuRoom?.localParticipant?.let { lp ->
             for ((_, track) in lp.audioTrackPublications) {
                 runCatching { (track as? LocalAudioTrack)?.rtcTrack?.setEnabled(false) }
@@ -965,6 +1067,29 @@ class AndroidCallMediaBackend(
             for ((_, track) in lp.videoTrackPublications) {
                 runCatching { (track as? LocalVideoTrack)?.rtcTrack?.setEnabled(false) }
             }
+        }
+        _renderState.update {
+            it.copy(
+                localVideoTrack = null,
+                remoteVideoTracks = emptyMap(),
+                remoteScreenTracks = emptyMap(),
+            )
+        }
+    }
+
+    override fun revokeP2PPeersImmediately(peerIds: Set<String>) {
+        if (peerIds.isEmpty()) return
+        var changed = false
+        for (pid in peerIds) {
+            val link = p2pLinks.remove(pid) ?: continue
+            changed = true
+            link.disconnectTimer?.cancel()
+            link.disconnectTimer = null
+            runCatching { link.pc.close() }
+            revokedLinks += link
+        }
+        if (changed) {
+            updateP2PRenderState()
         }
     }
 
@@ -974,6 +1099,7 @@ class AndroidCallMediaBackend(
 
     override suspend fun setLocalAudioEnabled(enabled: Boolean) {
         mediaMutex.withLock {
+            if (stopped.get()) return@withLock
             p2pAudioEnabled = enabled
             val room = sfuRoom
             if (room != null) {
@@ -990,6 +1116,7 @@ class AndroidCallMediaBackend(
     }
 
     private fun attachP2PVideoToMissingLinksLocked(track: VideoTrack) {
+        if (stopped.get()) return
         val sendSig = p2pSendSignal
         for (link in p2pLinks.values) {
             val hasVideoSender = link.pc.senders.any { it.track()?.id() == track.id() }
@@ -1004,6 +1131,7 @@ class AndroidCallMediaBackend(
     }
 
     override suspend fun setLocalVideoEnabled(enabled: Boolean) = mediaMutex.withLock {
+        if (stopped.get()) return@withLock
         p2pVideoEnabled = enabled
         val room = sfuRoom
         if (room != null) {
@@ -1022,9 +1150,11 @@ class AndroidCallMediaBackend(
                 } else if (p2pCapturer == null && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
                     restartP2PCameraCapturerLocked()
                 }
-                p2pVideoTrack?.let { track ->
-                    track.setEnabled(true)
-                    attachP2PVideoToMissingLinksLocked(track)
+                if (!stopped.get()) {
+                    p2pVideoTrack?.let { track ->
+                        track.setEnabled(true)
+                        attachP2PVideoToMissingLinksLocked(track)
+                    }
                 }
             } else {
                 p2pVideoTrack?.setEnabled(false)
@@ -1035,6 +1165,7 @@ class AndroidCallMediaBackend(
     }
 
     override suspend fun switchCamera() = mediaMutex.withLock {
+        if (stopped.get()) return@withLock
         usingFrontCamera = !usingFrontCamera
         val room = sfuRoom
         if (room != null) {
@@ -1049,6 +1180,7 @@ class AndroidCallMediaBackend(
     }
 
     override fun setSpeakerphoneEnabled(enabled: Boolean) {
+        if (stopped.get()) return
         speakerphoneEnabled = enabled
         applyAudioRoute(enabled)
         _renderState.update { it.copy(speakerphoneEnabled = enabled) }
@@ -1076,12 +1208,15 @@ class AndroidCallMediaBackend(
         }
     }
 
-    override suspend fun close() = mediaMutex.withLock {
-        disconnectSfuLocked()
-        closeAllP2PLocked()
-        restoreAudioSession()
-        runCatching { eglBase.release() }
-        scope.cancel()
+    override suspend fun close() {
+        stopped.set(true)
+        mediaMutex.withLock {
+            disconnectSfuLocked()
+            closeAllP2PLocked()
+            restoreAudioSession()
+            runCatching { eglBase.release() }
+            scope.cancel()
+        }
     }
 
     private fun hasPermission(permission: String): Boolean =

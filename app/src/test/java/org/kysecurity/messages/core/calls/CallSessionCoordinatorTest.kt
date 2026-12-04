@@ -40,6 +40,10 @@ class CallSessionCoordinatorTest {
         var guarded = true
         var immediateStops = 0
         var closes = 0
+        var stopped = false
+        var tracksActivatedAfterStop = 0
+        var sfuCancelled = 0
+        val revokedP2PPeers = CopyOnWriteArrayList<String>()
         var throwOnNextP2PSignal: Throwable? = null
         var sfuBlock: CompletableDeferred<Unit>? = null
         var sfuEntered: CompletableDeferred<Unit>? = null
@@ -59,7 +63,15 @@ class CallSessionCoordinatorTest {
             else assertNull("Unencrypted guest SFU call must not attach keyFanout", keyFanout)
             attachedFanout = keyFanout
             sfuEntered?.complete(Unit)
-            sfuBlock?.await()
+            try {
+                sfuBlock?.await()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                sfuCancelled++
+                throw ce
+            }
+            if (stopped && (audioEnabled || videoEnabled)) {
+                tracksActivatedAfterStop++
+            }
             sfuConnects += e2ee
         }
 
@@ -82,6 +94,7 @@ class CallSessionCoordinatorTest {
             sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
             onIceFailed: () -> Unit,
         ) {
+            if (keyFanout != null) attachedFanout = keyFanout
             lastFramedPeers = framedPeerIds
             lastUnencryptedPeers = unencryptedPeerIds
             lastForceOfferPeers = forceOfferPeerIds
@@ -115,9 +128,14 @@ class CallSessionCoordinatorTest {
         override suspend fun switchCamera() = Unit
         override fun setSpeakerphoneEnabled(enabled: Boolean) = Unit
         override fun stopCaptureImmediately() {
+            stopped = true
             immediateStops++
         }
+        override fun revokeP2PPeersImmediately(peerIds: Set<String>) {
+            revokedP2PPeers.addAll(peerIds)
+        }
         override suspend fun close() {
+            stopped = true
             closes++
         }
     }
@@ -705,5 +723,237 @@ class CallSessionCoordinatorTest {
             latest?.notice?.contains("Could not switch to relay") == true,
         )
         coord.dispose()
+    }
+
+    @Test
+    fun abortDuringConsentedGuestRelayCancelsCallerOperationAndActivatesNoTracks() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_guest_abort",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.SFU_LIVEKIT,
+            epoch = 1,
+            sfuSticky = false,
+            iceServers = emptyList(),
+            livekitUrl = "wss://livekit.example",
+            livekitToken = "tok",
+            livekitRoom = "r1",
+            peers = listOf(peer("alice", "Alice"), peer("guest_1", "Guest", guest = true)),
+        )
+        coord.start(join, InitialCallMedia(audio = true, video = true))
+        // Relay is held pending guest consent.
+        assertEquals(CallConsent.RELAY, coord.currentSnapshot().consent)
+
+        val sfuEntered = CompletableDeferred<Unit>()
+        val sfuBlock = CompletableDeferred<Unit>()
+        media.sfuEntered = sfuEntered
+        media.sfuBlock = sfuBlock
+
+        // Run allowWithoutE2EE() from an external caller coroutine (outside coordJob).
+        val consentJob = launch(Dispatchers.Default) {
+            coord.allowWithoutE2EE()
+        }
+        sfuEntered.await()
+
+        // Abort/dispose while the consented guest relay handshake is still blocked.
+        coord.dispose()
+        consentJob.join()
+
+        assertTrue("Expected immediate capture stop", media.immediateStops >= 1)
+        assertTrue("Expected in-flight guest relay connectSfu to be cancelled on abort", media.sfuCancelled >= 1)
+        assertEquals("No track may activate after abort", 0, media.tracksActivatedAfterStop)
+        assertTrue("No SFU connection should complete after abort", media.sfuConnects.isEmpty())
+        assertTrue("Expected media.close() to complete", media.closes >= 1)
+    }
+
+    @Test
+    fun participantRemovalDuringBlockedSfuMigrationImmediatelyRevokesSendKeyAndP2PLink() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_mig_depart",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.P2P_MESH,
+            epoch = 1,
+            sfuSticky = false,
+            iceServers = emptyList(),
+            livekitUrl = null,
+            livekitToken = null,
+            livekitRoom = null,
+            peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+        )
+        coord.start(join, InitialCallMedia(audio = true, video = false))
+
+        var currentSendKey: ByteArray? = null
+        var sendSuspends = 0
+        val observerSink = object : CallKeySink {
+            override fun setSendKey(index: Int, rawCallKey: ByteArray) {
+                currentSendKey = rawCallKey.copyOf()
+            }
+            override fun suspendSend() {
+                currentSendKey = null
+                sendSuspends++
+            }
+            override fun setPeerKey(peerId: String, index: Int, rawCallKey: ByteArray) = Unit
+            override fun dropPeer(peerId: String) = Unit
+        }
+        media.attachedFanout!!.attach(observerSink)
+        val keyWaitDeadline = System.currentTimeMillis() + 5_000L
+        while (currentSendKey == null && System.currentTimeMillis() < keyWaitDeadline) {
+            delay(10)
+        }
+        assertNotNull("Expected active send key before migration", currentSendKey)
+
+        val previousSendKey = currentSendKey!!.copyOf()
+
+        // Start SFU migration and block it inside connectSfu (holding transitionMutex).
+        val sfuEntered = CompletableDeferred<Unit>()
+        val sfuBlock = CompletableDeferred<Unit>()
+        media.sfuEntered = sfuEntered
+        media.sfuBlock = sfuBlock
+        coord.handleMigrate(
+            CallMigratePayload(
+                callId = "call_mig_depart",
+                roomId = "room_1",
+                targetMode = CallMode.SFU_LIVEKIT,
+                epoch = 2,
+                reason = "hide_ip",
+                livekitUrl = "wss://livekit.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                iceServers = emptyList(),
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+            ),
+        )
+        sfuEntered.await()
+
+        // While SFU migration is still blocked, Bob leaves the call.
+        coord.handleCallState(
+            CallState(
+                active = true,
+                ended = false,
+                callId = "call_mig_depart",
+                roomId = "room_1",
+                mode = CallMode.P2P_MESH,
+                epoch = 2,
+                sfuSticky = false,
+                sfuAvailable = true,
+                livekitUrl = null,
+                peers = listOf(peer("alice", "Alice"), peer("carol", "Carol")),
+            ),
+        )
+
+        // BEFORE releasing the blocked SFU migration, the previous send key MUST already be revoked
+        // (suspended and/or rotated to a fresh key excluding Bob) and Bob's P2P link MUST be closed.
+        assertTrue("Expected immediate suspendSend before migration completes", sendSuspends >= 1)
+        val afterKey = currentSendKey
+        assertTrue(
+            "Previous send key must be unusable before migration completes",
+            afterKey == null || !previousSendKey.contentEquals(afterKey),
+        )
+        assertTrue("Departed peer Bob must have its P2P link revoked immediately", "bob" in media.revokedP2PPeers)
+
+        sfuBlock.complete(Unit)
+        coord.dispose()
+    }
+
+    @Test
+    fun callEndedDuringBlockedSfuMigrationImmediatelyAbortsAndCallsOnEnded() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val endedDeferred = CompletableDeferred<Unit>()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+            onEnded = { endedDeferred.complete(Unit) },
+        )
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_mig_end",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.P2P_MESH,
+            epoch = 1,
+            sfuSticky = false,
+            iceServers = emptyList(),
+            livekitUrl = null,
+            livekitToken = null,
+            livekitRoom = null,
+            peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+        )
+        coord.start(join, InitialCallMedia(audio = true, video = false))
+
+        val sfuEntered = CompletableDeferred<Unit>()
+        val sfuBlock = CompletableDeferred<Unit>()
+        media.sfuEntered = sfuEntered
+        media.sfuBlock = sfuBlock
+        coord.handleMigrate(
+            CallMigratePayload(
+                callId = "call_mig_end",
+                roomId = "room_1",
+                targetMode = CallMode.SFU_LIVEKIT,
+                epoch = 2,
+                reason = "hide_ip",
+                livekitUrl = "wss://livekit.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                iceServers = emptyList(),
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            ),
+        )
+        sfuEntered.await()
+
+        // Call terminates while SFU migration is still blocked.
+        coord.handleCallState(
+            CallState(
+                active = false,
+                ended = true,
+                callId = "call_mig_end",
+                roomId = "room_1",
+                mode = CallMode.P2P_MESH,
+                epoch = 2,
+                sfuSticky = false,
+                sfuAvailable = true,
+                livekitUrl = null,
+                peers = emptyList(),
+            ),
+        )
+
+        // Immediate abort must stop capture and cancel the blocked migration BEFORE sfuBlock completes.
+        assertTrue("Expected immediate capture stop on call end", media.immediateStops >= 1)
+        kotlinx.coroutines.withTimeout(5_000L) { endedDeferred.await() }
+        assertTrue("Expected media.close() to complete on call end", media.closes >= 1)
+        assertTrue("Expected blocked SFU connect to cancel on call end", media.sfuCancelled >= 1)
     }
 }

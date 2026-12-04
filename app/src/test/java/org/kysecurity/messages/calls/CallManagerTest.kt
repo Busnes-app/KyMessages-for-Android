@@ -1,0 +1,322 @@
+package org.kysecurity.messages.calls
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.kysecurity.messages.core.calls.CallCrypto
+import org.kysecurity.messages.core.calls.CallIceServer
+import org.kysecurity.messages.core.calls.CallJoinResponse
+import org.kysecurity.messages.core.calls.CallMediaBackend
+import org.kysecurity.messages.core.calls.CallMode
+import org.kysecurity.messages.core.calls.CallPeer
+import org.kysecurity.messages.core.calls.CallServerClient
+import org.kysecurity.messages.core.calls.CallSignalKind
+import org.kysecurity.messages.core.calls.CallSignalTransport
+import org.kysecurity.messages.core.calls.CallStateResponse
+import org.kysecurity.messages.core.calls.KeyFanout
+import org.kysecurity.messages.core.crypto.CallKey
+import org.kysecurity.messages.storage.AuthMode
+import org.kysecurity.messages.storage.StoredAccount
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class CallManagerTest {
+
+    private fun testAccount() = StoredAccount(
+        origin = "https://chat.example",
+        pin = null,
+        authMode = AuthMode.SESSION,
+        userId = "alice",
+        username = "alice",
+        displayName = "Alice",
+        role = "member",
+        orgId = "org1",
+        sessionToken = "tok",
+        deviceName = "phone",
+    )
+
+    private class FakeCallCrypto : CallCrypto {
+        override val deviceId: String = "DEV_ALICE_01"
+        override fun seal(userId: String, deviceId: String, key: CallKey): String = "sealed"
+        override fun open(fromUserId: String, sealed: String): CallKey =
+            error("not needed in CallManagerTest")
+    }
+
+    private fun alicePeer() = CallPeer(
+        peerId = "alice",
+        userId = "alice",
+        displayName = "Alice",
+        isGuest = false,
+        audio = true,
+        video = false,
+        screenShare = false,
+        protectIp = false,
+        joinedAtMs = 1L,
+    )
+
+    private class NoopTransport : CallSignalTransport {
+        override fun sendCallSignal(roomId: String, callId: String, toPeerId: String, kind: CallSignalKind, data: Any?): Boolean = true
+        override fun sendCallMedia(roomId: String, callId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean): Boolean = true
+        override fun sendCallIceFailed(roomId: String, callId: String): Boolean = true
+        override fun sendCallMigrated(roomId: String, callId: String, epoch: Int?): Boolean = true
+        override fun close() = Unit
+    }
+
+    private class FakeBackend(
+        private val blockSfu: CompletableDeferred<Unit>? = null,
+        private val sfuStarted: CompletableDeferred<Unit>? = null,
+    ) : CallMediaBackend {
+        val audioPublishedBeforeBlock = AtomicBoolean(false)
+        val stopped = AtomicBoolean(false)
+        val immediateStops = AtomicInteger(0)
+        val closes = AtomicInteger(0)
+        val publishedAfterStop = AtomicInteger(0)
+        val sfuCancelled = AtomicInteger(0)
+
+        override suspend fun connectSfu(
+            url: String,
+            token: String,
+            myPeerId: String,
+            iceServers: List<CallIceServer>,
+            e2ee: Boolean,
+            keyFanout: KeyFanout?,
+            audioEnabled: Boolean,
+            videoEnabled: Boolean,
+        ) {
+            if (stopped.get()) return
+            if (audioEnabled) {
+                audioPublishedBeforeBlock.set(true)
+            }
+            sfuStarted?.complete(Unit)
+            try {
+                blockSfu?.await()
+            } catch (ce: CancellationException) {
+                sfuCancelled.incrementAndGet()
+                throw ce
+            }
+            if (stopped.get()) {
+                publishedAfterStop.incrementAndGet()
+            }
+        }
+
+        override suspend fun disconnectSfu() = Unit
+        override suspend fun reconcileP2P(
+            myPeerId: String,
+            roomId: String,
+            callId: String,
+            peers: List<CallPeer>,
+            framedPeerIds: Set<String>,
+            unencryptedPeerIds: Set<String>,
+            forceOfferPeerIds: Set<String>,
+            iceServers: List<CallIceServer>,
+            keyFanout: KeyFanout?,
+            audioEnabled: Boolean,
+            videoEnabled: Boolean,
+            sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+            onIceFailed: () -> Unit,
+        ) = Unit
+
+        override suspend fun handleP2PSignal(
+            fromPeerId: String,
+            kind: CallSignalKind,
+            payload: Any?,
+            framed: Boolean,
+            sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+        ) = Unit
+
+        override suspend fun resendUnansweredP2POffers(
+            myPeerId: String,
+            peers: List<CallPeer>,
+            sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+        ) = Unit
+
+        override suspend fun closeAllP2P() = Unit
+        override fun allActiveP2PLinksGuarded(): Boolean = true
+        override suspend fun setLocalAudioEnabled(enabled: Boolean) = Unit
+        override suspend fun setLocalVideoEnabled(enabled: Boolean) = Unit
+        override suspend fun switchCamera() = Unit
+        override fun setSpeakerphoneEnabled(enabled: Boolean) = Unit
+        override fun stopCaptureImmediately() {
+            stopped.set(true)
+            immediateStops.incrementAndGet()
+        }
+
+        override suspend fun close() {
+            stopped.set(true)
+            closes.incrementAndGet()
+        }
+    }
+
+    @Test
+    fun leaveDuringBlockedSfuStartupStopsCaptureImmediatelyAndNeverPublishes() = runBlocking {
+        val sfuStarted = CompletableDeferred<Unit>()
+        val sfuBlock = CompletableDeferred<Unit>()
+        val backend = FakeBackend(blockSfu = sfuBlock, sfuStarted = sfuStarted)
+        val leftRooms = CopyOnWriteArrayList<String>()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, sfuAvailable = true, iceServers = emptyList())
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_blocked_start",
+                roomId = roomId,
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://livekit.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                peers = listOf(alicePeer()),
+            )
+
+            override fun leaveCall(roomId: String) {
+                leftRooms += roomId
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { backend },
+            onForegroundService = { _, _ -> },
+            sharedSocketOverride = NoopTransport(),
+        )
+        try {
+            val startJob = launch(Dispatchers.Default) {
+                manager.startOrJoinCall(roomId = "room_1", video = true, protectIp = true)
+            }
+            // Wait until startup holds opMutex and has entered SFU connect (audio begun, camera stalled).
+            sfuStarted.await()
+            assertTrue("Expected startup to have entered SFU connect", backend.audioPublishedBeforeBlock.get())
+
+            // Press Leave BEFORE releasing sfuBlock.
+            manager.leaveCall()
+
+            // Capture must already be stopped and startup cancelled BEFORE sfuBlock is released.
+            assertTrue("Expected immediate capture stop before startup released", backend.immediateStops.get() >= 1)
+            assertTrue("Expected blocked SFU startup to be cancelled on Leave", backend.sfuCancelled.get() >= 1)
+            assertEquals("No media may publish after Leave", 0, backend.publishedAfterStop.get())
+            assertNull("Active call UI state must be cleared immediately", manager.activeCall.value)
+            assertTrue("Expected server leaveCall for room_1", "room_1" in leftRooms)
+            assertTrue("Expected media.close() to complete", backend.closes.get() >= 1)
+
+            sfuBlock.complete(Unit)
+            startJob.join()
+            assertEquals("No media may publish after startup unwinds", 0, backend.publishedAfterStop.get())
+            assertNull("Pending start must not reactivate the call", manager.activeCall.value)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun rapidLeaveThenStartNewCallDoesNotTearDownNewCall() = runBlocking {
+        val backends = CopyOnWriteArrayList<FakeBackend>()
+        val leaveRoom1Started = CompletableDeferred<Unit>()
+        val leaveRoom1Release = CompletableDeferred<Unit>()
+        val leftRooms = CopyOnWriteArrayList<String>()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, sfuAvailable = false, iceServers = emptyList())
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_$roomId",
+                roomId = roomId,
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(alicePeer()),
+            )
+
+            override fun leaveCall(roomId: String) {
+                leftRooms += roomId
+                if (roomId == "room_1") {
+                    leaveRoom1Started.complete(Unit)
+                    runBlocking { leaveRoom1Release.await() }
+                }
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { FakeBackend().also { backends += it } },
+            onForegroundService = { _, _ -> },
+            sharedSocketOverride = NoopTransport(),
+        )
+        try {
+            manager.startOrJoinCall(roomId = "room_1", video = false)
+            assertEquals("room_1", manager.activeCall.value?.roomId)
+            assertEquals(1, backends.size)
+            val firstBackend = backends[0]
+
+            // Hang up room_1 (server leave HTTP call blocks).
+            val leaveJob = launch(Dispatchers.Default) {
+                manager.leaveCall()
+            }
+            leaveRoom1Started.await()
+
+            // Immediately start a new call in room_2 while room_1's leave request is still in flight.
+            manager.startOrJoinCall(roomId = "room_2", video = false)
+            assertEquals("room_2", manager.activeCall.value?.roomId)
+            assertEquals(2, backends.size)
+            val secondBackend = backends[1]
+
+            // Now let room_1's delayed leave teardown finish and acquire opMutex.
+            leaveRoom1Release.complete(Unit)
+            leaveJob.join()
+            delay(50)
+
+            // room_1 was closed, but room_2 MUST remain untouched and active!
+            assertTrue("First call backend should be closed", firstBackend.closes.get() >= 1)
+            assertFalse("Second call backend must NOT be stopped by old teardown", secondBackend.stopped.get())
+            assertEquals("Second call backend must NOT be closed by old teardown", 0, secondBackend.closes.get())
+            assertNotNull("Second call must remain active", manager.activeCall.value)
+            assertEquals("room_2", manager.activeCall.value?.roomId)
+            assertFalse("Old teardown must NOT send leaveCall for room_2", "room_2" in leftRooms)
+        } finally {
+            manager.close()
+        }
+    }
+}

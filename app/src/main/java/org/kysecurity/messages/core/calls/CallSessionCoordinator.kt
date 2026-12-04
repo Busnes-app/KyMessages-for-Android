@@ -8,7 +8,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -94,10 +97,18 @@ interface CallMediaBackend {
     fun setSpeakerphoneEnabled(enabled: Boolean)
 
     /**
-     * Synchronously stops local mic/camera capture and revokes send keys without waiting on any
-     * in-flight media transition mutex. Called immediately on leave or sign-out teardown.
+     * Synchronously stops local mic/camera capture, revokes send keys, and puts the backend into
+     * a terminal stopped state (refusing subsequent track creation, enabling, or publishing)
+     * without waiting on any in-flight media transition mutex. Called immediately on leave or
+     * sign-out teardown.
      */
     fun stopCaptureImmediately() = Unit
+
+    /**
+     * Synchronously closes active P2P connections for departed peers without waiting on any
+     * in-flight media transition mutex (e.g., while an SFU migration handshake is running).
+     */
+    fun revokeP2PPeersImmediately(peerIds: Set<String>) = Unit
 
     suspend fun close()
 }
@@ -136,6 +147,10 @@ class CallSessionCoordinator(
     private val transitionMutex = Mutex()
     private val coordJob = SupervisorJob(parentScope?.coroutineContext?.get(Job))
     private val scope = CoroutineScope(coordJob + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
+    // Separate from coordJob so immediate abort (which cancels coordJob) can still complete
+    // asynchronous media.close() and onEnded() callbacks cleanly.
+    private val teardownJob = SupervisorJob(parentScope?.coroutineContext?.get(Job))
+    private val teardownScope = CoroutineScope(teardownJob + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
 
     private var callId = ""
     private var roomId = ""
@@ -190,9 +205,25 @@ class CallSessionCoordinator(
     private fun sfuE2EELocked(): Boolean =
         crypto != null && !hasGuestsLocked()
 
-    suspend fun start(joinResp: CallJoinResponse, initialMedia: InitialCallMedia) {
+    /**
+     * Runs a caller-invoked media operation inside [scope] so [abortImmediately] (which cancels
+     * [coordJob]) immediately cancels in-flight handshakes and prevents post-abort track activation.
+     */
+    private suspend fun runBoundToCoordinator(block: suspend () -> Unit) {
+        if (stateLock.withLock { disposed }) return
+        val deferred = scope.async { block() }
+        try {
+            deferred.await()
+        } catch (ce: CancellationException) {
+            deferred.cancel(ce)
+            currentCoroutineContext().ensureActive()
+            if (!stateLock.withLock { disposed }) throw ce
+        }
+    }
+
+    suspend fun start(joinResp: CallJoinResponse, initialMedia: InitialCallMedia) = runBoundToCoordinator {
         transitionMutex.withLock {
-            if (disposed) return
+            if (stateLock.withLock { disposed }) return@withLock
             var effectiveJoin = joinResp
             stateLock.withLock {
                 roomId = joinResp.roomId
@@ -206,14 +237,14 @@ class CallSessionCoordinator(
                 val rejoinFn = rejoin ?: error("Call reconnect is unavailable")
                 try {
                     openRoomSocket(joinResp.callWsPath, opener)
-                    if (disposed) return
+                    if (stateLock.withLock { disposed }) return@withLock
                     effectiveJoin = rejoinFn(initialMedia.audio, initialMedia.video, false, initialMedia.protectIp)
                 } catch (e: Throwable) {
-                    disposeInternal()
+                    withContext(NonCancellable) { disposeInternal() }
                     throw e
                 }
             }
-            if (disposed) return
+            if (stateLock.withLock { disposed }) return@withLock
 
             stateLock.withLock {
                 epoch = effectiveJoin.epoch
@@ -246,7 +277,7 @@ class CallSessionCoordinator(
                 }
                 reconcileP2PLinks()
             }
-            if (!disposed) emit()
+            if (!stateLock.withLock { disposed }) emit()
         }
     }
 
@@ -271,7 +302,8 @@ class CallSessionCoordinator(
                     is CallWireEvent.CallSignalEvent -> handleSignal(event.signal)
                     is CallWireEvent.CallMigrateEvent -> handleMigrate(event.migrate)
                     is CallWireEvent.AuthRevoked, is CallWireEvent.RoomClosed -> {
-                        scope.launch {
+                        abortImmediately()
+                        teardownScope.launch {
                             dispose()
                             onEnded()
                         }
@@ -281,7 +313,8 @@ class CallSessionCoordinator(
             },
             { reconnecting = true },
             {
-                scope.launch {
+                abortImmediately()
+                teardownScope.launch {
                     dispose()
                     onEnded()
                 }
@@ -295,33 +328,34 @@ class CallSessionCoordinator(
                 if (roomSocket === socket) roomSocket = null
             }
             socket.close()
+            if (e is CancellationException) throw e
             throw IllegalStateException("Call connection unavailable; join again", e)
         }
     }
 
     /** Recovers signalling and media when a shared `/api/v1/ws` socket reconnects mid-call. */
-    suspend fun handleSharedSocketReconnect() {
+    suspend fun handleSharedSocketReconnect() = runBoundToCoordinator {
         val usesShared = stateLock.withLock { !disposed && roomSocket == null && callId.isNotEmpty() }
-        if (!usesShared) return
+        if (!usesShared) return@runBoundToCoordinator
         recoverRoom()
     }
 
     private suspend fun recoverRoom() {
         val rejoinFn = rejoin ?: return
         transitionMutex.withLock {
-            if (disposed) return
+            if (stateLock.withLock { disposed }) return
             try {
                 val wasMode = stateLock.withLock { mode }
                 if (wasMode != CallMode.P2P_MESH) {
                     media.closeAllP2P()
                     disconnectSfuInternal()
                 }
-                if (disposed) return
+                if (stateLock.withLock { disposed }) return
                 val (a, v, s, p) = stateLock.withLock {
                     listOf(audioEnabled, videoEnabled, screenShareEnabled, protectIp || protectIpPending)
                 }
                 val resp = rejoinFn(a, v, s, p)
-                if (disposed) return
+                if (stateLock.withLock { disposed }) return
                 val sameP2PSeat = stateLock.withLock {
                     mode == CallMode.P2P_MESH &&
                         resp.mode == CallMode.P2P_MESH &&
@@ -331,7 +365,7 @@ class CallSessionCoordinator(
                 if (!sameP2PSeat) {
                     media.closeAllP2P()
                     disconnectSfuInternal()
-                    if (disposed) return
+                    if (stateLock.withLock { disposed }) return
                 }
                 stateLock.withLock {
                     callId = resp.callId
@@ -358,6 +392,12 @@ class CallSessionCoordinator(
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    runCatching { media.closeAllP2P() }
+                    disconnectSfuInternal()
+                }
+                throw ce
             } catch (_: Throwable) {
                 media.closeAllP2P()
                 disconnectSfuInternal()
@@ -365,12 +405,87 @@ class CallSessionCoordinator(
                     notice = "Call connection interrupted — leave and join again to reconnect."
                 }
             } finally {
-                if (!disposed) emit()
+                if (!stateLock.withLock { disposed }) emit()
             }
         }
     }
 
+    private enum class PreStateAction { CONTINUE, END_NOW }
+
+    /**
+     * Synchronously validates an incoming [CallState] BEFORE queuing behind [transitionMutex]:
+     * - Accepted call-termination events immediately abort capture/keys so peers cannot receive
+     *   media while an SFU migration or other transition unwinds.
+     * - Member or guest departures immediately suspend sending / rotate away from departed peers
+     *   via [CallKeys.setMembers] and close their P2P connections via [CallMediaBackend.revokeP2PPeersImmediately].
+     */
+    private fun preValidateAndRevokeOnCallState(state: CallState): PreStateAction {
+        var endNow = false
+        var keysToRevoke: CallKeys? = null
+        var nextMembers: Map<String, String>? = null
+        var departedPeers: Set<String> = emptySet()
+
+        stateLock.withLock {
+            if (disposed || (roomId.isNotEmpty() && state.roomId != roomId)) {
+                return PreStateAction.CONTINUE
+            }
+            if (roomSocket != null && (state.callId != callId || state.epoch < epoch)) {
+                return PreStateAction.CONTINUE
+            }
+            val relayedUnencryptedOrHeld = crypto != null &&
+                callId.isNotEmpty() &&
+                state.callId != callId &&
+                ((sfuConnected && !relayE2EE) || heldRelay != null || relayCall.isNotEmpty())
+            if (state.ended || !state.active || relayedUnencryptedOrHeld) {
+                endNow = true
+                return@withLock
+            }
+            if (callId.isNotEmpty() && state.callId == callId) {
+                val incomingByPeer = state.peers.associateBy { it.peerKey }
+                val departed = LinkedHashSet<String>()
+                for ((pid, prev) in peersMeta) {
+                    if (isSelfPeer(prev)) continue
+                    val cur = incomingByPeer[pid]
+                    if (cur == null || cur.userId != prev.userId) {
+                        departed += pid
+                    }
+                }
+                if (departed.isNotEmpty()) {
+                    departedPeers = departed
+                    val k = callKeys
+                    if (k != null && k.callId == callId) {
+                        val mems = LinkedHashMap<String, String>()
+                        for (p in state.peers) {
+                            if (!isSelfPeer(p) && !p.isGuest) {
+                                mems[p.peerKey] = p.userId
+                            }
+                        }
+                        keysToRevoke = k
+                        nextMembers = mems
+                    }
+                }
+            }
+        }
+
+        if (endNow) {
+            abortImmediately()
+            return PreStateAction.END_NOW
+        }
+        if (departedPeers.isNotEmpty()) {
+            nextMembers?.let { mems -> keysToRevoke?.setMembers(mems) }
+            runCatching { media.revokeP2PPeersImmediately(departedPeers) }
+        }
+        return PreStateAction.CONTINUE
+    }
+
     fun handleCallState(state: CallState) {
+        if (preValidateAndRevokeOnCallState(state) == PreStateAction.END_NOW) {
+            teardownScope.launch {
+                dispose()
+                onEnded()
+            }
+            return
+        }
         scope.launch {
             transitionMutex.withLock {
                 applyCallState(state)
@@ -379,8 +494,15 @@ class CallSessionCoordinator(
     }
 
     suspend fun handleCallStateSync(state: CallState) {
-        transitionMutex.withLock {
-            applyCallState(state)
+        if (preValidateAndRevokeOnCallState(state) == PreStateAction.END_NOW) {
+            dispose()
+            onEnded()
+            return
+        }
+        runBoundToCoordinator {
+            transitionMutex.withLock {
+                applyCallState(state)
+            }
         }
     }
 
@@ -427,7 +549,7 @@ class CallSessionCoordinator(
         }
     }
 
-    suspend fun handleSignalSync(signal: CallSignal) {
+    suspend fun handleSignalSync(signal: CallSignal) = runBoundToCoordinator {
         transitionMutex.withLock {
             applySignal(signal)
         }
@@ -491,7 +613,7 @@ class CallSessionCoordinator(
         }
     }
 
-    suspend fun handleMigrateSync(mig: CallMigratePayload) {
+    suspend fun handleMigrateSync(mig: CallMigratePayload) = runBoundToCoordinator {
         transitionMutex.withLock {
             applyMigration(mig)
         }
@@ -555,6 +677,9 @@ class CallSessionCoordinator(
                 media.closeAllP2P()
                 val (rId, cId) = stateLock.withLock { roomId to callId }
                 signalSocket()?.sendCallMigrated(rId, cId, mig.epoch)
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) { disconnectSfuInternal() }
+                throw ce
             } catch (e: Throwable) {
                 disconnectSfuInternal()
                 val revertProtectIp = stateLock.withLock {
@@ -572,7 +697,7 @@ class CallSessionCoordinator(
                     migrating = false
                     migrationReason = ""
                 }
-                if (!disposed) emit()
+                if (!stateLock.withLock { disposed }) emit()
             }
             return
         }
@@ -610,14 +735,14 @@ class CallSessionCoordinator(
                 }
                 reconcileP2PLinks()
                 disconnectSfuInternal()
-                if (disposed) return
+                if (stateLock.withLock { disposed }) return
                 signalSocket()?.sendCallMigrated(rId, cId, mig.epoch)
             } finally {
                 stateLock.withLock {
                     migrating = false
                     migrationReason = ""
                 }
-                if (!disposed) emit()
+                if (!stateLock.withLock { disposed }) emit()
             }
         }
     }
@@ -626,18 +751,18 @@ class CallSessionCoordinator(
      * Records the user's explicit per-call consent to continue without end-to-end encryption
      * for the current [callId] only (never carries over to a subsequent call).
      */
-    suspend fun allowWithoutE2EE() {
+    suspend fun allowWithoutE2EE() = runBoundToCoordinator {
         val approved = stateLock.withLock {
-            if (disposed || callId.isEmpty()) return
+            if (disposed || callId.isEmpty()) return@runBoundToCoordinator
             withoutE2EE = callId
             callId
         }
         transitionMutex.withLock {
-            if (disposed) return
+            if (stateLock.withLock { disposed }) return@withLock
             val stillSameCall = stateLock.withLock { callId == approved }
             if (!stillSameCall) {
                 emit()
-                return
+                return@withLock
             }
             val connect = stateLock.withLock {
                 val h = heldRelay
@@ -647,6 +772,9 @@ class CallSessionCoordinator(
             if (connect != null) {
                 try {
                     connect()
+                } catch (ce: CancellationException) {
+                    withContext(NonCancellable) { disconnectSfuInternal() }
+                    throw ce
                 } catch (e: Throwable) {
                     disconnectSfuInternal()
                     stateLock.withLock {
@@ -654,7 +782,7 @@ class CallSessionCoordinator(
                     }
                 }
             }
-            val isP2PReady = stateLock.withLock { mode == CallMode.P2P_MESH && mediaReady }
+            val isP2PReady = stateLock.withLock { !disposed && mode == CallMode.P2P_MESH && mediaReady }
             if (isP2PReady) {
                 val previouslyHeld = stateLock.withLock {
                     val copy = heldGuests.toSet()
@@ -663,34 +791,40 @@ class CallSessionCoordinator(
                 }
                 reconcileP2PLinks(forceOfferPeerIds = previouslyHeld)
             }
-            if (!disposed) emit()
+            if (!stateLock.withLock { disposed }) emit()
         }
     }
 
-    suspend fun toggleAudio() {
+    suspend fun toggleAudio() = runBoundToCoordinator {
         val next = stateLock.withLock {
-            if (disposed) return
+            if (disposed) return@runBoundToCoordinator
             audioEnabled = !audioEnabled
             audioEnabled
         }
+        if (stateLock.withLock { disposed }) return@runBoundToCoordinator
         media.setLocalAudioEnabled(next)
-        sendMediaUpdate()
-        emit()
+        if (!stateLock.withLock { disposed }) {
+            sendMediaUpdate()
+            emit()
+        }
     }
 
-    suspend fun toggleVideo() {
+    suspend fun toggleVideo() = runBoundToCoordinator {
         val next = stateLock.withLock {
-            if (disposed) return
+            if (disposed) return@runBoundToCoordinator
             videoEnabled = !videoEnabled
             videoEnabled
         }
+        if (stateLock.withLock { disposed }) return@runBoundToCoordinator
         media.setLocalVideoEnabled(next)
-        sendMediaUpdate()
-        emit()
+        if (!stateLock.withLock { disposed }) {
+            sendMediaUpdate()
+            emit()
+        }
     }
 
-    suspend fun switchCamera() {
-        if (stateLock.withLock { disposed }) return
+    suspend fun switchCamera() = runBoundToCoordinator {
+        if (stateLock.withLock { disposed }) return@runBoundToCoordinator
         media.switchCamera()
     }
 
@@ -699,9 +833,9 @@ class CallSessionCoordinator(
         media.setSpeakerphoneEnabled(enabled)
     }
 
-    suspend fun toggleProtectIp() {
+    suspend fun toggleProtectIp() = runBoundToCoordinator {
         val (enable, alreadyOnSfu) = stateLock.withLock {
-            if (disposed || !sfuAvailable) return
+            if (disposed || !sfuAvailable) return@runBoundToCoordinator
             val currentlyWanted = protectIp || protectIpPending
             if (currentlyWanted) {
                 protectIp = false
@@ -812,6 +946,9 @@ class CallSessionCoordinator(
         if (heldToRun != null) {
             try {
                 heldToRun()
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) { disconnectSfuInternal() }
+                throw ce
             } catch (e: Throwable) {
                 disconnectSfuInternal()
                 stateLock.withLock { notice = "Relay handoff failed: ${e.message ?: "could not connect"}" }
@@ -842,6 +979,9 @@ class CallSessionCoordinator(
         stateLock.withLock { heldRelay = null }
         try {
             reconnect()
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) { disconnectSfuInternal() }
+            throw ce
         } catch (_: Throwable) {
             disconnectSfuInternal()
         }
@@ -849,6 +989,7 @@ class CallSessionCoordinator(
 
     private suspend fun connectSfuForCurrentCall(url: String, token: String) {
         val targetCallId = stateLock.withLock {
+            if (disposed) return
             relayCall = callId
             callId
         }
@@ -867,6 +1008,7 @@ class CallSessionCoordinator(
                 emit()
                 return
             }
+            if (gone()) return
 
             stateLock.withLock {
                 relayE2EE = e2ee
@@ -883,7 +1025,7 @@ class CallSessionCoordinator(
                 videoEnabled = v,
             )
             if (gone()) {
-                disconnectSfuInternal()
+                withContext(NonCancellable) { disconnectSfuInternal() }
                 return
             }
             // Recheck roster AFTER connect in case a guest joined mid-handshake.
@@ -904,19 +1046,20 @@ class CallSessionCoordinator(
     }
 
     private suspend fun disconnectSfuInternal() {
-        val wasConnected = stateLock.withLock {
-            val c = sfuConnected
+        val shouldDisconnect = stateLock.withLock {
+            val c = sfuConnected || relayCall.isNotEmpty()
             sfuConnected = false
             relayE2EE = false
             c
         }
-        if (wasConnected) {
+        if (shouldDisconnect) {
             runCatching { media.disconnectSfu() }
         }
     }
 
     private suspend fun reconcileP2PLinks(forceOfferPeerIds: Set<String> = emptySet()) {
         val (selfId, rId, cId, peersList, framedIds, unencIds, ice, fanout, a, v) = stateLock.withLock {
+            if (disposed) return
             val activeIds = peersMeta.keys
             heldGuests.retainAll { pid -> pid in activeIds && peersMeta[pid]?.isGuest == true }
             val framed = LinkedHashSet<String>()
@@ -937,6 +1080,7 @@ class CallSessionCoordinator(
                 framed, unenc, iceServers, keyFanout, audioEnabled, videoEnabled,
             )
         }
+        if (stateLock.withLock { disposed }) return
         media.reconcileP2P(
             myPeerId = selfId,
             roomId = rId,
