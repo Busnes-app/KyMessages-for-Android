@@ -38,6 +38,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.kysecurity.messages.R
 import org.kysecurity.messages.RoomComposerDraft
+import org.kysecurity.messages.core.calls.CallSnapshot
+import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.storage.StoredAccount
@@ -61,6 +63,12 @@ fun AppShell(
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
     sendingRoomIds: Set<String>,
+    activeCallsByRoom: Map<String, CallState>,
+    minimizedCall: CallSnapshot?,
+    minimizedCallRoomName: String,
+    onExpandActiveCall: () -> Unit,
+    onLeaveActiveCall: () -> Unit,
+    onStartCall: (roomId: String, video: Boolean) -> Unit,
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     railOnRight: Boolean,
@@ -84,6 +92,14 @@ fun AppShell(
                         VerticalDivider(color = MaterialTheme.colorScheme.outline)
                     }
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        if (minimizedCall != null) {
+                            ActiveCallMiniBar(
+                                snapshot = minimizedCall,
+                                roomName = minimizedCallRoomName,
+                                onExpand = onExpandActiveCall,
+                                onLeave = onLeaveActiveCall,
+                            )
+                        }
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             DestinationContent(
                                 destination = destination,
@@ -95,10 +111,12 @@ fun AppShell(
                                 },
                                 roomDrafts = roomDrafts,
                                 sendingRoomIds = sendingRoomIds,
+                                activeCallsByRoom = activeCallsByRoom,
                                 onUpdateRoomDraft = onUpdateRoomDraft,
                                 onSendTextMessage = onSendTextMessage,
                                 onRequestPickAttachment = onRequestPickAttachment,
                                 onDownloadAttachment = onDownloadAttachment,
+                                onStartCall = onStartCall,
                             )
                         }
                         AccountFooter(
@@ -145,22 +163,34 @@ fun AppShell(
                     }
                 },
             ) { innerPadding ->
-                Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    DestinationContent(
-                        destination = destination,
-                        chatEngine = chatEngine,
-                        selectedRoomId = selectedRoomId,
-                        onSelectRoom = {
-                            onSelectRoom(it)
-                            if (it != null) onSelectDestination(TopDestination.CHATS)
-                        },
-                        roomDrafts = roomDrafts,
-                        sendingRoomIds = sendingRoomIds,
-                        onUpdateRoomDraft = onUpdateRoomDraft,
-                        onSendTextMessage = onSendTextMessage,
-                        onRequestPickAttachment = onRequestPickAttachment,
-                        onDownloadAttachment = onDownloadAttachment,
-                    )
+                Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    if (minimizedCall != null) {
+                        ActiveCallMiniBar(
+                            snapshot = minimizedCall,
+                            roomName = minimizedCallRoomName,
+                            onExpand = onExpandActiveCall,
+                            onLeave = onLeaveActiveCall,
+                        )
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        DestinationContent(
+                            destination = destination,
+                            chatEngine = chatEngine,
+                            selectedRoomId = selectedRoomId,
+                            onSelectRoom = {
+                                onSelectRoom(it)
+                                if (it != null) onSelectDestination(TopDestination.CHATS)
+                            },
+                            roomDrafts = roomDrafts,
+                            sendingRoomIds = sendingRoomIds,
+                            activeCallsByRoom = activeCallsByRoom,
+                            onUpdateRoomDraft = onUpdateRoomDraft,
+                            onSendTextMessage = onSendTextMessage,
+                            onRequestPickAttachment = onRequestPickAttachment,
+                            onDownloadAttachment = onDownloadAttachment,
+                            onStartCall = onStartCall,
+                        )
+                    }
                 }
             }
         }
@@ -214,10 +244,12 @@ private fun DestinationContent(
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
     sendingRoomIds: Set<String>,
+    activeCallsByRoom: Map<String, CallState>,
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
+    onStartCall: (roomId: String, video: Boolean) -> Unit,
 ) {
     when (destination) {
         TopDestination.CHATS -> ChatsTabContent(
@@ -226,10 +258,12 @@ private fun DestinationContent(
             onSelectRoom = onSelectRoom,
             roomDrafts = roomDrafts,
             sendingRoomIds = sendingRoomIds,
+            activeCallsByRoom = activeCallsByRoom,
             onUpdateRoomDraft = onUpdateRoomDraft,
             onSendTextMessage = onSendTextMessage,
             onRequestPickAttachment = onRequestPickAttachment,
             onDownloadAttachment = onDownloadAttachment,
+            onStartCall = onStartCall,
         )
         TopDestination.SEARCH -> OnDeviceSearchScreen(
             chatEngine = chatEngine,

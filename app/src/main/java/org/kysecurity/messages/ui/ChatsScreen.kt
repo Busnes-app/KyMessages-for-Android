@@ -19,12 +19,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -65,6 +68,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.R
 import org.kysecurity.messages.RoomComposerDraft
+import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.DecryptState
@@ -82,10 +86,12 @@ fun ChatsTabContent(
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
     sendingRoomIds: Set<String>,
+    activeCallsByRoom: Map<String, CallState>,
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
+    onStartCall: (roomId: String, video: Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var rooms by remember(chatEngine) { mutableStateOf<List<RoomSummary>>(emptyList()) }
@@ -130,11 +136,13 @@ fun ChatsTabContent(
             roomName = room?.name ?: selectedRoomId,
             composerDraft = roomDrafts[selectedRoomId] ?: RoomComposerDraft(),
             isSending = selectedRoomId in sendingRoomIds,
+            activeCall = activeCallsByRoom[selectedRoomId],
             onUpdateDraft = { next -> onUpdateRoomDraft(selectedRoomId, next) },
             onSendTextMessage = { text, replyId -> onSendTextMessage(selectedRoomId, text, replyId) },
             onBack = { onSelectRoom(null) },
             onRequestPickAttachment = { replyId -> onRequestPickAttachment(selectedRoomId, replyId) },
             onDownloadAttachment = onDownloadAttachment,
+            onStartCall = { video -> onStartCall(selectedRoomId, video) },
         )
         return
     }
@@ -200,7 +208,11 @@ fun ChatsTabContent(
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     items(rooms, key = { it.id }) { room ->
-                        RoomRow(room = room, onClick = { onSelectRoom(room.id) })
+                        RoomRow(
+                            room = room,
+                            activeCall = activeCallsByRoom[room.id],
+                            onClick = { onSelectRoom(room.id) },
+                        )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
                     }
                 }
@@ -242,7 +254,7 @@ fun ChatsTabContent(
 }
 
 @Composable
-private fun RoomRow(room: RoomSummary, onClick: () -> Unit) {
+private fun RoomRow(room: RoomSummary, activeCall: CallState?, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -269,6 +281,13 @@ private fun RoomRow(room: RoomSummary, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+        if (activeCall != null && activeCall.active && !activeCall.ended && activeCall.peers.isNotEmpty()) {
+            Icon(
+                imageVector = Icons.Rounded.Call,
+                contentDescription = stringResource(R.string.call_active_banner, activeCall.peers.size),
+                tint = MaterialTheme.colorScheme.primary,
+            )
         }
         if (room.unreadCount > 0) {
             Badge { Text(room.unreadCount.toString()) }
@@ -364,11 +383,13 @@ private fun RoomConversationScreen(
     roomName: String,
     composerDraft: RoomComposerDraft,
     isSending: Boolean,
+    activeCall: CallState?,
     onUpdateDraft: (RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (text: String, replyToId: String?) -> Unit,
     onBack: () -> Unit,
     onRequestPickAttachment: (replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
+    onStartCall: (video: Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -492,6 +513,12 @@ private fun RoomConversationScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { onStartCall(false) }) {
+                        Icon(Icons.Rounded.Call, contentDescription = stringResource(R.string.call_start_voice))
+                    }
+                    IconButton(onClick = { onStartCall(true) }) {
+                        Icon(Icons.Rounded.Videocam, contentDescription = stringResource(R.string.call_start_video))
+                    }
                     IconButton(onClick = { sync() }, enabled = !busy) {
                         Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.action_refresh))
                     }
@@ -504,6 +531,35 @@ private fun RoomConversationScreen(
         },
     ) { innerPadding ->
         Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (activeCall != null && activeCall.active && !activeCall.ended && activeCall.peers.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Call,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = stringResource(R.string.call_active_banner, activeCall.peers.size),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(onClick = { onStartCall(false) }) {
+                            Text(stringResource(R.string.call_join_active))
+                        }
+                    }
+                }
+            }
             if (error != null) {
                 Surface(
                     color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),

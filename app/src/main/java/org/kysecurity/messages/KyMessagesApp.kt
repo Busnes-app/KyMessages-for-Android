@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
@@ -67,6 +68,8 @@ class KyMessagesApp : Application() {
 
     @Volatile
     private var cachedEngineEntry: Pair<String, ChatEngine>? = null
+    @Volatile
+    private var cachedCallManagerEntry: Pair<String, CallManager>? = null
     private val cachedChatEngine: ChatEngine?
         get() = cachedEngineEntry?.second
     private val engineInitLock = ReentrantLock()
@@ -458,6 +461,32 @@ class KyMessagesApp : Application() {
         return if (entry != null && entry.first == key) entry.second else null
     }
 
+    fun peekCallManager(account: StoredAccount): CallManager? {
+        val key = accountEngineKey(account)
+        val entry = cachedCallManagerEntry
+        return if (entry != null && entry.first == key) entry.second else null
+    }
+
+    fun callManagerFor(account: StoredAccount, engine: ChatEngine): CallManager {
+        val key = accountEngineKey(account)
+        cachedCallManagerEntry?.let { entry ->
+            if (entry.first == key) return entry.second
+        }
+        return engineInitLock.withLock {
+            val current = cachedCallManagerEntry
+            if (current != null && current.first == key) return@withLock current.second
+            current?.second?.close()
+            val mgr = CallManager(
+                appContext = applicationContext,
+                account = account,
+                authApi = authApi,
+                crypto = engine.crypto,
+            )
+            cachedCallManagerEntry = key to mgr
+            mgr
+        }
+    }
+
     fun chatEngineFor(account: StoredAccount): ChatEngine {
         val key = accountEngineKey(account)
         cachedEngineEntry?.let { entry ->
@@ -467,6 +496,8 @@ class KyMessagesApp : Application() {
             val current = cachedEngineEntry
             if (current != null && current.first == key) return@withLock current.second
             if (current != null) {
+                cachedCallManagerEntry?.second?.close()
+                cachedCallManagerEntry = null
                 current.second.close()
                 clearInFlightUiState()
             }
@@ -497,6 +528,9 @@ class KyMessagesApp : Application() {
 
     fun clearChatEngine() {
         engineInitLock.withLock {
+            val prevCall = cachedCallManagerEntry?.second
+            cachedCallManagerEntry = null
+            prevCall?.close()
             val prev = cachedEngineEntry?.second
             cachedEngineEntry = null
             prev?.close()

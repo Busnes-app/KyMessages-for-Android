@@ -1,0 +1,983 @@
+package org.kysecurity.messages.calls
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import androidx.core.content.ContextCompat
+import io.livekit.android.ConnectOptions
+import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
+import io.livekit.android.RoomOptions
+import io.livekit.android.e2ee.E2EEOptions
+import io.livekit.android.events.RoomEvent
+import io.livekit.android.events.collect
+import io.livekit.android.room.Room
+import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.LocalVideoTrackOptions
+import io.livekit.android.room.track.RemoteVideoTrack
+import io.livekit.android.room.track.Track
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import livekit.org.webrtc.AudioSource
+import livekit.org.webrtc.AudioTrack
+import livekit.org.webrtc.Camera2Enumerator
+import livekit.org.webrtc.CameraVideoCapturer
+import livekit.org.webrtc.DataChannel
+import livekit.org.webrtc.DefaultVideoDecoderFactory
+import livekit.org.webrtc.DefaultVideoEncoderFactory
+import livekit.org.webrtc.EglBase
+import livekit.org.webrtc.FrameCryptor
+import livekit.org.webrtc.FrameCryptorAlgorithm
+import livekit.org.webrtc.FrameCryptorFactory
+import livekit.org.webrtc.IceCandidate
+import livekit.org.webrtc.MediaConstraints
+import livekit.org.webrtc.MediaStream
+import livekit.org.webrtc.MediaStreamTrack
+import livekit.org.webrtc.PeerConnection
+import livekit.org.webrtc.PeerConnectionFactory
+import livekit.org.webrtc.RtpReceiver
+import livekit.org.webrtc.RtpSender
+import livekit.org.webrtc.RtpTransceiver
+import livekit.org.webrtc.SdpObserver
+import livekit.org.webrtc.SessionDescription
+import livekit.org.webrtc.SurfaceTextureHelper
+import livekit.org.webrtc.VideoSource
+import livekit.org.webrtc.VideoTrack
+import okhttp3.OkHttpClient
+import org.json.JSONObject
+import org.kysecurity.messages.core.calls.CallIceServer
+import org.kysecurity.messages.core.calls.CallMediaBackend
+import org.kysecurity.messages.core.calls.CallPeer
+import org.kysecurity.messages.core.calls.CallSignalKind
+import org.kysecurity.messages.core.calls.CallSocket
+import org.kysecurity.messages.core.calls.KeyFanout
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+data class CallVideoRenderState(
+    val eglBaseContext: EglBase.Context,
+    val localVideoTrack: VideoTrack? = null,
+    val remoteVideoTracks: Map<String, VideoTrack> = emptyMap(),
+    val remoteScreenTracks: Map<String, VideoTrack> = emptyMap(),
+    val speakerphoneEnabled: Boolean = false,
+    val usingFrontCamera: Boolean = true,
+)
+
+/**
+ * Android WebRTC + LiveKit media backend implementing [CallMediaBackend]:
+ *
+ * - **SFU calls (`sfu_livekit`)**: `io.livekit:livekit-android` [Room] with [RawCallKeyProvider]
+ *   and `Encryption.Type.GCM` for member-only E2EE calls (enabled before publishing; rotated send
+ *   key indices synced to every local `FrameCryptor`), or unencrypted only when the coordinator
+ *   verified explicit user guest consent.
+ * - **P2P calls (`p2p_mesh`)**: direct `livekit.org.webrtc.PeerConnection` links with
+ *   `FrameCryptorFactory` (`AES_GCM` + [RawCallKeyProvider]) attached to every sender and receiver
+ *   before SDP negotiation and VP8-only video codec preferences on member links.
+ */
+class AndroidCallMediaBackend(
+    private val appContext: Context,
+    private val okHttpForLiveKitUrl: (String) -> OkHttpClient,
+    private val allowLoopbackLiveKit: Boolean = false,
+) : CallMediaBackend {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mediaMutex = Mutex()
+    private val eglBase: EglBase = EglBase.create()
+    private val audioManager = appContext.getSystemService(AudioManager::class.java)
+
+    private val _renderState = MutableStateFlow(CallVideoRenderState(eglBaseContext = eglBase.eglBaseContext))
+    val renderState: StateFlow<CallVideoRenderState> = _renderState.asStateFlow()
+
+    // --- SFU state ---
+    private var sfuRoom: Room? = null
+    private var sfuEventsJob: Job? = null
+    private var sfuKeyProvider: RawCallKeyProvider? = null
+    private var sfuFanout: KeyFanout? = null
+    private var sfuSelfPeerId: String = ""
+
+    // --- P2P state ---
+    private var peerFactory: PeerConnectionFactory? = null
+    private var p2pKeyProvider: RawCallKeyProvider? = null
+    private var p2pFanout: KeyFanout? = null
+    private var p2pSelfPeerId: String = ""
+    private var p2pAudioSource: AudioSource? = null
+    private var p2pAudioTrack: AudioTrack? = null
+    private var p2pVideoSource: VideoSource? = null
+    private var p2pVideoTrack: VideoTrack? = null
+    private var p2pCapturer: CameraVideoCapturer? = null
+    private var p2pSurfaceHelper: SurfaceTextureHelper? = null
+    private var p2pAudioEnabled: Boolean = true
+    private var p2pVideoEnabled: Boolean = false
+    private var p2pSendSignal: ((toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit)? = null
+    private var usingFrontCamera: Boolean = true
+    private var speakerphoneEnabled: Boolean = false
+    private var previousAudioMode: Int = AudioManager.MODE_NORMAL
+
+    private class P2PLink(
+        val peerId: String,
+        val pc: PeerConnection,
+        val framed: Boolean,
+        val pendingCandidates: MutableList<IceCandidate> = ArrayList(),
+        val senderCryptors: MutableMap<String, FrameCryptor> = LinkedHashMap(),
+        val receiverCryptors: MutableMap<String, FrameCryptor> = LinkedHashMap(),
+        val negotiationMutex: Mutex = Mutex(),
+        var guarded: Boolean = false,
+        var disconnectTimer: Job? = null,
+        var remoteVideoTrack: VideoTrack? = null,
+    )
+
+    private val p2pLinks = ConcurrentHashMap<String, P2PLink>()
+
+    init {
+        configureCallAudioSession()
+    }
+
+    private fun configureCallAudioSession() {
+        runCatching {
+            audioManager?.let { am ->
+                previousAudioMode = am.mode
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
+        }
+    }
+
+    private fun restoreAudioSession() {
+        runCatching {
+            audioManager?.let { am ->
+                am.clearCommunicationDevice()
+                am.mode = previousAudioMode
+            }
+        }
+    }
+
+    // =========================================================================
+    // LiveKit SFU
+    // =========================================================================
+
+    override suspend fun connectSfu(
+        url: String,
+        token: String,
+        myPeerId: String,
+        iceServers: List<CallIceServer>,
+        e2ee: Boolean,
+        keyFanout: KeyFanout?,
+        audioEnabled: Boolean,
+        videoEnabled: Boolean,
+    ) = mediaMutex.withLock {
+        disconnectSfuLocked()
+        val validatedUrl = CallSocket.validateLiveKitUrl(url, allowLoopbackLiveKit)
+        val okHttp = okHttpForLiveKitUrl(validatedUrl)
+
+        var roomRef: Room? = null
+        val keyProvider = if (e2ee) {
+            RawCallKeyProvider(selfPeerId = myPeerId) { newSlot ->
+                roomRef?.let { r -> RawCallKeyProvider.syncRoomLocalSendKeyIndex(r, myPeerId, newSlot) }
+            }
+        } else {
+            null
+        }
+        val roomOptions = RoomOptions(
+            adaptiveStream = false,
+            dynacast = true,
+            e2eeOptions = keyProvider?.let { E2EEOptions(keyProvider = it) },
+            videoTrackCaptureDefaults = LocalVideoTrackOptions(
+                position = if (usingFrontCamera) CameraPosition.FRONT else CameraPosition.BACK,
+            ),
+        )
+        val overrides = LiveKitOverrides(
+            okHttpClient = okHttp,
+            eglBase = eglBase,
+        )
+        val room = LiveKit.create(appContext, roomOptions, overrides)
+        roomRef = room
+        sfuRoom = room
+        sfuKeyProvider = keyProvider
+        sfuFanout = keyFanout
+        sfuSelfPeerId = myPeerId
+
+        if (keyProvider != null) {
+            // Enable E2EE BEFORE connecting or publishing any track so no plaintext frame ever leaves.
+            room.e2eeManager?.enableE2EE(true)
+            keyFanout?.attach(keyProvider)
+        }
+
+        val lkIce = toWebRtcIceServers(iceServers)
+        val connectOptions = ConnectOptions(
+            autoSubscribe = true,
+            iceServers = lkIce.ifEmpty { null },
+        )
+
+        sfuEventsJob = scope.launch {
+            room.events.collect { event ->
+                when (event) {
+                    is RoomEvent.TrackSubscribed,
+                    is RoomEvent.TrackUnsubscribed,
+                    is RoomEvent.ParticipantDisconnected,
+                    is RoomEvent.TrackMuted,
+                    is RoomEvent.TrackUnmuted,
+                    -> syncSfuRenderTracks(room)
+                    is RoomEvent.TrackPublished -> {
+                        if (keyProvider != null) {
+                            RawCallKeyProvider.syncRoomLocalSendKeyIndex(
+                                room = room,
+                                selfPeerId = myPeerId,
+                                slot = keyProvider.currentSendIndex(),
+                            )
+                        }
+                        syncSfuRenderTracks(room)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
+        try {
+            room.connect(validatedUrl, token, connectOptions)
+            if (keyProvider != null) {
+                val mgr = room.e2eeManager
+                    ?: throw IllegalStateException("LiveKit E2EEManager was not initialized for encrypted SFU call.")
+                if (!mgr.enabled) {
+                    mgr.enableE2EE(true)
+                }
+            }
+            if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                runCatching { room.localParticipant.setMicrophoneEnabled(audioEnabled) }
+            }
+            if (videoEnabled && hasPermission(Manifest.permission.CAMERA)) {
+                runCatching { room.localParticipant.setCameraEnabled(true) }
+            }
+            if (keyProvider != null) {
+                RawCallKeyProvider.syncRoomLocalSendKeyIndex(
+                    room = room,
+                    selfPeerId = myPeerId,
+                    slot = keyProvider.currentSendIndex(),
+                )
+            }
+            syncSfuRenderTracks(room)
+            applyAudioRoute(speakerphoneEnabled)
+        } catch (e: Throwable) {
+            disconnectSfuLocked()
+            throw e
+        }
+    }
+
+    override suspend fun disconnectSfu() = mediaMutex.withLock {
+        disconnectSfuLocked()
+    }
+
+    private fun disconnectSfuLocked() {
+        sfuEventsJob?.cancel()
+        sfuEventsJob = null
+        val kp = sfuKeyProvider
+        sfuKeyProvider = null
+        val fo = sfuFanout
+        sfuFanout = null
+        if (kp != null) {
+            fo?.detach(kp)
+        }
+        val r = sfuRoom
+        sfuRoom = null
+        runCatching { r?.disconnect() }
+        runCatching { r?.release() }
+        kp?.dispose()
+        _renderState.update {
+            it.copy(
+                localVideoTrack = p2pVideoTrack.takeIf { p2pVideoEnabled },
+                remoteVideoTracks = collectP2PRemoteTracks(),
+                remoteScreenTracks = emptyMap(),
+            )
+        }
+    }
+
+    private fun syncSfuRenderTracks(room: Room) {
+        val localCam = room.localParticipant.videoTrackPublications
+            .firstOrNull { (pub, _) -> pub.source == Track.Source.CAMERA }
+            ?.second as? LocalVideoTrack
+        val remoteCam = LinkedHashMap<String, VideoTrack>()
+        val remoteScreen = LinkedHashMap<String, VideoTrack>()
+        for ((_, participant) in room.remoteParticipants) {
+            val pid = participant.identity?.value ?: continue
+            for ((pub, track) in participant.videoTrackPublications) {
+                val rvt = track as? RemoteVideoTrack ?: continue
+                if (pub.source == Track.Source.SCREEN_SHARE) {
+                    remoteScreen[pid] = rvt.rtcTrack
+                } else {
+                    remoteCam[pid] = rvt.rtcTrack
+                }
+            }
+        }
+        _renderState.update {
+            it.copy(
+                localVideoTrack = localCam?.rtcTrack,
+                remoteVideoTracks = remoteCam,
+                remoteScreenTracks = remoteScreen,
+            )
+        }
+    }
+
+    // =========================================================================
+    // P2P WebRTC with FrameCryptor
+    // =========================================================================
+
+    override suspend fun reconcileP2P(
+        myPeerId: String,
+        roomId: String,
+        callId: String,
+        peers: List<CallPeer>,
+        framedPeerIds: Set<String>,
+        unencryptedPeerIds: Set<String>,
+        forceOfferPeerIds: Set<String>,
+        iceServers: List<CallIceServer>,
+        keyFanout: KeyFanout?,
+        audioEnabled: Boolean,
+        videoEnabled: Boolean,
+        sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+        onIceFailed: () -> Unit,
+    ) = mediaMutex.withLock {
+        p2pSelfPeerId = myPeerId
+        p2pAudioEnabled = audioEnabled
+        p2pVideoEnabled = videoEnabled
+        p2pSendSignal = sendSignal
+        ensurePeerFactoryLocked(myPeerId, keyFanout)
+        ensureP2PLocalMediaLocked(audioEnabled, videoEnabled)
+
+        val desired = framedPeerIds + unencryptedPeerIds
+        for (existingPeer in p2pLinks.keys.toList()) {
+            if (existingPeer !in desired) {
+                closeP2PLinkLocked(existingPeer)
+            }
+        }
+
+        val toOffer = ArrayList<P2PLink>()
+        for (peer in peers) {
+            val pid = peer.peerKey
+            if (pid == myPeerId) continue
+            val wantFramed = pid in framedPeerIds
+            if (!wantFramed && pid !in unencryptedPeerIds) continue
+            val existedBefore = p2pLinks[pid]?.let { it.framed == wantFramed } == true
+            val link = ensureP2PLinkLocked(pid, wantFramed, iceServers, sendSignal, onIceFailed)
+            if ((!existedBefore && myPeerId < pid) || pid in forceOfferPeerIds) {
+                toOffer += link
+            }
+        }
+        for (link in toOffer) {
+            scope.launch {
+                renegotiateP2PLink(link, resendUnanswered = false, sendSignal = sendSignal)
+            }
+        }
+        updateP2PRenderState()
+    }
+
+    override suspend fun handleP2PSignal(
+        fromPeerId: String,
+        kind: CallSignalKind,
+        payload: Any?,
+        framed: Boolean,
+        sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+    ) {
+        val link = mediaMutex.withLock {
+            val existing = p2pLinks[fromPeerId]
+            if (existing != null && existing.framed == framed) {
+                existing
+            } else {
+                // Create on demand for incoming offers before reconcileP2P runs (with empty iceServers fallback).
+                if (peerFactory == null) return
+                ensureP2PLinkLocked(fromPeerId, framed, emptyList(), sendSignal) {}
+            }
+        }
+        link.negotiationMutex.withLock {
+            when (kind) {
+                CallSignalKind.OFFER -> {
+                    val obj = payload as? JSONObject ?: return@withLock
+                    val sdp = obj.optString("sdp", "")
+                    if (sdp.isEmpty()) return@withLock
+                    if (link.pc.signalingState() != PeerConnection.SignalingState.STABLE) {
+                        runCatching { setLocalDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.ROLLBACK, "")) }
+                    }
+                    setRemoteDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.OFFER, sdp))
+                    // Guard every transceiver (including newly created remote ones) BEFORE creating the answer.
+                    guardP2PLink(link)
+                    flushP2PCandidates(link)
+                    val answer = createAnswerSuspend(link.pc)
+                    setLocalDescriptionSuspend(link.pc, answer)
+                    sendSignal(
+                        fromPeerId,
+                        CallSignalKind.ANSWER,
+                        JSONObject().put("type", "answer").put("sdp", answer.description),
+                    )
+                }
+                CallSignalKind.ANSWER -> {
+                    if (link.pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                        val obj = payload as? JSONObject ?: return@withLock
+                        val sdp = obj.optString("sdp", "")
+                        if (sdp.isEmpty()) return@withLock
+                        setRemoteDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.ANSWER, sdp))
+                        flushP2PCandidates(link)
+                    }
+                }
+                CallSignalKind.ICE -> {
+                    val obj = payload as? JSONObject ?: return@withLock
+                    val candStr = obj.optString("candidate", "")
+                    if (candStr.isEmpty()) return@withLock
+                    val sdpMid = obj.optString("sdpMid", "")
+                    val mLine = obj.optInt("sdpMLineIndex", 0)
+                    val cand = IceCandidate(sdpMid, mLine, candStr)
+                    if (link.pc.remoteDescription != null) {
+                        link.pc.addIceCandidate(cand)
+                    } else {
+                        link.pendingCandidates += cand
+                    }
+                }
+                CallSignalKind.E2EE_KEY -> Unit
+            }
+        }
+    }
+
+    override suspend fun resendUnansweredP2POffers(
+        myPeerId: String,
+        peers: List<CallPeer>,
+        sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+    ) {
+        val linksToResend = peers.mapNotNull { p ->
+            val pid = p.peerKey
+            if (pid != myPeerId && myPeerId < pid) p2pLinks[pid] else null
+        }
+        for (link in linksToResend) {
+            renegotiateP2PLink(link, resendUnanswered = true, sendSignal = sendSignal)
+        }
+    }
+
+    override suspend fun closeAllP2P() = mediaMutex.withLock {
+        closeAllP2PLocked()
+    }
+
+    override fun allActiveP2PLinksGuarded(): Boolean =
+        p2pLinks.values.all { it.framed && it.guarded }
+
+    private fun ensurePeerFactoryLocked(myPeerId: String, keyFanout: KeyFanout?) {
+        if (peerFactory == null) {
+            if (webrtcInitialized.compareAndSet(false, true)) {
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(appContext)
+                        .createInitializationOptions(),
+                )
+            }
+            peerFactory = PeerConnectionFactory.builder()
+                .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true))
+                .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
+                .createPeerConnectionFactory()
+        }
+        if (keyFanout != null && p2pKeyProvider == null) {
+            val kp = RawCallKeyProvider(selfPeerId = myPeerId) { newSlot ->
+                for (link in p2pLinks.values) {
+                    if (link.framed) {
+                        for (fc in link.senderCryptors.values) {
+                            runCatching { fc.setKeyIndex(newSlot) }
+                        }
+                    }
+                }
+            }
+            p2pKeyProvider = kp
+            p2pFanout = keyFanout
+            keyFanout.attach(kp)
+        }
+    }
+
+    private fun ensureP2PLocalMediaLocked(audioEnabled: Boolean, videoEnabled: Boolean) {
+        val factory = peerFactory ?: return
+        if (p2pAudioTrack == null && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            val src = factory.createAudioSource(MediaConstraints())
+            val track = factory.createAudioTrack("kymessages-audio", src)
+            track.setEnabled(audioEnabled)
+            p2pAudioSource = src
+            p2pAudioTrack = track
+        } else {
+            p2pAudioTrack?.setEnabled(audioEnabled)
+        }
+        if (videoEnabled && p2pVideoTrack == null && hasPermission(Manifest.permission.CAMERA)) {
+            startP2PCameraLocked(factory)
+        } else {
+            p2pVideoTrack?.setEnabled(videoEnabled)
+        }
+        applyAudioRoute(speakerphoneEnabled)
+    }
+
+    private fun startP2PCameraLocked(factory: PeerConnectionFactory) {
+        val enumerator = Camera2Enumerator(appContext)
+        val deviceName = enumerator.deviceNames.firstOrNull { name ->
+            if (usingFrontCamera) enumerator.isFrontFacing(name) else enumerator.isBackFacing(name)
+        } ?: enumerator.deviceNames.firstOrNull() ?: return
+        val capturer = enumerator.createCapturer(deviceName, null) ?: return
+        val helper = SurfaceTextureHelper.create("KyMessagesCapture", eglBase.eglBaseContext)
+        val src = factory.createVideoSource(capturer.isScreencast)
+        capturer.initialize(helper, appContext, src.capturerObserver)
+        runCatching { capturer.startCapture(640, 480, 24) }
+        val track = factory.createVideoTrack("kymessages-video", src)
+        track.setEnabled(true)
+        p2pCapturer = capturer
+        p2pSurfaceHelper = helper
+        p2pVideoSource = src
+        p2pVideoTrack = track
+    }
+
+    private fun ensureP2PLinkLocked(
+        peerId: String,
+        framed: Boolean,
+        iceServers: List<CallIceServer>,
+        sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+        onIceFailed: () -> Unit,
+    ): P2PLink {
+        val existing = p2pLinks[peerId]
+        if (existing != null && existing.framed == framed) return existing
+        if (existing != null) closeP2PLinkLocked(peerId)
+
+        val factory = peerFactory ?: error("PeerConnectionFactory not initialized")
+        val rtcIce = toWebRtcIceServers(iceServers)
+        val config = PeerConnection.RTCConfiguration(rtcIce).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        }
+
+        lateinit var link: P2PLink
+        val pc = factory.createPeerConnection(
+            config,
+            object : PeerConnection.Observer {
+                override fun onIceCandidate(candidate: IceCandidate?) {
+                    if (candidate == null) return
+                    sendSignal(
+                        peerId,
+                        CallSignalKind.ICE,
+                        JSONObject()
+                            .put("candidate", candidate.sdp)
+                            .put("sdpMid", candidate.sdpMid)
+                            .put("sdpMLineIndex", candidate.sdpMLineIndex),
+                    )
+                }
+
+                override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
+                    when (newState) {
+                        PeerConnection.IceConnectionState.CONNECTED,
+                        PeerConnection.IceConnectionState.COMPLETED,
+                        -> {
+                            link.disconnectTimer?.cancel()
+                            link.disconnectTimer = null
+                        }
+                        PeerConnection.IceConnectionState.FAILED -> onIceFailed()
+                        PeerConnection.IceConnectionState.DISCONNECTED -> {
+                            if (link.disconnectTimer == null) {
+                                link.disconnectTimer = scope.launch {
+                                    delay(8_000L)
+                                    if (p2pLinks[peerId] === link &&
+                                        link.pc.iceConnectionState() == PeerConnection.IceConnectionState.DISCONNECTED
+                                    ) {
+                                        onIceFailed()
+                                    }
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+
+                override fun onTrack(transceiver: RtpTransceiver?) {
+                    val track = transceiver?.receiver?.track() ?: return
+                    if (link.framed) {
+                        runCatching { guardP2PLink(link) }.onFailure { return }
+                    }
+                    if (track is VideoTrack) {
+                        link.remoteVideoTrack = track
+                        updateP2PRenderState()
+                    }
+                }
+
+                override fun onSignalingChange(s: PeerConnection.SignalingState?) = Unit
+                override fun onIceConnectionReceivingChange(b: Boolean) = Unit
+                override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) = Unit
+                override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) = Unit
+                override fun onAddStream(s: MediaStream?) = Unit
+                override fun onRemoveStream(s: MediaStream?) = Unit
+                override fun onDataChannel(dc: DataChannel?) = Unit
+                override fun onRenegotiationNeeded() = Unit
+                override fun onAddTrack(r: RtpReceiver?, streams: Array<out MediaStream>?) = Unit
+            },
+        ) ?: error("Could not create PeerConnection for $peerId")
+
+        link = P2PLink(peerId = peerId, pc = pc, framed = framed)
+        p2pLinks[peerId] = link
+
+        p2pAudioTrack?.let { pc.addTrack(it, listOf("kymessages-stream")) }
+        p2pVideoTrack?.takeIf { p2pVideoEnabled }?.let { pc.addTrack(it, listOf("kymessages-stream")) }
+        if (framed) {
+            runCatching { guardP2PLink(link) }
+        }
+        return link
+    }
+
+    /**
+     * Attaches `FrameCryptor` to every sender and receiver on a member P2P link and enforces VP8-only
+     * video codec preferences (spec §7). Throws if any transceiver cannot be guarded so unencrypted
+     * negotiation never proceeds.
+     */
+    private fun guardP2PLink(link: P2PLink) {
+        if (!link.framed) return
+        val factory = peerFactory ?: error("PeerConnectionFactory missing for FrameCryptor")
+        val kp = p2pKeyProvider ?: error("RawCallKeyProvider missing for FrameCryptor")
+        link.guarded = false
+        val vp8Codecs = factory.getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
+            ?.codecs
+            ?.filter { codec ->
+                codec.mimeType.equals("video/VP8", ignoreCase = true) ||
+                    codec.mimeType.equals("video/rtx", ignoreCase = true) ||
+                    codec.mimeType.equals("video/red", ignoreCase = true) ||
+                    codec.mimeType.equals("video/ulpfec", ignoreCase = true)
+            }
+            .orEmpty()
+        val hasVp8 = vp8Codecs.any { it.mimeType.equals("video/VP8", ignoreCase = true) }
+
+        for (t in link.pc.transceivers) {
+            if (t.isStopped) continue
+            val sender = t.sender
+            val receiver = t.receiver
+            if (t.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && hasVp8 && sender.id() !in link.senderCryptors) {
+                t.setCodecPreferences(vp8Codecs)
+            }
+            val senderKey = sender.id().ifBlank { "sender-${System.identityHashCode(sender)}" }
+            if (senderKey !in link.senderCryptors) {
+                val fc = FrameCryptorFactory.createFrameCryptorForRtpSender(
+                    factory,
+                    sender,
+                    p2pSelfPeerId,
+                    FrameCryptorAlgorithm.AES_GCM,
+                    kp.rtcKeyProvider,
+                ) ?: error("Failed to create sender FrameCryptor")
+                fc.setKeyIndex(kp.currentSendIndex())
+                fc.setEnabled(true)
+                link.senderCryptors[senderKey] = fc
+            }
+            val receiverKey = receiver.id().ifBlank { "receiver-${System.identityHashCode(receiver)}" }
+            if (receiverKey !in link.receiverCryptors) {
+                val fc = FrameCryptorFactory.createFrameCryptorForRtpReceiver(
+                    factory,
+                    receiver,
+                    link.peerId,
+                    FrameCryptorAlgorithm.AES_GCM,
+                    kp.rtcKeyProvider,
+                ) ?: error("Failed to create receiver FrameCryptor")
+                fc.setEnabled(true)
+                link.receiverCryptors[receiverKey] = fc
+            }
+        }
+        link.guarded = true
+    }
+
+    private suspend fun renegotiateP2PLink(
+        link: P2PLink,
+        resendUnanswered: Boolean,
+        sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+    ) {
+        link.negotiationMutex.withLock {
+            if (p2pLinks[link.peerId] !== link) return@withLock
+            if (resendUnanswered && link.pc.remoteDescription != null) return@withLock
+            try {
+                guardP2PLink(link)
+                val desc = if (resendUnanswered && link.pc.localDescription?.type == SessionDescription.Type.OFFER) {
+                    link.pc.localDescription
+                } else {
+                    val offer = createOfferSuspend(link.pc)
+                    setLocalDescriptionSuspend(link.pc, offer)
+                    offer
+                }
+                if (desc != null) {
+                    sendSignal(
+                        link.peerId,
+                        CallSignalKind.OFFER,
+                        JSONObject().put("type", "offer").put("sdp", desc.description),
+                    )
+                }
+            } catch (_: Throwable) {
+                // A subsequent media update or ready notification will retry negotiation.
+            }
+        }
+    }
+
+    private fun flushP2PCandidates(link: P2PLink) {
+        val pending = link.pendingCandidates.toList()
+        link.pendingCandidates.clear()
+        for (c in pending) {
+            runCatching { link.pc.addIceCandidate(c) }
+        }
+    }
+
+    private fun closeP2PLinkLocked(peerId: String) {
+        val link = p2pLinks.remove(peerId) ?: return
+        link.disconnectTimer?.cancel()
+        link.disconnectTimer = null
+        for (fc in link.senderCryptors.values) runCatching { fc.dispose() }
+        for (fc in link.receiverCryptors.values) runCatching { fc.dispose() }
+        link.senderCryptors.clear()
+        link.receiverCryptors.clear()
+        runCatching { link.pc.close() }
+        runCatching { link.pc.dispose() }
+    }
+
+    private fun closeAllP2PLocked() {
+        for (pid in p2pLinks.keys.toList()) {
+            closeP2PLinkLocked(pid)
+        }
+        val kp = p2pKeyProvider
+        p2pKeyProvider = null
+        val fo = p2pFanout
+        p2pFanout = null
+        if (kp != null) {
+            fo?.detach(kp)
+            kp.dispose()
+        }
+        runCatching { p2pCapturer?.stopCapture() }
+        runCatching { p2pCapturer?.dispose() }
+        p2pCapturer = null
+        runCatching { p2pSurfaceHelper?.dispose() }
+        p2pSurfaceHelper = null
+        runCatching { p2pVideoTrack?.dispose() }
+        p2pVideoTrack = null
+        runCatching { p2pVideoSource?.dispose() }
+        p2pVideoSource = null
+        runCatching { p2pAudioTrack?.dispose() }
+        p2pAudioTrack = null
+        runCatching { p2pAudioSource?.dispose() }
+        p2pAudioSource = null
+        runCatching { peerFactory?.dispose() }
+        peerFactory = null
+        updateP2PRenderState()
+    }
+
+    private fun collectP2PRemoteTracks(): Map<String, VideoTrack> {
+        val out = LinkedHashMap<String, VideoTrack>()
+        for ((pid, link) in p2pLinks) {
+            link.remoteVideoTrack?.let { out[pid] = it }
+        }
+        return out
+    }
+
+    private fun updateP2PRenderState() {
+        if (sfuRoom != null) return
+        _renderState.update {
+            it.copy(
+                localVideoTrack = p2pVideoTrack.takeIf { p2pVideoEnabled },
+                remoteVideoTracks = collectP2PRemoteTracks(),
+                remoteScreenTracks = emptyMap(),
+            )
+        }
+    }
+
+    // =========================================================================
+    // Local controls (audio, video, camera switch, speaker)
+    // =========================================================================
+
+    override suspend fun setLocalAudioEnabled(enabled: Boolean) {
+        mediaMutex.withLock {
+            p2pAudioEnabled = enabled
+            val room = sfuRoom
+            if (room != null) {
+                if (!enabled || hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                    runCatching { room.localParticipant.setMicrophoneEnabled(enabled) }
+                    sfuKeyProvider?.let { kp ->
+                        RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
+                    }
+                }
+            } else {
+                p2pAudioTrack?.setEnabled(enabled)
+            }
+        }
+    }
+
+    override suspend fun setLocalVideoEnabled(enabled: Boolean) = mediaMutex.withLock {
+        p2pVideoEnabled = enabled
+        val room = sfuRoom
+        if (room != null) {
+            if (!enabled || hasPermission(Manifest.permission.CAMERA)) {
+                runCatching { room.localParticipant.setCameraEnabled(enabled) }
+                sfuKeyProvider?.let { kp ->
+                    RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
+                }
+                syncSfuRenderTracks(room)
+            }
+        } else {
+            val factory = peerFactory
+            if (enabled && p2pVideoTrack == null && factory != null && hasPermission(Manifest.permission.CAMERA)) {
+                startP2PCameraLocked(factory)
+                val track = p2pVideoTrack
+                val sendSig = p2pSendSignal
+                if (track != null) {
+                    for (link in p2pLinks.values) {
+                        link.pc.addTrack(track, listOf("kymessages-stream"))
+                        if (link.framed) runCatching { guardP2PLink(link) }
+                        if (sendSig != null) {
+                            scope.launch { renegotiateP2PLink(link, resendUnanswered = false, sendSignal = sendSig) }
+                        }
+                    }
+                }
+            } else {
+                p2pVideoTrack?.setEnabled(enabled)
+            }
+            updateP2PRenderState()
+        }
+    }
+
+    override suspend fun switchCamera() = mediaMutex.withLock {
+        usingFrontCamera = !usingFrontCamera
+        val room = sfuRoom
+        if (room != null) {
+            val cam = room.localParticipant.videoTrackPublications
+                .firstOrNull { (pub, _) -> pub.source == Track.Source.CAMERA }
+                ?.second as? LocalVideoTrack
+            runCatching { cam?.switchCamera() }
+        } else {
+            runCatching { p2pCapturer?.switchCamera(null) }
+        }
+        _renderState.update { it.copy(usingFrontCamera = usingFrontCamera) }
+    }
+
+    override fun setSpeakerphoneEnabled(enabled: Boolean) {
+        speakerphoneEnabled = enabled
+        applyAudioRoute(enabled)
+        _renderState.update { it.copy(speakerphoneEnabled = enabled) }
+    }
+
+    private fun applyAudioRoute(speaker: Boolean) {
+        val am = audioManager ?: return
+        runCatching {
+            val devices = am.availableCommunicationDevices
+            val target = if (speaker) {
+                devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            } else {
+                devices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                } ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+            }
+            if (target != null) {
+                am.setCommunicationDevice(target)
+            } else if (!speaker) {
+                am.clearCommunicationDevice()
+            }
+        }
+    }
+
+    override suspend fun close() = mediaMutex.withLock {
+        disconnectSfuLocked()
+        closeAllP2PLocked()
+        restoreAudioSession()
+        runCatching { eglBase.release() }
+        scope.cancel()
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun toWebRtcIceServers(servers: List<CallIceServer>): List<PeerConnection.IceServer> =
+        servers.mapNotNull { srv ->
+            if (srv.urls.isEmpty()) return@mapNotNull null
+            val b = PeerConnection.IceServer.builder(srv.urls)
+            if (!srv.username.isNullOrBlank()) b.setUsername(srv.username)
+            if (!srv.credential.isNullOrBlank()) b.setPassword(srv.credential)
+            b.createIceServer()
+        }
+
+    private suspend fun createOfferSuspend(pc: PeerConnection): SessionDescription =
+        suspendCancellableCoroutine { cont ->
+            pc.createOffer(
+                object : SimpleSdpObserver() {
+                    override fun onCreateSuccess(desc: SessionDescription?) {
+                        if (desc != null && cont.isActive) cont.resume(desc)
+                        else if (cont.isActive) cont.resumeWithException(IllegalStateException("Empty SDP offer"))
+                    }
+
+                    override fun onCreateFailure(err: String?) {
+                        if (cont.isActive) cont.resumeWithException(IllegalStateException(err ?: "createOffer failed"))
+                    }
+                },
+                MediaConstraints().apply {
+                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+                },
+            )
+        }
+
+    private suspend fun createAnswerSuspend(pc: PeerConnection): SessionDescription =
+        suspendCancellableCoroutine { cont ->
+            pc.createAnswer(
+                object : SimpleSdpObserver() {
+                    override fun onCreateSuccess(desc: SessionDescription?) {
+                        if (desc != null && cont.isActive) cont.resume(desc)
+                        else if (cont.isActive) cont.resumeWithException(IllegalStateException("Empty SDP answer"))
+                    }
+
+                    override fun onCreateFailure(err: String?) {
+                        if (cont.isActive) cont.resumeWithException(IllegalStateException(err ?: "createAnswer failed"))
+                    }
+                },
+                MediaConstraints(),
+            )
+        }
+
+    private suspend fun setLocalDescriptionSuspend(pc: PeerConnection, desc: SessionDescription) =
+        suspendCancellableCoroutine<Unit> { cont ->
+            pc.setLocalDescription(
+                object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+
+                    override fun onSetFailure(err: String?) {
+                        if (cont.isActive) cont.resumeWithException(IllegalStateException(err ?: "setLocalDescription failed"))
+                    }
+                },
+                desc,
+            )
+        }
+
+    private suspend fun setRemoteDescriptionSuspend(pc: PeerConnection, desc: SessionDescription) =
+        suspendCancellableCoroutine<Unit> { cont ->
+            pc.setRemoteDescription(
+                object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+
+                    override fun onSetFailure(err: String?) {
+                        if (cont.isActive) cont.resumeWithException(IllegalStateException(err ?: "setRemoteDescription failed"))
+                    }
+                },
+                desc,
+            )
+        }
+
+    private open class SimpleSdpObserver : SdpObserver {
+        override fun onCreateSuccess(desc: SessionDescription?) = Unit
+        override fun onSetSuccess() = Unit
+        override fun onCreateFailure(err: String?) = Unit
+        override fun onSetFailure(err: String?) = Unit
+    }
+
+    companion object {
+        private val webrtcInitialized = AtomicBoolean(false)
+    }
+}
