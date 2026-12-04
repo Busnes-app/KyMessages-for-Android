@@ -3395,4 +3395,103 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun newerEpochSfuCallStateCancelsPendingP2PStepDown() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_obsolete_stepdown",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            val disconnectsBefore = media.sfuDisconnects
+
+            val connectEntered = CompletableDeferred<Set<String>>()
+            val connectGate = CompletableDeferred<Boolean>()
+            media.p2pConnectEntered = connectEntered
+            media.p2pConnectGate = connectGate
+
+            coord.handleMigrate(
+                CallMigratePayload(
+                    callId = "call_obsolete_stepdown",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "step_down",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals(setOf("bob"), withTimeout(5_000L) { connectEntered.await() })
+            assertTrue(coord.currentSnapshot().migrating)
+
+            // A newer epoch-3 SFU CallState arrives while the epoch-2 P2P handoff is awaiting ICE.
+            coord.handleCallStateSync(
+                CallState(
+                    callId = "call_obsolete_stepdown",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 3,
+                    sfuSticky = true,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                ),
+            )
+
+            // Completing the obsolete epoch-2 ICE gate must NOT disconnect SFU or send call_migrated.
+            connectGate.complete(true)
+            // Synchronize through transitionMutex with a no-op epoch-3 CallState instead of sleeping.
+            coord.handleCallStateSync(
+                CallState(
+                    callId = "call_obsolete_stepdown",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 3,
+                    sfuSticky = true,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                ),
+            )
+
+            val snap = coord.currentSnapshot()
+            assertEquals("Obsolete epoch-2 step-down must not leave SFU_LIVEKIT", CallMode.SFU_LIVEKIT, snap.mode)
+            assertFalse("Migrating banner must clear after obsolete step-down is cancelled", snap.migrating)
+            assertEquals("Obsolete step-down must never disconnect SFU", disconnectsBefore, media.sfuDisconnects)
+            assertTrue("Obsolete step-down must close candidate P2P links", media.p2pCloses >= 1)
+            assertTrue("Obsolete step-down must not send call_migrated for epoch 2", transport.migratedEpochs.isEmpty())
+        } finally {
+            coord.dispose()
+        }
+    }
 }

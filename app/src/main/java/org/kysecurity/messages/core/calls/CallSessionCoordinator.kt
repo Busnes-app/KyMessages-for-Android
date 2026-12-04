@@ -693,12 +693,20 @@ class CallSessionCoordinator(
             onEnded()
             return
         }
-        stateLock.withLock {
+        val obsoleteStepDown = stateLock.withLock {
             if (state.epoch > epoch) {
                 epoch = state.epoch
             }
             sfuSticky = state.sfuSticky
             if (state.sfuAvailable) sfuAvailable = true
+            pendingP2PStepDown?.let { it.epoch < epoch } == true
+        }
+        if (obsoleteStepDown) {
+            cancelPendingP2PStepDown(closeP2P = true)
+            stateLock.withLock {
+                migrating = false
+                migrationReason = ""
+            }
         }
         syncPeersMeta(state.peers)
         syncRelayE2EE()
@@ -1206,7 +1214,8 @@ class CallSessionCoordinator(
                     callId != cId ||
                     mode != CallMode.SFU_LIVEKIT ||
                     cur == null ||
-                    cur.token != token
+                    cur.token != token ||
+                    cur.epoch < epoch
                 ) {
                     null
                 } else {
