@@ -1727,4 +1727,72 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun delayedActiveCallStateForPreviousCallIdIsRejected() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val replacementJoin = CallJoinResponse(
+                callWsPath = null, // shared socket
+                callId = "call_new_2",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(replacementJoin, InitialCallMedia(audio = true, video = false))
+
+            // Deliver a delayed ACTIVE CallState from the previous call in the same room.
+            coord.handleCallStateSync(
+                CallState(
+                    callId = "call_old_1",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.P2P_MESH,
+                    epoch = 5,
+                    sfuSticky = true,
+                    sfuAvailable = false,
+                    livekitUrl = null,
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("charlie", "Charlie")),
+                ),
+            )
+
+            val snap = coord.currentSnapshot()
+            assertEquals("Delayed active state from previous call must not replace callId", "call_new_2", snap.callId)
+            assertEquals("Delayed active state from previous call must not replace roster", setOf("alice", "bob"), snap.tiles.map { it.id }.toSet())
+
+            // Subsequent signals for call_new_2 must still be accepted.
+            coord.handleSignalSync(
+                CallSignal(
+                    callId = "call_new_2",
+                    roomId = "room_1",
+                    fromPeerId = "bob",
+                    toPeerId = "alice",
+                    kind = CallSignalKind.ICE,
+                    payload = JSONObject().put("candidate", "candidate:1 1 udp 1 127.0.0.1 9 typ host"),
+                ),
+            )
+            assertEquals("Signals for current call must still be processed", 1, media.p2pSignalsHandled)
+        } finally {
+            coord.dispose()
+        }
+    }
 }

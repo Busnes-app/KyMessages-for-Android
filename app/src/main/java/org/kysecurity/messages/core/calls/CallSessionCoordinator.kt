@@ -469,46 +469,34 @@ class CallSessionCoordinator(
             if (disposed || (roomId.isNotEmpty() && state.roomId != roomId)) {
                 return PreStateAction.CONTINUE
             }
-            if (roomSocket != null && state.callId != callId) {
+            if (callId.isEmpty() || state.callId != callId || state.epoch < epoch) {
                 return PreStateAction.CONTINUE
             }
-            if (callId.isNotEmpty() && state.callId == callId && state.epoch < epoch) {
-                return PreStateAction.CONTINUE
-            }
-            if (callId.isNotEmpty() && state.callId != callId && (state.ended || !state.active)) {
-                return PreStateAction.CONTINUE
-            }
-            val relayedUnencryptedOrHeld = crypto != null &&
-                callId.isNotEmpty() &&
-                state.callId != callId &&
-                ((sfuConnected && !relayE2EE) || heldRelay != null || relayCall.isNotEmpty())
-            if (state.ended || !state.active || relayedUnencryptedOrHeld) {
+            if (state.ended || !state.active) {
                 endNow = true
                 return@withLock
             }
-            if (callId.isNotEmpty() && state.callId == callId) {
-                val incomingByPeer = state.peers.associateBy { it.peerKey }
-                val departed = LinkedHashSet<String>()
-                for ((pid, prev) in peersMeta) {
-                    if (isSelfPeer(prev)) continue
-                    val cur = incomingByPeer[pid]
-                    if (cur == null || cur.userId != prev.userId) {
-                        departed += pid
-                    }
+            val incomingByPeer = state.peers.associateBy { it.peerKey }
+            val departed = LinkedHashSet<String>()
+            for ((pid, prev) in peersMeta) {
+                if (isSelfPeer(prev)) continue
+                val cur = incomingByPeer[pid]
+                if (cur == null || cur.userId != prev.userId) {
+                    departed += pid
                 }
-                if (departed.isNotEmpty()) {
-                    departedPeers = departed
-                    val k = callKeys
-                    if (k != null && k.callId == callId) {
-                        val mems = LinkedHashMap<String, String>()
-                        for (p in state.peers) {
-                            if (!isSelfPeer(p) && !p.isGuest) {
-                                mems[p.peerKey] = p.userId
-                            }
+            }
+            if (departed.isNotEmpty()) {
+                departedPeers = departed
+                val k = callKeys
+                if (k != null && k.callId == callId) {
+                    val mems = LinkedHashMap<String, String>()
+                    for (p in state.peers) {
+                        if (!isSelfPeer(p) && !p.isGuest) {
+                            mems[p.peerKey] = p.userId
                         }
-                        keysToRevoke = k
-                        nextMembers = mems
                     }
+                    keysToRevoke = k
+                    nextMembers = mems
                 }
             }
         }
@@ -557,20 +545,10 @@ class CallSessionCoordinator(
             if (disposed || (roomId.isNotEmpty() && state.roomId != roomId)) {
                 return@withLock true to false
             }
-            if (roomSocket != null && state.callId != callId) {
+            if (callId.isEmpty() || state.callId != callId || state.epoch < epoch) {
                 return@withLock true to false
             }
-            if (callId.isNotEmpty() && state.callId == callId && state.epoch < epoch) {
-                return@withLock true to false
-            }
-            if (callId.isNotEmpty() && state.callId != callId && (state.ended || !state.active)) {
-                return@withLock true to false
-            }
-            val relayedUnencryptedOrHeld = crypto != null &&
-                callId.isNotEmpty() &&
-                state.callId != callId &&
-                ((sfuConnected && !relayE2EE) || heldRelay != null || relayCall.isNotEmpty())
-            false to (state.ended || !state.active || relayedUnencryptedOrHeld)
+            false to (state.ended || !state.active)
         }
         if (ignore) return
         if (shouldEnd) {
@@ -579,10 +557,7 @@ class CallSessionCoordinator(
             return
         }
         stateLock.withLock {
-            if (state.callId != callId) {
-                callId = state.callId
-                epoch = state.epoch
-            } else if (state.epoch > epoch) {
+            if (state.epoch > epoch) {
                 epoch = state.epoch
             }
             sfuSticky = state.sfuSticky
