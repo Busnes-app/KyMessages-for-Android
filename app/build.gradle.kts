@@ -187,6 +187,10 @@ dependencies {
     implementation(libs.zxing.embedded)
     // HKDF, X-Wing (ML-KEM-768 + X25519), HybridSig (ML-DSA-65 + Ed25519), and TLS pins.
     implementation(libs.bouncycastle.bcprov)
+    // E2EE voice/video calls (LiveKit SFU + bundled WebRTC FrameCryptor; Apache 2.0, no Play Services).
+    implementation(libs.livekit.android)
+    // Shared with livekit-android for authenticated WebSocket call signalling and custom CertFloor TLS.
+    implementation(libs.okhttp)
 
     androidTestImplementation("androidx.test:core:1.7.0")
     androidTestImplementation("androidx.test:runner:1.7.0")

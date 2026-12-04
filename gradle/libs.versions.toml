@@ -15,6 +15,8 @@ zxingEmbedded = "4.3.0"
 orgJson = "20260814"
 # BouncyCastle provides HKDF/X-Wing/ML-DSA-65/Ed25519 and is the floor for AGP transitives.
 bouncycastle = "1.87"
+livekit = "2.31.0"
+okhttp = "4.12.0"
 commonsLang3 = "3.22.0"
 httpclient = "4.5.14"
 jose4j = "0.9.7"
@@ -44,6 +46,8 @@ zxing-embedded = { group = "com.journeyapps", name = "zxing-android-embedded", v
 # Android ships org.json; JVM unit tests need the real implementation instead of the stub.
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 bouncycastle-bcprov = { group = "org.bouncycastle", name = "bcprov-jdk18on", version.ref = "bouncycastle" }
+livekit-android = { group = "io.livekit", name = "livekit-android", version.ref = "livekit" }
+okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 # Tests only: certificates for the local TLS server.
 bouncycastle-bcpkix = { group = "org.bouncycastle", name = "bcpkix-jdk18on", version.ref = "bouncycastle" }
 floor-bcprov = { group = "org.bouncycastle", name = "bcprov-jdk18on", version.ref = "bouncycastle" }
