@@ -257,6 +257,8 @@ class CallSessionCoordinator(
     private var relayE2EE = false
     private var relayAccess: Pair<String, String>? = null
     private var relayCall = ""
+    private var nextSfuConnectionId = 0L
+    private var activeSfuConnectionId = 0L
 
     // KM-1 consent state: per call ID only, never carries over to a new call.
     private var withoutE2EE = ""
@@ -457,7 +459,7 @@ class CallSessionCoordinator(
         if (stateLock.withLock { disposed }) return
         val prevRelay = stateLock.withLock {
             if (mode == CallMode.SFU_LIVEKIT && sfuConnected && media.isSfuConnected() && relayAccess != null) {
-                Triple(relayAccess!!, appliedSfuEpoch, relayE2EE)
+                Data4(relayAccess!!, appliedSfuEpoch, relayE2EE, activeSfuConnectionId)
             } else {
                 null
             }
@@ -520,11 +522,12 @@ class CallSessionCoordinator(
                 val targetEpoch = resp.epoch
                 val keepExistingRelay = prevRelay != null &&
                     media.isSfuConnected() &&
-                    prevRelay.first == (lkUrl to lkToken) &&
+                    prevRelay.a == (lkUrl to lkToken) &&
                     stateLock.withLock { relayE2EE == sfuE2EELocked() }
                 if (keepExistingRelay) {
                     stateLock.withLock {
                         sfuConnected = true
+                        activeSfuConnectionId = prevRelay.d
                         if (targetEpoch > appliedSfuEpoch) appliedSfuEpoch = targetEpoch
                     }
                     media.closeAllP2P()
@@ -568,9 +571,10 @@ class CallSessionCoordinator(
                 stateLock.withLock {
                     mode = CallMode.SFU_LIVEKIT
                     sfuConnected = true
-                    relayAccess = prevRelay.first
-                    appliedSfuEpoch = prevRelay.second
-                    relayE2EE = prevRelay.third
+                    relayAccess = prevRelay.a
+                    appliedSfuEpoch = prevRelay.b
+                    relayE2EE = prevRelay.c
+                    activeSfuConnectionId = prevRelay.d
                     protectIpPending = false
                     notice = "Signalling reconnected, but relay refresh failed — keeping current connection."
                 }
@@ -973,7 +977,7 @@ class CallSessionCoordinator(
             val (alreadySfu, prevRelay) = stateLock.withLock {
                 val active = mode == CallMode.SFU_LIVEKIT && sfuConnected
                 val prev = if (active && relayAccess != null) {
-                    Triple(relayAccess!!, appliedSfuEpoch, relayE2EE)
+                    Data4(relayAccess!!, appliedSfuEpoch, relayE2EE, activeSfuConnectionId)
                 } else {
                     null
                 }
@@ -1045,16 +1049,17 @@ class CallSessionCoordinator(
                     if (media.isSfuConnected()) {
                         stateLock.withLock {
                             sfuConnected = true
-                            relayAccess = prevRelay.first
-                            appliedSfuEpoch = prevRelay.second
-                            relayE2EE = prevRelay.third
+                            relayAccess = prevRelay.a
+                            appliedSfuEpoch = prevRelay.b
+                            relayE2EE = prevRelay.c
+                            activeSfuConnectionId = prevRelay.d
                         }
                     } else {
                         val restored = runCatching {
                             connectSfuForCurrentCall(
-                                url = prevRelay.first.first,
-                                token = prevRelay.first.second,
-                                targetEpoch = prevRelay.second,
+                                url = prevRelay.a.first,
+                                token = prevRelay.a.second,
+                                targetEpoch = prevRelay.b,
                                 preserveExistingOnFailure = false,
                             )
                         }.isSuccess && media.isSfuConnected()
@@ -1581,16 +1586,17 @@ class CallSessionCoordinator(
             val retrySfu: suspend () -> Unit = {
                 connectSfuForCurrentCall(url, token, targetEpoch, preserveExistingOnFailure = false)
             }
-            val (e2ee, mayDrop, selfId, ice, fanout, a, v, mediaVer) = stateLock.withLock {
-                Data8(
+            val (a, v, mediaVer) = mediaToggleMutex.withLock {
+                stateLock.withLock { Triple(audioEnabled, videoEnabled, mediaStateVersion) }
+            }
+            val (e2ee, mayDrop, selfId, ice, fanout, connId) = stateLock.withLock {
+                Data6(
                     sfuE2EELocked(),
                     mayDropE2EELocked(),
                     myPeerId,
                     iceServers,
                     keyFanout,
-                    audioEnabled,
-                    videoEnabled,
-                    mediaStateVersion,
+                    ++nextSfuConnectionId,
                 )
             }
             if (!e2ee && !mayDrop) {
@@ -1613,7 +1619,7 @@ class CallSessionCoordinator(
                 videoEnabled = v,
                 mediaVersion = mediaVer,
                 onDisconnected = { reason ->
-                    handleSfuDisconnected(targetCallId, url, token, targetEpoch, reason)
+                    handleSfuDisconnected(connId, targetCallId, url, token, reason)
                 },
             )
             if (gone()) {
@@ -1625,6 +1631,7 @@ class CallSessionCoordinator(
                 relayE2EE = e2ee
                 relayAccess = url to token
                 sfuConnected = true
+                activeSfuConnectionId = connId
                 if (targetEpoch > appliedSfuEpoch) appliedSfuEpoch = targetEpoch
                 !sfuE2EELocked() && !mayDropE2EELocked() && e2ee
             }
@@ -1642,27 +1649,27 @@ class CallSessionCoordinator(
     }
 
     private fun handleSfuDisconnected(
+        disconnectedConnId: Long,
         disconnectedCallId: String,
         disconnectedUrl: String,
         disconnectedToken: String,
-        disconnectedEpoch: Int,
         reason: String,
     ) {
         scope.launch {
             transitionMutex.withLock {
-                val shouldRecover = stateLock.withLock {
+                val (shouldRecover, reconnectEpoch) = stateLock.withLock {
                     if (disposed ||
                         callId != disconnectedCallId ||
                         mode != CallMode.SFU_LIVEKIT ||
                         media.isSfuConnected() ||
-                        relayAccess != (disconnectedUrl to disconnectedToken) ||
-                        appliedSfuEpoch != disconnectedEpoch
+                        activeSfuConnectionId != disconnectedConnId
                     ) {
-                        false
+                        false to 0
                     } else {
                         sfuConnected = false
+                        activeSfuConnectionId = 0L
                         notice = "Relay connection lost — reconnecting…"
-                        true
+                        true to appliedSfuEpoch.coerceAtLeast(epoch)
                     }
                 }
                 if (!shouldRecover) return@withLock
@@ -1675,7 +1682,7 @@ class CallSessionCoordinator(
                         connectSfuForCurrentCall(
                             url = disconnectedUrl,
                             token = disconnectedToken,
-                            targetEpoch = disconnectedEpoch,
+                            targetEpoch = reconnectEpoch,
                             preserveExistingOnFailure = false,
                         )
                         stateLock.withLock {
@@ -1772,6 +1779,7 @@ class CallSessionCoordinator(
             val c = sfuConnected || relayCall.isNotEmpty()
             sfuConnected = false
             relayE2EE = false
+            activeSfuConnectionId = 0L
             c
         }
         if (shouldDisconnect) {

@@ -3211,4 +3211,102 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun signallingReconnectAtNewerEpochWithUnchangedRelayStillRecoversOnSubsequentSfuDisconnect() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val recovered = CompletableDeferred<Unit>()
+        var rejoinCalls = 0
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            rejoin = { _, _, _, _ ->
+                rejoinCalls++
+                if (rejoinCalls == 1) {
+                    // Signalling reconnect returns UNCHANGED relay credentials at a newer epoch (epoch 2).
+                    CallJoinResponse(
+                        callWsPath = null,
+                        callId = "call_same_relay_new_epoch",
+                        roomId = "room_1",
+                        peerId = "alice",
+                        mode = CallMode.SFU_LIVEKIT,
+                        epoch = 2,
+                        sfuSticky = true,
+                        iceServers = emptyList(),
+                        livekitUrl = "wss://lk-same.example",
+                        livekitToken = "tok_same",
+                        livekitRoom = "r1",
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                    )
+                } else {
+                    // Subsequent SFU disconnect recovery returns a fresh relay at epoch 3.
+                    CallJoinResponse(
+                        callWsPath = null,
+                        callId = "call_same_relay_new_epoch",
+                        roomId = "room_1",
+                        peerId = "alice",
+                        mode = CallMode.SFU_LIVEKIT,
+                        epoch = 3,
+                        sfuSticky = true,
+                        iceServers = emptyList(),
+                        livekitUrl = "wss://lk-recovered.example",
+                        livekitToken = "tok_recovered",
+                        livekitRoom = "r2",
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                    )
+                }
+            },
+            onChange = { snap ->
+                if (rejoinCalls >= 2 &&
+                    media.sfuEndpoints.lastOrNull() == ("wss://lk-recovered.example" to "tok_recovered") &&
+                    snap.notice.isEmpty() &&
+                    !recovered.isCompleted
+                ) {
+                    recovered.complete(Unit)
+                }
+            },
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_same_relay_new_epoch",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk-same.example",
+                livekitToken = "tok_same",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            val disconnectsBefore = media.sfuDisconnects
+            assertEquals(listOf("wss://lk-same.example" to "tok_same"), media.sfuEndpoints.toList())
+
+            // Reconnect signalling with unchanged relay credentials at epoch 2 -> keeps live SFU intact.
+            coord.handleSharedSocketReconnect()
+            assertEquals(1, rejoinCalls)
+            assertEquals("Retained relay must not be disconnected", disconnectsBefore, media.sfuDisconnects)
+            assertEquals(1, media.sfuEndpoints.size)
+
+            // Now the retained SFU connection drops unexpectedly -> recovery MUST still trigger!
+            media.simulateUnexpectedSfuDisconnect("SERVER_SHUTDOWN")
+            withTimeout(5_000L) { recovered.await() }
+
+            assertEquals(2, rejoinCalls)
+            assertTrue("Recovered SFU must be connected", media.isSfuConnected())
+            assertEquals("wss://lk-recovered.example" to "tok_recovered", media.sfuEndpoints.last())
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+        } finally {
+            coord.dispose()
+        }
+    }
 }
