@@ -91,12 +91,29 @@ fun floorTls(
     private var last: Pair<String?, SSLSocketFactory>? = null
 
     override fun secure(conn: HttpsURLConnection, pin: String?) {
-        val factory = last?.takeIf { it.first == pin }?.second ?: SSLContext.getInstance("TLS").run {
-            init(null, arrayOf(FloorTrustManager(base, validate, pin)), null)
-            socketFactory.also { last = pin to it }
+        val factory = last?.takeIf { it.first == pin }?.second ?: floorSocketFactory(base, validate, pin).first.also {
+            last = pin to it
         }
         conn.sslSocketFactory = factory
     }
+}
+
+/**
+ * Builds an [SSLSocketFactory] and [X509TrustManager] pair enforcing [CertFloor] and optional
+ * leaf certificate pinning, suitable for `OkHttpClient.Builder.sslSocketFactory` (WebSocket
+ * signalling and LiveKit SFU connections).
+ */
+fun floorSocketFactory(
+    base: X509TrustManager,
+    validate: (Array<X509Certificate>, String) -> List<X509Certificate>,
+    pin: String? = null,
+): Pair<SSLSocketFactory, X509TrustManager> {
+    val tm = FloorTrustManager(base, validate, pin)
+    val factory = SSLContext.getInstance("TLS").run {
+        init(null, arrayOf(tm), null)
+        socketFactory
+    }
+    return factory to tm
 }
 
 private class FloorTrustManager(

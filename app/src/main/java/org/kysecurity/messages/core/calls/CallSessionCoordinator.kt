@@ -1,0 +1,1057 @@
+package org.kysecurity.messages.core.calls
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+data class InitialCallMedia(
+    val audio: Boolean = true,
+    val video: Boolean = false,
+    val protectIp: Boolean = false,
+)
+
+/**
+ * Native media transport abstraction (implemented on Android with `io.livekit:livekit-android`
+ * `Room` + `FrameCryptor` for SFU and `livekit.org.webrtc.PeerConnection` + `FrameCryptorFactory`
+ * for P2P, and mocked/faked in pure-JVM tests).
+ */
+interface CallMediaBackend {
+    /**
+     * Connects to the LiveKit SFU. When [e2ee] is true, encryption MUST be enabled before
+     * any track is published and [keyFanout] receives the SFU [CallKeySink] (and detaches on disconnect).
+     */
+    suspend fun connectSfu(
+        url: String,
+        token: String,
+        myPeerId: String,
+        iceServers: List<CallIceServer>,
+        e2ee: Boolean,
+        keyFanout: KeyFanout?,
+        audioEnabled: Boolean,
+        videoEnabled: Boolean,
+    )
+
+    suspend fun disconnectSfu()
+
+    /**
+     * Reconciles P2P links for [peers]. Each entry in [framedPeerIds] MUST attach FrameCryptor
+     * before SDP negotiation and negotiate VP8-only video. Peers in [unencryptedPeerIds] are
+     * guest links (DTLS-SRTP only, allowed only after explicit user consent). Any peer whose
+     * framed/unencrypted class changes MUST replace its link rather than reuse it.
+     */
+    suspend fun reconcileP2P(
+        myPeerId: String,
+        roomId: String,
+        callId: String,
+        peers: List<CallPeer>,
+        framedPeerIds: Set<String>,
+        unencryptedPeerIds: Set<String>,
+        forceOfferPeerIds: Set<String> = emptySet(),
+        iceServers: List<CallIceServer>,
+        keyFanout: KeyFanout?,
+        audioEnabled: Boolean,
+        videoEnabled: Boolean,
+        sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+        onIceFailed: () -> Unit,
+    )
+
+    suspend fun handleP2PSignal(
+        fromPeerId: String,
+        kind: CallSignalKind,
+        payload: Any?,
+        framed: Boolean,
+        sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+    )
+
+    suspend fun resendUnansweredP2POffers(
+        myPeerId: String,
+        peers: List<CallPeer>,
+        sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+    )
+
+    suspend fun closeAllP2P()
+
+    /** Returns true when every active P2P link currently has FrameCryptor attached and enabled. */
+    fun allActiveP2PLinksGuarded(): Boolean
+
+    suspend fun setLocalAudioEnabled(enabled: Boolean)
+    suspend fun setLocalVideoEnabled(enabled: Boolean)
+    suspend fun switchCamera()
+    fun setSpeakerphoneEnabled(enabled: Boolean)
+    suspend fun close()
+}
+
+/**
+ * Pure-JVM hybrid call state machine matching `KyMessages-Native/web/src/rtc/hybridCall.ts`
+ * (spec §7 + KM-1 + E6 PR 2):
+ *
+ * - Per-sender `kymessages.call_key.v3` keys with departure barrier (`CallKeys`) fanned out to
+ *   both P2P and SFU `FrameCryptor` sinks (`KeyFanout`).
+ * - Member-only SFU calls are E2EE and require no consent (including Hide IP).
+ * - Guests (P2P or SFU relay with a guest present) fail closed behind explicit per-call
+ *   "Continue without end-to-end encryption?" consent, rechecked against the live roster at
+ *   connection time. When the last guest leaves, the call reconnects encrypted automatically.
+ * - Incompatible `kymessages.call_key.v2` clients are refused explicitly with [CryptoEngine.OLD_CALL_CLIENT].
+ * - Derived [CallEncryption] status reflects the actual active links/relay.
+ */
+class CallSessionCoordinator(
+    private val localUserId: String,
+    private val localDisplayName: String,
+    private val isGuest: Boolean,
+    private val sfuAvailableInitial: Boolean,
+    private val crypto: CallCrypto?,
+    private val media: CallMediaBackend,
+    private val sharedSocket: () -> CallSignalTransport?,
+    private val openRoomSocketFactory: ((path: String, onEvent: (CallWireEvent) -> Unit, onReconnect: () -> Unit, onRevoked: () -> Unit) -> CallSignalTransport)? = null,
+    private val rejoin: (suspend (audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) -> CallJoinResponse)? = null,
+    private val onChange: (CallSnapshot) -> Unit,
+    private val onEnded: () -> Unit = {},
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val protectIpTimeoutMs: Long = 10_000L,
+    private val roomSocketConnectTimeoutMs: Long = 10_000L,
+    parentScope: CoroutineScope? = null,
+) {
+    private val stateLock = ReentrantLock()
+    private val transitionMutex = Mutex()
+    private val ownedScope = parentScope == null
+    private val scope = parentScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var callId = ""
+    private var roomId = ""
+    private var myPeerId = localUserId
+    private var mode = CallMode.P2P_MESH
+    private var sfuSticky = false
+    private var sfuAvailable = sfuAvailableInitial
+    private var migrating = false
+    private var migrationReason = ""
+    private var notice = ""
+    private var startedAtMs = clockMs()
+    private var epoch = 0
+
+    private var audioEnabled = true
+    private var videoEnabled = false
+    private var screenShareEnabled = false
+    private var protectIp = false
+    private var protectIpPending = false
+    private var protectIpTimerJob: Job? = null
+
+    private var iceServers: List<CallIceServer> = emptyList()
+    private val peersMeta = LinkedHashMap<String, CallPeer>()
+
+    private var keyFanout: KeyFanout? = null
+    private var callKeys: CallKeys? = null
+
+    private var sfuConnected = false
+    private var relayE2EE = false
+    private var relayAccess: Pair<String, String>? = null
+    private var relayCall = ""
+
+    // KM-1 consent state: per call ID only, never carries over to a new call.
+    private var withoutE2EE = ""
+    private var heldRelay: (suspend () -> Unit)? = null
+    private val heldGuests = LinkedHashSet<String>()
+
+    private var roomSocket: CallSignalTransport? = null
+    private var mediaReady = false
+    private var disposed = false
+
+    private fun signalSocket(): CallSignalTransport? = stateLock.withLock { roomSocket } ?: sharedSocket()
+
+    private fun isSelfPeer(peer: CallPeer): Boolean =
+        peer.peerKey == myPeerId || peer.userId == localUserId
+
+    private fun hasGuestsLocked(): Boolean =
+        peersMeta.values.any { it.isGuest && !isSelfPeer(it) }
+
+    private fun mayDropE2EELocked(): Boolean =
+        crypto == null || (callId.isNotEmpty() && withoutE2EE == callId)
+
+    private fun sfuE2EELocked(): Boolean =
+        crypto != null && !hasGuestsLocked()
+
+    suspend fun start(joinResp: CallJoinResponse, initialMedia: InitialCallMedia) {
+        transitionMutex.withLock {
+            if (disposed) return
+            var effectiveJoin = joinResp
+            stateLock.withLock {
+                roomId = joinResp.roomId
+                if (crypto != null && keyFanout == null) {
+                    keyFanout = KeyFanout()
+                }
+            }
+
+            if (!joinResp.callWsPath.isNullOrBlank()) {
+                val opener = openRoomSocketFactory ?: error("Room call socket factory unavailable")
+                val rejoinFn = rejoin ?: error("Call reconnect is unavailable")
+                try {
+                    openRoomSocket(joinResp.callWsPath, opener)
+                    if (disposed) return
+                    effectiveJoin = rejoinFn(initialMedia.audio, initialMedia.video, false, initialMedia.protectIp)
+                } catch (e: Throwable) {
+                    disposeInternal()
+                    throw e
+                }
+            }
+            if (disposed) return
+
+            stateLock.withLock {
+                epoch = effectiveJoin.epoch
+                callId = effectiveJoin.callId
+                roomId = effectiveJoin.roomId
+                myPeerId = effectiveJoin.peerId.ifBlank { localUserId }
+                mode = effectiveJoin.mode
+                sfuSticky = effectiveJoin.sfuSticky
+                iceServers = effectiveJoin.iceServers
+                audioEnabled = initialMedia.audio
+                videoEnabled = initialMedia.video
+                protectIp = initialMedia.protectIp && effectiveJoin.mode == CallMode.SFU_LIVEKIT
+                protectIpPending = initialMedia.protectIp && effectiveJoin.mode != CallMode.SFU_LIVEKIT
+                startedAtMs = clockMs()
+                mediaReady = true
+            }
+            syncPeersMeta(effectiveJoin.peers)
+            emit()
+
+            if (effectiveJoin.mode == CallMode.SFU_LIVEKIT &&
+                !effectiveJoin.livekitUrl.isNullOrBlank() &&
+                !effectiveJoin.livekitToken.isNullOrBlank()
+            ) {
+                val url = effectiveJoin.livekitUrl
+                val token = effectiveJoin.livekitToken
+                relayOrHold { connectSfuForCurrentCall(url, token) }
+            } else {
+                reconcileP2PLinks()
+            }
+            if (!disposed) emit()
+        }
+    }
+
+    private suspend fun openRoomSocket(
+        path: String,
+        opener: (String, (CallWireEvent) -> Unit, () -> Unit, () -> Unit) -> CallSignalTransport,
+    ) {
+        val ready = CompletableDeferred<Unit>()
+        var reconnecting = false
+        val socket = opener(
+            path,
+            { event ->
+                when (event) {
+                    is CallWireEvent.Hello -> {
+                        if (!ready.isCompleted) ready.complete(Unit)
+                        if (reconnecting) {
+                            reconnecting = false
+                            scope.launch { recoverRoom() }
+                        }
+                    }
+                    is CallWireEvent.CallStateEvent -> handleCallState(event.state)
+                    is CallWireEvent.CallSignalEvent -> handleSignal(event.signal)
+                    is CallWireEvent.CallMigrateEvent -> handleMigrate(event.migrate)
+                    is CallWireEvent.AuthRevoked, is CallWireEvent.RoomClosed -> {
+                        scope.launch {
+                            dispose()
+                            onEnded()
+                        }
+                    }
+                    CallWireEvent.Pong -> Unit
+                }
+            },
+            { reconnecting = true },
+            {
+                scope.launch {
+                    dispose()
+                    onEnded()
+                }
+            },
+        )
+        stateLock.withLock { roomSocket = socket }
+        try {
+            withTimeout(roomSocketConnectTimeoutMs) { ready.await() }
+        } catch (e: Throwable) {
+            stateLock.withLock {
+                if (roomSocket === socket) roomSocket = null
+            }
+            socket.close()
+            throw IllegalStateException("Call connection unavailable; join again", e)
+        }
+    }
+
+    private suspend fun recoverRoom() {
+        val rejoinFn = rejoin ?: return
+        transitionMutex.withLock {
+            if (disposed) return
+            try {
+                val wasMode = stateLock.withLock { mode }
+                if (wasMode != CallMode.P2P_MESH) {
+                    media.closeAllP2P()
+                    disconnectSfuInternal()
+                }
+                if (disposed) return
+                val (a, v, s, p) = stateLock.withLock {
+                    listOf(audioEnabled, videoEnabled, screenShareEnabled, protectIp || protectIpPending)
+                }
+                val resp = rejoinFn(a, v, s, p)
+                if (disposed) return
+                val sameP2PSeat = stateLock.withLock {
+                    mode == CallMode.P2P_MESH &&
+                        resp.mode == CallMode.P2P_MESH &&
+                        resp.callId == callId &&
+                        resp.peerId.ifBlank { localUserId } == myPeerId
+                }
+                if (!sameP2PSeat) {
+                    media.closeAllP2P()
+                    disconnectSfuInternal()
+                    if (disposed) return
+                }
+                stateLock.withLock {
+                    callId = resp.callId
+                    myPeerId = resp.peerId.ifBlank { localUserId }
+                    epoch = resp.epoch
+                    mode = resp.mode
+                    sfuSticky = resp.sfuSticky
+                    if (resp.iceServers.isNotEmpty()) iceServers = resp.iceServers
+                    notice = ""
+                }
+                syncPeersMeta(resp.peers)
+                if (resp.mode == CallMode.SFU_LIVEKIT &&
+                    !resp.livekitUrl.isNullOrBlank() &&
+                    !resp.livekitToken.isNullOrBlank()
+                ) {
+                    relayOrHold { connectSfuForCurrentCall(resp.livekitUrl, resp.livekitToken) }
+                } else {
+                    reconcileP2PLinks()
+                    if (sameP2PSeat) {
+                        val (selfId, rId, cId) = stateLock.withLock { Triple(myPeerId, roomId, callId) }
+                        media.resendUnansweredP2POffers(selfId, resp.peers) { to, kind, data ->
+                            signalSocket()?.sendCallSignal(rId, cId, to, kind, data)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                media.closeAllP2P()
+                disconnectSfuInternal()
+                stateLock.withLock {
+                    notice = "Call connection interrupted — leave and join again to reconnect."
+                }
+            } finally {
+                if (!disposed) emit()
+            }
+        }
+    }
+
+    fun handleCallState(state: CallState) {
+        scope.launch {
+            transitionMutex.withLock {
+                applyCallState(state)
+            }
+        }
+    }
+
+    suspend fun handleCallStateSync(state: CallState) {
+        transitionMutex.withLock {
+            applyCallState(state)
+        }
+    }
+
+    private suspend fun applyCallState(state: CallState) {
+        val (ignore, shouldEnd) = stateLock.withLock {
+            if (disposed || (roomId.isNotEmpty() && state.roomId != roomId)) {
+                return@withLock true to false
+            }
+            if (roomSocket != null && (state.callId != callId || state.epoch < epoch)) {
+                return@withLock true to false
+            }
+            val relayedUnencryptedOrHeld = crypto != null &&
+                callId.isNotEmpty() &&
+                state.callId != callId &&
+                ((sfuConnected && !relayE2EE) || heldRelay != null || relayCall.isNotEmpty())
+            false to (state.ended || !state.active || relayedUnencryptedOrHeld)
+        }
+        if (ignore) return
+        if (shouldEnd) {
+            disposeInternal()
+            onEnded()
+            return
+        }
+        stateLock.withLock {
+            callId = state.callId
+            sfuSticky = state.sfuSticky
+            if (state.sfuAvailable) sfuAvailable = true
+        }
+        syncPeersMeta(state.peers)
+        syncRelayE2EE()
+
+        val shouldReconcile = stateLock.withLock { mode == CallMode.P2P_MESH && mediaReady }
+        if (shouldReconcile) {
+            reconcileP2PLinks()
+        }
+        if (!disposed) emit()
+    }
+
+    fun handleSignal(signal: CallSignal) {
+        scope.launch {
+            transitionMutex.withLock {
+                applySignal(signal)
+            }
+        }
+    }
+
+    suspend fun handleSignalSync(signal: CallSignal) {
+        transitionMutex.withLock {
+            applySignal(signal)
+        }
+    }
+
+    private suspend fun applySignal(signal: CallSignal) {
+        val (valid, activeMode, rId, cId, keys) = stateLock.withLock {
+            val ok = !disposed &&
+                signal.callId == callId &&
+                signal.fromPeerId != myPeerId &&
+                signal.fromPeerId != localUserId
+            Data5(ok, mode, roomId, callId, callKeys)
+        }
+        if (!valid) return
+        if (signal.kind == CallSignalKind.E2EE_KEY) {
+            if (keys?.callId == signal.callId) {
+                keys.onSignal(signal.fromPeerId, signal.payload).join()
+            }
+            return
+        }
+        if (activeMode != CallMode.P2P_MESH) return
+
+        val (allowed, framed) = stateLock.withLock {
+            val peer = peersMeta[signal.fromPeerId]
+            val isFramed = crypto != null && peer?.isGuest != true
+            if (!isFramed && !mayDropE2EELocked()) {
+                heldGuests += signal.fromPeerId
+                false to false
+            } else {
+                true to isFramed
+            }
+        }
+        if (!allowed) {
+            emit()
+            return
+        }
+        media.handleP2PSignal(
+            fromPeerId = signal.fromPeerId,
+            kind = signal.kind,
+            payload = signal.payload,
+            framed = framed,
+            sendSignal = { to, kind, data -> signalSocket()?.sendCallSignal(rId, cId, to, kind, data) },
+        )
+    }
+
+    fun handleMigrate(mig: CallMigratePayload) {
+        scope.launch {
+            transitionMutex.withLock {
+                applyMigration(mig)
+            }
+        }
+    }
+
+    suspend fun handleMigrateSync(mig: CallMigratePayload) {
+        transitionMutex.withLock {
+            applyMigration(mig)
+        }
+    }
+
+    private suspend fun applyMigration(mig: CallMigratePayload) {
+        val shouldIgnore = stateLock.withLock {
+            if (disposed || mig.roomId != roomId) return@withLock true
+            if (roomSocket != null && (mig.callId != callId || mig.epoch < epoch)) return@withLock true
+            if (mig.iceServers.isNotEmpty()) iceServers = mig.iceServers
+            false
+        }
+        if (shouldIgnore) return
+
+        if (mig.targetMode == CallMode.SFU_LIVEKIT &&
+            !mig.livekitUrl.isNullOrBlank() &&
+            !mig.livekitToken.isNullOrBlank()
+        ) {
+            val alreadySfu = stateLock.withLock { mode == CallMode.SFU_LIVEKIT && sfuConnected }
+            if (alreadySfu) {
+                val older = stateLock.withLock { roomSocket == null || mig.epoch <= epoch }
+                if (older) return
+                disconnectSfuInternal()
+            }
+            if (disposed) return
+
+            val retryMig: suspend () -> Unit = { applyMigration(mig) }
+            val mustHold = stateLock.withLock { !mayDropE2EELocked() && !sfuE2EELocked() }
+            if (mustHold) {
+                clearProtectIpTimer()
+                stateLock.withLock { heldRelay = retryMig }
+                emit()
+                return
+            }
+
+            stateLock.withLock {
+                epoch = mig.epoch
+                migrating = true
+                migrationReason = mig.reason.ifBlank { "escalating" }
+                heldRelay = null
+            }
+            clearProtectIpTimer()
+            emit()
+            try {
+                // Make-before-break: connect SFU first, then tear down P2P links.
+                connectSfuForCurrentCall(mig.livekitUrl, mig.livekitToken)
+                if (disposed) return
+                val reheldByNewGuest = stateLock.withLock { heldRelay != null }
+                if (reheldByNewGuest) {
+                    stateLock.withLock { heldRelay = retryMig }
+                    return
+                }
+                stateLock.withLock {
+                    mode = CallMode.SFU_LIVEKIT
+                    if (protectIpPending) {
+                        protectIp = true
+                        protectIpPending = false
+                    }
+                    notice = ""
+                }
+                media.closeAllP2P()
+                val (rId, cId) = stateLock.withLock { roomId to callId }
+                signalSocket()?.sendCallMigrated(rId, cId, mig.epoch)
+            } catch (e: Throwable) {
+                disconnectSfuInternal()
+                val revertProtectIp = stateLock.withLock {
+                    val wasPending = protectIpPending
+                    if (wasPending) {
+                        protectIp = false
+                        protectIpPending = false
+                    }
+                    notice = "Relay handoff failed: ${e.message ?: "could not connect"}"
+                    wasPending
+                }
+                if (revertProtectIp) sendMediaUpdate()
+            } finally {
+                stateLock.withLock {
+                    migrating = false
+                    migrationReason = ""
+                }
+                if (!disposed) emit()
+            }
+            return
+        }
+
+        if (mig.targetMode == CallMode.P2P_MESH) {
+            val (wasP2P, wasProtectIp, selfId, rId, cId) = stateLock.withLock {
+                heldRelay = null
+                epoch = mig.epoch
+                val p2p = mode == CallMode.P2P_MESH
+                val prot = protectIp || protectIpPending
+                Data5(p2p, prot, myPeerId, roomId, callId)
+            }
+            if (wasP2P) {
+                if (mig.reason == "peer_signaling_ready") {
+                    media.resendUnansweredP2POffers(selfId, mig.peers) { to, kind, data ->
+                        signalSocket()?.sendCallSignal(rId, cId, to, kind, data)
+                    }
+                }
+                return
+            }
+            clearProtectIpTimer()
+            stateLock.withLock {
+                migrating = true
+                migrationReason = "stepping_down_to_p2p"
+            }
+            emit()
+            try {
+                stateLock.withLock {
+                    mode = CallMode.P2P_MESH
+                    protectIp = false
+                    protectIpPending = false
+                    if (wasProtectIp) {
+                        notice = "Switched to direct connection — IP protection is off"
+                    }
+                }
+                reconcileP2PLinks()
+                disconnectSfuInternal()
+                if (disposed) return
+                signalSocket()?.sendCallMigrated(rId, cId, mig.epoch)
+            } finally {
+                stateLock.withLock {
+                    migrating = false
+                    migrationReason = ""
+                }
+                if (!disposed) emit()
+            }
+        }
+    }
+
+    /**
+     * Records the user's explicit per-call consent to continue without end-to-end encryption
+     * for the current [callId] only (never carries over to a subsequent call).
+     */
+    suspend fun allowWithoutE2EE() {
+        val approved = stateLock.withLock {
+            if (disposed || callId.isEmpty()) return
+            withoutE2EE = callId
+            callId
+        }
+        transitionMutex.withLock {
+            if (disposed) return
+            val stillSameCall = stateLock.withLock { callId == approved }
+            if (!stillSameCall) {
+                emit()
+                return
+            }
+            val connect = stateLock.withLock {
+                val h = heldRelay
+                heldRelay = null
+                h
+            }
+            if (connect != null) {
+                try {
+                    connect()
+                } catch (e: Throwable) {
+                    disconnectSfuInternal()
+                    stateLock.withLock {
+                        notice = "Relay handoff failed: ${e.message ?: "could not connect"}"
+                    }
+                }
+            }
+            val isP2PReady = stateLock.withLock { mode == CallMode.P2P_MESH && mediaReady }
+            if (isP2PReady) {
+                val previouslyHeld = stateLock.withLock {
+                    val copy = heldGuests.toSet()
+                    heldGuests.clear()
+                    copy
+                }
+                reconcileP2PLinks(forceOfferPeerIds = previouslyHeld)
+            }
+            if (!disposed) emit()
+        }
+    }
+
+    suspend fun toggleAudio() {
+        val next = stateLock.withLock {
+            if (disposed) return
+            audioEnabled = !audioEnabled
+            audioEnabled
+        }
+        media.setLocalAudioEnabled(next)
+        sendMediaUpdate()
+        emit()
+    }
+
+    suspend fun toggleVideo() {
+        val next = stateLock.withLock {
+            if (disposed) return
+            videoEnabled = !videoEnabled
+            videoEnabled
+        }
+        media.setLocalVideoEnabled(next)
+        sendMediaUpdate()
+        emit()
+    }
+
+    suspend fun switchCamera() {
+        if (stateLock.withLock { disposed }) return
+        media.switchCamera()
+    }
+
+    fun setSpeakerphone(enabled: Boolean) {
+        if (stateLock.withLock { disposed }) return
+        media.setSpeakerphoneEnabled(enabled)
+    }
+
+    suspend fun toggleProtectIp() {
+        val (enable, alreadyOnSfu) = stateLock.withLock {
+            if (disposed || !sfuAvailable) return
+            val currentlyWanted = protectIp || protectIpPending
+            if (currentlyWanted) {
+                protectIp = false
+                protectIpPending = false
+                false to (mode == CallMode.SFU_LIVEKIT)
+            } else if (mode == CallMode.SFU_LIVEKIT) {
+                protectIp = true
+                protectIpPending = false
+                true to true
+            } else {
+                protectIp = false
+                protectIpPending = true
+                true to false
+            }
+        }
+        clearProtectIpTimer()
+        sendMediaUpdate()
+        if (enable && !alreadyOnSfu) {
+            protectIpTimerJob = scope.launch {
+                delay(protectIpTimeoutMs)
+                val timedOut = stateLock.withLock {
+                    if (!disposed && protectIpPending && mode != CallMode.SFU_LIVEKIT) {
+                        protectIpPending = false
+                        notice = "Could not switch to relay — staying on direct connection."
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (timedOut) {
+                    sendMediaUpdate()
+                    emit()
+                }
+            }
+        }
+        emit()
+    }
+
+    suspend fun dispose() {
+        transitionMutex.withLock {
+            disposeInternal()
+        }
+    }
+
+    private suspend fun disposeInternal() {
+        val (keysToClose, sockToClose) = stateLock.withLock {
+            if (disposed) return
+            disposed = true
+            heldRelay = null
+            heldGuests.clear()
+            val k = callKeys
+            callKeys = null
+            val s = roomSocket
+            roomSocket = null
+            k to s
+        }
+        clearProtectIpTimer()
+        keysToClose?.close()
+        sockToClose?.close()
+        runCatching { media.close() }
+        sfuConnected = false
+        relayE2EE = false
+        if (ownedScope) {
+            scope.cancel()
+        }
+    }
+
+    private suspend fun relayOrHold(connect: suspend () -> Unit) {
+        val canProceed = stateLock.withLock { mayDropE2EELocked() || sfuE2EELocked() }
+        if (canProceed) {
+            stateLock.withLock { heldRelay = null }
+            connect()
+        } else {
+            stateLock.withLock { heldRelay = connect }
+            emit()
+        }
+    }
+
+    private suspend fun syncRelayE2EE() {
+        // If a relay step was held only because of a guest, and all guests have left, proceed encrypted.
+        val heldToRun = stateLock.withLock {
+            val h = heldRelay
+            if (h != null && sfuE2EELocked()) {
+                heldRelay = null
+                h
+            } else {
+                null
+            }
+        }
+        if (heldToRun != null) {
+            try {
+                heldToRun()
+            } catch (e: Throwable) {
+                disconnectSfuInternal()
+                stateLock.withLock { notice = "Relay handoff failed: ${e.message ?: "could not connect"}" }
+            }
+            return
+        }
+
+        val (needReconnect, access, wantE2EE, mayDrop) = stateLock.withLock {
+            if (!sfuConnected || relayAccess == null || relayE2EE == sfuE2EELocked()) {
+                Data4(false, null, false, false)
+            } else {
+                Data4(true, relayAccess, sfuE2EELocked(), mayDropE2EELocked())
+            }
+        }
+        if (!needReconnect || access == null) return
+        val reconnect: suspend () -> Unit = {
+            val stillMismatch = stateLock.withLock { sfuConnected && relayE2EE != sfuE2EELocked() }
+            if (stillMismatch) {
+                connectSfuForCurrentCall(access.first, access.second)
+            }
+        }
+        if (!wantE2EE && !mayDrop) {
+            stateLock.withLock {
+                if (heldRelay == null) heldRelay = reconnect
+            }
+            return
+        }
+        stateLock.withLock { heldRelay = null }
+        try {
+            reconnect()
+        } catch (_: Throwable) {
+            disconnectSfuInternal()
+        }
+    }
+
+    private suspend fun connectSfuForCurrentCall(url: String, token: String) {
+        val targetCallId = stateLock.withLock {
+            relayCall = callId
+            callId
+        }
+        try {
+            fun gone(): Boolean = stateLock.withLock { disposed || callId != targetCallId }
+            disconnectSfuInternal()
+            if (gone()) return
+
+            // Recheck roster RIGHT BEFORE building the SFU connection (security fix from KyMessages-Native #92).
+            val retrySfu: suspend () -> Unit = { connectSfuForCurrentCall(url, token) }
+            val (e2ee, mayDrop, selfId, ice, fanout, a, v) = stateLock.withLock {
+                Data7(sfuE2EELocked(), mayDropE2EELocked(), myPeerId, iceServers, keyFanout, audioEnabled, videoEnabled)
+            }
+            if (!e2ee && !mayDrop) {
+                stateLock.withLock { heldRelay = retrySfu }
+                emit()
+                return
+            }
+
+            stateLock.withLock {
+                relayE2EE = e2ee
+                relayAccess = url to token
+            }
+            media.connectSfu(
+                url = url,
+                token = token,
+                myPeerId = selfId,
+                iceServers = ice,
+                e2ee = e2ee,
+                keyFanout = if (e2ee) fanout else null,
+                audioEnabled = a,
+                videoEnabled = v,
+            )
+            if (gone()) {
+                disconnectSfuInternal()
+                return
+            }
+            // Recheck roster AFTER connect in case a guest joined mid-handshake.
+            val guestJoinedDuringConnect = stateLock.withLock {
+                sfuConnected = true
+                !sfuE2EELocked() && !mayDropE2EELocked() && e2ee
+            }
+            if (guestJoinedDuringConnect) {
+                // Keep the encrypted SFU connection up and hold the downgrade for user consent.
+                stateLock.withLock { heldRelay = retrySfu }
+            }
+            emit()
+        } finally {
+            stateLock.withLock {
+                if (relayCall == targetCallId) relayCall = ""
+            }
+        }
+    }
+
+    private suspend fun disconnectSfuInternal() {
+        val wasConnected = stateLock.withLock {
+            val c = sfuConnected
+            sfuConnected = false
+            relayE2EE = false
+            c
+        }
+        if (wasConnected) {
+            runCatching { media.disconnectSfu() }
+        }
+    }
+
+    private suspend fun reconcileP2PLinks(forceOfferPeerIds: Set<String> = emptySet()) {
+        val (selfId, rId, cId, peersList, framedIds, unencIds, ice, fanout, a, v) = stateLock.withLock {
+            val activeIds = peersMeta.keys
+            heldGuests.retainAll { pid -> pid in activeIds && peersMeta[pid]?.isGuest == true }
+            val framed = LinkedHashSet<String>()
+            val unenc = LinkedHashSet<String>()
+            for (p in peersMeta.values) {
+                if (isSelfPeer(p)) continue
+                val pid = p.peerKey
+                if (crypto != null && !p.isGuest) {
+                    framed += pid
+                } else if (mayDropE2EELocked()) {
+                    unenc += pid
+                } else {
+                    heldGuests += pid
+                }
+            }
+            Data10(
+                myPeerId, roomId, callId, peersMeta.values.toList(),
+                framed, unenc, iceServers, keyFanout, audioEnabled, videoEnabled,
+            )
+        }
+        media.reconcileP2P(
+            myPeerId = selfId,
+            roomId = rId,
+            callId = cId,
+            peers = peersList,
+            framedPeerIds = framedIds,
+            unencryptedPeerIds = unencIds,
+            forceOfferPeerIds = forceOfferPeerIds,
+            iceServers = ice,
+            keyFanout = fanout,
+            audioEnabled = a,
+            videoEnabled = v,
+            sendSignal = { to, kind, data -> signalSocket()?.sendCallSignal(rId, cId, to, kind, data) },
+            onIceFailed = { signalSocket()?.sendCallIceFailed(rId, cId) },
+        )
+    }
+
+    private fun syncPeersMeta(peers: List<CallPeer>) {
+        val (keysToUpdate, membersMap, startJob) = stateLock.withLock {
+            peersMeta.clear()
+            for (p in peers) {
+                peersMeta[p.peerKey] = p
+            }
+            if (crypto == null || keyFanout == null || disposed || callId.isEmpty()) {
+                return@withLock Triple(null, emptyMap<String, String>(), false)
+            }
+            var started = false
+            if (callKeys?.callId != callId) {
+                callKeys?.close()
+                val cId = callId
+                val rId = roomId
+                callKeys = CallKeys(
+                    callId = cId,
+                    roomId = rId,
+                    crypto = crypto,
+                    sink = keyFanout!!,
+                    sendSignal = { peer, wire ->
+                        signalSocket()?.sendCallSignal(rId, cId, peer, CallSignalKind.E2EE_KEY, wire.toJson())
+                    },
+                    onError = { err -> keyFailure(err) },
+                    parentScope = scope,
+                )
+                started = true
+            }
+            val mems = LinkedHashMap<String, String>()
+            for (p in peersMeta.values) {
+                if (!isSelfPeer(p) && !p.isGuest) {
+                    mems[p.peerKey] = p.userId
+                }
+            }
+            Triple(callKeys, mems, started)
+        }
+        if (keysToUpdate != null) {
+            if (startJob) keysToUpdate.start()
+            keysToUpdate.setMembers(membersMap)
+        }
+    }
+
+    private fun keyFailure(err: Throwable) {
+        val changed = stateLock.withLock {
+            if (disposed) return
+            val why = err.message?.takeIf { it.isNotBlank() } ?: "the call keys could not be exchanged"
+            notice = if (why == CryptoEngine.OLD_CALL_CLIENT) {
+                why
+            } else {
+                "Encrypted call media is not flowing: $why"
+            }
+            true
+        }
+        if (changed) emit()
+    }
+
+    private fun deriveEncryptionLocked(): CallEncryption {
+        if (crypto == null) return CallEncryption.TRANSIT
+        if (sfuConnected) return if (relayE2EE) CallEncryption.E2EE else CallEncryption.RELAY
+        if (mode == CallMode.SFU_LIVEKIT) return if (sfuE2EELocked()) CallEncryption.E2EE else CallEncryption.RELAY
+        if (hasGuestsLocked()) return CallEncryption.GUESTS
+        if (!media.allActiveP2PLinksGuarded()) return CallEncryption.GUESTS
+        return CallEncryption.E2EE
+    }
+
+    private fun sendMediaUpdate() {
+        val (rId, cId, a, v, s, p) = stateLock.withLock {
+            Data6(roomId, callId, audioEnabled, videoEnabled, screenShareEnabled, protectIp || protectIpPending)
+        }
+        if (rId.isNotEmpty() && cId.isNotEmpty()) {
+            signalSocket()?.sendCallMedia(rId, cId, a, v, s, p)
+        }
+    }
+
+    private fun clearProtectIpTimer() {
+        protectIpTimerJob?.cancel()
+        protectIpTimerJob = null
+    }
+
+    fun currentSnapshot(): CallSnapshot = stateLock.withLock { buildSnapshotLocked() }
+
+    private fun buildSnapshotLocked(): CallSnapshot {
+        val tiles = ArrayList<CallParticipantTile>(1 + peersMeta.size)
+        tiles += CallParticipantTile(
+            id = myPeerId,
+            userId = localUserId,
+            displayName = localDisplayName.ifBlank { "You" },
+            isLocal = true,
+            isGuest = isGuest,
+            audio = audioEnabled,
+            video = videoEnabled,
+            screenShare = screenShareEnabled,
+        )
+        for (p in peersMeta.values) {
+            if (isSelfPeer(p)) continue
+            tiles += CallParticipantTile(
+                id = p.peerKey,
+                userId = p.userId,
+                displayName = p.displayName.ifBlank { p.userId },
+                isLocal = false,
+                isGuest = p.isGuest,
+                audio = p.audio,
+                video = p.video,
+                screenShare = p.screenShare,
+            )
+        }
+        val consent = when {
+            mayDropE2EELocked() -> null
+            heldRelay != null -> CallConsent.RELAY
+            heldGuests.isNotEmpty() -> CallConsent.GUESTS
+            else -> null
+        }
+        return CallSnapshot(
+            callId = callId,
+            roomId = roomId,
+            myPeerId = myPeerId,
+            mode = mode,
+            sfuSticky = sfuSticky,
+            sfuAvailable = sfuAvailable,
+            migrating = migrating,
+            migrationReason = migrationReason,
+            audio = audioEnabled,
+            video = videoEnabled,
+            screenShare = screenShareEnabled,
+            protectIp = protectIp,
+            protectIpPending = protectIpPending,
+            startedAtMs = startedAtMs,
+            notice = notice,
+            encryption = deriveEncryptionLocked(),
+            consent = consent,
+            tiles = tiles,
+        )
+    }
+
+    private fun emit() {
+        val snap = stateLock.withLock {
+            if (disposed) return
+            buildSnapshotLocked()
+        }
+        onChange(snap)
+    }
+
+    private data class Data4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+    private data class Data5<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
+    private data class Data6<A, B, C, D, E, F>(val a: A, val b: B, val c: C, val d: D, val e: E, val f: F)
+    private data class Data7<A, B, C, D, E, F, G>(val a: A, val b: B, val c: C, val d: D, val e: E, val f: F, val g: G)
+    private data class Data10<A, B, C, D, E, F, G, H, I, J>(
+        val a: A, val b: B, val c: C, val d: D, val e: E,
+        val f: F, val g: G, val h: H, val i: I, val j: J,
+    )
+}

@@ -1,6 +1,7 @@
 package org.kysecurity.messages.core.chat
 
 import org.json.JSONArray
+import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.crypto.AttachmentBlobKind
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.CryptoEngine
@@ -57,6 +58,14 @@ class ChatEngine(
     private var lastCommittedBootstrapGen = 0L
     private val reconcileOlderCursorByRoom = ConcurrentHashMap<String, Int>()
     private val roomSyncLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+    @Volatile
+    var lastBootstrapCalls: Map<String, CallState> = emptyMap()
+        private set
+
+    @Volatile
+    var lastBootstrapSfuAvailable: Boolean = false
+        private set
 
     private fun roomSyncLock(roomId: String): ReentrantLock =
         roomSyncLocks.computeIfAbsent(roomId) { ReentrantLock() }
@@ -142,6 +151,8 @@ class ChatEngine(
         val myBootstrapGen = bootstrapGeneration.incrementAndGet()
         val startedAtVersion = roomMutationVersion.get()
         val boot = chatApi.bootstrap()
+        lastBootstrapCalls = boot.activeCalls
+        lastBootstrapSfuAvailable = boot.sfuAvailable
         val (rooms, changed) = cacheLock.withLock {
             if (closed.get() || myBootstrapGen < lastCommittedBootstrapGen) {
                 val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }

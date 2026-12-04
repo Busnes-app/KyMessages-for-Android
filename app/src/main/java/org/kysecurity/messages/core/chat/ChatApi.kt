@@ -4,6 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
+import org.kysecurity.messages.core.calls.CallJsonParser
+import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import java.net.URLEncoder
 
@@ -69,6 +71,8 @@ data class BootstrapPayload(
     val rooms: List<RoomSummary>,
     val attachmentsAvailable: Boolean,
     val maxUploadBytes: Long,
+    val activeCalls: Map<String, CallState> = emptyMap(),
+    val sfuAvailable: Boolean = false,
 )
 
 interface ChatServerClient {
@@ -112,10 +116,26 @@ class HttpChatServerClient(
         val json = callObject("GET", "/api/v1/bootstrap", null)
         val rooms = parseRooms(json.optJSONArray("rooms"))
         val att = json.optJSONObject("attachments")
+        val rtc = json.optJSONObject("rtc")
+        val callsObj = json.optJSONObject("active_calls")
+        val activeCalls = LinkedHashMap<String, CallState>()
+        if (callsObj != null) {
+            val keys = callsObj.keys()
+            while (keys.hasNext()) {
+                val rid = keys.next()
+                val raw = callsObj.optJSONObject(rid) ?: continue
+                val state = CallJsonParser.parseCallState(raw, rid)
+                if (state.active && !state.ended && state.peers.isNotEmpty()) {
+                    activeCalls[rid] = state
+                }
+            }
+        }
         return BootstrapPayload(
             rooms = rooms,
             attachmentsAvailable = att?.optBoolean("available", false) ?: false,
             maxUploadBytes = att?.optLong("max_upload_bytes", 25L * 1024 * 1024) ?: (25L * 1024 * 1024),
+            activeCalls = activeCalls,
+            sfuAvailable = rtc?.optBoolean("sfu_available", false) ?: false,
         )
     }
 
