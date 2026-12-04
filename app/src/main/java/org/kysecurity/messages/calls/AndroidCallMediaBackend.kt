@@ -132,6 +132,7 @@ class AndroidCallMediaBackend(
     private var sfuKeyProvider: RawCallKeyProvider? = null
     private var sfuFanout: KeyFanout? = null
     private var sfuSelfPeerId: String = ""
+    private var sfuOnDisconnected: ((String) -> Unit)? = null
 
     // --- P2P state ---
     private var peerFactory: PeerConnectionFactory? = null
@@ -233,6 +234,7 @@ class AndroidCallMediaBackend(
         keyFanout: KeyFanout?,
         audioEnabled: Boolean,
         videoEnabled: Boolean,
+        onDisconnected: (reason: String) -> Unit,
     ) = sfuConnectMutex.withLock {
         val validatedUrl = CallSocket.validateLiveKitUrl(url, allowLoopbackLiveKit)
         val okHttp = okHttpForLiveKitUrl(validatedUrl)
@@ -321,6 +323,7 @@ class AndroidCallMediaBackend(
                 sfuKeyProvider = keyProvider
                 sfuFanout = keyFanout
                 sfuSelfPeerId = myPeerId
+                sfuOnDisconnected = onDisconnected
                 swappedIn = true
                 if (prevKp != null) {
                     prevFo?.detach(prevKp)
@@ -350,6 +353,21 @@ class AndroidCallMediaBackend(
                                     )
                                 }
                                 syncSfuRenderTracks(activeRoom)
+                            }
+                            is RoomEvent.Disconnected -> {
+                                var notifyCallback: ((String) -> Unit)? = null
+                                mediaMutex.withLock {
+                                    if (sfuRoom === activeRoom && !stopped.get()) {
+                                        sfuRoomConnected = false
+                                        notifyCallback = sfuOnDisconnected
+                                        sfuOnDisconnected = null
+                                        sfuEventsJob = null
+                                        disconnectSfuLocked()
+                                    }
+                                }
+                                notifyCallback?.invoke(
+                                    event.error?.message?.takeIf { it.isNotBlank() } ?: event.reason.name,
+                                )
                             }
                             else -> Unit
                         }
@@ -440,6 +458,7 @@ class AndroidCallMediaBackend(
 
     private fun disconnectSfuLocked() {
         sfuRoomConnected = false
+        sfuOnDisconnected = null
         sfuEventsJob?.cancel()
         sfuEventsJob = null
         val kp = sfuKeyProvider
@@ -461,7 +480,7 @@ class AndroidCallMediaBackend(
             val restarted = runCatching {
                 if (p2pVideoTrack == null && factory != null) {
                     startP2PCameraLocked(factory)
-                    p2pVideoTrack?.let { attachP2PVideoToMissingLinksLocked(it) }
+                    p2pVideoTrack?.let { attachP2PTrackToMissingLinksLocked(it) }
                 } else if (p2pCapturer == null && p2pVideoSource != null) {
                     restartP2PCameraCapturerLocked()
                 }
@@ -763,6 +782,9 @@ class AndroidCallMediaBackend(
             track.setEnabled(audioEnabled && !stopped.get())
             p2pAudioSource = src
             p2pAudioTrack = track
+            if (!stopped.get()) {
+                attachP2PTrackToMissingLinksLocked(track)
+            }
         } else {
             p2pAudioTrack?.setEnabled(audioEnabled && !stopped.get())
         }
@@ -1344,12 +1366,20 @@ class AndroidCallMediaBackend(
                 sfuKeyProvider?.let { kp ->
                     RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
                 }
-            } else if (enabled && p2pAudioTrack == null) {
-                peerFactory?.let { factory ->
-                    val src = factory.createAudioSource(MediaConstraints())
-                    val track = factory.createAudioTrack("kymessages-audio", src)
-                    p2pAudioSource = src
-                    p2pAudioTrack = track
+            } else if (enabled) {
+                if (p2pAudioTrack == null) {
+                    peerFactory?.let { factory ->
+                        val src = factory.createAudioSource(MediaConstraints())
+                        val track = factory.createAudioTrack("kymessages-audio", src)
+                        p2pAudioSource = src
+                        p2pAudioTrack = track
+                    }
+                }
+                if (!stopped.get()) {
+                    p2pAudioTrack?.let { track ->
+                        track.setEnabled(true)
+                        attachP2PTrackToMissingLinksLocked(track)
+                    }
                 }
             }
             sfuAudioDesired = enabled
@@ -1360,12 +1390,12 @@ class AndroidCallMediaBackend(
         }
     }
 
-    private fun attachP2PVideoToMissingLinksLocked(track: VideoTrack) {
+    private fun attachP2PTrackToMissingLinksLocked(track: MediaStreamTrack) {
         if (stopped.get()) return
         val sendSig = p2pSendSignal
         for (link in p2pLinks.values) {
-            val hasVideoSender = link.pc.senders.any { it.track()?.id() == track.id() }
-            if (!hasVideoSender) {
+            val hasSender = link.pc.senders.any { it.track()?.id() == track.id() }
+            if (!hasSender) {
                 link.pc.addTrack(track, listOf("kymessages-stream"))
                 if (link.framed) runCatching { guardP2PLink(link) }
                 if (sendSig != null) {
@@ -1417,7 +1447,7 @@ class AndroidCallMediaBackend(
                 if (!stopped.get()) {
                     p2pVideoTrack?.let { track ->
                         track.setEnabled(true)
-                        attachP2PVideoToMissingLinksLocked(track)
+                        attachP2PTrackToMissingLinksLocked(track)
                     }
                 }
             } else {

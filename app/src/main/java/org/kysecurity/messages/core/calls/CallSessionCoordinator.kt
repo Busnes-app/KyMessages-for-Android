@@ -47,6 +47,7 @@ interface CallMediaBackend {
         keyFanout: KeyFanout?,
         audioEnabled: Boolean,
         videoEnabled: Boolean,
+        onDisconnected: (reason: String) -> Unit = {},
     )
 
     suspend fun disconnectSfu()
@@ -432,8 +433,15 @@ class CallSessionCoordinator(
     private suspend fun recoverRoom() {
         val rejoinFn = rejoin ?: return
         transitionMutex.withLock {
-            if (stateLock.withLock { disposed }) return
-            try {
+            recoverRoomLocked(rejoinFn)
+        }
+    }
+
+    private suspend fun recoverRoomLocked(
+        rejoinFn: suspend (audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) -> CallJoinResponse,
+    ) {
+        if (stateLock.withLock { disposed }) return
+        try {
                 cancelPendingP2PStepDown(closeP2P = false)
                 stateLock.withLock {
                     migrating = false
@@ -516,9 +524,8 @@ class CallSessionCoordinator(
                     protectIpPending = false
                     notice = "Call connection interrupted — leave and join again to reconnect."
                 }
-            } finally {
-                if (!stateLock.withLock { disposed }) emit()
-            }
+        } finally {
+            if (!stateLock.withLock { disposed }) emit()
         }
     }
 
@@ -1533,6 +1540,9 @@ class CallSessionCoordinator(
                 keyFanout = if (e2ee) fanout else null,
                 audioEnabled = a,
                 videoEnabled = v,
+                onDisconnected = { reason ->
+                    handleSfuDisconnected(targetCallId, url, token, targetEpoch, reason)
+                },
             )
             if (gone()) {
                 withContext(NonCancellable) { disconnectSfuInternal() }
@@ -1555,6 +1565,66 @@ class CallSessionCoordinator(
         } finally {
             stateLock.withLock {
                 if (relayCall == targetCallId) relayCall = ""
+            }
+        }
+    }
+
+    private fun handleSfuDisconnected(
+        disconnectedCallId: String,
+        disconnectedUrl: String,
+        disconnectedToken: String,
+        disconnectedEpoch: Int,
+        reason: String,
+    ) {
+        scope.launch {
+            transitionMutex.withLock {
+                val shouldRecover = stateLock.withLock {
+                    if (disposed ||
+                        callId != disconnectedCallId ||
+                        mode != CallMode.SFU_LIVEKIT ||
+                        media.isSfuConnected() ||
+                        relayAccess != (disconnectedUrl to disconnectedToken) ||
+                        appliedSfuEpoch != disconnectedEpoch
+                    ) {
+                        false
+                    } else {
+                        sfuConnected = false
+                        notice = "Relay connection lost — reconnecting…"
+                        true
+                    }
+                }
+                if (!shouldRecover) return@withLock
+                emit()
+                val rejoinFn = rejoin
+                if (rejoinFn != null) {
+                    recoverRoomLocked(rejoinFn)
+                } else {
+                    try {
+                        connectSfuForCurrentCall(
+                            url = disconnectedUrl,
+                            token = disconnectedToken,
+                            targetEpoch = disconnectedEpoch,
+                            preserveExistingOnFailure = false,
+                        )
+                        stateLock.withLock {
+                            if (!disposed && sfuConnected) {
+                                notice = ""
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        withContext(NonCancellable) { disconnectSfuInternal() }
+                        throw ce
+                    } catch (e: Throwable) {
+                        disconnectSfuInternal()
+                        stateLock.withLock {
+                            if (!disposed) {
+                                val detail = e.message?.takeIf { it.isNotBlank() } ?: reason
+                                notice = "Relay connection lost ($detail). Please rejoin the call."
+                            }
+                        }
+                    }
+                    if (!stateLock.withLock { disposed }) emit()
+                }
             }
         }
     }

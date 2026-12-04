@@ -59,6 +59,7 @@ class CallSessionCoordinatorTest {
         var p2pConnectGate: CompletableDeferred<Boolean>? = null
         var p2pConnectHandler: (suspend (Set<String>, Long) -> Boolean)? = null
         var p2pSignalReceived: CompletableDeferred<Unit>? = null
+        var lastSfuOnDisconnected: ((String) -> Unit)? = null
         var attachedFanout: KeyFanout? = null
 
         override suspend fun connectSfu(
@@ -70,6 +71,7 @@ class CallSessionCoordinatorTest {
             keyFanout: KeyFanout?,
             audioEnabled: Boolean,
             videoEnabled: Boolean,
+            onDisconnected: (reason: String) -> Unit,
         ) {
             if (e2ee) assertNotNull("Encrypted SFU call must attach keyFanout", keyFanout)
             else assertNull("Unencrypted guest SFU call must not attach keyFanout", keyFanout)
@@ -93,8 +95,16 @@ class CallSessionCoordinatorTest {
                 tracksActivatedAfterStop++
             }
             sfuConnected = true
+            lastSfuOnDisconnected = onDisconnected
             sfuEndpoints += url to token
             sfuConnects += e2ee
+        }
+
+        fun simulateUnexpectedSfuDisconnect(reason: String = "SERVER_SHUTDOWN") {
+            sfuConnected = false
+            val cb = lastSfuOnDisconnected
+            lastSfuOnDisconnected = null
+            cb?.invoke(reason)
         }
 
         override suspend fun disconnectSfu() {
@@ -1361,6 +1371,7 @@ class CallSessionCoordinatorTest {
                 keyFanout: KeyFanout?,
                 audioEnabled: Boolean,
                 videoEnabled: Boolean,
+                onDisconnected: (reason: String) -> Unit,
             ) {
                 sfuActive = true
                 sfuAudio = audioEnabled
@@ -2740,6 +2751,76 @@ class CallSessionCoordinatorTest {
             )
             assertTrue("Previous working relay must be reconnected after post-swap failure", media.isSfuConnected())
             assertEquals("wss://lk-old.example" to "tok_old", media.sfuEndpoints.last())
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun unexpectedSfuDisconnectTriggersCoordinatorRecovery() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val recovered = CompletableDeferred<Unit>()
+        var rejoinCalls = 0
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            rejoin = { _, _, _, _ ->
+                rejoinCalls++
+                CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_sfu_drop_recover",
+                    roomId = "room_1",
+                    peerId = "alice",
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 2,
+                    sfuSticky = true,
+                    iceServers = emptyList(),
+                    livekitUrl = "wss://lk-recovered.example",
+                    livekitToken = "tok_recovered",
+                    livekitRoom = "r2",
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                )
+            },
+            onChange = { snap ->
+                if (rejoinCalls >= 1 && media.sfuEndpoints.lastOrNull() == ("wss://lk-recovered.example" to "tok_recovered") &&
+                    snap.notice.isEmpty() && !recovered.isCompleted
+                ) {
+                    recovered.complete(Unit)
+                }
+            },
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_sfu_drop_recover",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk-initial.example",
+                livekitToken = "tok_initial",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            assertTrue(media.isSfuConnected())
+
+            // Simulate a terminal LiveKit room disconnect while the signalling socket stays healthy.
+            media.simulateUnexpectedSfuDisconnect("SERVER_SHUTDOWN")
+
+            withTimeout(5_000L) { recovered.await() }
+            assertEquals(1, rejoinCalls)
+            assertTrue("Recovered SFU must be connected", media.isSfuConnected())
+            assertEquals("wss://lk-recovered.example" to "tok_recovered", media.sfuEndpoints.last())
             assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
         } finally {
             coord.dispose()

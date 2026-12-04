@@ -70,6 +70,7 @@ class RealKyMessagesServerCallsTest {
             keyFanout: KeyFanout?,
             audioEnabled: Boolean,
             videoEnabled: Boolean,
+            onDisconnected: (reason: String) -> Unit,
         ) {
             lastSfuUrl.set(url)
             lastSfuToken.set(token)

@@ -92,6 +92,7 @@ class CallManagerTest {
             keyFanout: KeyFanout?,
             audioEnabled: Boolean,
             videoEnabled: Boolean,
+            onDisconnected: (reason: String) -> Unit,
         ) {
             if (stopped.get()) return
             if (audioEnabled) {
