@@ -1170,17 +1170,31 @@ class AndroidCallMediaBackend(
     override suspend fun setLocalAudioEnabled(enabled: Boolean) {
         mediaMutex.withLock {
             if (stopped.get()) return@withLock
-            sfuAudioDesired = enabled
-            p2pAudioEnabled = enabled
+            if (enabled && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                throw IllegalStateException("Microphone permission is required.")
+            }
             val room = sfuRoom.takeIf { sfuRoomConnected }
             if (room != null) {
-                if (!enabled || hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                    runCatching { room.localParticipant.setMicrophoneEnabled(enabled) }
-                    sfuKeyProvider?.let { kp ->
-                        RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
-                    }
+                if (enabled) {
+                    // Propagate enable/publish failures so toggleAudio() does not advertise an
+                    // unmuted microphone when LiveKit failed to publish audio.
+                    room.localParticipant.setMicrophoneEnabled(true)
+                } else {
+                    runCatching { room.localParticipant.setMicrophoneEnabled(false) }
+                }
+                sfuKeyProvider?.let { kp ->
+                    RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
+                }
+            } else if (enabled && p2pAudioTrack == null) {
+                peerFactory?.let { factory ->
+                    val src = factory.createAudioSource(MediaConstraints())
+                    val track = factory.createAudioTrack("kymessages-audio", src)
+                    p2pAudioSource = src
+                    p2pAudioTrack = track
                 }
             }
+            sfuAudioDesired = enabled
+            p2pAudioEnabled = enabled
             // Also update any existing P2P audio track so mutes/unmutes during SFU↔P2P handoff
             // (including while room.connect() is still in flight) apply immediately.
             p2pAudioTrack?.setEnabled(enabled)
@@ -1204,17 +1218,24 @@ class AndroidCallMediaBackend(
 
     override suspend fun setLocalVideoEnabled(enabled: Boolean) = mediaMutex.withLock {
         if (stopped.get()) return@withLock
-        sfuVideoDesired = enabled
-        p2pVideoEnabled = enabled
+        if (enabled && !hasPermission(Manifest.permission.CAMERA)) {
+            throw IllegalStateException("Camera permission is required.")
+        }
         val room = sfuRoom.takeIf { sfuRoomConnected }
         if (room != null) {
-            if (!enabled || hasPermission(Manifest.permission.CAMERA)) {
-                runCatching { room.localParticipant.setCameraEnabled(enabled) }
-                sfuKeyProvider?.let { kp ->
-                    RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
-                }
-                syncSfuRenderTracks(room)
+            if (enabled) {
+                // Propagate enable/publish failures so toggleVideo() does not advertise an active
+                // camera when LiveKit failed to publish video.
+                room.localParticipant.setCameraEnabled(true)
+            } else {
+                runCatching { room.localParticipant.setCameraEnabled(false) }
             }
+            sfuVideoDesired = enabled
+            p2pVideoEnabled = enabled
+            sfuKeyProvider?.let { kp ->
+                RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
+            }
+            syncSfuRenderTracks(room)
             // When disabling video during an SFU↔P2P handoff, also disable the P2P track and
             // stop any P2P camera capturer immediately so P2P cannot leak frames after handoff.
             if (!enabled) {
@@ -1224,11 +1245,16 @@ class AndroidCallMediaBackend(
         } else {
             val factory = peerFactory
             if (enabled) {
-                if (p2pVideoTrack == null && factory != null && hasPermission(Manifest.permission.CAMERA)) {
+                if (p2pVideoTrack == null && factory != null) {
                     startP2PCameraLocked(factory)
-                } else if (p2pCapturer == null && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+                } else if (p2pCapturer == null && p2pVideoSource != null) {
                     restartP2PCameraCapturerLocked()
                 }
+                if (factory != null && (p2pVideoTrack == null || p2pCapturer == null)) {
+                    throw IllegalStateException("Could not start camera capture.")
+                }
+                sfuVideoDesired = true
+                p2pVideoEnabled = true
                 if (!stopped.get()) {
                     p2pVideoTrack?.let { track ->
                         track.setEnabled(true)
@@ -1236,6 +1262,8 @@ class AndroidCallMediaBackend(
                     }
                 }
             } else {
+                sfuVideoDesired = false
+                p2pVideoEnabled = false
                 p2pVideoTrack?.setEnabled(false)
                 releaseP2PCameraCapturerLocked()
             }

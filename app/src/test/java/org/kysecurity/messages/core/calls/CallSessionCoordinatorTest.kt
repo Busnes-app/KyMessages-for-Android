@@ -128,16 +128,20 @@ class CallSessionCoordinatorTest {
         var toggleDelayMs = 0L
         var audioEntered: CompletableDeferred<Unit>? = null
         var audioBlock: CompletableDeferred<Unit>? = null
+        var throwOnAudioEnable: Throwable? = null
+        var throwOnVideoEnable: Throwable? = null
 
         override suspend fun closeAllP2P() = Unit
         override fun allActiveP2PLinksGuarded(): Boolean = guarded
         override suspend fun setLocalAudioEnabled(enabled: Boolean) {
             audioEntered?.complete(Unit)
             audioBlock?.await()
+            if (enabled) throwOnAudioEnable?.let { throw it }
             if (toggleDelayMs > 0L) delay(toggleDelayMs)
             audioUpdates += enabled
         }
         override suspend fun setLocalVideoEnabled(enabled: Boolean) {
+            if (enabled) throwOnVideoEnable?.let { throw it }
             if (toggleDelayMs > 0L) delay(toggleDelayMs)
             videoUpdates += enabled
         }
@@ -1847,6 +1851,164 @@ class CallSessionCoordinatorTest {
             assertEquals(CallMode.P2P_MESH, coord.currentSnapshot().mode)
             assertEquals("P2P reconciliation must use the migration's updated roster", setOf("carol"), media.lastFramedPeers)
             assertEquals("Snapshot must reflect the migration's updated roster", setOf("alice", "carol"), coord.currentSnapshot().tiles.map { it.id }.toSet())
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun queuedSameEpochRosterUpdatesApplyInStrictDeliveryOrder() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_order_fifo",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+
+            // Hold transitionMutex via a blocked SFU migration, then enqueue join(carol) followed
+            // by leave(carol) within the same epoch. The FIFO event queue must apply them in order.
+            val sfuEntered = CompletableDeferred<Unit>()
+            val sfuBlock = CompletableDeferred<Unit>()
+            media.sfuEntered = sfuEntered
+            media.sfuBlock = sfuBlock
+            val migJob = launch(Dispatchers.Default) {
+                coord.handleMigrateSync(
+                    CallMigratePayload(
+                        callId = "call_order_fifo",
+                        roomId = "room_1",
+                        epoch = 1,
+                        targetMode = CallMode.SFU_LIVEKIT,
+                        reason = "hide_ip",
+                        livekitUrl = "wss://lk.example",
+                        livekitToken = "tok",
+                        livekitRoom = "r1",
+                        iceServers = emptyList(),
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                    ),
+                )
+            }
+            sfuEntered.await()
+
+            // Enqueue multiple alternating same-epoch roster updates ending with Carol gone.
+            repeat(5) {
+                coord.handleCallState(
+                    CallState(
+                        callId = "call_order_fifo",
+                        roomId = "room_1",
+                        active = true,
+                        mode = CallMode.SFU_LIVEKIT,
+                        epoch = 1,
+                        sfuSticky = false,
+                        sfuAvailable = true,
+                        livekitUrl = "wss://lk.example",
+                        ended = false,
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                    ),
+                )
+                coord.handleCallState(
+                    CallState(
+                        callId = "call_order_fifo",
+                        roomId = "room_1",
+                        active = true,
+                        mode = CallMode.SFU_LIVEKIT,
+                        epoch = 1,
+                        sfuSticky = false,
+                        sfuAvailable = true,
+                        livekitUrl = "wss://lk.example",
+                        ended = false,
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                    ),
+                )
+            }
+
+            sfuBlock.complete(Unit)
+            migJob.join()
+            // Send a final sentinel signal via handleCallStateSync after draining the queue.
+            val deadline = System.currentTimeMillis() + 5_000L
+            while ("carol" in coord.currentSnapshot().tiles.map { it.id } && System.currentTimeMillis() < deadline) {
+                delay(10)
+            }
+            delay(50)
+            assertEquals(
+                "Final roster after FIFO same-epoch updates must not restore departed Carol",
+                setOf("alice", "bob"),
+                coord.currentSnapshot().tiles.map { it.id }.toSet(),
+            )
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun failedAudioOrVideoEnableDoesNotCommitStateAndSurfacesNotice() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_fail_enable",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = false, video = false))
+            assertFalse(coord.currentSnapshot().audio)
+            assertFalse(coord.currentSnapshot().video)
+
+            media.throwOnAudioEnable = IllegalStateException("mic busy")
+            coord.toggleAudio()
+            assertFalse("Failed unmute must NOT commit audioEnabled=true", coord.currentSnapshot().audio)
+            assertTrue(
+                "Failed unmute must surface an actionable notice, got '${coord.currentSnapshot().notice}'",
+                coord.currentSnapshot().notice.contains("mic busy"),
+            )
+
+            media.throwOnVideoEnable = IllegalStateException("camera busy")
+            coord.toggleVideo()
+            assertFalse("Failed camera enable must NOT commit videoEnabled=true", coord.currentSnapshot().video)
+            assertTrue(
+                "Failed camera enable must surface an actionable notice, got '${coord.currentSnapshot().notice}'",
+                coord.currentSnapshot().notice.contains("camera busy"),
+            )
         } finally {
             coord.dispose()
         }

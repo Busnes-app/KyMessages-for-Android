@@ -9,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -154,6 +155,30 @@ class CallSessionCoordinator(
     // asynchronous media.close() and onEnded() callbacks cleanly.
     private val teardownJob = SupervisorJob(parentScope?.coroutineContext?.get(Job))
     private val teardownScope = CoroutineScope(teardownJob + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
+
+    private sealed interface QueuedEvent {
+        data class State(val state: CallState) : QueuedEvent
+        data class Signal(val signal: CallSignal) : QueuedEvent
+        data class Migrate(val mig: CallMigratePayload) : QueuedEvent
+    }
+
+    // Preserves strict socket delivery order across CallState, CallSignal, and CallMigrate events
+    // instead of letting independent IO coroutines race for transitionMutex.
+    private val eventQueue = Channel<QueuedEvent>(Channel.UNLIMITED)
+
+    init {
+        scope.launch {
+            for (ev in eventQueue) {
+                transitionMutex.withLock {
+                    when (ev) {
+                        is QueuedEvent.State -> applyCallState(ev.state)
+                        is QueuedEvent.Signal -> applySignal(ev.signal)
+                        is QueuedEvent.Migrate -> applyMigration(ev.mig)
+                    }
+                }
+            }
+        }
+    }
 
     private var callId = ""
     private var roomId = ""
@@ -520,11 +545,7 @@ class CallSessionCoordinator(
             }
             return
         }
-        scope.launch {
-            transitionMutex.withLock {
-                applyCallState(state)
-            }
-        }
+        eventQueue.trySend(QueuedEvent.State(state))
     }
 
     suspend fun handleCallStateSync(state: CallState) {
@@ -574,11 +595,7 @@ class CallSessionCoordinator(
     }
 
     fun handleSignal(signal: CallSignal) {
-        scope.launch {
-            transitionMutex.withLock {
-                applySignal(signal)
-            }
-        }
+        eventQueue.trySend(QueuedEvent.Signal(signal))
     }
 
     suspend fun handleSignalSync(signal: CallSignal) = runBoundToCoordinator {
@@ -638,11 +655,7 @@ class CallSessionCoordinator(
     }
 
     fun handleMigrate(mig: CallMigratePayload) {
-        scope.launch {
-            transitionMutex.withLock {
-                applyMigration(mig)
-            }
-        }
+        eventQueue.trySend(QueuedEvent.Migrate(mig))
     }
 
     suspend fun handleMigrateSync(mig: CallMigratePayload) = runBoundToCoordinator {
@@ -848,7 +861,23 @@ class CallSessionCoordinator(
                 if (disposed) return@withLock null
                 !audioEnabled
             } ?: return@withLock
-            media.setLocalAudioEnabled(next)
+            try {
+                media.setLocalAudioEnabled(next)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                stateLock.withLock {
+                    if (!disposed) {
+                        notice = if (next) {
+                            "Could not enable microphone: ${e.message ?: "unavailable"}"
+                        } else {
+                            "Could not update microphone: ${e.message ?: "unavailable"}"
+                        }
+                    }
+                }
+                emit()
+                return@withLock
+            }
             val committed = stateLock.withLock {
                 if (disposed) return@withLock false
                 audioEnabled = next
@@ -867,7 +896,23 @@ class CallSessionCoordinator(
                 if (disposed) return@withLock null
                 !videoEnabled
             } ?: return@withLock
-            media.setLocalVideoEnabled(next)
+            try {
+                media.setLocalVideoEnabled(next)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                stateLock.withLock {
+                    if (!disposed) {
+                        notice = if (next) {
+                            "Could not enable camera: ${e.message ?: "unavailable"}"
+                        } else {
+                            "Could not update camera: ${e.message ?: "unavailable"}"
+                        }
+                    }
+                }
+                emit()
+                return@withLock
+            }
             val committed = stateLock.withLock {
                 if (disposed) return@withLock false
                 videoEnabled = next
@@ -952,6 +997,7 @@ class CallSessionCoordinator(
             k to s
         }
         clearProtectIpTimer()
+        eventQueue.close()
         runCatching { keysToClose?.close() }
         runCatching { sockToClose?.close() }
         runCatching { media.stopCaptureImmediately() }
@@ -1113,11 +1159,11 @@ class CallSessionCoordinator(
             }
             if (gone) return@withLock
             if (wantAudio != appliedAudio) {
-                media.setLocalAudioEnabled(wantAudio)
+                applyAudioReconciliation(wantAudio)
             }
             if (stateLock.withLock { disposed }) return@withLock
             if (wantVideo != appliedVideo) {
-                media.setLocalVideoEnabled(wantVideo)
+                applyVideoReconciliation(wantVideo)
             }
         }
     }
@@ -1128,9 +1174,45 @@ class CallSessionCoordinator(
                 Triple(disposed, audioEnabled, videoEnabled)
             }
             if (gone) return@withLock
-            media.setLocalAudioEnabled(wantAudio)
+            applyAudioReconciliation(wantAudio)
             if (stateLock.withLock { disposed }) return@withLock
+            applyVideoReconciliation(wantVideo)
+        }
+    }
+
+    private suspend fun applyAudioReconciliation(wantAudio: Boolean) {
+        try {
+            media.setLocalAudioEnabled(wantAudio)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            if (wantAudio) {
+                stateLock.withLock {
+                    if (!disposed) {
+                        audioEnabled = false
+                        notice = "Could not enable microphone: ${e.message ?: "unavailable"}"
+                    }
+                }
+                sendMediaUpdate()
+            }
+        }
+    }
+
+    private suspend fun applyVideoReconciliation(wantVideo: Boolean) {
+        try {
             media.setLocalVideoEnabled(wantVideo)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            if (wantVideo) {
+                stateLock.withLock {
+                    if (!disposed) {
+                        videoEnabled = false
+                        notice = "Could not enable camera: ${e.message ?: "unavailable"}"
+                    }
+                }
+                sendMediaUpdate()
+            }
         }
     }
 
