@@ -1,12 +1,22 @@
 package org.kysecurity.messages
 
+import android.app.Activity
 import android.graphics.Rect
+import android.view.View
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -15,7 +25,8 @@ import org.junit.runner.RunWith
 
 /**
  * The signed-out screen as drawn, read through its accessibility tree: the operator line in one
- * row at the bottom, legal links above it on Krotri builds, and address entry only on Ky builds.
+ * row at the bottom (two at 8sp on a narrow screen at the largest font), legal links above it on
+ * Krotri builds, and address entry only on Ky builds.
  */
 @RunWith(AndroidJUnit4::class)
 class SignInFooterTest {
@@ -59,6 +70,51 @@ class SignInFooterTest {
             }
         }
     }
+
+    @Test
+    fun narrowScreenAtTheLargestFontWrapsTheWholeLine() {
+        LargeFontNarrowScreen().use {
+            ApplicationProvider.getApplicationContext<KyMessagesApp>().signInController.signOut()
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val row = bounds(awaitNode(BuildConfig.OPERATOR_LINE))
+                val screen = Rect().also { checkNotNull(instrumentation.uiAutomation.rootInActiveWindow).getBoundsInScreen(it) }
+                var navBar = 0
+                lateinit var layout: TextLayoutResult
+                scenario.onActivity { a ->
+                    navBar = androidx.core.view.ViewCompat.getRootWindowInsets(a.window.decorView)
+                        ?.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
+                    layout = operatorLineLayout(a)
+                }
+                // Krotri's line overflows 360dp even at 8sp with font scale 2, so it wraps once, at 8sp; Ky's shorter line still fits.
+                assertEquals("operator line rows", if (krotri) 2 else 1, layout.lineCount)
+                if (krotri) assertEquals(8f, layout.layoutInput.style.fontSize.value, 0.01f)
+                // Every character laid out, no row cut off below, no row wider than the text node.
+                // (hasVisualOverflow is not usable: a centred line narrower than the box reports width overflow.)
+                assertEquals("operator line is cut short", BuildConfig.OPERATOR_LINE.length, layout.getLineEnd(layout.lineCount - 1))
+                assertFalse("operator line is clipped below", layout.didOverflowHeight)
+                for (i in 0 until layout.lineCount) {
+                    assertTrue("operator line row $i is clipped", layout.getLineRight(i) - layout.getLineLeft(i) <= layout.size.width + 0.5f)
+                }
+                assertTrue("operator line is wider than the screen: $row", row.left >= screen.left && row.right <= screen.right)
+                val bottomGap = screen.bottom - navBar - row.bottom
+                val density = instrumentation.targetContext.resources.displayMetrics.density
+                assertTrue("operator line is not pinned above the navigation bar (gap $bottomGap px)", bottomGap in 0..(16 * density).toInt())
+                if (krotri) assertTrue("links sit above the operator line", bounds(find("EULA")!!).bottom <= row.top)
+            }
+        }
+    }
+
+    /** The operator line as laid out, read from the Compose semantics tree. */
+    private fun operatorLineLayout(a: Activity): TextLayoutResult {
+        val root = views(a.window.decorView).filterIsInstance<ViewRootForTest>().single()
+        val node = semantics(root.semanticsOwner.unmergedRootSemanticsNode)
+            .single { it.config.getOrNull(SemanticsProperties.Text)?.joinToString() == BuildConfig.OPERATOR_LINE }
+        return mutableListOf<TextLayoutResult>().also { checkNotNull(node.config[SemanticsActions.GetTextLayoutResult].action)(it) }.single()
+    }
+
+    private fun views(view: View): List<View> = listOf(view) + ((view as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { views(g.getChildAt(it)) } } ?: emptyList())
+
+    private fun semantics(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap { semantics(it) }
 
     private fun bounds(node: AccessibilityNodeInfo) = Rect().also { node.getBoundsInScreen(it) }
 

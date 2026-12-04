@@ -2,15 +2,14 @@ package org.kysecurity.messages.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,7 +17,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.kysecurity.messages.BuildConfig
@@ -26,7 +27,7 @@ import org.kysecurity.messages.R
 
 /**
  * The sign-in footer every Ky app shares: EULA and Privacy Policy (Krotri builds), then the
- * operator line on one line, scaled down rather than wrapped, on the navigation bar.
+ * operator line ([OperatorLine]), on the navigation bar.
  */
 @Composable
 fun LegalFooter(onOpenUrl: (String) -> Unit) {
@@ -40,14 +41,26 @@ fun LegalFooter(onOpenUrl: (String) -> Unit) {
                 LegalLink(stringResource(R.string.legal_privacy)) { onOpenUrl(BuildConfig.PRIVACY_URL) }
             }
         }
-        Box(modifier = Modifier.fillMaxWidth().height(20.dp), contentAlignment = Alignment.Center) {
-            BasicText(
-                text = BuildConfig.OPERATOR_LINE,
-                style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center),
-                maxLines = 1,
-                autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 12.sp, stepSize = 0.5.sp),
-            )
+        OperatorLine()
+    }
+}
+
+/**
+ * One line at the largest size from 12sp down to 8sp that fits. When even 8sp overflows (a narrow
+ * screen with a large system font), it wraps at 8sp. Sized to its content, so it is never clipped
+ * or ellipsized. KyAuth, KyPost and KyDrive size theirs the same way (OperatorLineView).
+ */
+@Composable
+private fun OperatorLine() {
+    val style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val width = Constraints(maxWidth = constraints.maxWidth)
+        var size = 12f
+        while (size > 8f && measurer.measure(BuildConfig.OPERATOR_LINE, style.copy(fontSize = size.sp), maxLines = 1, constraints = width).hasVisualOverflow) {
+            size -= 0.5f
         }
+        BasicText(text = BuildConfig.OPERATOR_LINE, style = style.copy(fontSize = size.sp))
     }
 }
 

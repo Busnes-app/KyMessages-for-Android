@@ -226,7 +226,7 @@ fun SignInScreen(
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(stringResource(R.string.signin_open_sso))
+                                    Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -376,7 +376,7 @@ fun SignInScreen(
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
-                                            Text(stringResource(R.string.signin_open_sso))
+                                            Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                         }
                                     } else if (settings.signInMode == SignInMode.EMAIL && selfHosted.detectedRoute == null) {
                                         OutlinedTextField(
@@ -454,7 +454,7 @@ fun SignInScreen(
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
-                                            Text(stringResource(R.string.signin_open_sso))
+                                            Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                         }
                                         TextButton(
                                             onClick = {
@@ -539,7 +539,7 @@ fun SignInScreen(
                                                 enabled = !busy,
                                                 modifier = Modifier.fillMaxWidth(),
                                             ) {
-                                                Text(stringResource(R.string.signin_open_sso))
+                                                Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                             }
                                         }
                                     }
