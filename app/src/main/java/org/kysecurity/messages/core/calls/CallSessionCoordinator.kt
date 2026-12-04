@@ -681,7 +681,7 @@ class CallSessionCoordinator(
         ) {
             val alreadySfu = stateLock.withLock { mode == CallMode.SFU_LIVEKIT && sfuConnected }
             if (alreadySfu) {
-                val older = stateLock.withLock { roomSocket == null || mig.epoch <= epoch }
+                val older = stateLock.withLock { mig.epoch <= epoch }
                 if (older) return
                 disconnectSfuInternal()
             }

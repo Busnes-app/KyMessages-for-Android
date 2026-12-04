@@ -387,4 +387,96 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun rapidLeaveThenRejoinSameRoomSerializesJoinBehindServerLeave() = runBlocking {
+        val backends = CopyOnWriteArrayList<FakeBackend>()
+        val events = CopyOnWriteArrayList<String>()
+        val leaveStarted = CompletableDeferred<Unit>()
+        val leaveRelease = CompletableDeferred<Unit>()
+        val joinCalls = AtomicInteger(0)
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, sfuAvailable = false, iceServers = emptyList())
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse {
+                val n = joinCalls.incrementAndGet()
+                events += "join:$roomId:$n"
+                return CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_${roomId}_$n",
+                    roomId = roomId,
+                    peerId = "alice",
+                    mode = CallMode.P2P_MESH,
+                    epoch = 1,
+                    sfuSticky = false,
+                    iceServers = emptyList(),
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    peers = listOf(alicePeer()),
+                )
+            }
+
+            override fun leaveCall(roomId: String) {
+                events += "leave:$roomId:start"
+                leaveStarted.complete(Unit)
+                runBlocking { leaveRelease.await() }
+                events += "leave:$roomId:end"
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { FakeBackend().also { backends += it } },
+            onForegroundService = { _, _ -> },
+            sharedSocketOverride = NoopTransport(),
+        )
+        try {
+            manager.startOrJoinCall(roomId = "room_same", video = false)
+            assertEquals("call_room_same_1", manager.activeCall.value?.callId)
+
+            // Leave room_same (server HTTP leave blocks).
+            val leaveJob = launch(Dispatchers.Default) {
+                manager.leaveCall()
+            }
+            leaveStarted.await()
+
+            // Immediately rejoin the SAME room while the first leave HTTP request is still in flight.
+            val rejoinJob = launch(Dispatchers.Default) {
+                manager.startOrJoinCall(roomId = "room_same", video = false)
+            }
+            delay(50)
+            // Rejoin MUST wait until the previous leave completes before issuing joinCall #2.
+            assertEquals("Rejoin must not send joinCall before previous leave finishes", 1, joinCalls.get())
+
+            leaveRelease.complete(Unit)
+            leaveJob.join()
+            rejoinJob.join()
+
+            assertEquals(
+                listOf("join:room_same:1", "leave:room_same:start", "leave:room_same:end", "join:room_same:2"),
+                events.toList(),
+            )
+            assertEquals("call_room_same_2", manager.activeCall.value?.callId)
+            assertEquals(2, backends.size)
+            assertTrue("First call backend should be closed", backends[0].closes.get() >= 1)
+            assertFalse("Replacement call backend must remain active", backends[1].stopped.get())
+            assertEquals("Replacement call backend must not be closed", 0, backends[1].closes.get())
+        } finally {
+            manager.close()
+        }
+    }
 }

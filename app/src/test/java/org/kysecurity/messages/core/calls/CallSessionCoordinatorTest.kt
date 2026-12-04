@@ -32,6 +32,7 @@ class CallSessionCoordinatorTest {
 
     private class RecordingMediaBackend : CallMediaBackend {
         val sfuConnects = CopyOnWriteArrayList<Boolean>() // e2ee flag for each connectSfu call
+        val sfuEndpoints = CopyOnWriteArrayList<Pair<String, String>>() // (url, token) for each connectSfu call
         var sfuDisconnects = 0
         var lastFramedPeers: Set<String> = emptySet()
         var lastUnencryptedPeers: Set<String> = emptySet()
@@ -72,6 +73,7 @@ class CallSessionCoordinatorTest {
             if (stopped && (audioEnabled || videoEnabled)) {
                 tracksActivatedAfterStop++
             }
+            sfuEndpoints += url to token
             sfuConnects += e2ee
         }
 
@@ -1442,6 +1444,80 @@ class CallSessionCoordinatorTest {
             assertFalse("P2P video track must be disabled after SFU disconnect", dualBackend.p2pVideo)
             assertFalse("Snapshot audio must be disabled", coord.currentSnapshot().audio)
             assertFalse("Snapshot video must be disabled", coord.currentSnapshot().video)
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sharedSocketSfuCallFollowsNewerEpochSfuReplacementMigration() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null, // shared socket
+                callId = "call_sfu_replace",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk1.example",
+                livekitToken = "tok1",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            assertEquals(listOf("wss://lk1.example" to "tok1"), media.sfuEndpoints.toList())
+
+            // Same-epoch duplicate migration must be ignored.
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_sfu_replace",
+                    roomId = "room_1",
+                    epoch = 1,
+                    targetMode = CallMode.SFU_LIVEKIT,
+                    reason = "duplicate",
+                    livekitUrl = "wss://lk-dup.example",
+                    livekitToken = "tok-dup",
+                    livekitRoom = "r1",
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals(listOf("wss://lk1.example" to "tok1"), media.sfuEndpoints.toList())
+
+            // Newer-epoch SFU replacement on a shared socket must reconnect to the new endpoint.
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_sfu_replace",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.SFU_LIVEKIT,
+                    reason = "relay_replacement",
+                    livekitUrl = "wss://lk2.example",
+                    livekitToken = "tok2",
+                    livekitRoom = "r2",
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals(
+                listOf("wss://lk1.example" to "tok1", "wss://lk2.example" to "tok2"),
+                media.sfuEndpoints.toList(),
+            )
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
         } finally {
             coord.dispose()
         }

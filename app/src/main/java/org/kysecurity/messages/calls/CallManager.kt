@@ -2,6 +2,7 @@ package org.kysecurity.messages.calls
 
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -33,6 +34,7 @@ import org.kysecurity.messages.core.calls.InitialCallMedia
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.storage.StoredAccount
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -80,6 +82,9 @@ class CallManager internal constructor(
     private val callStateLock = Any()
     private val callEpoch = AtomicLong(0L)
     private val inFlightRoomId = AtomicReference<String?>(null)
+    // Tracks in-flight out-of-lock server leaveCall() jobs per room so a rapid rejoin of the same
+    // room waits for its previous server leave to finish before issuing joinCall().
+    private val pendingLeaveByRoom = ConcurrentHashMap<String, Job>()
 
     private val _activeCall = MutableStateFlow<CallSnapshot?>(null)
     val activeCall: StateFlow<CallSnapshot?> = _activeCall.asStateFlow()
@@ -198,6 +203,14 @@ class CallManager internal constructor(
                 leaveCallLocked()
             }
             if (closed || callEpoch.get() != myEpoch) return@withLock
+
+            // Serialize same-room joins behind any in-flight server leaveCall() so a delayed HTTP
+            // leave from the previous call can never remove the replacement call's seat.
+            while (true) {
+                val pendingLeave = pendingLeaveByRoom[roomId] ?: break
+                pendingLeave.join()
+                if (closed || callEpoch.get() != myEpoch) return@withLock
+            }
 
             var joinAttemptedOnServer = false
             var localCoord: CallSessionCoordinator? = null
@@ -374,11 +387,13 @@ class CallManager internal constructor(
     }
 
     suspend fun leaveCall() {
-        // Atomically bump callEpoch and detach any active or in-flight call BEFORE waiting on
-        // opMutex so a stalled SFU/P2P handshake cannot block hang-up, and restrict subsequent
-        // serialized manager cleanup to leaveEpoch so a newer call started right after leaveCall()
-        // is never torn down by the old teardown job.
-        val (leaveEpoch, immediateRoomId, immediateCoord, immediateMedia) = synchronized(callStateLock) {
+        // Atomically bump callEpoch, detach any active or in-flight call, and register the
+        // room's pending server-leave job BEFORE waiting on opMutex so:
+        // - a stalled SFU/P2P handshake cannot block hang-up;
+        // - a rapid rejoin of the same room waits for this server leave to complete first;
+        // - delayed manager cleanup under opMutex is restricted to leaveEpoch so a newer call is untouched.
+        var leaveHttpJob: Job? = null
+        val (leaveEpoch, _, immediateCoord, immediateMedia) = synchronized(callStateLock) {
             val epochNow = callEpoch.incrementAndGet()
             val room = _activeCall.value?.roomId ?: inFlightRoomId.getAndSet(null)
             val coord = coordinator
@@ -387,6 +402,21 @@ class CallManager internal constructor(
             backend = null
             renderCollectorJob?.cancel()
             renderCollectorJob = null
+            if (!room.isNullOrBlank()) {
+                val prevLeave = pendingLeaveByRoom[room]
+                val job = teardownScope.launch(start = CoroutineStart.LAZY) {
+                    prevLeave?.join()
+                    runCatching { coord?.dispose() }
+                    if (coord == null && media != null) {
+                        runCatching { media.close() }
+                    }
+                    runCatching { callApi.leaveCall(room) }
+                    refreshRoomCallState(room)
+                }
+                pendingLeaveByRoom[room] = job
+                job.invokeOnCompletion { pendingLeaveByRoom.remove(room, job) }
+                leaveHttpJob = job
+            }
             CallTeardownTarget(epochNow, room, coord, media)
         }
         _activeCall.value = null
@@ -394,18 +424,16 @@ class CallManager internal constructor(
         stopForegroundService()
         runCatching { immediateCoord?.abortImmediately() }
         runCatching { immediateMedia?.stopCaptureImmediately() }
+        leaveHttpJob?.start()
 
-        val job = teardownScope.launch {
-            runCatching { immediateCoord?.dispose() }
-            if (immediateCoord == null && immediateMedia != null) {
-                runCatching { immediateMedia.close() }
-            }
-            if (!immediateRoomId.isNullOrBlank() &&
-                (callEpoch.get() == leaveEpoch ||
-                    (_activeCall.value?.roomId != immediateRoomId && inFlightRoomId.get() != immediateRoomId))
-            ) {
-                runCatching { callApi.leaveCall(immediateRoomId) }
-                refreshRoomCallState(immediateRoomId)
+        val finalizeJob = teardownScope.launch {
+            if (leaveHttpJob != null) {
+                leaveHttpJob.join()
+            } else {
+                runCatching { immediateCoord?.dispose() }
+                if (immediateCoord == null && immediateMedia != null) {
+                    runCatching { immediateMedia.close() }
+                }
             }
             opMutex.withLock {
                 if (callEpoch.get() == leaveEpoch) {
@@ -413,7 +441,7 @@ class CallManager internal constructor(
                 }
             }
         }
-        job.join()
+        finalizeJob.join()
     }
 
     private suspend fun leaveCallLocked(fallbackRoomId: String? = null) = withContext(NonCancellable) {
