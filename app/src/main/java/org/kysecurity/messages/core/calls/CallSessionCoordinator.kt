@@ -47,6 +47,7 @@ interface CallMediaBackend {
         keyFanout: KeyFanout?,
         audioEnabled: Boolean,
         videoEnabled: Boolean,
+        mediaVersion: Long = 0L,
         onDisconnected: (reason: String) -> Unit = {},
     )
 
@@ -113,8 +114,8 @@ interface CallMediaBackend {
     /** Returns true when every active P2P link currently has FrameCryptor attached and enabled. */
     fun allActiveP2PLinksGuarded(): Boolean
 
-    suspend fun setLocalAudioEnabled(enabled: Boolean)
-    suspend fun setLocalVideoEnabled(enabled: Boolean)
+    suspend fun setLocalAudioEnabled(enabled: Boolean, mediaVersion: Long = 0L)
+    suspend fun setLocalVideoEnabled(enabled: Boolean, mediaVersion: Long = 0L)
     suspend fun switchCamera()
     fun setSpeakerphoneEnabled(enabled: Boolean)
 
@@ -228,6 +229,7 @@ class CallSessionCoordinator(
 
     private var audioEnabled = true
     private var videoEnabled = false
+    private var mediaStateVersion = 0L
     private var screenShareEnabled = false
     private data class PendingP2PStepDown(
         val token: Long,
@@ -266,6 +268,8 @@ class CallSessionCoordinator(
     private var disposed = false
     // Test hook invoked inside reconcileP2PLinks right before acquiring mediaToggleMutex.
     internal var onBeforeReconcileMediaLock: (suspend () -> Unit)? = null
+    // Test hook invoked inside connectSfuForCurrentCall right after snapshotting media flags.
+    internal var onBeforeSfuConnect: (suspend () -> Unit)? = null
 
     private fun signalSocket(): CallSignalTransport? = stateLock.withLock { roomSocket } ?: sharedSocket()
 
@@ -349,6 +353,7 @@ class CallSessionCoordinator(
                 iceServers = effectiveJoin.iceServers
                 audioEnabled = initialMedia.audio
                 videoEnabled = initialMedia.video
+                mediaStateVersion++
                 protectIp = initialMedia.protectIp && effectiveJoin.mode == CallMode.SFU_LIVEKIT
                 protectIpPending = initialMedia.protectIp && effectiveJoin.mode != CallMode.SFU_LIVEKIT
                 startedAtMs = clockMs()
@@ -450,89 +455,133 @@ class CallSessionCoordinator(
         rejoinFn: suspend (audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) -> CallJoinResponse,
     ) {
         if (stateLock.withLock { disposed }) return
+        val prevRelay = stateLock.withLock {
+            if (mode == CallMode.SFU_LIVEKIT && sfuConnected && media.isSfuConnected() && relayAccess != null) {
+                Triple(relayAccess!!, appliedSfuEpoch, relayE2EE)
+            } else {
+                null
+            }
+        }
         try {
-                cancelPendingP2PStepDown(closeP2P = false)
-                stateLock.withLock {
-                    migrating = false
-                    migrationReason = ""
-                }
-                val wasMode = stateLock.withLock { mode }
-                if (wasMode != CallMode.P2P_MESH) {
-                    media.closeAllP2P()
-                    disconnectSfuInternal()
-                }
+            cancelPendingP2PStepDown(closeP2P = prevRelay != null)
+            stateLock.withLock {
+                migrating = false
+                migrationReason = ""
+            }
+            val wasMode = stateLock.withLock { mode }
+            if (wasMode != CallMode.P2P_MESH && prevRelay == null) {
+                media.closeAllP2P()
+                disconnectSfuInternal()
+            }
+            if (stateLock.withLock { disposed }) return
+            val (a, v, s, p) = stateLock.withLock {
+                listOf(audioEnabled, videoEnabled, screenShareEnabled, protectIp || protectIpPending)
+            }
+            val resp = rejoinFn(a, v, s, p)
+            if (stateLock.withLock { disposed }) return
+            val sameP2PSeat = stateLock.withLock {
+                mode == CallMode.P2P_MESH &&
+                    resp.mode == CallMode.P2P_MESH &&
+                    resp.callId == callId &&
+                    resp.peerId.ifBlank { localUserId } == myPeerId
+            }
+            val lkUrl = resp.livekitUrl?.takeIf { it.isNotBlank() }
+            val lkToken = resp.livekitToken?.takeIf { it.isNotBlank() }
+            val hasRelayAccess = resp.mode == CallMode.SFU_LIVEKIT &&
+                lkUrl != null &&
+                lkToken != null
+            if (!sameP2PSeat && !hasRelayAccess) {
+                media.closeAllP2P()
+                disconnectSfuInternal()
                 if (stateLock.withLock { disposed }) return
-                val (a, v, s, p) = stateLock.withLock {
-                    listOf(audioEnabled, videoEnabled, screenShareEnabled, protectIp || protectIpPending)
-                }
-                val resp = rejoinFn(a, v, s, p)
-                if (stateLock.withLock { disposed }) return
-                val sameP2PSeat = stateLock.withLock {
-                    mode == CallMode.P2P_MESH &&
-                        resp.mode == CallMode.P2P_MESH &&
-                        resp.callId == callId &&
-                        resp.peerId.ifBlank { localUserId } == myPeerId
-                }
-                if (!sameP2PSeat) {
-                    media.closeAllP2P()
-                    disconnectSfuInternal()
-                    if (stateLock.withLock { disposed }) return
-                }
-                val lkUrl = resp.livekitUrl?.takeIf { it.isNotBlank() }
-                val lkToken = resp.livekitToken?.takeIf { it.isNotBlank() }
-                val hasRelayAccess = resp.mode == CallMode.SFU_LIVEKIT &&
-                    lkUrl != null &&
-                    lkToken != null
-                stateLock.withLock {
-                    callId = resp.callId
-                    myPeerId = resp.peerId.ifBlank { localUserId }
-                    epoch = resp.epoch
-                    if (!hasRelayAccess) appliedSfuEpoch = 0
-                    mode = resp.mode
-                    sfuSticky = resp.sfuSticky
-                    if (resp.iceServers.isNotEmpty()) iceServers = resp.iceServers
-                    val wantedProtect = protectIp || protectIpPending
-                    if (hasRelayAccess) {
-                        protectIp = wantedProtect
-                        protectIpPending = false
-                    } else {
-                        protectIp = false
-                        protectIpPending = wantedProtect
-                    }
-                    notice = ""
-                }
-                clearProtectIpTimer()
-                syncPeersMeta(resp.peers)
-                stateLock.withLock { callKeys }?.resyncAfterReconnect()
+            }
+            stateLock.withLock {
+                callId = resp.callId
+                myPeerId = resp.peerId.ifBlank { localUserId }
+                epoch = resp.epoch
+                if (!hasRelayAccess) appliedSfuEpoch = 0
+                mode = resp.mode
+                sfuSticky = resp.sfuSticky
+                if (resp.iceServers.isNotEmpty()) iceServers = resp.iceServers
+                val wantedProtect = protectIp || protectIpPending
                 if (hasRelayAccess) {
-                    val targetEpoch = resp.epoch
-                    relayOrHold { connectSfuForCurrentCall(lkUrl, lkToken, targetEpoch) }
+                    protectIp = wantedProtect
+                    protectIpPending = false
                 } else {
-                    if (stateLock.withLock { protectIpPending }) {
-                        scheduleProtectIpTimeout()
+                    protectIp = false
+                    protectIpPending = wantedProtect
+                }
+                notice = ""
+            }
+            clearProtectIpTimer()
+            syncPeersMeta(resp.peers)
+            stateLock.withLock { callKeys }?.resyncAfterReconnect()
+            if (hasRelayAccess) {
+                val targetEpoch = resp.epoch
+                val keepExistingRelay = prevRelay != null &&
+                    media.isSfuConnected() &&
+                    prevRelay.first == (lkUrl to lkToken) &&
+                    stateLock.withLock { relayE2EE == sfuE2EELocked() }
+                if (keepExistingRelay) {
+                    stateLock.withLock {
+                        sfuConnected = true
+                        if (targetEpoch > appliedSfuEpoch) appliedSfuEpoch = targetEpoch
                     }
-                    reconcileP2PLinks()
-                    if (sameP2PSeat) {
-                        val (selfId, rId, cId) = stateLock.withLock { Triple(myPeerId, roomId, callId) }
-                        media.resendUnansweredP2POffers(selfId, resp.peers) { to, kind, data ->
-                            signalSocket()?.sendCallSignal(rId, cId, to, kind, data)
-                        }
+                    media.closeAllP2P()
+                } else {
+                    relayOrHold {
+                        connectSfuForCurrentCall(
+                            url = lkUrl,
+                            token = lkToken,
+                            targetEpoch = targetEpoch,
+                            preserveExistingOnFailure = prevRelay != null,
+                        )
+                    }
+                    if (!stateLock.withLock { disposed } && media.isSfuConnected()) {
+                        media.closeAllP2P()
                     }
                 }
-            } catch (ce: CancellationException) {
-                withContext(NonCancellable) {
-                    runCatching { media.closeAllP2P() }
+            } else {
+                if (stateLock.withLock { protectIpPending }) {
+                    scheduleProtectIpTimeout()
+                }
+                reconcileP2PLinks()
+                if (sameP2PSeat) {
+                    val (selfId, rId, cId) = stateLock.withLock { Triple(myPeerId, roomId, callId) }
+                    media.resendUnansweredP2POffers(selfId, resp.peers) { to, kind, data ->
+                        signalSocket()?.sendCallSignal(rId, cId, to, kind, data)
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching { media.closeAllP2P() }
+                if (prevRelay == null || !media.isSfuConnected()) {
                     disconnectSfuInternal()
                 }
-                throw ce
-            } catch (_: Throwable) {
-                clearProtectIpTimer()
+            }
+            throw ce
+        } catch (_: Throwable) {
+            clearProtectIpTimer()
+            if (prevRelay != null && media.isSfuConnected()) {
+                // Keep the already-healthy SFU relay live when the signalling refresh fails transiently.
+                stateLock.withLock {
+                    mode = CallMode.SFU_LIVEKIT
+                    sfuConnected = true
+                    relayAccess = prevRelay.first
+                    appliedSfuEpoch = prevRelay.second
+                    relayE2EE = prevRelay.third
+                    protectIpPending = false
+                    notice = "Signalling reconnected, but relay refresh failed — keeping current connection."
+                }
+            } else {
                 media.closeAllP2P()
                 disconnectSfuInternal()
                 stateLock.withLock {
                     protectIpPending = false
                     notice = "Call connection interrupted — leave and join again to reconnect."
                 }
+            }
         } finally {
             if (!stateLock.withLock { disposed }) emit()
         }
@@ -1272,12 +1321,12 @@ class CallSessionCoordinator(
 
     suspend fun toggleAudio() = runDetachedOnCoordinator {
         mediaToggleMutex.withLock {
-            val next = stateLock.withLock {
+            val (next, nextVer) = stateLock.withLock {
                 if (disposed) return@withLock null
-                !audioEnabled
+                (!audioEnabled) to (++mediaStateVersion)
             } ?: return@withLock
             try {
-                media.setLocalAudioEnabled(next)
+                media.setLocalAudioEnabled(next, nextVer)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
@@ -1307,12 +1356,12 @@ class CallSessionCoordinator(
 
     suspend fun toggleVideo() = runDetachedOnCoordinator {
         mediaToggleMutex.withLock {
-            val next = stateLock.withLock {
+            val (next, nextVer) = stateLock.withLock {
                 if (disposed) return@withLock null
-                !videoEnabled
+                (!videoEnabled) to (++mediaStateVersion)
             } ?: return@withLock
             try {
-                media.setLocalVideoEnabled(next)
+                media.setLocalVideoEnabled(next, nextVer)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
@@ -1532,14 +1581,25 @@ class CallSessionCoordinator(
             val retrySfu: suspend () -> Unit = {
                 connectSfuForCurrentCall(url, token, targetEpoch, preserveExistingOnFailure = false)
             }
-            val (e2ee, mayDrop, selfId, ice, fanout, a, v) = stateLock.withLock {
-                Data7(sfuE2EELocked(), mayDropE2EELocked(), myPeerId, iceServers, keyFanout, audioEnabled, videoEnabled)
+            val (e2ee, mayDrop, selfId, ice, fanout, a, v, mediaVer) = stateLock.withLock {
+                Data8(
+                    sfuE2EELocked(),
+                    mayDropE2EELocked(),
+                    myPeerId,
+                    iceServers,
+                    keyFanout,
+                    audioEnabled,
+                    videoEnabled,
+                    mediaStateVersion,
+                )
             }
             if (!e2ee && !mayDrop) {
                 stateLock.withLock { heldRelay = retrySfu }
                 emit()
                 return
             }
+            if (gone()) return
+            onBeforeSfuConnect?.invoke()
             if (gone()) return
 
             media.connectSfu(
@@ -1551,6 +1611,7 @@ class CallSessionCoordinator(
                 keyFanout = if (e2ee) fanout else null,
                 audioEnabled = a,
                 videoEnabled = v,
+                mediaVersion = mediaVer,
                 onDisconnected = { reason ->
                     handleSfuDisconnected(targetCallId, url, token, targetEpoch, reason)
                 },
@@ -1642,35 +1703,35 @@ class CallSessionCoordinator(
 
     private suspend fun syncChangedMediaAfterTransition(appliedAudio: Boolean, appliedVideo: Boolean) {
         mediaToggleMutex.withLock {
-            val (gone, wantAudio, wantVideo) = stateLock.withLock {
-                Triple(disposed, audioEnabled, videoEnabled)
+            val (gone, wantAudio, wantVideo, ver) = stateLock.withLock {
+                Data4(disposed, audioEnabled, videoEnabled, mediaStateVersion)
             }
             if (gone) return@withLock
             if (wantAudio != appliedAudio) {
-                applyAudioReconciliation(wantAudio)
+                applyAudioReconciliation(wantAudio, ver)
             }
             if (stateLock.withLock { disposed }) return@withLock
             if (wantVideo != appliedVideo) {
-                applyVideoReconciliation(wantVideo)
+                applyVideoReconciliation(wantVideo, ver)
             }
         }
     }
 
     private suspend fun reapplyCurrentMediaState() {
         mediaToggleMutex.withLock {
-            val (gone, wantAudio, wantVideo) = stateLock.withLock {
-                Triple(disposed, audioEnabled, videoEnabled)
+            val (gone, wantAudio, wantVideo, ver) = stateLock.withLock {
+                Data4(disposed, audioEnabled, videoEnabled, mediaStateVersion)
             }
             if (gone) return@withLock
-            applyAudioReconciliation(wantAudio)
+            applyAudioReconciliation(wantAudio, ver)
             if (stateLock.withLock { disposed }) return@withLock
-            applyVideoReconciliation(wantVideo)
+            applyVideoReconciliation(wantVideo, ver)
         }
     }
 
-    private suspend fun applyAudioReconciliation(wantAudio: Boolean) {
+    private suspend fun applyAudioReconciliation(wantAudio: Boolean, mediaVer: Long) {
         try {
-            media.setLocalAudioEnabled(wantAudio)
+            media.setLocalAudioEnabled(wantAudio, mediaVer)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
@@ -1678,6 +1739,7 @@ class CallSessionCoordinator(
                 stateLock.withLock {
                     if (!disposed) {
                         audioEnabled = false
+                        mediaStateVersion++
                         notice = "Could not enable microphone: ${e.message ?: "unavailable"}"
                     }
                 }
@@ -1686,9 +1748,9 @@ class CallSessionCoordinator(
         }
     }
 
-    private suspend fun applyVideoReconciliation(wantVideo: Boolean) {
+    private suspend fun applyVideoReconciliation(wantVideo: Boolean, mediaVer: Long) {
         try {
-            media.setLocalVideoEnabled(wantVideo)
+            media.setLocalVideoEnabled(wantVideo, mediaVer)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
@@ -1696,6 +1758,7 @@ class CallSessionCoordinator(
                 stateLock.withLock {
                     if (!disposed) {
                         videoEnabled = false
+                        mediaStateVersion++
                         notice = "Could not enable camera: ${e.message ?: "unavailable"}"
                     }
                 }
@@ -1927,7 +1990,6 @@ class CallSessionCoordinator(
     private data class Data4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
     private data class Data5<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
     private data class Data6<A, B, C, D, E, F>(val a: A, val b: B, val c: C, val d: D, val e: E, val f: F)
-    private data class Data7<A, B, C, D, E, F, G>(val a: A, val b: B, val c: C, val d: D, val e: E, val f: F, val g: G)
     private data class Data8<A, B, C, D, E, F, G, H>(
         val a: A, val b: B, val c: C, val d: D, val e: E,
         val f: F, val g: G, val h: H,

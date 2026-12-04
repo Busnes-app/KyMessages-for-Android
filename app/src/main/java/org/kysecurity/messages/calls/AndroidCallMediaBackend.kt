@@ -127,6 +127,8 @@ class AndroidCallMediaBackend(
     private var sfuAudioDesired: Boolean = true
     @Volatile
     private var sfuVideoDesired: Boolean = false
+    private var sfuAudioVersion: Long = -1L
+    private var sfuVideoVersion: Long = -1L
     private var sfuEventsJob: Job? = null
     @Volatile
     private var sfuKeyProvider: RawCallKeyProvider? = null
@@ -237,6 +239,7 @@ class AndroidCallMediaBackend(
         keyFanout: KeyFanout?,
         audioEnabled: Boolean,
         videoEnabled: Boolean,
+        mediaVersion: Long,
         onDisconnected: (reason: String) -> Unit,
     ) = sfuConnectMutex.withLock {
         val validatedUrl = CallSocket.validateLiveKitUrl(url, allowLoopbackLiveKit)
@@ -254,8 +257,15 @@ class AndroidCallMediaBackend(
         mediaMutex.withLock {
             if (stopped.get()) return@withLock
 
-            sfuAudioDesired = audioEnabled
-            sfuVideoDesired = videoEnabled
+            // Reject stale snapshot media flags if a newer mute/camera-off completed concurrently.
+            if (mediaVersion > sfuAudioVersion) {
+                sfuAudioDesired = audioEnabled
+                sfuAudioVersion = mediaVersion
+            }
+            if (mediaVersion > sfuVideoVersion) {
+                sfuVideoDesired = videoEnabled
+                sfuVideoVersion = mediaVersion
+            }
 
             var roomRef: Room? = null
             val kp = if (e2ee) {
@@ -1382,9 +1392,10 @@ class AndroidCallMediaBackend(
     // Local controls (audio, video, camera switch, speaker)
     // =========================================================================
 
-    override suspend fun setLocalAudioEnabled(enabled: Boolean) {
+    override suspend fun setLocalAudioEnabled(enabled: Boolean, mediaVersion: Long) {
         mediaMutex.withLock {
             if (stopped.get()) return@withLock
+            if (mediaVersion > 0L && mediaVersion < sfuAudioVersion) return@withLock
             if (enabled && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
                 throw IllegalStateException("Microphone permission is required.")
             }
@@ -1417,6 +1428,9 @@ class AndroidCallMediaBackend(
                 }
             }
             sfuAudioDesired = enabled
+            if (mediaVersion >= sfuAudioVersion) {
+                sfuAudioVersion = mediaVersion
+            }
             if (!p2pStaged) {
                 p2pAudioEnabled = enabled
             }
@@ -1441,8 +1455,9 @@ class AndroidCallMediaBackend(
         }
     }
 
-    override suspend fun setLocalVideoEnabled(enabled: Boolean) = mediaMutex.withLock {
+    override suspend fun setLocalVideoEnabled(enabled: Boolean, mediaVersion: Long) = mediaMutex.withLock {
         if (stopped.get()) return@withLock
+        if (mediaVersion > 0L && mediaVersion < sfuVideoVersion) return@withLock
         if (enabled && !hasPermission(Manifest.permission.CAMERA)) {
             throw IllegalStateException("Camera permission is required.")
         }
@@ -1468,6 +1483,9 @@ class AndroidCallMediaBackend(
                 runCatching { room.localParticipant.setCameraEnabled(false) }
             }
             sfuVideoDesired = enabled
+            if (mediaVersion >= sfuVideoVersion) {
+                sfuVideoVersion = mediaVersion
+            }
             if (!p2pStaged) {
                 p2pVideoEnabled = enabled
             }
@@ -1493,6 +1511,9 @@ class AndroidCallMediaBackend(
                     throw IllegalStateException("Could not start camera capture.")
                 }
                 sfuVideoDesired = true
+                if (mediaVersion >= sfuVideoVersion) {
+                    sfuVideoVersion = mediaVersion
+                }
                 p2pVideoEnabled = true
                 if (!stopped.get()) {
                     p2pVideoTrack?.let { track ->
@@ -1502,6 +1523,9 @@ class AndroidCallMediaBackend(
                 }
             } else {
                 sfuVideoDesired = false
+                if (mediaVersion >= sfuVideoVersion) {
+                    sfuVideoVersion = mediaVersion
+                }
                 p2pVideoEnabled = false
                 p2pVideoTrack?.setEnabled(false)
                 releaseP2PCameraCapturerLocked()

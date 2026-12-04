@@ -70,6 +70,7 @@ class RealKyMessagesServerCallsTest {
             keyFanout: KeyFanout?,
             audioEnabled: Boolean,
             videoEnabled: Boolean,
+            mediaVersion: Long,
             onDisconnected: (reason: String) -> Unit,
         ) {
             lastSfuUrl.set(url)
@@ -121,8 +122,8 @@ class RealKyMessagesServerCallsTest {
 
         override suspend fun closeAllP2P() = Unit
         override fun allActiveP2PLinksGuarded(): Boolean = true
-        override suspend fun setLocalAudioEnabled(enabled: Boolean) = Unit
-        override suspend fun setLocalVideoEnabled(enabled: Boolean) = Unit
+        override suspend fun setLocalAudioEnabled(enabled: Boolean, mediaVersion: Long) = Unit
+        override suspend fun setLocalVideoEnabled(enabled: Boolean, mediaVersion: Long) = Unit
         override suspend fun switchCamera() = Unit
         override fun setSpeakerphoneEnabled(enabled: Boolean) = Unit
         override suspend fun close() {

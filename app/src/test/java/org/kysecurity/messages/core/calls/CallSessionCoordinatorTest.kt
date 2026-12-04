@@ -36,6 +36,11 @@ class CallSessionCoordinatorTest {
         val sfuEndpoints = CopyOnWriteArrayList<Pair<String, String>>() // (url, token) for each connectSfu call
         var sfuDisconnects = 0
         var sfuConnected = false
+        var sfuAudioDesired = true
+        var sfuVideoDesired = false
+        var sfuAudioVersion = -1L
+        var sfuVideoVersion = -1L
+        val sfuPublishedMedia = CopyOnWriteArrayList<Pair<Boolean, Boolean>>() // effective (audio, video) published
         var p2pCloses = 0
         var p2pStagedActivations = 0
         val reconcileCalls = CopyOnWriteArrayList<Triple<Boolean, Boolean, Boolean>>() // (audio, video, staged)
@@ -73,11 +78,20 @@ class CallSessionCoordinatorTest {
             keyFanout: KeyFanout?,
             audioEnabled: Boolean,
             videoEnabled: Boolean,
+            mediaVersion: Long,
             onDisconnected: (reason: String) -> Unit,
         ) {
             if (e2ee) assertNotNull("Encrypted SFU call must attach keyFanout", keyFanout)
             else assertNull("Unencrypted guest SFU call must not attach keyFanout", keyFanout)
             attachedFanout = keyFanout
+            if (mediaVersion > sfuAudioVersion) {
+                sfuAudioDesired = audioEnabled
+                sfuAudioVersion = mediaVersion
+            }
+            if (mediaVersion > sfuVideoVersion) {
+                sfuVideoDesired = videoEnabled
+                sfuVideoVersion = mediaVersion
+            }
             sfuEntered?.complete(Unit)
             try {
                 sfuBlock?.await()
@@ -93,9 +107,12 @@ class CallSessionCoordinatorTest {
                 }
                 throw err
             }
-            if (stopped && (audioEnabled || videoEnabled)) {
+            val effectiveAudio = sfuAudioDesired
+            val effectiveVideo = sfuVideoDesired
+            if (stopped && (effectiveAudio || effectiveVideo)) {
                 tracksActivatedAfterStop++
             }
+            sfuPublishedMedia += effectiveAudio to effectiveVideo
             sfuConnected = true
             lastSfuOnDisconnected = onDisconnected
             sfuEndpoints += url to token
@@ -194,16 +211,22 @@ class CallSessionCoordinatorTest {
             return peerIds.all { it in live }
         }
         override fun allActiveP2PLinksGuarded(): Boolean = guarded
-        override suspend fun setLocalAudioEnabled(enabled: Boolean) {
+        override suspend fun setLocalAudioEnabled(enabled: Boolean, mediaVersion: Long) {
             audioEntered?.complete(Unit)
             audioBlock?.await()
+            if (mediaVersion > 0L && mediaVersion < sfuAudioVersion) return
             if (enabled) throwOnAudioEnable?.let { throw it }
             if (toggleDelayMs > 0L) delay(toggleDelayMs)
+            sfuAudioDesired = enabled
+            if (mediaVersion >= sfuAudioVersion) sfuAudioVersion = mediaVersion
             audioUpdates += enabled
         }
-        override suspend fun setLocalVideoEnabled(enabled: Boolean) {
+        override suspend fun setLocalVideoEnabled(enabled: Boolean, mediaVersion: Long) {
+            if (mediaVersion > 0L && mediaVersion < sfuVideoVersion) return
             if (enabled) throwOnVideoEnable?.let { throw it }
             if (toggleDelayMs > 0L) delay(toggleDelayMs)
+            sfuVideoDesired = enabled
+            if (mediaVersion >= sfuVideoVersion) sfuVideoVersion = mediaVersion
             videoUpdates += enabled
         }
         override suspend fun switchCamera() = Unit
@@ -1382,6 +1405,7 @@ class CallSessionCoordinatorTest {
                 keyFanout: KeyFanout?,
                 audioEnabled: Boolean,
                 videoEnabled: Boolean,
+                mediaVersion: Long,
                 onDisconnected: (reason: String) -> Unit,
             ) {
                 sfuActive = true
@@ -1449,7 +1473,7 @@ class CallSessionCoordinatorTest {
 
             override fun allActiveP2PLinksGuarded(): Boolean = true
 
-            override suspend fun setLocalAudioEnabled(enabled: Boolean) {
+            override suspend fun setLocalAudioEnabled(enabled: Boolean, mediaVersion: Long) {
                 if (sfuActive) {
                     sfuAudio = enabled
                 } else {
@@ -1458,7 +1482,7 @@ class CallSessionCoordinatorTest {
                 }
             }
 
-            override suspend fun setLocalVideoEnabled(enabled: Boolean) {
+            override suspend fun setLocalVideoEnabled(enabled: Boolean, mediaVersion: Long) {
                 if (sfuActive) {
                     sfuVideo = enabled
                 } else {
@@ -3051,6 +3075,138 @@ class CallSessionCoordinatorTest {
             assertEquals(1, media.p2pStagedActivations)
             assertEquals(true, media.audioUpdates.lastOrNull())
             assertEquals(true, media.videoUpdates.lastOrNull())
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sfuReplacementNeverPublishesMutedAudioOrDisabledVideo() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_sfu_versioned_media",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk-1.example",
+                livekitToken = "tok_1",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = true))
+            assertEquals(listOf(true to true), media.sfuPublishedMedia.toList())
+            media.sfuPublishedMedia.clear()
+
+            // Pause SFU replacement right after connectSfuForCurrentCall snapshots (audio=true, video=true, ver),
+            // complete both mute and camera-off, then resume replacement and verify neither track is published.
+            val beforeConnectPaused = CompletableDeferred<Unit>()
+            val beforeConnectResume = CompletableDeferred<Unit>()
+            coord.onBeforeSfuConnect = {
+                beforeConnectPaused.complete(Unit)
+                beforeConnectResume.await()
+            }
+
+            val replaceJob = launch(Dispatchers.Default) {
+                coord.handleMigrateSync(
+                    CallMigratePayload(
+                        callId = "call_sfu_versioned_media",
+                        roomId = "room_1",
+                        epoch = 2,
+                        targetMode = CallMode.SFU_LIVEKIT,
+                        reason = "failover",
+                        livekitUrl = "wss://lk-2.example",
+                        livekitToken = "tok_2",
+                        livekitRoom = "r2",
+                        iceServers = emptyList(),
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                    ),
+                )
+            }
+            withTimeout(5_000L) { beforeConnectPaused.await() }
+
+            coord.toggleAudio()
+            coord.toggleVideo()
+            assertFalse(coord.currentSnapshot().audio)
+            assertFalse(coord.currentSnapshot().video)
+            media.audioUpdates.clear()
+            media.videoUpdates.clear()
+
+            beforeConnectResume.complete(Unit)
+            replaceJob.join()
+
+            assertEquals(
+                "Replacement SFU must reject stale snapshot flags and publish neither mic nor camera",
+                listOf(false to false),
+                media.sfuPublishedMedia.toList(),
+            )
+            assertTrue("No post-mute audio enable allowed", media.audioUpdates.none { it })
+            assertTrue("No post-camera-off video enable allowed", media.videoUpdates.none { it })
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sharedSocketReconnectFailurePreservesWorkingSfuConnection() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        var rejoinAttempts = 0
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            rejoin = { _, _, _, _ ->
+                rejoinAttempts++
+                throw IllegalStateException("HTTP 503 temporary outage")
+            },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_reconnect_keep_sfu",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk-healthy.example",
+                livekitToken = "tok_healthy",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            val disconnectsBefore = media.sfuDisconnects
+            assertTrue(media.isSfuConnected())
+
+            coord.handleSharedSocketReconnect()
+
+            assertEquals(1, rejoinAttempts)
+            assertEquals("Transient rejoin failure must not disconnect healthy SFU", disconnectsBefore, media.sfuDisconnects)
+            assertTrue("Healthy SFU must remain connected", media.isSfuConnected())
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+            assertTrue(coord.currentSnapshot().notice.contains("keeping current connection"))
         } finally {
             coord.dispose()
         }

@@ -103,6 +103,11 @@ class CallManager internal constructor(
 
     @Volatile
     private var coordinator: CallSessionCoordinator? = null
+    // Buffers shared-socket call events arriving between REST joinCall and coord.start() completion
+    // so early roster updates, E2EE keys, and SDP offers are replayed in strict FIFO order.
+    private var startupBufferEpoch: Long = 0L
+    private var startupBufferRoomId: String? = null
+    private val startupBufferedEvents = ArrayDeque<CallWireEvent>()
 
     @Volatile
     private var backend: CallMediaBackend? = null
@@ -221,6 +226,13 @@ class CallManager internal constructor(
                 val sfuAvail = (stateResp?.sfuAvailable == true) || _sfuAvailable.value
                 if (sfuAvail) _sfuAvailable.value = true
 
+                synchronized(callStateLock) {
+                    if (!closed && callEpoch.get() == myEpoch) {
+                        startupBufferEpoch = myEpoch
+                        startupBufferRoomId = roomId
+                        startupBufferedEvents.clear()
+                    }
+                }
                 val joinResp = withContext(Dispatchers.IO) {
                     // Mark attempted BEFORE the blocking HTTP call so if the caller coroutine is
                     // cancelled while joinCall succeeds on the server (withContext discards the
@@ -353,6 +365,14 @@ class CallManager internal constructor(
                 }
 
                 coord.start(joinResp, InitialCallMedia(audio = true, video = video, protectIp = protectIp))
+                synchronized(callStateLock) {
+                    if (!closed && callEpoch.get() == myEpoch && coordinator === coord && startupBufferEpoch == myEpoch) {
+                        startupBufferRoomId = null
+                        while (startupBufferedEvents.isNotEmpty()) {
+                            deliverEventToCoordinator(coord, startupBufferedEvents.removeFirst())
+                        }
+                    }
+                }
                 if (closed || callEpoch.get() != myEpoch) {
                     withContext(NonCancellable) {
                         runCatching { coord.abortImmediately() }
@@ -385,6 +405,12 @@ class CallManager internal constructor(
                     _callError.value = e.message ?: "Could not start encrypted call."
                 }
             } finally {
+                synchronized(callStateLock) {
+                    if (startupBufferEpoch == myEpoch) {
+                        startupBufferRoomId = null
+                        startupBufferedEvents.clear()
+                    }
+                }
                 inFlightRoomId.compareAndSet(roomId, null)
             }
         }
@@ -404,6 +430,8 @@ class CallManager internal constructor(
             val media = backend
             coordinator = null
             backend = null
+            startupBufferRoomId = null
+            startupBufferedEvents.clear()
             renderCollectorJob?.cancel()
             renderCollectorJob = null
             if (!room.isNullOrBlank()) {
@@ -521,6 +549,33 @@ class CallManager internal constructor(
         coordinator?.toggleProtectIp()
     }
 
+    internal fun dispatchSharedEventForTest(event: CallWireEvent) = dispatchSharedEvent(event)
+
+    private fun deliverEventToCoordinator(target: CallSessionCoordinator, event: CallWireEvent) {
+        when (event) {
+            is CallWireEvent.CallStateEvent -> target.handleCallState(event.state)
+            is CallWireEvent.CallSignalEvent -> target.handleSignal(event.signal)
+            is CallWireEvent.CallMigrateEvent -> target.handleMigrate(event.migrate)
+            else -> Unit
+        }
+    }
+
+    private fun routeCallEvent(roomId: String, event: CallWireEvent) {
+        val target = synchronized(callStateLock) {
+            if (startupBufferRoomId != null) {
+                if (roomId == startupBufferRoomId && startupBufferedEvents.size < 256) {
+                    startupBufferedEvents.addLast(event)
+                }
+                null
+            } else {
+                coordinator
+            }
+        }
+        if (target != null) {
+            deliverEventToCoordinator(target, event)
+        }
+    }
+
     private fun dispatchSharedEvent(event: CallWireEvent) {
         when (event) {
             is CallWireEvent.CallStateEvent -> {
@@ -534,10 +589,10 @@ class CallManager internal constructor(
                     next
                 }
                 if (event.state.sfuAvailable) _sfuAvailable.value = true
-                coordinator?.handleCallState(event.state)
+                routeCallEvent(event.roomId, event)
             }
-            is CallWireEvent.CallSignalEvent -> coordinator?.handleSignal(event.signal)
-            is CallWireEvent.CallMigrateEvent -> coordinator?.handleMigrate(event.migrate)
+            is CallWireEvent.CallSignalEvent -> routeCallEvent(event.signal.roomId, event)
+            is CallWireEvent.CallMigrateEvent -> routeCallEvent(event.migrate.roomId, event)
             is CallWireEvent.AuthRevoked -> {
                 teardownScope.launch { leaveCall() }
             }
@@ -568,6 +623,8 @@ class CallManager internal constructor(
             val m = backend
             coordinator = null
             backend = null
+            startupBufferRoomId = null
+            startupBufferedEvents.clear()
             renderCollectorJob?.cancel()
             renderCollectorJob = null
             _activeCall.value = null
