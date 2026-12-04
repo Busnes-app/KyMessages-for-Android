@@ -51,6 +51,9 @@ class CallSessionCoordinatorTest {
         var throwOnNextReconcileP2P: Throwable? = null
         var sfuBlock: CompletableDeferred<Unit>? = null
         var sfuEntered: CompletableDeferred<Unit>? = null
+        var p2pConnectEntered: CompletableDeferred<Set<String>>? = null
+        var p2pConnectGate: CompletableDeferred<Boolean>? = null
+        var p2pSignalReceived: CompletableDeferred<Unit>? = null
         var attachedFanout: KeyFanout? = null
 
         override suspend fun connectSfu(
@@ -123,6 +126,7 @@ class CallSessionCoordinatorTest {
                 throw err
             }
             p2pSignalsHandled++
+            p2pSignalReceived?.complete(Unit)
         }
 
         override suspend fun resendUnansweredP2POffers(
@@ -141,6 +145,12 @@ class CallSessionCoordinatorTest {
 
         override suspend fun closeAllP2P() {
             p2pCloses++
+        }
+
+        override suspend fun awaitP2PConnected(peerIds: Set<String>, timeoutMs: Long): Boolean {
+            p2pConnectEntered?.complete(peerIds)
+            val gate = p2pConnectGate ?: return true
+            return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { gate.await() } == true
         }
         override fun allActiveP2PLinksGuarded(): Boolean = guarded
         override suspend fun setLocalAudioEnabled(enabled: Boolean) {
@@ -2294,6 +2304,172 @@ class CallSessionCoordinatorTest {
             )
             assertTrue("Expected media backend to be closed on startup failure", media.closes >= 1)
             assertTrue("Expected immediate capture stop on startup failure", media.immediateStops >= 1)
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sfuStepDownWaitsForP2PConnectivityAndAcceptsSignalsBeforeDisconnectingSfu() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val cutoverComplete = CompletableDeferred<Unit>()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { snap ->
+                if (snap.mode == CallMode.P2P_MESH && !snap.migrating && !cutoverComplete.isCompleted) {
+                    cutoverComplete.complete(Unit)
+                }
+            },
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_mbb_success",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = true))
+            val disconnectsBefore = media.sfuDisconnects
+
+            val connectEntered = CompletableDeferred<Set<String>>()
+            val connectGate = CompletableDeferred<Boolean>()
+            val signalReceived = CompletableDeferred<Unit>()
+            media.p2pConnectEntered = connectEntered
+            media.p2pConnectGate = connectGate
+            media.p2pSignalReceived = signalReceived
+
+            coord.handleMigrate(
+                CallMigratePayload(
+                    callId = "call_mbb_success",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "step_down",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+
+            val awaitedPeers = withTimeout(5_000L) { connectEntered.await() }
+            assertEquals(setOf("bob"), awaitedPeers)
+            assertEquals(
+                "SFU must stay active while P2P ICE is still connecting",
+                disconnectsBefore,
+                media.sfuDisconnects,
+            )
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+            assertTrue(coord.currentSnapshot().migrating)
+
+            // Incoming SDP/ICE signals MUST still be processed while awaiting P2P connectivity.
+            coord.handleSignal(
+                CallSignal(
+                    callId = "call_mbb_success",
+                    roomId = "room_1",
+                    fromPeerId = "bob",
+                    toPeerId = "alice",
+                    kind = CallSignalKind.ANSWER,
+                    payload = JSONObject().put("type", "answer").put("sdp", "v=0"),
+                ),
+            )
+            withTimeout(5_000L) { signalReceived.await() }
+            assertEquals(1, media.p2pSignalsHandled)
+
+            // Now ICE connects: SFU should disconnect and mode should switch to P2P_MESH.
+            connectGate.complete(true)
+            withTimeout(5_000L) { cutoverComplete.await() }
+
+            assertEquals(CallMode.P2P_MESH, coord.currentSnapshot().mode)
+            assertFalse(coord.currentSnapshot().migrating)
+            assertEquals(disconnectsBefore + 1, media.sfuDisconnects)
+            assertTrue("Expected call_migrated for epoch 2", transport.migratedEpochs.contains(2))
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sfuStepDownRetainsSfuWhenP2PConnectivityTimesOut() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val rollbackComplete = CompletableDeferred<Unit>()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            p2pStepDownTimeoutMs = 150L,
+            onChange = { snap ->
+                if (!snap.migrating && snap.notice.contains("staying on relay") && !rollbackComplete.isCompleted) {
+                    rollbackComplete.complete(Unit)
+                }
+            },
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_mbb_timeout",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = true))
+            val disconnectsBefore = media.sfuDisconnects
+            val videoUpdatesBefore = media.videoUpdates.size
+
+            // Leave p2pConnectGate uncompleted so the 150 ms step-down timeout expires.
+            media.p2pConnectGate = CompletableDeferred()
+
+            coord.handleMigrate(
+                CallMigratePayload(
+                    callId = "call_mbb_timeout",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "step_down",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+
+            withTimeout(5_000L) { rollbackComplete.await() }
+            val snap = coord.currentSnapshot()
+            assertEquals("Timed-out step-down must keep call on SFU_LIVEKIT", CallMode.SFU_LIVEKIT, snap.mode)
+            assertFalse(snap.migrating)
+            assertEquals("Timed-out step-down must never disconnect the active SFU", disconnectsBefore, media.sfuDisconnects)
+            assertTrue("Timed-out step-down must discard failed P2P links", media.p2pCloses >= 1)
+            assertTrue("Timed-out step-down must restore SFU video state", media.videoUpdates.size > videoUpdatesBefore)
+            assertTrue("Timed-out step-down must not send call_migrated", transport.migratedEpochs.isEmpty())
         } finally {
             coord.dispose()
         }

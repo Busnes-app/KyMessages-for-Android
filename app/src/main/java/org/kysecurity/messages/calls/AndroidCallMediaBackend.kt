@@ -22,12 +22,16 @@ import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +42,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import livekit.org.webrtc.AudioSource
 import livekit.org.webrtc.AudioTrack
 import livekit.org.webrtc.Camera2Enumerator
@@ -168,8 +173,11 @@ class AndroidCallMediaBackend(
         val negotiationMutex: Mutex = Mutex(),
         @Volatile var guarded: Boolean = false,
         var disconnectTimer: Job? = null,
+        val connected: CompletableDeferred<Boolean> = CompletableDeferred(),
         val remoteVideoTracks: MutableList<VideoTrack> = CopyOnWriteArrayList(),
     )
+
+    private class P2PLinkFailedException : Exception()
 
     private val p2pLinks = ConcurrentHashMap<String, P2PLink>()
     private val revokedLinks = CopyOnWriteArrayList<P2PLink>()
@@ -889,8 +897,15 @@ class AndroidCallMediaBackend(
                         -> {
                             link.disconnectTimer?.cancel()
                             link.disconnectTimer = null
+                            link.connected.complete(true)
                         }
-                        PeerConnection.IceConnectionState.FAILED -> (p2pOnIceFailed ?: onIceFailed).invoke()
+                        PeerConnection.IceConnectionState.FAILED -> {
+                            link.connected.complete(false)
+                            (p2pOnIceFailed ?: onIceFailed).invoke()
+                        }
+                        PeerConnection.IceConnectionState.CLOSED -> {
+                            link.connected.complete(false)
+                        }
                         PeerConnection.IceConnectionState.DISCONNECTED -> {
                             if (link.disconnectTimer == null) {
                                 link.disconnectTimer = scope.launch {
@@ -1051,6 +1066,7 @@ class AndroidCallMediaBackend(
     private fun disposeP2PLinkLocked(link: P2PLink) {
         link.disconnectTimer?.cancel()
         link.disconnectTimer = null
+        link.connected.complete(false)
         synchronized(link.cryptorLock) {
             link.disposed = true
             for (fc in link.senderCryptors.values) runCatching { fc.dispose() }
@@ -1183,6 +1199,7 @@ class AndroidCallMediaBackend(
         for (link in p2pLinks.values) {
             link.disconnectTimer?.cancel()
             link.disconnectTimer = null
+            link.connected.complete(false)
             runCatching { link.pc.close() }
         }
         sfuRoom?.let { r ->
@@ -1213,11 +1230,43 @@ class AndroidCallMediaBackend(
             changed = true
             link.disconnectTimer?.cancel()
             link.disconnectTimer = null
+            link.connected.complete(false)
             runCatching { link.pc.close() }
             revokedLinks += link
         }
         if (changed) {
             updateP2PRenderState()
+        }
+    }
+
+    override suspend fun awaitP2PConnected(peerIds: Set<String>, timeoutMs: Long): Boolean {
+        if (peerIds.isEmpty()) return true
+        val deferreds = mediaMutex.withLock {
+            if (stopped.get()) return false
+            peerIds.map { pid ->
+                val link = p2pLinks[pid] ?: return false
+                val state = runCatching { link.pc.iceConnectionState() }.getOrNull()
+                if (state == PeerConnection.IceConnectionState.CONNECTED ||
+                    state == PeerConnection.IceConnectionState.COMPLETED
+                ) {
+                    link.connected.complete(true)
+                }
+                link.connected
+            }
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) {
+                coroutineScope {
+                    deferreds.map { d ->
+                        async {
+                            if (!d.await()) throw P2PLinkFailedException()
+                        }
+                    }.awaitAll()
+                }
+                true
+            } == true
+        } catch (_: P2PLinkFailedException) {
+            false
         }
     }
 
