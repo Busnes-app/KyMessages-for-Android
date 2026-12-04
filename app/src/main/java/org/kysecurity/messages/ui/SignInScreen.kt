@@ -54,7 +54,11 @@ import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.SignInMode
 import org.kysecurity.messages.core.SignInRouteKind
 
-private enum class SignInTab { HOSTED, SELF_HOSTED, PAIR }
+internal enum class SignInTab { HOSTED, SELF_HOSTED, PAIR }
+
+/** Krotri builds have their server built in: Krotri Account or a pairing code, never an address. */
+internal fun signInTabs(hosted: Boolean): List<SignInTab> =
+    if (hosted) listOf(SignInTab.HOSTED, SignInTab.PAIR) else SignInTab.entries
 
 private val SelfHostedSignInStateSaver = listSaver<SelfHostedSignInState, Any?>(
     save = { it.toSavedList() },
@@ -81,13 +85,7 @@ fun SignInScreen(
 ) {
     val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
     var selectedTab by rememberSaveable { mutableStateOf(defaultTab) }
-    var selfHosted by rememberSaveable(stateSaver = SelfHostedSignInStateSaver) {
-        mutableStateOf(
-            SelfHostedSignInState(
-                serverUrl = if (BuildConfig.DEFAULT_HOSTED) AuthApi.HOSTED_ORIGIN else "",
-            ),
-        )
-    }
+    var selfHosted by rememberSaveable(stateSaver = SelfHostedSignInStateSaver) { mutableStateOf(SelfHostedSignInState()) }
     var password by remember { mutableStateOf("") }
     var mfaCode by remember { mutableStateOf("") }
     var useRecoveryCode by rememberSaveable { mutableStateOf(false) }
@@ -97,6 +95,7 @@ fun SignInScreen(
     val busy = localBusy || signInBusy
     val errorMessage = localError ?: signInError
     val noBrowserError = stringResource(R.string.signin_no_browser)
+    val noBrowserForPage = stringResource(R.string.legal_no_browser)
     val scope = rememberCoroutineScope()
 
     fun clearErrors() {
@@ -118,7 +117,10 @@ fun SignInScreen(
         }
     }
 
-    Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        bottomBar = { LegalFooter { url -> if (!onOpenBrowserUrl(url)) localError = noBrowserForPage } },
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -142,13 +144,16 @@ fun SignInScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    val tabs = listOf(
+                val tabs = signInTabs(BuildConfig.DEFAULT_HOSTED)
+                // Krotri has two steps, not choices: the account button leads to pairing and back.
+                if (SignInTab.SELF_HOSTED in tabs) SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val labels = mapOf(
                         SignInTab.HOSTED to stringResource(R.string.signin_tab_hosted),
                         SignInTab.SELF_HOSTED to stringResource(R.string.signin_tab_self_hosted),
                         SignInTab.PAIR to stringResource(R.string.signin_tab_pair),
                     )
-                    tabs.forEachIndexed { idx, (tab, label) ->
+                    tabs.forEachIndexed { idx, tab ->
+                        val label = labels.getValue(tab)
                         SegmentedButton(
                             selected = selectedTab == tab,
                             onClick = {
@@ -221,7 +226,7 @@ fun SignInScreen(
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(stringResource(R.string.signin_open_sso))
+                                    Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -371,7 +376,7 @@ fun SignInScreen(
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
-                                            Text(stringResource(R.string.signin_open_sso))
+                                            Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                         }
                                     } else if (settings.signInMode == SignInMode.EMAIL && selfHosted.detectedRoute == null) {
                                         OutlinedTextField(
@@ -449,7 +454,7 @@ fun SignInScreen(
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
-                                            Text(stringResource(R.string.signin_open_sso))
+                                            Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                         }
                                         TextButton(
                                             onClick = {
@@ -534,7 +539,7 @@ fun SignInScreen(
                                                 enabled = !busy,
                                                 modifier = Modifier.fillMaxWidth(),
                                             ) {
-                                                Text(stringResource(R.string.signin_open_sso))
+                                                Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                             }
                                         }
                                     }
@@ -579,6 +584,11 @@ fun SignInScreen(
                                 ) {
                                     Text(stringResource(R.string.signin_pair_button))
                                 }
+                                if (SignInTab.SELF_HOSTED !in tabs) {
+                                    TextButton(onClick = { clearErrors(); selectedTab = SignInTab.HOSTED }, enabled = !busy) {
+                                        Text(stringResource(R.string.signin_back_to_account))
+                                    }
+                                }
                             }
                         }
 
@@ -588,12 +598,6 @@ fun SignInScreen(
                         }
                     }
                 }
-
-                Text(
-                    text = BuildConfig.OPERATOR_LINE,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }

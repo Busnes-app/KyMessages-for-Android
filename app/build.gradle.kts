@@ -16,7 +16,8 @@ fun loadBrand(fileName: String): Map<String, Any> = groovy.json.JsonSlurper().pa
 ) as Map<String, Any>
 
 fun safeBrandText(value: String, label: String): String = value.also {
-    require(Regex("""[\p{L}\p{N} .,\-]+""").matches(it)) { "$label needs escaping: $it" }
+    // U+00A0 keeps "busnes.app LLC" and "Ky Technologies" on one line; it needs no escaping.
+    require(Regex("""[\p{L}\p{N} \u00A0.,\-]+""").matches(it)) { "$label needs escaping: $it" }
 }
 
 @Suppress("UNCHECKED_CAST")
@@ -56,6 +57,9 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     buildConfigField("String", "ACCOUNT_BRAND_NAME", "\"$accountName\"")
     buildConfigField("String", "OPERATOR_LINE", "\"$operatorLine\"")
     buildConfigField("String", "DEFAULT_THEME_PAIR", "\"$defaultThemePair\"")
+    // Krotri's legal pages, linked above the operator line; Ky builds have none.
+    buildConfigField("String", "EULA_URL", if (profile == "krotri") "\"https://krotri.com/eula.html\"" else "\"\"")
+    buildConfigField("String", "PRIVACY_URL", if (profile == "krotri") "\"https://krotri.com/privacy.html\"" else "\"\"")
     resValue("string", "brand_name", productName)
     // Under the phone icon: launcherLabel (Chat on Play/Krotri, KyMessages on Ky).
     resValue("string", "app_name", launcherLabel)
