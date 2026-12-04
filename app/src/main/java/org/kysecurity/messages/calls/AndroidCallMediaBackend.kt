@@ -376,7 +376,10 @@ class AndroidCallMediaBackend(
                         runCatching { activeRoom.release() }
                     }
                     if (!stopped.get() && releasedP2PCamera && p2pCapturer == null && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
-                        restartP2PCameraCapturerLocked()
+                        runCatching { restartP2PCameraCapturerLocked() }.onFailure {
+                            p2pVideoEnabled = false
+                            p2pVideoTrack?.setEnabled(false)
+                        }
                     }
                 }
             }
@@ -408,13 +411,20 @@ class AndroidCallMediaBackend(
         p2pAudioTrack?.setEnabled(p2pAudioEnabled && !stopped.get())
         if (!stopped.get() && p2pLinks.isNotEmpty() && p2pVideoEnabled && hasPermission(Manifest.permission.CAMERA)) {
             val factory = peerFactory
-            if (p2pVideoTrack == null && factory != null) {
-                startP2PCameraLocked(factory)
-                p2pVideoTrack?.let { attachP2PVideoToMissingLinksLocked(it) }
-            } else if (p2pCapturer == null && p2pVideoSource != null) {
-                restartP2PCameraCapturerLocked()
+            val restarted = runCatching {
+                if (p2pVideoTrack == null && factory != null) {
+                    startP2PCameraLocked(factory)
+                    p2pVideoTrack?.let { attachP2PVideoToMissingLinksLocked(it) }
+                } else if (p2pCapturer == null && p2pVideoSource != null) {
+                    restartP2PCameraCapturerLocked()
+                }
+            }.isSuccess
+            if (restarted && p2pCapturer != null) {
+                p2pVideoTrack?.setEnabled(true)
+            } else {
+                p2pVideoEnabled = false
+                p2pVideoTrack?.setEnabled(false)
             }
-            p2pVideoTrack?.setEnabled(true)
         } else {
             p2pVideoTrack?.setEnabled(false)
             releaseP2PCameraCapturerLocked()
@@ -495,8 +505,6 @@ class AndroidCallMediaBackend(
         drainRevokedLinksLocked()
         if (stopped.get()) return@withLock
         p2pSelfPeerId = myPeerId
-        p2pAudioEnabled = audioEnabled
-        p2pVideoEnabled = videoEnabled
         p2pSendSignal = sendSignal
         p2pIceServers = iceServers
         p2pOnIceFailed = onIceFailed
@@ -510,6 +518,8 @@ class AndroidCallMediaBackend(
         ensurePeerFactoryLocked(myPeerId, keyFanout)
         ensureP2PLocalMediaLocked(audioEnabled, videoEnabled)
         if (stopped.get()) return@withLock
+        p2pAudioEnabled = audioEnabled
+        p2pVideoEnabled = videoEnabled
 
         val desired = framedPeerIds + unencryptedPeerIds
         for (existingPeer in p2pLinks.keys.toList()) {
@@ -697,6 +707,9 @@ class AndroidCallMediaBackend(
     private fun ensureP2PLocalMediaLocked(audioEnabled: Boolean, videoEnabled: Boolean) {
         if (stopped.get()) return
         val factory = peerFactory ?: return
+        if (audioEnabled && p2pAudioTrack == null && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            throw IllegalStateException("Microphone permission is required.")
+        }
         if (p2pAudioTrack == null && hasPermission(Manifest.permission.RECORD_AUDIO)) {
             val src = factory.createAudioSource(MediaConstraints())
             val track = factory.createAudioTrack("kymessages-audio", src)
@@ -706,10 +719,13 @@ class AndroidCallMediaBackend(
         } else {
             p2pAudioTrack?.setEnabled(audioEnabled && !stopped.get())
         }
-        if (videoEnabled && !stopped.get() && p2pVideoTrack == null && hasPermission(Manifest.permission.CAMERA)) {
-            startP2PCameraLocked(factory)
-        } else if (videoEnabled && !stopped.get()) {
-            if (p2pCapturer == null && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+        if (videoEnabled && !stopped.get()) {
+            if (!hasPermission(Manifest.permission.CAMERA)) {
+                throw IllegalStateException("Camera permission is required.")
+            }
+            if (p2pVideoTrack == null) {
+                startP2PCameraLocked(factory)
+            } else if (p2pCapturer == null && p2pVideoSource != null) {
                 restartP2PCameraCapturerLocked()
             }
             p2pVideoTrack?.setEnabled(!stopped.get())
@@ -725,31 +741,49 @@ class AndroidCallMediaBackend(
         val enumerator = Camera2Enumerator(appContext)
         val deviceName = enumerator.deviceNames.firstOrNull { name ->
             if (usingFrontCamera) enumerator.isFrontFacing(name) else enumerator.isBackFacing(name)
-        } ?: enumerator.deviceNames.firstOrNull() ?: return
-        val capturer = enumerator.createCapturer(deviceName, null) ?: return
+        } ?: enumerator.deviceNames.firstOrNull()
+            ?: throw IllegalStateException("No camera device available.")
+        val capturer = enumerator.createCapturer(deviceName, null)
+            ?: throw IllegalStateException("Could not open camera capturer.")
         val helper = SurfaceTextureHelper.create("KyMessagesCapture", eglBase.eglBaseContext)
-        val src = factory.createVideoSource(capturer.isScreencast)
-        capturer.initialize(helper, appContext, src.capturerObserver)
-        val started = !stopped.get() && runCatching { capturer.startCapture(640, 480, 24) }.isSuccess
-        if (stopped.get()) {
+            ?: run {
+                runCatching { capturer.dispose() }
+                throw IllegalStateException("Could not create camera surface helper.")
+            }
+        var src: VideoSource? = null
+        var track: VideoTrack? = null
+        try {
+            src = factory.createVideoSource(capturer.isScreencast)
+            capturer.initialize(helper, appContext, src.capturerObserver)
+            if (stopped.get()) {
+                runCatching { capturer.dispose() }
+                runCatching { helper.dispose() }
+                runCatching { src.dispose() }
+                return
+            }
+            capturer.startCapture(640, 480, 24)
+            if (stopped.get()) {
+                runCatching { capturer.stopCapture() }
+                runCatching { capturer.dispose() }
+                runCatching { helper.dispose() }
+                runCatching { src.dispose() }
+                return
+            }
+            track = factory.createVideoTrack("kymessages-video", src)
+            track.setEnabled(true)
+            p2pVideoSource = src
+            p2pVideoTrack = track
+            p2pCapturer = capturer
+            p2pSurfaceHelper = helper
+        } catch (t: Throwable) {
+            runCatching { track?.dispose() }
             runCatching { capturer.stopCapture() }
             runCatching { capturer.dispose() }
             runCatching { helper.dispose() }
-            runCatching { src.dispose() }
-            return
-        }
-        val track = factory.createVideoTrack("kymessages-video", src)
-        track.setEnabled(true)
-        p2pVideoSource = src
-        p2pVideoTrack = track
-        if (started) {
-            p2pCapturer = capturer
-            p2pSurfaceHelper = helper
-        } else {
-            runCatching { capturer.dispose() }
-            runCatching { helper.dispose() }
+            runCatching { src?.dispose() }
             p2pCapturer = null
             p2pSurfaceHelper = null
+            throw t
         }
     }
 
@@ -767,11 +801,23 @@ class AndroidCallMediaBackend(
         val enumerator = Camera2Enumerator(appContext)
         val deviceName = enumerator.deviceNames.firstOrNull { name ->
             if (usingFrontCamera) enumerator.isFrontFacing(name) else enumerator.isBackFacing(name)
-        } ?: enumerator.deviceNames.firstOrNull() ?: return
-        val capturer = enumerator.createCapturer(deviceName, null) ?: return
+        } ?: enumerator.deviceNames.firstOrNull()
+            ?: throw IllegalStateException("No camera device available.")
+        val capturer = enumerator.createCapturer(deviceName, null)
+            ?: throw IllegalStateException("Could not open camera capturer.")
         val helper = SurfaceTextureHelper.create("KyMessagesCapture", eglBase.eglBaseContext)
-        capturer.initialize(helper, appContext, src.capturerObserver)
-        if (!stopped.get() && runCatching { capturer.startCapture(640, 480, 24) }.isSuccess) {
+            ?: run {
+                runCatching { capturer.dispose() }
+                throw IllegalStateException("Could not create camera surface helper.")
+            }
+        try {
+            capturer.initialize(helper, appContext, src.capturerObserver)
+            if (stopped.get()) {
+                runCatching { capturer.dispose() }
+                runCatching { helper.dispose() }
+                return
+            }
+            capturer.startCapture(640, 480, 24)
             if (stopped.get()) {
                 runCatching { capturer.stopCapture() }
                 runCatching { capturer.dispose() }
@@ -780,9 +826,13 @@ class AndroidCallMediaBackend(
             }
             p2pCapturer = capturer
             p2pSurfaceHelper = helper
-        } else {
+        } catch (t: Throwable) {
+            runCatching { capturer.stopCapture() }
             runCatching { capturer.dispose() }
             runCatching { helper.dispose() }
+            p2pCapturer = null
+            p2pSurfaceHelper = null
+            throw t
         }
     }
 

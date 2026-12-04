@@ -321,19 +321,24 @@ class CallSessionCoordinator(
             syncPeersMeta(effectiveJoin.peers)
             emit()
 
-            if (effectiveJoin.mode == CallMode.SFU_LIVEKIT &&
-                !effectiveJoin.livekitUrl.isNullOrBlank() &&
-                !effectiveJoin.livekitToken.isNullOrBlank()
-            ) {
-                val url = effectiveJoin.livekitUrl
-                val token = effectiveJoin.livekitToken
-                val targetEpoch = effectiveJoin.epoch
-                relayOrHold { connectSfuForCurrentCall(url, token, targetEpoch) }
-            } else {
-                if (stateLock.withLock { protectIpPending }) {
-                    scheduleProtectIpTimeout()
+            try {
+                if (effectiveJoin.mode == CallMode.SFU_LIVEKIT &&
+                    !effectiveJoin.livekitUrl.isNullOrBlank() &&
+                    !effectiveJoin.livekitToken.isNullOrBlank()
+                ) {
+                    val url = effectiveJoin.livekitUrl
+                    val token = effectiveJoin.livekitToken
+                    val targetEpoch = effectiveJoin.epoch
+                    relayOrHold { connectSfuForCurrentCall(url, token, targetEpoch) }
+                } else {
+                    if (stateLock.withLock { protectIpPending }) {
+                        scheduleProtectIpTimeout()
+                    }
+                    reconcileP2PLinks()
                 }
-                reconcileP2PLinks()
+            } catch (t: Throwable) {
+                withContext(NonCancellable) { disposeInternal() }
+                throw t
             }
             if (!stateLock.withLock { disposed }) emit()
         }

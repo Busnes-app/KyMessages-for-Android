@@ -6,6 +6,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1869,6 +1870,11 @@ class CallSessionCoordinatorTest {
     fun queuedSameEpochRosterUpdatesApplyInStrictDeliveryOrder() = runBlocking {
         val media = RecordingMediaBackend()
         val transport = FakeTransport()
+        val rosterLock = Any()
+        var recordRosters = false
+        var lastRecordedRoster: Set<String> = emptySet()
+        val observedRosterTransitions = mutableListOf<Set<String>>()
+        val queueDrained = CompletableDeferred<Unit>()
         val coord = CallSessionCoordinator(
             localUserId = "alice",
             localDisplayName = "Alice",
@@ -1877,7 +1883,18 @@ class CallSessionCoordinatorTest {
             crypto = FakeCallCrypto(),
             media = media,
             sharedSocket = { transport },
-            onChange = {},
+            onChange = { snap ->
+                val ids = snap.tiles.map { it.id }.toSet()
+                synchronized(rosterLock) {
+                    if (recordRosters && ids != lastRecordedRoster) {
+                        observedRosterTransitions += ids
+                        lastRecordedRoster = ids
+                        if ("dave" in ids && !queueDrained.isCompleted) {
+                            queueDrained.complete(Unit)
+                        }
+                    }
+                }
+            },
         )
         try {
             val join = CallJoinResponse(
@@ -1920,7 +1937,15 @@ class CallSessionCoordinatorTest {
             }
             sfuEntered.await()
 
-            // Enqueue multiple alternating same-epoch roster updates ending with Carol gone.
+            synchronized(rosterLock) {
+                lastRecordedRoster = setOf("alice", "bob")
+                observedRosterTransitions.clear()
+                recordRosters = true
+            }
+
+            // Enqueue multiple alternating same-epoch roster updates ending with Carol gone,
+            // followed by an explicit sentinel peer ("dave") that was never in the initial roster
+            // so awaiting the sentinel proves the entire queue drained in FIFO order.
             repeat(5) {
                 coord.handleCallState(
                     CallState(
@@ -1951,18 +1976,37 @@ class CallSessionCoordinatorTest {
                     ),
                 )
             }
+            coord.handleCallState(
+                CallState(
+                    callId = "call_order_fifo",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 1,
+                    sfuSticky = false,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("dave", "Dave")),
+                ),
+            )
 
             sfuBlock.complete(Unit)
             migJob.join()
-            // Send a final sentinel signal via handleCallStateSync after draining the queue.
-            val deadline = System.currentTimeMillis() + 5_000L
-            while ("carol" in coord.currentSnapshot().tiles.map { it.id } && System.currentTimeMillis() < deadline) {
-                delay(10)
-            }
-            delay(50)
+            withTimeout(5_000L) { queueDrained.await() }
+
+            val expectedSequence = List(5) {
+                listOf(setOf("alice", "bob", "carol"), setOf("alice", "bob"))
+            }.flatten() + listOf(setOf("alice", "bob", "dave"))
+            val recorded = synchronized(rosterLock) { observedRosterTransitions.toList() }
+            assertEquals(
+                "Queued same-epoch roster updates must execute in exact FIFO order before sentinel",
+                expectedSequence,
+                recorded,
+            )
             assertEquals(
                 "Final roster after FIFO same-epoch updates must not restore departed Carol",
-                setOf("alice", "bob"),
+                setOf("alice", "bob", "dave"),
                 coord.currentSnapshot().tiles.map { it.id }.toSet(),
             )
         } finally {
@@ -2205,6 +2249,51 @@ class CallSessionCoordinatorTest {
                 "Recoverable step-down error should surface in notice, got '${snap.notice}'",
                 snap.notice.contains("camera busy on step-down"),
             )
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun initialP2PVideoStartupFailurePropagatesAndDisposesResources() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            media.throwOnNextReconcileP2P = IllegalStateException("camera startCapture failed")
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_start_video_fail",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            val err = runCatching {
+                coord.start(join, InitialCallMedia(audio = true, video = true))
+            }.exceptionOrNull()
+            assertNotNull("Expected P2P startup capture failure to propagate", err)
+            assertTrue(
+                "Expected original startup failure message, got '${err?.message}'",
+                err?.message?.contains("camera startCapture failed") == true,
+            )
+            assertTrue("Expected media backend to be closed on startup failure", media.closes >= 1)
+            assertTrue("Expected immediate capture stop on startup failure", media.immediateStops >= 1)
         } finally {
             coord.dispose()
         }
