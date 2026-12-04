@@ -124,10 +124,14 @@ class CallSessionCoordinatorTest {
         val audioUpdates = CopyOnWriteArrayList<Boolean>()
         val videoUpdates = CopyOnWriteArrayList<Boolean>()
         var toggleDelayMs = 0L
+        var audioEntered: CompletableDeferred<Unit>? = null
+        var audioBlock: CompletableDeferred<Unit>? = null
 
         override suspend fun closeAllP2P() = Unit
         override fun allActiveP2PLinksGuarded(): Boolean = guarded
         override suspend fun setLocalAudioEnabled(enabled: Boolean) {
+            audioEntered?.complete(Unit)
+            audioBlock?.await()
             if (toggleDelayMs > 0L) delay(toggleDelayMs)
             audioUpdates += enabled
         }
@@ -1145,6 +1149,69 @@ class CallSessionCoordinatorTest {
             assertTrue("Expected reapplied audio update after SFU connect", media.audioUpdates.size >= 2)
             assertEquals(coord.currentSnapshot().video, media.videoUpdates.last())
             assertEquals(coord.currentSnapshot().audio, media.audioUpdates.last())
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun cancelledMuteCallerStillDisablesAudioAndMatchesSnapshot() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_mute_cancel",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            assertTrue(coord.currentSnapshot().audio)
+
+            val audioEntered = CompletableDeferred<Unit>()
+            val audioBlock = CompletableDeferred<Unit>()
+            media.audioEntered = audioEntered
+            media.audioBlock = audioBlock
+
+            // Simulate UI caller starting mute while backend mutex is held.
+            val muteCaller = launch(Dispatchers.Default) {
+                coord.toggleAudio()
+            }
+            audioEntered.await()
+            // Before backend disable completes, snapshot must still report audio enabled (not lied).
+            assertTrue("Snapshot must not report muted before backend disable completes", coord.currentSnapshot().audio)
+
+            // Activity recreation cancels the UI caller coroutine while backend mutex is still held.
+            muteCaller.cancel()
+            muteCaller.join()
+
+            // Release the backend mutex: the coordinator-scoped mute must finish and commit snapshot.
+            audioBlock.complete(Unit)
+            val deadline = System.currentTimeMillis() + 5_000L
+            while ((media.audioUpdates.isEmpty() || coord.currentSnapshot().audio) && System.currentTimeMillis() < deadline) {
+                delay(10)
+            }
+
+            assertEquals("Expected backend audio disable to complete despite caller cancellation", listOf(false), media.audioUpdates)
+            assertFalse("Expected snapshot audio to match disabled backend state", coord.currentSnapshot().audio)
         } finally {
             coord.dispose()
         }
