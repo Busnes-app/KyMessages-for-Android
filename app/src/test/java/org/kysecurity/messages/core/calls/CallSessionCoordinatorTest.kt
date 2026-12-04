@@ -35,7 +35,11 @@ class CallSessionCoordinatorTest {
         val sfuConnects = CopyOnWriteArrayList<Boolean>() // e2ee flag for each connectSfu call
         val sfuEndpoints = CopyOnWriteArrayList<Pair<String, String>>() // (url, token) for each connectSfu call
         var sfuDisconnects = 0
+        var sfuConnected = false
         var p2pCloses = 0
+        var throwOnNextSfuConnect: Throwable? = null
+        var disconnectExistingOnSfuConnectError = false
+        var liveConnectedP2PPeers: Set<String>? = null
         var lastFramedPeers: Set<String> = emptySet()
         var lastUnencryptedPeers: Set<String> = emptySet()
         var lastForceOfferPeers: Set<String> = emptySet()
@@ -77,16 +81,28 @@ class CallSessionCoordinatorTest {
                 sfuCancelled++
                 throw ce
             }
+            val err = throwOnNextSfuConnect
+            if (err != null) {
+                throwOnNextSfuConnect = null
+                if (disconnectExistingOnSfuConnectError) {
+                    sfuConnected = false
+                }
+                throw err
+            }
             if (stopped && (audioEnabled || videoEnabled)) {
                 tracksActivatedAfterStop++
             }
+            sfuConnected = true
             sfuEndpoints += url to token
             sfuConnects += e2ee
         }
 
         override suspend fun disconnectSfu() {
+            sfuConnected = false
             sfuDisconnects++
         }
+
+        override fun isSfuConnected(): Boolean = sfuConnected
 
         override suspend fun reconcileP2P(
             myPeerId: String,
@@ -153,6 +169,11 @@ class CallSessionCoordinatorTest {
             p2pConnectEntered?.complete(peerIds)
             val gate = p2pConnectGate ?: return true
             return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { gate.await() } == true
+        }
+
+        override fun areP2PPeersConnected(peerIds: Set<String>): Boolean {
+            val live = liveConnectedP2PPeers ?: return true
+            return peerIds.all { it in live }
         }
         override fun allActiveP2PLinksGuarded(): Boolean = guarded
         override suspend fun setLocalAudioEnabled(enabled: Boolean) {
@@ -2580,6 +2601,146 @@ class CallSessionCoordinatorTest {
             assertEquals(setOf("bob", "carol"), media.lastFramedPeers)
             assertEquals(disconnectsBefore + 1, media.sfuDisconnects)
             assertTrue("Expected call_migrated for epoch 2", transport.migratedEpochs.contains(2))
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sfuStepDownRevalidatesLiveP2PConnectivityBeforeCutover() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_mbb_drop_before_cutover",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            val disconnectsBefore = media.sfuDisconnects
+
+            // Simulate Bob dropping right as Carol connects so Bob is no longer live at cutover time.
+            media.liveConnectedP2PPeers = setOf("carol")
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_mbb_drop_before_cutover",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "step_down",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                ),
+            )
+
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+            assertEquals("Must not disconnect SFU when a required P2P peer dropped", disconnectsBefore, media.sfuDisconnects)
+            assertTrue("Failed cutover must close partial P2P links", media.p2pCloses >= 1)
+            assertTrue(coord.currentSnapshot().notice.contains("staying on relay"))
+            assertTrue("Must not send call_migrated when cutover was aborted", transport.migratedEpochs.isEmpty())
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun failedSfuReplacementPreservesOrRestoresWorkingRelay() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_sfu_replace_fail",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk-old.example",
+                livekitToken = "tok_old",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            val disconnectsBefore = media.sfuDisconnects
+            assertTrue(media.isSfuConnected())
+
+            // Case 1: replacement endpoint rejects its token before tearing down the existing room.
+            media.disconnectExistingOnSfuConnectError = false
+            media.throwOnNextSfuConnect = IllegalStateException("401 invalid token")
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_sfu_replace_fail",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.SFU_LIVEKIT,
+                    reason = "failover",
+                    livekitUrl = "wss://lk-bad.example",
+                    livekitToken = "tok_bad",
+                    livekitRoom = "r2",
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals("Existing working relay must not be disconnected on pre-swap failure", disconnectsBefore, media.sfuDisconnects)
+            assertTrue("Existing working relay must remain connected", media.isSfuConnected())
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+            assertTrue(coord.currentSnapshot().notice.contains("401 invalid token"))
+
+            // Case 2: replacement fails AFTER disconnecting the old room -> coordinator explicitly
+            // reconnects the previous working relay instead of leaving the call with no transport.
+            media.disconnectExistingOnSfuConnectError = true
+            media.throwOnNextSfuConnect = IllegalStateException("post-swap publish failure")
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_sfu_replace_fail",
+                    roomId = "room_1",
+                    epoch = 3,
+                    targetMode = CallMode.SFU_LIVEKIT,
+                    reason = "failover",
+                    livekitUrl = "wss://lk-bad2.example",
+                    livekitToken = "tok_bad2",
+                    livekitRoom = "r3",
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertTrue("Previous working relay must be reconnected after post-swap failure", media.isSfuConnected())
+            assertEquals("wss://lk-old.example" to "tok_old", media.sfuEndpoints.last())
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
         } finally {
             coord.dispose()
         }

@@ -51,6 +51,9 @@ interface CallMediaBackend {
 
     suspend fun disconnectSfu()
 
+    /** Returns true when an active SFU room is currently connected. */
+    fun isSfuConnected(): Boolean = false
+
     /**
      * Reconciles P2P links for [peers]. Each entry in [framedPeerIds] MUST attach FrameCryptor
      * before SDP negotiation and negotiate VP8-only video. Peers in [unencryptedPeerIds] are
@@ -90,11 +93,14 @@ interface CallMediaBackend {
     suspend fun closeAllP2P()
 
     /**
-     * Waits up to [timeoutMs] for all P2P links in [peerIds] to reach a connected ICE state.
-     * Returns `true` when every required peer link is connected, or `false` if any link fails,
-     * closes, is missing, or the timeout expires.
+     * Waits up to [timeoutMs] for all P2P links in [peerIds] to be simultaneously connected.
+     * Returns `true` when every required peer link is live and connected, or `false` if any link
+     * fails, closes, is missing, or the timeout expires.
      */
     suspend fun awaitP2PConnected(peerIds: Set<String>, timeoutMs: Long): Boolean = true
+
+    /** Returns true when every peer in [peerIds] currently has a live connected P2P ICE link. */
+    fun areP2PPeersConnected(peerIds: Set<String>): Boolean = true
 
     /** Returns true when every active P2P link currently has FrameCryptor attached and enabled. */
     fun allActiveP2PLinksGuarded(): Boolean
@@ -899,11 +905,18 @@ class CallSessionCoordinator(
                     emit()
                 }
             }
-            val alreadySfu = stateLock.withLock { mode == CallMode.SFU_LIVEKIT && sfuConnected }
+            val (alreadySfu, prevRelay) = stateLock.withLock {
+                val active = mode == CallMode.SFU_LIVEKIT && sfuConnected
+                val prev = if (active && relayAccess != null) {
+                    Triple(relayAccess!!, appliedSfuEpoch, relayE2EE)
+                } else {
+                    null
+                }
+                active to prev
+            }
             if (alreadySfu) {
                 val older = stateLock.withLock { mig.epoch <= appliedSfuEpoch }
                 if (older) return null
-                disconnectSfuInternal()
             }
             if (disposed) return null
             if (mig.peers.isNotEmpty()) {
@@ -928,8 +941,14 @@ class CallSessionCoordinator(
             clearProtectIpTimer()
             emit()
             try {
-                // Make-before-break: connect SFU first, then tear down P2P links.
-                connectSfuForCurrentCall(mig.livekitUrl, mig.livekitToken, mig.epoch)
+                // Make-before-break: connect the target SFU BEFORE disconnecting any previous SFU
+                // or P2P links, so a failed replacement preserves the existing working connection.
+                connectSfuForCurrentCall(
+                    url = mig.livekitUrl,
+                    token = mig.livekitToken,
+                    targetEpoch = mig.epoch,
+                    preserveExistingOnFailure = prevRelay != null,
+                )
                 if (disposed) return null
                 val reheldByNewGuest = stateLock.withLock { heldRelay != null }
                 if (reheldByNewGuest) {
@@ -948,10 +967,39 @@ class CallSessionCoordinator(
                 val (rId, cId) = stateLock.withLock { roomId to callId }
                 signalSocket()?.sendCallMigrated(rId, cId, mig.epoch)
             } catch (ce: CancellationException) {
-                withContext(NonCancellable) { disconnectSfuInternal() }
+                withContext(NonCancellable) {
+                    if (prevRelay == null || !media.isSfuConnected()) {
+                        disconnectSfuInternal()
+                    }
+                }
                 throw ce
             } catch (e: Throwable) {
-                disconnectSfuInternal()
+                if (prevRelay != null) {
+                    // Preserve the previous working relay if it stayed connected; otherwise
+                    // explicitly reconnect it before falling back to disconnected state.
+                    if (media.isSfuConnected()) {
+                        stateLock.withLock {
+                            sfuConnected = true
+                            relayAccess = prevRelay.first
+                            appliedSfuEpoch = prevRelay.second
+                            relayE2EE = prevRelay.third
+                        }
+                    } else {
+                        val restored = runCatching {
+                            connectSfuForCurrentCall(
+                                url = prevRelay.first.first,
+                                token = prevRelay.first.second,
+                                targetEpoch = prevRelay.second,
+                                preserveExistingOnFailure = false,
+                            )
+                        }.isSuccess && media.isSfuConnected()
+                        if (!restored) {
+                            disconnectSfuInternal()
+                        }
+                    }
+                } else {
+                    disconnectSfuInternal()
+                }
                 val revertProtectIp = stateLock.withLock {
                     val wasPending = protectIpPending
                     if (wasPending) {
@@ -1096,23 +1144,28 @@ class CallSessionCoordinator(
                     reconcilePendingP2PStepDownLocked(active)
                     return@withLock
                 }
-                completeP2PStepDownLocked(rId, cId, stepDownEpoch, wasProtectIp)
-            } else {
-                // Direct P2P negotiation failed or timed out: discard P2P links and retain the working SFU.
-                runCatching { media.closeAllP2P() }
-                stateLock.withLock {
-                    pendingP2PStepDown = null
-                    heldGuests.clear()
-                    migrating = false
-                    migrationReason = ""
-                    if (!disposed) {
-                        notice = "Direct handoff failed: staying on relay"
-                    }
+                // Revalidate live ICE connectivity for every required peer right before cutover so
+                // a peer that dropped while another was still connecting cannot leave broken P2P.
+                if (media.areP2PPeersConnected(active.requiredPeers)) {
+                    completeP2PStepDownLocked(rId, cId, stepDownEpoch, wasProtectIp)
+                    return@withLock
                 }
-                if (!stateLock.withLock { disposed }) {
-                    reapplyCurrentMediaState()
-                    emit()
+            }
+            // Direct P2P negotiation failed, timed out, or a required peer dropped before cutover:
+            // discard P2P links and retain the working SFU.
+            runCatching { media.closeAllP2P() }
+            stateLock.withLock {
+                pendingP2PStepDown = null
+                heldGuests.clear()
+                migrating = false
+                migrationReason = ""
+                if (!disposed) {
+                    notice = "Direct handoff failed: staying on relay"
                 }
+            }
+            if (!stateLock.withLock { disposed }) {
+                reapplyCurrentMediaState()
+                emit()
             }
         }
     }
@@ -1439,7 +1492,12 @@ class CallSessionCoordinator(
         }
     }
 
-    private suspend fun connectSfuForCurrentCall(url: String, token: String, targetEpoch: Int) {
+    private suspend fun connectSfuForCurrentCall(
+        url: String,
+        token: String,
+        targetEpoch: Int,
+        preserveExistingOnFailure: Boolean = false,
+    ) {
         val targetCallId = stateLock.withLock {
             if (disposed) return
             relayCall = callId
@@ -1447,11 +1505,15 @@ class CallSessionCoordinator(
         }
         try {
             fun gone(): Boolean = stateLock.withLock { disposed || callId != targetCallId }
-            disconnectSfuInternal()
-            if (gone()) return
+            if (!preserveExistingOnFailure) {
+                disconnectSfuInternal()
+                if (gone()) return
+            }
 
             // Recheck roster RIGHT BEFORE building the SFU connection (security fix from KyMessages-Native #92).
-            val retrySfu: suspend () -> Unit = { connectSfuForCurrentCall(url, token, targetEpoch) }
+            val retrySfu: suspend () -> Unit = {
+                connectSfuForCurrentCall(url, token, targetEpoch, preserveExistingOnFailure = false)
+            }
             val (e2ee, mayDrop, selfId, ice, fanout, a, v) = stateLock.withLock {
                 Data7(sfuE2EELocked(), mayDropE2EELocked(), myPeerId, iceServers, keyFanout, audioEnabled, videoEnabled)
             }
@@ -1462,10 +1524,6 @@ class CallSessionCoordinator(
             }
             if (gone()) return
 
-            stateLock.withLock {
-                relayE2EE = e2ee
-                relayAccess = url to token
-            }
             media.connectSfu(
                 url = url,
                 token = token,
@@ -1480,8 +1538,10 @@ class CallSessionCoordinator(
                 withContext(NonCancellable) { disconnectSfuInternal() }
                 return
             }
-            // Recheck roster AFTER connect in case a guest joined mid-handshake.
+            // Commit relay state and recheck roster AFTER connect in case a guest joined mid-handshake.
             val guestJoinedDuringConnect = stateLock.withLock {
+                relayE2EE = e2ee
+                relayAccess = url to token
                 sfuConnected = true
                 if (targetEpoch > appliedSfuEpoch) appliedSfuEpoch = targetEpoch
                 !sfuE2EELocked() && !mayDropE2EELocked() && e2ee

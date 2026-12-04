@@ -22,20 +22,18 @@ import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -122,6 +120,8 @@ class AndroidCallMediaBackend(
     @Volatile
     private var sfuRoom: Room? = null
     @Volatile
+    private var pendingSfuRoom: Room? = null
+    @Volatile
     private var sfuRoomConnected: Boolean = false
     @Volatile
     private var sfuAudioDesired: Boolean = true
@@ -159,6 +159,8 @@ class AndroidCallMediaBackend(
     private var speakerphoneEnabled: Boolean = false
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
 
+    private enum class P2PIceStatus { CONNECTING, CONNECTED, DISCONNECTED, FAILED }
+
     private class P2PLink(
         val peerId: String,
         val pc: PeerConnection,
@@ -169,15 +171,24 @@ class AndroidCallMediaBackend(
         val cryptorLock: Any = Any(),
         val senderCryptors: MutableMap<String, FrameCryptor> = LinkedHashMap(),
         val receiverCryptors: MutableMap<String, FrameCryptor> = LinkedHashMap(),
-        var disposed: Boolean = false,
+        @Volatile var disposed: Boolean = false,
         val negotiationMutex: Mutex = Mutex(),
         @Volatile var guarded: Boolean = false,
         var disconnectTimer: Job? = null,
-        val connected: CompletableDeferred<Boolean> = CompletableDeferred(),
+        val iceStatus: MutableStateFlow<P2PIceStatus> = MutableStateFlow(P2PIceStatus.CONNECTING),
         val remoteVideoTracks: MutableList<VideoTrack> = CopyOnWriteArrayList(),
     )
 
-    private class P2PLinkFailedException : Exception()
+    private fun mapIceState(state: PeerConnection.IceConnectionState?): P2PIceStatus = when (state) {
+        PeerConnection.IceConnectionState.CONNECTED,
+        PeerConnection.IceConnectionState.COMPLETED,
+        -> P2PIceStatus.CONNECTED
+        PeerConnection.IceConnectionState.DISCONNECTED -> P2PIceStatus.DISCONNECTED
+        PeerConnection.IceConnectionState.FAILED,
+        PeerConnection.IceConnectionState.CLOSED,
+        -> P2PIceStatus.FAILED
+        else -> P2PIceStatus.CONNECTING
+    }
 
     private val p2pLinks = ConcurrentHashMap<String, P2PLink>()
     private val revokedLinks = CopyOnWriteArrayList<P2PLink>()
@@ -211,6 +222,8 @@ class AndroidCallMediaBackend(
     // LiveKit SFU
     // =========================================================================
 
+    override fun isSfuConnected(): Boolean = !stopped.get() && sfuRoom != null && sfuRoomConnected
+
     override suspend fun connectSfu(
         url: String,
         token: String,
@@ -229,11 +242,11 @@ class AndroidCallMediaBackend(
             iceServers = lkIce.ifEmpty { null },
         )
 
+        // Prepare the candidate Room WITHOUT tearing down any existing working SFU room first,
+        // so a failed replacement endpoint/token leaves the active relay uninterrupted.
         var room: Room? = null
         var keyProvider: RawCallKeyProvider? = null
         mediaMutex.withLock {
-            if (stopped.get()) return@withLock
-            disconnectSfuLocked()
             if (stopped.get()) return@withLock
 
             sfuAudioDesired = audioEnabled
@@ -261,69 +274,88 @@ class AndroidCallMediaBackend(
             )
             val createdRoom = LiveKit.create(appContext, roomOptions, overrides)
             roomRef = createdRoom
-            room = createdRoom
-            keyProvider = kp
-            sfuRoom = createdRoom
-            sfuRoomConnected = false
-            sfuKeyProvider = kp
-            sfuFanout = keyFanout
-            sfuSelfPeerId = myPeerId
             if (stopped.get()) {
-                disconnectSfuLocked()
-                room = null
+                runCatching { createdRoom.disconnect() }
+                runCatching { createdRoom.release() }
+                kp?.dispose()
                 return@withLock
             }
-
             if (kp != null) {
                 // Enable E2EE BEFORE connecting or publishing any track so no plaintext frame ever leaves.
                 createdRoom.e2eeManager?.enableE2EE(true)
                 keyFanout?.attach(kp)
             }
-
-            sfuEventsJob = scope.launch {
-                createdRoom.events.collect { event ->
-                    if (stopped.get()) return@collect
-                    when (event) {
-                        is RoomEvent.TrackSubscribed,
-                        is RoomEvent.TrackUnsubscribed,
-                        is RoomEvent.ParticipantDisconnected,
-                        is RoomEvent.TrackMuted,
-                        is RoomEvent.TrackUnmuted,
-                        -> syncSfuRenderTracks(createdRoom)
-                        is RoomEvent.TrackPublished -> {
-                            if (kp != null) {
-                                RawCallKeyProvider.syncRoomLocalSendKeyIndex(
-                                    room = createdRoom,
-                                    selfPeerId = myPeerId,
-                                    slot = kp.currentSendIndex(),
-                                )
-                            }
-                            syncSfuRenderTracks(createdRoom)
-                        }
-                        else -> Unit
-                    }
-                }
-            }
+            room = createdRoom
+            keyProvider = kp
+            pendingSfuRoom = createdRoom
         }
         val activeRoom = room ?: return@withLock
 
+        var swappedIn = false
         var releasedP2PCamera = false
         try {
             // Perform the network handshake OUTSIDE mediaMutex so local mute/camera controls
-            // continue updating any active P2P tracks immediately while the relay connects.
+            // continue updating any active P2P or existing SFU tracks while the new relay connects.
             activeRoom.connect(validatedUrl, token, connectOptions)
 
             mediaMutex.withLock {
-                if (stopped.get() || sfuRoom !== activeRoom) {
-                    if (sfuRoom === activeRoom) {
-                        disconnectSfuLocked()
-                    } else {
-                        runCatching { activeRoom.disconnect() }
-                        runCatching { activeRoom.release() }
+                pendingSfuRoom = null
+                if (stopped.get()) {
+                    if (keyProvider != null) {
+                        keyFanout?.detach(keyProvider)
+                        keyProvider.dispose()
                     }
+                    runCatching { activeRoom.disconnect() }
+                    runCatching { activeRoom.release() }
                     return@withLock
                 }
+                // Tear down any prior SFU room now that the replacement connection succeeded.
+                val prevEvents = sfuEventsJob
+                sfuEventsJob = null
+                prevEvents?.cancel()
+                val prevKp = sfuKeyProvider
+                val prevFo = sfuFanout
+                val prevRoom = sfuRoom
+                sfuRoom = activeRoom
                 sfuRoomConnected = true
+                sfuKeyProvider = keyProvider
+                sfuFanout = keyFanout
+                sfuSelfPeerId = myPeerId
+                swappedIn = true
+                if (prevKp != null) {
+                    prevFo?.detach(prevKp)
+                }
+                if (prevRoom != null && prevRoom !== activeRoom) {
+                    runCatching { prevRoom.disconnect() }
+                    runCatching { prevRoom.release() }
+                }
+                prevKp?.dispose()
+
+                sfuEventsJob = scope.launch {
+                    activeRoom.events.collect { event ->
+                        if (stopped.get()) return@collect
+                        when (event) {
+                            is RoomEvent.TrackSubscribed,
+                            is RoomEvent.TrackUnsubscribed,
+                            is RoomEvent.ParticipantDisconnected,
+                            is RoomEvent.TrackMuted,
+                            is RoomEvent.TrackUnmuted,
+                            -> syncSfuRenderTracks(activeRoom)
+                            is RoomEvent.TrackPublished -> {
+                                if (keyProvider != null) {
+                                    RawCallKeyProvider.syncRoomLocalSendKeyIndex(
+                                        room = activeRoom,
+                                        selfPeerId = myPeerId,
+                                        slot = keyProvider.currentSendIndex(),
+                                    )
+                                }
+                                syncSfuRenderTracks(activeRoom)
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+
                 if (keyProvider != null) {
                     val mgr = activeRoom.e2eeManager
                         ?: throw IllegalStateException("LiveKit E2EEManager was not initialized for encrypted SFU call.")
@@ -377,9 +409,16 @@ class AndroidCallMediaBackend(
         } catch (e: Throwable) {
             withContext(NonCancellable) {
                 mediaMutex.withLock {
-                    if (sfuRoom === activeRoom) {
+                    if (pendingSfuRoom === activeRoom) {
+                        pendingSfuRoom = null
+                    }
+                    if (swappedIn && sfuRoom === activeRoom) {
                         disconnectSfuLocked()
                     } else {
+                        if (keyProvider != null) {
+                            keyFanout?.detach(keyProvider)
+                            keyProvider.dispose()
+                        }
                         runCatching { activeRoom.disconnect() }
                         runCatching { activeRoom.release() }
                     }
@@ -891,20 +930,16 @@ class AndroidCallMediaBackend(
                 }
 
                 override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
+                    link.iceStatus.value = mapIceState(newState)
                     when (newState) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED,
                         -> {
                             link.disconnectTimer?.cancel()
                             link.disconnectTimer = null
-                            link.connected.complete(true)
                         }
                         PeerConnection.IceConnectionState.FAILED -> {
-                            link.connected.complete(false)
                             (p2pOnIceFailed ?: onIceFailed).invoke()
-                        }
-                        PeerConnection.IceConnectionState.CLOSED -> {
-                            link.connected.complete(false)
                         }
                         PeerConnection.IceConnectionState.DISCONNECTED -> {
                             if (link.disconnectTimer == null) {
@@ -1066,7 +1101,7 @@ class AndroidCallMediaBackend(
     private fun disposeP2PLinkLocked(link: P2PLink) {
         link.disconnectTimer?.cancel()
         link.disconnectTimer = null
-        link.connected.complete(false)
+        link.iceStatus.value = P2PIceStatus.FAILED
         synchronized(link.cryptorLock) {
             link.disposed = true
             for (fc in link.senderCryptors.values) runCatching { fc.dispose() }
@@ -1199,8 +1234,11 @@ class AndroidCallMediaBackend(
         for (link in p2pLinks.values) {
             link.disconnectTimer?.cancel()
             link.disconnectTimer = null
-            link.connected.complete(false)
+            link.iceStatus.value = P2PIceStatus.FAILED
             runCatching { link.pc.close() }
+        }
+        pendingSfuRoom?.let { r ->
+            runCatching { r.disconnect() }
         }
         sfuRoom?.let { r ->
             r.localParticipant.let { lp ->
@@ -1230,7 +1268,7 @@ class AndroidCallMediaBackend(
             changed = true
             link.disconnectTimer?.cancel()
             link.disconnectTimer = null
-            link.connected.complete(false)
+            link.iceStatus.value = P2PIceStatus.FAILED
             runCatching { link.pc.close() }
             revokedLinks += link
         }
@@ -1239,34 +1277,48 @@ class AndroidCallMediaBackend(
         }
     }
 
+    override fun areP2PPeersConnected(peerIds: Set<String>): Boolean {
+        if (peerIds.isEmpty()) return true
+        if (stopped.get()) return false
+        return peerIds.all { pid ->
+            val link = p2pLinks[pid] ?: return false
+            if (link.disposed) return false
+            val live = mapIceState(runCatching { link.pc.iceConnectionState() }.getOrNull())
+            link.iceStatus.value = live
+            live == P2PIceStatus.CONNECTED
+        }
+    }
+
     override suspend fun awaitP2PConnected(peerIds: Set<String>, timeoutMs: Long): Boolean {
         if (peerIds.isEmpty()) return true
-        val deferreds = mediaMutex.withLock {
+        val tracked = mediaMutex.withLock {
             if (stopped.get()) return false
             peerIds.map { pid ->
                 val link = p2pLinks[pid] ?: return false
-                val state = runCatching { link.pc.iceConnectionState() }.getOrNull()
-                if (state == PeerConnection.IceConnectionState.CONNECTED ||
-                    state == PeerConnection.IceConnectionState.COMPLETED
-                ) {
-                    link.connected.complete(true)
-                }
-                link.connected
+                if (link.disposed) return false
+                link.iceStatus.value = mapIceState(runCatching { link.pc.iceConnectionState() }.getOrNull())
+                pid to link
             }
         }
-        return try {
-            withTimeoutOrNull(timeoutMs) {
-                coroutineScope {
-                    deferreds.map { d ->
-                        async {
-                            if (!d.await()) throw P2PLinkFailedException()
-                        }
-                    }.awaitAll()
+        val flows = tracked.map { (_, link) -> link.iceStatus }
+        val outcome = withTimeoutOrNull(timeoutMs) {
+            combine(flows) { states ->
+                when {
+                    states.any { it == P2PIceStatus.FAILED } -> false
+                    states.all { it == P2PIceStatus.CONNECTED } -> true
+                    else -> null
                 }
-                true
-            } == true
-        } catch (_: P2PLinkFailedException) {
-            false
+            }.first { it != null }
+        }
+        if (outcome != true) return false
+        // Revalidate under mediaMutex that every required link is still the live entry and connected.
+        return mediaMutex.withLock {
+            if (stopped.get()) return@withLock false
+            tracked.all { (pid, link) ->
+                p2pLinks[pid] === link &&
+                    !link.disposed &&
+                    mapIceState(runCatching { link.pc.iceConnectionState() }.getOrNull()) == P2PIceStatus.CONNECTED
+            }
         }
     }
 
