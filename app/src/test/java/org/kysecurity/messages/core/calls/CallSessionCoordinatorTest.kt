@@ -53,6 +53,7 @@ class CallSessionCoordinatorTest {
         var sfuEntered: CompletableDeferred<Unit>? = null
         var p2pConnectEntered: CompletableDeferred<Set<String>>? = null
         var p2pConnectGate: CompletableDeferred<Boolean>? = null
+        var p2pConnectHandler: (suspend (Set<String>, Long) -> Boolean)? = null
         var p2pSignalReceived: CompletableDeferred<Unit>? = null
         var attachedFanout: KeyFanout? = null
 
@@ -148,6 +149,7 @@ class CallSessionCoordinatorTest {
         }
 
         override suspend fun awaitP2PConnected(peerIds: Set<String>, timeoutMs: Long): Boolean {
+            p2pConnectHandler?.let { return it(peerIds, timeoutMs) }
             p2pConnectEntered?.complete(peerIds)
             val gate = p2pConnectGate ?: return true
             return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { gate.await() } == true
@@ -2470,6 +2472,114 @@ class CallSessionCoordinatorTest {
             assertTrue("Timed-out step-down must discard failed P2P links", media.p2pCloses >= 1)
             assertTrue("Timed-out step-down must restore SFU video state", media.videoUpdates.size > videoUpdatesBefore)
             assertTrue("Timed-out step-down must not send call_migrated", transport.migratedEpochs.isEmpty())
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sfuStepDownReconcilesNewParticipantAndUpdatesBarrierBeforeCutover() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val cutoverComplete = CompletableDeferred<Unit>()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { snap ->
+                if (snap.mode == CallMode.P2P_MESH && !snap.migrating && !cutoverComplete.isCompleted) {
+                    cutoverComplete.complete(Unit)
+                }
+            },
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_mbb_roster_change",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            val disconnectsBefore = media.sfuDisconnects
+
+            val firstBarrierEntered = CompletableDeferred<Set<String>>()
+            val firstBarrierGate = CompletableDeferred<Boolean>()
+            val updatedBarrierEntered = CompletableDeferred<Set<String>>()
+            val updatedBarrierGate = CompletableDeferred<Boolean>()
+            media.p2pConnectHandler = { peerIds, timeoutMs ->
+                if (peerIds == setOf("bob")) {
+                    firstBarrierEntered.complete(peerIds)
+                    kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { firstBarrierGate.await() } == true
+                } else {
+                    updatedBarrierEntered.complete(peerIds)
+                    kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { updatedBarrierGate.await() } == true
+                }
+            }
+
+            coord.handleMigrate(
+                CallMigratePayload(
+                    callId = "call_mbb_roster_change",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "step_down",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals(setOf("bob"), withTimeout(5_000L) { firstBarrierEntered.await() })
+            assertEquals(disconnectsBefore, media.sfuDisconnects)
+
+            // Carol joins while the SFU-to-P2P step-down is still awaiting Bob's ICE.
+            coord.handleCallState(
+                CallState(
+                    callId = "call_mbb_roster_change",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 2,
+                    sfuSticky = false,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                ),
+            )
+
+            // P2P reconciliation must immediately include Carol and update the ICE connectivity barrier.
+            val updatedPeers = withTimeout(5_000L) { updatedBarrierEntered.await() }
+            assertEquals(setOf("bob", "carol"), updatedPeers)
+            assertEquals(setOf("bob", "carol"), media.lastFramedPeers)
+
+            // Completing the stale Bob-only barrier must NOT cut over while Carol is still connecting.
+            firstBarrierGate.complete(true)
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+            assertEquals(disconnectsBefore, media.sfuDisconnects)
+            assertFalse(cutoverComplete.isCompleted)
+
+            // Once both Bob and Carol connect, cutover commits cleanly and disconnects SFU.
+            updatedBarrierGate.complete(true)
+            withTimeout(5_000L) { cutoverComplete.await() }
+
+            assertEquals(CallMode.P2P_MESH, coord.currentSnapshot().mode)
+            assertEquals(setOf("bob", "carol"), media.lastFramedPeers)
+            assertEquals(disconnectsBefore + 1, media.sfuDisconnects)
+            assertTrue("Expected call_migrated for epoch 2", transport.migratedEpochs.contains(2))
         } finally {
             coord.dispose()
         }

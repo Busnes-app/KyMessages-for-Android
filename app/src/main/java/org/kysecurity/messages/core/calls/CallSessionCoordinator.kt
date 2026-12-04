@@ -215,11 +215,21 @@ class CallSessionCoordinator(
     private var audioEnabled = true
     private var videoEnabled = false
     private var screenShareEnabled = false
+    private data class PendingP2PStepDown(
+        val token: Long,
+        val epoch: Int,
+        val roomId: String,
+        val callId: String,
+        val wasProtectIp: Boolean,
+        val requiredPeers: Set<String>,
+        val job: Job,
+    )
+
     private var protectIp = false
     private var protectIpPending = false
     private var protectIpTimerJob: Job? = null
-    private var pendingP2PStepDownEpoch = 0
-    private var pendingP2PStepDownJob: Job? = null
+    private var nextStepDownToken = 0L
+    private var pendingP2PStepDown: PendingP2PStepDown? = null
 
     private var iceServers: List<CallIceServer> = emptyList()
     private val peersMeta = LinkedHashMap<String, CallPeer>()
@@ -618,9 +628,13 @@ class CallSessionCoordinator(
         syncPeersMeta(state.peers)
         syncRelayE2EE()
 
-        val shouldReconcile = stateLock.withLock { mode == CallMode.P2P_MESH && mediaReady }
-        if (shouldReconcile) {
+        val (isP2P, activeStepDown) = stateLock.withLock {
+            (mode == CallMode.P2P_MESH && mediaReady) to (if (mediaReady) pendingP2PStepDown else null)
+        }
+        if (isP2P) {
             reconcileP2PLinks()
+        } else if (activeStepDown != null) {
+            reconcilePendingP2PStepDownLocked(activeStepDown)
         }
         if (!disposed) emit()
     }
@@ -645,7 +659,7 @@ class CallSessionCoordinator(
             val ok = !disposed &&
                 signal.callId == callId &&
                 !isSelf
-            Data5(ok, mode == CallMode.P2P_MESH || pendingP2PStepDownEpoch > 0, roomId, callId, callKeys)
+            Data5(ok, mode == CallMode.P2P_MESH || pendingP2PStepDown != null, roomId, callId, callKeys)
         }
         if (!valid) return
         if (signal.kind == CallSignalKind.E2EE_KEY) {
@@ -732,24 +746,130 @@ class CallSessionCoordinator(
     suspend fun handleMigrateSync(mig: CallMigratePayload) {
         preValidateAndRevokeOnMigrate(mig)
         runBoundToCoordinator {
-            val stepDownJob = transitionMutex.withLock {
+            var stepDownJob = transitionMutex.withLock {
                 applyMigration(mig)
             }
-            stepDownJob?.join()
+            while (stepDownJob != null) {
+                stepDownJob.join()
+                val joined = stepDownJob
+                stepDownJob = stateLock.withLock {
+                    val cur = pendingP2PStepDown
+                    if (cur != null && cur.epoch == mig.epoch && cur.job !== joined) cur.job else null
+                }
+            }
         }
     }
 
     private suspend fun cancelPendingP2PStepDown(closeP2P: Boolean) {
         val job = stateLock.withLock {
-            val j = pendingP2PStepDownJob
-            pendingP2PStepDownJob = null
-            pendingP2PStepDownEpoch = 0
+            val j = pendingP2PStepDown?.job
+            pendingP2PStepDown = null
             j
         }
         job?.cancel()
         if (closeP2P) {
             runCatching { media.closeAllP2P() }
             stateLock.withLock { heldGuests.clear() }
+        }
+    }
+
+    private fun currentRequiredP2PPeersLocked(): Set<String> {
+        val out = LinkedHashSet<String>()
+        for (p in peersMeta.values) {
+            if (isSelfPeer(p)) continue
+            if ((crypto != null && !p.isGuest) || mayDropE2EELocked()) {
+                out += p.peerKey
+            }
+        }
+        return out
+    }
+
+    private suspend fun launchP2PStepDownWaiterLocked(
+        rId: String,
+        cId: String,
+        stepDownEpoch: Int,
+        wasProtectIp: Boolean,
+        requiredPeers: Set<String>,
+    ): Job? {
+        val prevJob = stateLock.withLock {
+            val j = pendingP2PStepDown?.job
+            pendingP2PStepDown = null
+            j
+        }
+        prevJob?.cancel()
+        if (stateLock.withLock { disposed }) return null
+        if (requiredPeers.isEmpty()) {
+            completeP2PStepDownLocked(rId, cId, stepDownEpoch, wasProtectIp)
+            return null
+        }
+        val token = stateLock.withLock { ++nextStepDownToken }
+        val stepDownJob = scope.launch {
+            awaitAndFinishP2PStepDown(token, rId, cId, stepDownEpoch, wasProtectIp, requiredPeers)
+        }
+        val keepJob = stateLock.withLock {
+            if (disposed || callId != cId || mode != CallMode.SFU_LIVEKIT) {
+                false
+            } else {
+                pendingP2PStepDown = PendingP2PStepDown(
+                    token = token,
+                    epoch = stepDownEpoch,
+                    roomId = rId,
+                    callId = cId,
+                    wasProtectIp = wasProtectIp,
+                    requiredPeers = requiredPeers,
+                    job = stepDownJob,
+                )
+                true
+            }
+        }
+        if (!keepJob) {
+            stepDownJob.cancel()
+            return null
+        }
+        return stepDownJob
+    }
+
+    private suspend fun reconcilePendingP2PStepDownLocked(
+        active: PendingP2PStepDown,
+        forceOfferPeerIds: Set<String> = emptySet(),
+    ): Job? {
+        val updatedRequired = try {
+            reconcileP2PLinks(forceOfferPeerIds = forceOfferPeerIds)
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) { cancelPendingP2PStepDown(closeP2P = true) }
+            stateLock.withLock {
+                migrating = false
+                migrationReason = ""
+            }
+            throw ce
+        } catch (e: Throwable) {
+            cancelPendingP2PStepDown(closeP2P = true)
+            stateLock.withLock {
+                migrating = false
+                migrationReason = ""
+                if (!disposed) {
+                    notice = "Direct handoff failed: ${e.message ?: "could not reconcile media"}"
+                }
+            }
+            if (!stateLock.withLock { disposed }) {
+                reapplyCurrentMediaState()
+                emit()
+            }
+            return null
+        }
+        if (stateLock.withLock { disposed }) return null
+        val stillSame = stateLock.withLock { pendingP2PStepDown?.token == active.token }
+        if (!stillSame) return stateLock.withLock { pendingP2PStepDown?.job }
+        return if (updatedRequired != active.requiredPeers) {
+            launchP2PStepDownWaiterLocked(
+                rId = active.roomId,
+                cId = active.callId,
+                stepDownEpoch = active.epoch,
+                wasProtectIp = active.wasProtectIp,
+                requiredPeers = updatedRequired,
+            )
+        } else {
+            active.job
         }
     }
 
@@ -767,7 +887,7 @@ class CallSessionCoordinator(
             !mig.livekitUrl.isNullOrBlank() &&
             !mig.livekitToken.isNullOrBlank()
         ) {
-            val hadPendingStepDown = stateLock.withLock { pendingP2PStepDownEpoch > 0 }
+            val hadPendingStepDown = stateLock.withLock { pendingP2PStepDown != null }
             if (hadPendingStepDown) {
                 cancelPendingP2PStepDown(closeP2P = true)
                 stateLock.withLock {
@@ -875,39 +995,38 @@ class CallSessionCoordinator(
                 if (!stateLock.withLock { disposed }) emit()
                 return null
             }
-            val existingSameEpochJob = stateLock.withLock {
-                if (pendingP2PStepDownEpoch == mig.epoch && pendingP2PStepDownJob?.isActive == true) {
-                    pendingP2PStepDownJob
-                } else {
-                    null
-                }
+            val existingSameEpoch = stateLock.withLock {
+                pendingP2PStepDown?.takeIf { it.epoch == mig.epoch && it.job.isActive }
             }
-            if (existingSameEpochJob != null) {
+            if (existingSameEpoch != null) {
+                val activeJob = if (mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
+                    reconcilePendingP2PStepDownLocked(existingSameEpoch)
+                } else {
+                    existingSameEpoch.job
+                }
                 if (mig.reason == "peer_signaling_ready") {
                     media.resendUnansweredP2POffers(selfId, mig.peers) { to, kind, data ->
                         signalSocket()?.sendCallSignal(rId, cId, to, kind, data)
                     }
                 }
-                return existingSameEpochJob
+                return activeJob
             }
             cancelPendingP2PStepDown(closeP2P = false)
             clearProtectIpTimer()
             stateLock.withLock {
                 migrating = true
                 migrationReason = "stepping_down_to_p2p"
-                pendingP2PStepDownEpoch = mig.epoch
             }
             emit()
             // Make-before-break: reconcile P2P links AND wait for ICE connectivity BEFORE
             // disconnecting SFU or committing P2P mode, releasing transitionMutex while awaiting
-            // ICE so incoming OFFER/ANSWER/ICE signals are processed without deadlocking.
+            // ICE so incoming OFFER/ANSWER/ICE signals and roster updates are processed without deadlocking.
             val requiredPeers = try {
                 reconcileP2PLinks()
             } catch (ce: CancellationException) {
                 withContext(NonCancellable) { runCatching { media.closeAllP2P() } }
                 stateLock.withLock {
-                    pendingP2PStepDownEpoch = 0
-                    pendingP2PStepDownJob = null
+                    pendingP2PStepDown = null
                     migrating = false
                     migrationReason = ""
                 }
@@ -915,8 +1034,7 @@ class CallSessionCoordinator(
             } catch (e: Throwable) {
                 runCatching { media.closeAllP2P() }
                 stateLock.withLock {
-                    pendingP2PStepDownEpoch = 0
-                    pendingP2PStepDownJob = null
+                    pendingP2PStepDown = null
                     heldGuests.clear()
                     migrating = false
                     migrationReason = ""
@@ -932,38 +1050,19 @@ class CallSessionCoordinator(
             }
             if (stateLock.withLock { disposed }) {
                 stateLock.withLock {
-                    pendingP2PStepDownEpoch = 0
-                    pendingP2PStepDownJob = null
+                    pendingP2PStepDown = null
                     migrating = false
                     migrationReason = ""
                 }
                 return null
             }
-            if (requiredPeers.isEmpty()) {
-                completeP2PStepDownLocked(rId, cId, mig.epoch, wasProtectIp)
-                return null
-            }
-            val stepDownJob = scope.launch {
-                awaitAndFinishP2PStepDown(rId, cId, mig.epoch, wasProtectIp, requiredPeers)
-            }
-            val keepJob = stateLock.withLock {
-                if (disposed || pendingP2PStepDownEpoch != mig.epoch) {
-                    false
-                } else {
-                    pendingP2PStepDownJob = stepDownJob
-                    true
-                }
-            }
-            if (!keepJob) {
-                stepDownJob.cancel()
-                return null
-            }
-            return stepDownJob
+            return launchP2PStepDownWaiterLocked(rId, cId, mig.epoch, wasProtectIp, requiredPeers)
         }
         return null
     }
 
     private suspend fun awaitAndFinishP2PStepDown(
+        token: Long,
         rId: String,
         cId: String,
         stepDownEpoch: Int,
@@ -978,21 +1077,31 @@ class CallSessionCoordinator(
             false
         }
         transitionMutex.withLock {
-            val stillCurrent = stateLock.withLock {
-                !disposed &&
-                    callId == cId &&
-                    mode == CallMode.SFU_LIVEKIT &&
-                    pendingP2PStepDownEpoch == stepDownEpoch
-            }
-            if (!stillCurrent) return@withLock
+            val active = stateLock.withLock {
+                val cur = pendingP2PStepDown
+                if (disposed ||
+                    callId != cId ||
+                    mode != CallMode.SFU_LIVEKIT ||
+                    cur == null ||
+                    cur.token != token
+                ) {
+                    null
+                } else {
+                    cur
+                }
+            } ?: return@withLock
             if (connected) {
+                val liveRequired = stateLock.withLock { currentRequiredP2PPeersLocked() }
+                if (liveRequired != active.requiredPeers) {
+                    reconcilePendingP2PStepDownLocked(active)
+                    return@withLock
+                }
                 completeP2PStepDownLocked(rId, cId, stepDownEpoch, wasProtectIp)
             } else {
                 // Direct P2P negotiation failed or timed out: discard P2P links and retain the working SFU.
                 runCatching { media.closeAllP2P() }
                 stateLock.withLock {
-                    pendingP2PStepDownEpoch = 0
-                    pendingP2PStepDownJob = null
+                    pendingP2PStepDown = null
                     heldGuests.clear()
                     migrating = false
                     migrationReason = ""
@@ -1021,8 +1130,7 @@ class CallSessionCoordinator(
             appliedSfuEpoch = 0
             protectIp = false
             protectIpPending = false
-            pendingP2PStepDownEpoch = 0
-            pendingP2PStepDownJob = null
+            pendingP2PStepDown = null
             migrating = false
             migrationReason = ""
             if (wasProtectIp) {
@@ -1071,14 +1179,21 @@ class CallSessionCoordinator(
                     }
                 }
             }
-            val isP2PReady = stateLock.withLock { !disposed && mode == CallMode.P2P_MESH && mediaReady }
-            if (isP2PReady) {
+            val (isP2PReady, activeStepDown) = stateLock.withLock {
+                (!disposed && mode == CallMode.P2P_MESH && mediaReady) to
+                    (if (!disposed && mediaReady) pendingP2PStepDown else null)
+            }
+            if (isP2PReady || activeStepDown != null) {
                 val previouslyHeld = stateLock.withLock {
                     val copy = heldGuests.toSet()
                     heldGuests.clear()
                     copy
                 }
-                reconcileP2PLinks(forceOfferPeerIds = previouslyHeld)
+                if (isP2PReady) {
+                    reconcileP2PLinks(forceOfferPeerIds = previouslyHeld)
+                } else if (activeStepDown != null) {
+                    reconcilePendingP2PStepDownLocked(activeStepDown, forceOfferPeerIds = previouslyHeld)
+                }
             }
             if (!stateLock.withLock { disposed }) emit()
         }
@@ -1219,9 +1334,8 @@ class CallSessionCoordinator(
             disposed = true
             heldRelay = null
             heldGuests.clear()
-            val sd = pendingP2PStepDownJob
-            pendingP2PStepDownJob = null
-            pendingP2PStepDownEpoch = 0
+            val sd = pendingP2PStepDown?.job
+            pendingP2PStepDown = null
             val k = callKeys
             callKeys = null
             val s = roomSocket
