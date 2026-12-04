@@ -14,17 +14,24 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 
 ## Local Contracts
 
-- **Core isolation:** `app/src/main/java/org/kysecurity/messages/core/` (including `core/crypto/` and `core/chat/`) has zero `android.*`, `androidx.*`, or `com.google.*` imports so every protocol, TLS, crypto, and chat contract runs in fast JVM tests.
+- **Core isolation:** `app/src/main/java/org/kysecurity/messages/core/` (including `core/crypto/`, `core/chat/`, and `core/calls/`) has zero `android.*`, `androidx.*`, or `com.google.*` imports so every protocol, TLS, crypto, chat, and call-state contract runs in fast JVM tests.
 - **E2EE crypto core (`core/crypto/`, `native/kymessages-crypto/`):**
   - Native Olm/Megolm runs through the pinned Rust JNI crate `native/kymessages-crypto` (`vodozemac = "=0.11.2"`, Rust `1.99.0`), built via `./scripts/build-vodozemac.sh --host|--android|--all`. Never commit compiled `.so` files.
   - Post-quantum E3/E7 (`XWing` HPKE KEM `0x647A`, `HybridSig` `mldsa65+ed25519`, `E2eeId`, `TrustEvaluator`, `CryptoEngine`) uses BouncyCastle `1.87` and matches `KyMessages-Native/internal/e2eeid/testdata/vectors.json` (77 vectors) and `trust_scenarios.json` (12 scenarios).
   - Encrypted file attachments use `AttachmentCipher` (`A256GCM-STREAM` v1: 64 KiB chunks, random 32-byte key + 7-byte nonce prefix, `nonce = prefix(7) || u32be(index) || final(0|1)`, AAD `"kymessages.attachment.v1\0" || kind || u32be(index) || final(0|1)`, SHA-256 over the full ciphertext stream, bounded to 16 MiB in-memory on Android), matching `KyMessages-Native/web/src/crypto/attachments.ts`.
+  - Call keys use `kymessages.call_key.v3` (X-Wing `INFO_CALL_KEY = "kymessages.call-key.v1"` sealing the 43-char unpadded base64 key string inside Olm). Legacy `kymessages.call_key.v2` frames are refused loudly with `CryptoEngine.OLD_CALL_CLIENT` (`"Someone in this call has an older version of the app, so you cannot hear or see each other. They need to update or reload it."`) and never silently downgraded.
   - Device E2EE state, vodozemac pickle keys, and the local decrypted message cache (`storage/AndroidChatStorage.kt`) are sealed on disk via `KeystoreCipher`.
-  - Keep `VodozemacNative` and its `native <methods>` in `app/proguard-rules.pro`.
+  - Keep `VodozemacNative` (`native <methods>`) and `io.livekit.android.e2ee.E2EEManager` (`frameCryptors`) in `app/proguard-rules.pro`.
 - **Chat, on-device search, and notifications (`core/chat/`, `notifications/`):**
   - `ChatEngine` syncs rooms/DMs, sends/decrypts Megolm text, thread replies, and encrypted attachments, and keeps an encrypted local cache.
   - `OnDeviceSearch` indexes decrypted messages strictly on-device; before returning results it checks `POST /api/v1/messages/state` to prune deleted or superseded messages. Queries never leave the device.
   - `MessageNotifier` and the unexported `UnreadPollJobService` (`JobScheduler`, 15-minute periodic pull persisted across reboots while signed in) display strictly zero-plaintext unread-count notifications (`VISIBILITY_PRIVATE`, no sender/room/body) with zero Google Play Services dependency.
+- **E2EE calls (`core/calls/`, `calls/`, `ui/CallScreen.kt`):**
+  - `CallKeys` enforces the departure barrier (mint before async I/O, suspend send and drop departed peer keys immediately, track `gone` up to 64 peers, buffer early hellos, retry delivery).
+  - `CallFrameCipher` / `CallFrameFormat` and `RawCallKeyProvider` implement LiveKit `FrameCryptor` AES-256-GCM (`HKDF-SHA256`, salt `"LKFrameEncryptionKey"`, 128-byte zero info, 12-byte IV + `0x0C` + `keyIndex % 16` trailer, 16-slot ring, `discardFrameWhenCryptorNotReady = true`), matching `app/src/test/resources/calls/call-frame-vectors.json` from `KyMessages-Native`. String-key and shared-key `KeyProvider` APIs are refused; `suspendSend` and `dropPeer` overwrite slots with throwaway random keys.
+  - `AndroidCallMediaBackend` runs LiveKit `Room` (`io.livekit:livekit-android:2.31.0`, `E2EEOptions(RawCallKeyProvider)`) for SFU calls and `livekit.org.webrtc.PeerConnection` + `FrameCryptorFactory` (VP8-only on member links, cryptors attached before SDP) for P2P calls, all routed through `DeviceTls.okHttpClientForHost` (`CertFloor`, optional leaf pin, redirects disabled).
+  - `CallSessionCoordinator` enforces fail-closed guest consent (`"Continue without end-to-end encryption?"` held per call ID, rechecked when connecting to SFU, automatically re-encrypting when the last guest leaves), Hide IP escalation when SFU is available, and displays active-connection media protection (`End-to-end encrypted`, `Guests: in transit only`, `Relay: in transit only`, `Encrypted in transit`).
+  - `CallForegroundService` is unexported (`android:exported="false"`, `microphone|camera` foreground types) with a zero-sensitive `VISIBILITY_PRIVATE` notification; `MainActivity` supports Picture-in-Picture and the active-call mini-bar (`ui/CallScreen.kt`).
 - **UI rules:**
   - Account footer shows display name/username and role on the left, with Settings and Sign out as icon buttons on the right (never the visible text `"Sign out"`).
   - Account, Phones & apps, and Appearance live inside Settings, never as top-level navigation items.
@@ -57,8 +64,11 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
     checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
     checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
   ```
-- Optional real-server E2EE interop test (with `PUSH_RELAY_URL=` and `APNS_RELAY_URL=` empty):
-  `KYMESSAGES_SERVER_BIN=/path/to/kymessages-server ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.crypto.RealKyMessagesServerCryptoTest'`
+- Optional real-server E2EE interop tests (with `PUSH_RELAY_URL=` and `APNS_RELAY_URL=` empty):
+  - Messaging/crypto: `KYMESSAGES_SERVER_BIN=/path/to/kymessages-server ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.crypto.RealKyMessagesServerCryptoTest'`
+  - Calls + LiveKit SFU: `KYMESSAGES_SERVER_BIN=/path/to/kymessages-server KY_TEST_LIVEKIT_URL=ws://127.0.0.1:7880 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest'`
+  - Real PWA + Android call interop (also runs in CI `calls-interop`): `scripts/run-pwa-call-interop.mjs`
+- On-device tests (`connectedPlayDebugAndroidTest` / `am instrument`): `FrameCryptorDeviceInteropTest`, `SignInFooterTest`, and optional `LivePwaCallDeviceProofTest` (when passed `interopOrigin`/`interopRoomId`/`interopPass`/`interopCertPin`).
 - Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'`
 - Unsigned release assembly & Play-Services / cert-fixture / JNI ABI checks: `./gradlew :app:assembleRelease`
 

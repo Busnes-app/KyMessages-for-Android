@@ -135,3 +135,74 @@ jobs:
                   missing = expected_libs - names
                   assert not missing, f'{apk} missing native vodozemac libraries: {missing}'
           PY
+
+  calls-interop:
+    name: calls E2EE interop (real KyMessages-Native + LiveKit + PWA)
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Busnes-app/KyMessages-Native
+          ref: main
+          path: .ci-kymessages-native
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          cache-read-only: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .ci-kymessages-native/go.mod
+          cache: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+      - name: Build KyMessages-Native PWA + server and vodozemac host JNI
+        run: |
+          set -euo pipefail
+          (cd .ci-kymessages-native/web/crypto && cargo +1.99.0 install --locked wasm-bindgen-cli --version 0.2.130)
+          (cd .ci-kymessages-native/web && npm ci && npm run build && npx playwright install --with-deps chromium)
+          (cd .ci-kymessages-native && go build -o "$RUNNER_TEMP/kymessages-server" ./cmd/server)
+          ./scripts/build-vodozemac.sh --host
+      - name: Start pinned LiveKit SFU
+        run: >-
+          docker run -d --name livekit-ci --network host
+          livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+          --bind 127.0.0.1 --node-ip 127.0.0.1 --keys 'browserkey: browser-livekit-fixture-secret-0123456789'
+      - name: Run real-server Android <-> Android and Android <-> PWA E2EE call interop
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f livekit-ci >/dev/null 2>&1 || true; kill "${SRV_PID:-}" >/dev/null 2>&1 || true' EXIT
+          KYMESSAGES_SERVER_BIN="$RUNNER_TEMP/kymessages-server" \
+          KY_TEST_LIVEKIT_URL="ws://127.0.0.1:7880" \
+          PUSH_RELAY_URL="" APNS_RELAY_URL="" \
+            ./gradlew --no-daemon testPlayDebugUnitTest \
+            --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientsExchangeCallKeysAndEscalateToSfuOnRealServer'
+
+          DATA_DIR="$(mktemp -d)"
+          export KY_HOST=127.0.0.1 KY_PORT=18443 KY_APP_URL=http://127.0.0.1:18443
+          export KY_ENV=development KY_DATA_DIR="$DATA_DIR" KY_CAPTCHA_PROVIDER=none
+          export KY_PUSH_ENABLED=false PUSH_RELAY_URL="" APNS_RELAY_URL=""
+          export KY_LIVEKIT_URL=ws://127.0.0.1:7880
+          export KY_LIVEKIT_API_KEY=browserkey
+          export KY_LIVEKIT_API_SECRET=browser-livekit-fixture-secret-0123456789
+          printf '%s\n' 'CiInteropAdminPass123!' | "$RUNNER_TEMP/kymessages-server" init-admin -username admin
+          printf '%s\n' 'CiAndroidBobInit123!' | "$RUNNER_TEMP/kymessages-server" init-admin -username androidbob
+          "$RUNNER_TEMP/kymessages-server" >"$RUNNER_TEMP/kymessages-interop.log" 2>&1 &
+          SRV_PID=$!
+          curl -sf --retry 40 --retry-delay 1 --retry-all-errors http://127.0.0.1:18443/api/settings >/dev/null
+
+          PLAYWRIGHT_MODULE="$PWD/.ci-kymessages-native/web/node_modules/@playwright/test" \
+          KY_INTEROP_ORIGIN="http://127.0.0.1:18443" \
+          KY_INTEROP_ANDROID_CMD="./gradlew --no-daemon testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientInteroperatesWithRealPwaInBrowserAgainstRealServer'" \
+            node scripts/run-pwa-call-interop.mjs

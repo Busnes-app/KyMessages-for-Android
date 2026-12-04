@@ -1,0 +1,233 @@
+package org.kysecurity.messages.core.calls
+
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import org.kysecurity.messages.core.crypto.CallKey
+import org.kysecurity.messages.core.crypto.CallKeyException
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.CryptoEngineInteropTest
+import org.kysecurity.messages.core.crypto.E2eeId
+import org.kysecurity.messages.core.crypto.InMemoryCryptoStorage
+import org.kysecurity.messages.core.crypto.IncompatibleCallClientException
+import org.kysecurity.messages.core.crypto.VodozemacAccount
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Tests `kymessages.call_key.v3` Olm + X-Wing sealing/opening in [CryptoEngine], explicit refusal
+ * of legacy `kymessages.call_key.v2` clients, and the [CallKeys] departure barrier.
+ */
+class CallKeysTest {
+
+    @Test
+    fun cryptoEngineCallKeyV3RoundTripAndReplayRejection() {
+        val server = CryptoEngineInteropTest.FakeKeyServer()
+        val alice = CryptoEngine.open("alice", server.clientFor("alice"), InMemoryCryptoStorage())
+        val bob = CryptoEngine.open("bob", server.clientFor("bob"), InMemoryCryptoStorage())
+        alice.setupIdentity()
+        bob.setupIdentity()
+
+        val rawKey = ByteArray(32) { (it * 3 + 7).toByte() }
+        val sent = CallKey(
+            roomId = "room_1",
+            callId = "call_1",
+            generation = 1,
+            key = E2eeId.encodeBase64(rawKey),
+            gone = listOf("p_old"),
+        )
+        val sealed = alice.sealCallKey("bob", bob.deviceId, sent)
+        assertNotNull(sealed)
+
+        val opened = bob.openCallKey("alice", sealed!!)
+        assertEquals(sent, opened)
+
+        // Olm refuses replay of the exact same sealed call key signal.
+        try {
+            bob.openCallKey("alice", sealed)
+            fail("Expected replayed Olm call key to be rejected")
+        } catch (_: CallKeyException) {
+            // Expected.
+        }
+    }
+
+    @Test
+    fun cryptoEngineRefusesLegacyV2CallKeyWithUpdateMessage() {
+        val server = CryptoEngineInteropTest.FakeKeyServer()
+        val aliceStorage = InMemoryCryptoStorage()
+        val alice = CryptoEngine.open("alice", server.clientFor("alice"), aliceStorage)
+        val bob = CryptoEngine.open("bob", server.clientFor("bob"), InMemoryCryptoStorage())
+        alice.setupIdentity()
+        bob.setupIdentity()
+
+        // First establish a valid Olm session from Alice -> Bob via a normal v3 call key.
+        val validKey = CallKey("room_1", "call_1", 1, E2eeId.encodeBase64(ByteArray(32) { 1 }), emptyList())
+        val first = alice.sealCallKey("bob", bob.deviceId, validKey)!!
+        bob.openCallKey("alice", first)
+
+        // Forge an Olm-encrypted `kymessages.call_key.v2` message from Alice's verified device to Bob.
+        val snap = aliceStorage.load()
+        val pk = aliceStorage.pickleKey()
+        val acct = VodozemacAccount.fromPickle(snap.accountPickle, pk)
+        val bobClaim = server.clientFor("alice").claimKeys(listOf("bob" to bob.deviceId)).single()
+        val outbound = acct.createOutboundSession(bob.curve25519, bobClaim.key)
+        val v2Payload = JSONObject()
+            .put("type", CryptoEngine.CALL_KEY_TYPE_V2)
+            .put("sender_user_id", "alice")
+            .put("sender_device_id", alice.deviceId)
+            .put("sender_ed25519", alice.ed25519)
+            .put("recipient_user_id", "bob")
+            .put("recipient_device_id", bob.deviceId)
+            .put("recipient_ed25519", bob.ed25519)
+            .put(
+                "content",
+                JSONObject()
+                    .put("room_id", "room_1")
+                    .put("call_id", "call_1")
+                    .put("generation", 2)
+                    .put("gone", JSONArray())
+                    .put("sealed_key", "unused"),
+            )
+            .toString()
+        val enc = outbound.encrypt(v2Payload)
+        outbound.close()
+        acct.close()
+
+        val v2Envelope = JSONObject()
+            .put("algorithm", "olm.v1")
+            .put("sender_key", alice.curve25519)
+            .put("sender_device_id", alice.deviceId)
+            .put("type", enc.type)
+            .put("body", enc.ciphertext)
+            .toString()
+
+        try {
+            bob.openCallKey("alice", v2Envelope)
+            fail("Expected IncompatibleCallClientException for kymessages.call_key.v2")
+        } catch (e: IncompatibleCallClientException) {
+            assertEquals(CryptoEngine.OLD_CALL_CLIENT, e.message)
+        }
+    }
+
+    @Test
+    fun cryptoEngineRefusesUnverifiedSenderAndClassicalOnlyRecipient() {
+        val server = CryptoEngineInteropTest.FakeKeyServer()
+        val alice = CryptoEngine.open("alice", server.clientFor("alice"), InMemoryCryptoStorage())
+        val unverifiedEve = CryptoEngine.open("eve", server.clientFor("eve"), InMemoryCryptoStorage())
+        alice.setupIdentity()
+        // Eve never sets up / verifies her device.
+        val raw = E2eeId.encodeBase64(ByteArray(32) { 4 })
+        val ck = CallKey("room_1", "call_1", 1, raw, emptyList())
+        assertNull(alice.sealCallKey("eve", unverifiedEve.deviceId, ck))
+
+        // Unverified sender trying to pass a call key to Alice must be rejected.
+        val fakeSealed = JSONObject()
+            .put("algorithm", "olm.v1")
+            .put("sender_key", unverifiedEve.curve25519)
+            .put("sender_device_id", unverifiedEve.deviceId)
+            .put("type", 0)
+            .put("body", "AAAA")
+            .toString()
+        try {
+            alice.openCallKey("eve", fakeSealed)
+            fail("Expected unverified sender to be refused")
+        } catch (e: CallKeyException) {
+            assertTrue(e.message!!.contains("unverified"))
+        }
+    }
+
+    @Test
+    fun callKeysDepartureBarrierSuspendsDropsAndAsksUntilGoneNamed() = runBlocking {
+        val server = CryptoEngineInteropTest.FakeKeyServer()
+        val aliceCrypto = CryptoEngine.open("alice", server.clientFor("alice"), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        val bobCrypto = CryptoEngine.open("bob", server.clientFor("bob"), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        val carolCrypto = CryptoEngine.open("carol", server.clientFor("carol"), InMemoryCryptoStorage()).also { it.setupIdentity() }
+
+        val aliceCipher = CallFrameCipher()
+        val bobCipher = CallFrameCipher()
+        val errors = CopyOnWriteArrayList<Throwable>()
+
+        lateinit var aliceKeys: CallKeys
+        lateinit var bobKeys: CallKeys
+        val queuedToAlice = CopyOnWriteArrayList<Pair<String, JSONObject>>()
+        var holdBobToAlice = false
+
+        aliceKeys = CallKeys(
+            callId = "call_barrier",
+            roomId = "room_1",
+            crypto = CryptoEngineCallCrypto(aliceCrypto),
+            sink = aliceCipher,
+            sendSignal = { peer, wire ->
+                if (peer == "p_bob") {
+                    bobKeys.onSignal("p_alice", wire.toJson())
+                }
+            },
+            onError = { errors += it },
+            retryDelayMs = 10L,
+        )
+        bobKeys = CallKeys(
+            callId = "call_barrier",
+            roomId = "room_1",
+            crypto = CryptoEngineCallCrypto(bobCrypto),
+            sink = bobCipher,
+            sendSignal = { peer, wire ->
+                if (peer == "p_alice") {
+                    if (holdBobToAlice) {
+                        queuedToAlice += "p_bob" to wire.toJson()
+                    } else {
+                        aliceKeys.onSignal("p_bob", wire.toJson())
+                    }
+                }
+            },
+            onError = { errors += it },
+            retryDelayMs = 10L,
+        )
+
+        aliceKeys.start().join()
+        bobKeys.start().join()
+
+        // Alice, Bob, and Carol are all in the call initially.
+        aliceKeys.setMembers(mapOf("p_bob" to "bob", "p_carol" to "carol")).join()
+        bobKeys.setMembers(mapOf("p_alice" to "alice", "p_carol" to "carol")).join()
+        // Allow async key delivery signals to settle.
+        kotlinx.coroutines.delay(250)
+
+        val plain = ByteArray(32) { (it + 11).toByte() }
+        val bobFrame1 = bobCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
+        assertNotNull("Bob should have send key", bobFrame1)
+        assertArrayEquals(plain, aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, bobFrame1!!))
+
+        // Now Carol leaves on Alice's side, while Bob hasn't seen Carol leave yet.
+        aliceKeys.setMembers(mapOf("p_bob" to "bob")).join()
+        kotlinx.coroutines.delay(150)
+
+        // Alice MUST NOT open Bob's frames encrypted under the old key that Carol held!
+        assertNull(
+            "Alice must drop Bob's frames until Bob excludes departed p_carol",
+            aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, bobFrame1),
+        )
+
+        // Now Bob also learns Carol left -> Bob rotates, names p_carol in `gone`, sends new key -> Alice opens again!
+        bobKeys.setMembers(mapOf("p_alice" to "alice")).join()
+        kotlinx.coroutines.delay(300)
+
+        val bobFrame2 = bobCipher.encryptOutgoing(CallMediaKind.AUDIO, plain)
+        assertNotNull(bobFrame2)
+        assertArrayEquals(
+            "Alice should open Bob's rotated key once p_carol is excluded",
+            plain,
+            aliceCipher.decryptIncoming("p_bob", CallMediaKind.AUDIO, bobFrame2!!),
+        )
+
+        aliceKeys.close()
+        bobKeys.close()
+        carolCrypto.close()
+        assertTrue("Unexpected CallKeys errors: $errors", errors.isEmpty())
+    }
+}

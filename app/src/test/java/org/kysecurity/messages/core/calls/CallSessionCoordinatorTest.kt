@@ -1,0 +1,367 @@
+package org.kysecurity.messages.core.calls
+
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import org.kysecurity.messages.core.crypto.CallKey
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.E2eeId
+import org.kysecurity.messages.core.crypto.IncompatibleCallClientException
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Verifies every merge-thread security boundary in [CallSessionCoordinator] and [CallSocket]:
+ * - member-only SFU calls are E2EE and ask no consent (including Hide IP)
+ * - guests on P2P or SFU relay are held behind explicit per-call consent
+ * - last guest leaving reconnects encrypted automatically and clears consent
+ * - incompatible v2 call keys surface [CryptoEngine.OLD_CALL_CLIENT]
+ * - cleartext ws:// / http:// call URLs are rejected outside loopback test mode
+ */
+class CallSessionCoordinatorTest {
+
+    private class RecordingMediaBackend : CallMediaBackend {
+        val sfuConnects = CopyOnWriteArrayList<Boolean>() // e2ee flag for each connectSfu call
+        var sfuDisconnects = 0
+        var lastFramedPeers: Set<String> = emptySet()
+        var lastUnencryptedPeers: Set<String> = emptySet()
+        var lastForceOfferPeers: Set<String> = emptySet()
+        var p2pSignalsHandled = 0
+        var guarded = true
+
+        override suspend fun connectSfu(
+            url: String,
+            token: String,
+            myPeerId: String,
+            iceServers: List<CallIceServer>,
+            e2ee: Boolean,
+            keyFanout: KeyFanout?,
+            audioEnabled: Boolean,
+            videoEnabled: Boolean,
+        ) {
+            if (e2ee) assertNotNull("Encrypted SFU call must attach keyFanout", keyFanout)
+            else assertNull("Unencrypted guest SFU call must not attach keyFanout", keyFanout)
+            sfuConnects += e2ee
+        }
+
+        override suspend fun disconnectSfu() {
+            sfuDisconnects++
+        }
+
+        override suspend fun reconcileP2P(
+            myPeerId: String,
+            roomId: String,
+            callId: String,
+            peers: List<CallPeer>,
+            framedPeerIds: Set<String>,
+            unencryptedPeerIds: Set<String>,
+            forceOfferPeerIds: Set<String>,
+            iceServers: List<CallIceServer>,
+            keyFanout: KeyFanout?,
+            audioEnabled: Boolean,
+            videoEnabled: Boolean,
+            sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+            onIceFailed: () -> Unit,
+        ) {
+            lastFramedPeers = framedPeerIds
+            lastUnencryptedPeers = unencryptedPeerIds
+            lastForceOfferPeers = forceOfferPeerIds
+        }
+
+        override suspend fun handleP2PSignal(
+            fromPeerId: String,
+            kind: CallSignalKind,
+            payload: Any?,
+            framed: Boolean,
+            sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+        ) {
+            p2pSignalsHandled++
+        }
+
+        override suspend fun resendUnansweredP2POffers(
+            myPeerId: String,
+            peers: List<CallPeer>,
+            sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
+        ) = Unit
+
+        override suspend fun closeAllP2P() = Unit
+        override fun allActiveP2PLinksGuarded(): Boolean = guarded
+        override suspend fun setLocalAudioEnabled(enabled: Boolean) = Unit
+        override suspend fun setLocalVideoEnabled(enabled: Boolean) = Unit
+        override suspend fun switchCamera() = Unit
+        override fun setSpeakerphoneEnabled(enabled: Boolean) = Unit
+        override suspend fun close() = Unit
+    }
+
+    private class FakeTransport : CallSignalTransport {
+        val sentSignals = CopyOnWriteArrayList<Triple<String, CallSignalKind, Any?>>()
+        var migratedEpochs = CopyOnWriteArrayList<Int?>()
+        override fun sendCallSignal(roomId: String, callId: String, toPeerId: String, kind: CallSignalKind, data: Any?): Boolean {
+            sentSignals += Triple(toPeerId, kind, data)
+            return true
+        }
+        override fun sendCallMedia(roomId: String, callId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) = true
+        override fun sendCallMigrated(roomId: String, callId: String, epoch: Int?): Boolean {
+            migratedEpochs += epoch
+            return true
+        }
+        override fun sendCallIceFailed(roomId: String, callId: String) = true
+        override fun close() = Unit
+    }
+
+    private class FakeCallCrypto(
+        override val deviceId: String = "DEV_ALICE_001",
+        private val openError: Throwable? = null,
+    ) : CallCrypto {
+        override fun seal(userId: String, deviceId: String, key: CallKey): String =
+            JSONObject()
+                .put("room_id", key.roomId)
+                .put("call_id", key.callId)
+                .put("generation", key.generation)
+                .put("key", key.key)
+                .toString()
+
+        override fun open(fromUserId: String, sealed: String): CallKey {
+            openError?.let { throw it }
+            val obj = JSONObject(sealed)
+            return CallKey(
+                roomId = obj.getString("room_id"),
+                callId = obj.getString("call_id"),
+                generation = obj.getInt("generation"),
+                key = obj.getString("key"),
+                gone = emptyList(),
+            )
+        }
+    }
+
+    private fun peer(id: String, name: String, guest: Boolean = false) = CallPeer(
+        peerId = id,
+        userId = id,
+        displayName = name,
+        isGuest = guest,
+        audio = true,
+        video = false,
+        screenShare = false,
+        protectIp = false,
+        joinedAtMs = 1L,
+    )
+
+    @Test
+    fun memberOnlySfuCallIsEncryptedAndAsksNoConsent() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        var latest: CallSnapshot? = null
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { latest = it },
+        )
+
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_sfu_1",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.SFU_LIVEKIT,
+            epoch = 1,
+            sfuSticky = false,
+            iceServers = emptyList(),
+            livekitUrl = "wss://rtc.example.com",
+            livekitToken = "tok",
+            livekitRoom = "lk_1",
+            peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+        )
+        coord.start(join, InitialCallMedia(audio = true, video = false, protectIp = true))
+
+        assertEquals(listOf(true), media.sfuConnects)
+        assertNull("Member-only SFU must not ask for consent", latest?.consent)
+        assertEquals(CallEncryption.E2EE, latest?.encryption)
+        assertTrue(latest?.protectIp == true)
+        coord.dispose()
+    }
+
+    @Test
+    fun guestOnP2PAndSfuHoldsBehindConsentAndReencryptsWhenGuestLeaves() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        var latest: CallSnapshot? = null
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { latest = it },
+        )
+
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_guest_1",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.P2P_MESH,
+            epoch = 1,
+            sfuSticky = false,
+            iceServers = emptyList(),
+            livekitUrl = null,
+            livekitToken = null,
+            livekitRoom = null,
+            peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("guest_1", "Pat", guest = true)),
+        )
+        coord.start(join, InitialCallMedia(audio = true, video = false))
+
+        // Guest link must be held, member link framed.
+        assertEquals(setOf("bob"), media.lastFramedPeers)
+        assertEquals(emptySet<String>(), media.lastUnencryptedPeers)
+        assertEquals(CallConsent.GUESTS, latest?.consent)
+        assertEquals(CallEncryption.GUESTS, latest?.encryption)
+        assertEquals(listOf("Pat"), latest?.guestNames)
+
+        // Incoming offer from held guest must be dropped before consent.
+        coord.handleSignalSync(CallSignal("call_guest_1", "room_1", "guest_1", "alice", CallSignalKind.OFFER, JSONObject().put("sdp", "v=0")))
+        assertEquals(0, media.p2pSignalsHandled)
+
+        // Escalation to SFU while guest is present holds behind RELAY consent (SFU NOT connected yet).
+        coord.handleMigrateSync(
+            CallMigratePayload(
+                callId = "call_guest_1",
+                roomId = "room_1",
+                epoch = 2,
+                targetMode = CallMode.SFU_LIVEKIT,
+                reason = "protect_ip",
+                livekitUrl = "wss://rtc.example.com",
+                livekitToken = "tok",
+                livekitRoom = "lk_1",
+                iceServers = emptyList(),
+                peers = join.peers,
+            ),
+        )
+        assertTrue("SFU must not connect before user consent when guest is present", media.sfuConnects.isEmpty())
+        assertEquals(CallConsent.RELAY, latest?.consent)
+
+        // User explicitly consents -> connects unencrypted relay.
+        coord.allowWithoutE2EE()
+        assertEquals(listOf(false), media.sfuConnects)
+        assertNull(latest?.consent)
+        assertEquals(CallEncryption.RELAY, latest?.encryption)
+
+        // Last guest leaves -> automatically reconnects encrypted SFU!
+        coord.handleCallStateSync(
+            CallState(
+                callId = "call_guest_1",
+                roomId = "room_1",
+                active = true,
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 2,
+                sfuSticky = false,
+                sfuAvailable = true,
+                livekitUrl = "wss://rtc.example.com",
+                ended = false,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            ),
+        )
+        assertEquals(listOf(false, true), media.sfuConnects)
+        assertEquals(CallEncryption.E2EE, latest?.encryption)
+        assertNull(latest?.consent)
+
+        coord.dispose()
+    }
+
+    @Test
+    fun incompatibleV2ClientNoticeSurfacesWithoutSilentDowngrade() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        var latest: CallSnapshot? = null
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(openError = IncompatibleCallClientException()),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { latest = it },
+        )
+
+        val join = CallJoinResponse(
+            callWsPath = null,
+            callId = "call_v2_test",
+            roomId = "room_1",
+            peerId = "alice",
+            mode = CallMode.P2P_MESH,
+            epoch = 1,
+            sfuSticky = false,
+            iceServers = emptyList(),
+            livekitUrl = null,
+            livekitToken = null,
+            livekitRoom = null,
+            peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+        )
+        coord.start(join, InitialCallMedia())
+        coord.handleSignalSync(
+            CallSignal(
+                callId = "call_v2_test",
+                roomId = "room_1",
+                fromPeerId = "bob",
+                toPeerId = "alice",
+                kind = CallSignalKind.E2EE_KEY,
+                payload = JSONObject().put("v", 1).put("t", "key").put("sealed", "v2-payload"),
+            ),
+        )
+
+        assertEquals(CryptoEngine.OLD_CALL_CLIENT, latest?.notice)
+        assertEquals(CallEncryption.E2EE, latest?.encryption)
+        assertNull(latest?.consent)
+        coord.dispose()
+    }
+
+    @Test
+    fun socketAndLiveKitUrlValidationRefusesCleartextAndUserinfo() {
+        assertEquals(
+            "wss://chat.krotri.app/api/v1/ws",
+            CallSocket.buildWebSocketUrl("https://chat.krotri.app", "/api/v1/ws", allowLoopbackHttp = false),
+        )
+        assertEquals(
+            "wss://rtc.krotri.app",
+            CallSocket.validateLiveKitUrl("wss://rtc.krotri.app", allowLoopbackHttp = false),
+        )
+        for (bad in listOf(
+            "http://chat.krotri.app",
+            "http://127.0.0.1:8080",
+            "https://user:pass@chat.krotri.app",
+        )) {
+            try {
+                CallSocket.buildWebSocketUrl(bad, "/api/v1/ws", allowLoopbackHttp = false)
+                fail("Expected refusal for $bad")
+            } catch (_: IllegalArgumentException) {
+                // Expected.
+            }
+        }
+        for (badLk in listOf("ws://rtc.krotri.app", "ws://127.0.0.1:7880", "wss://user:pass@rtc.krotri.app")) {
+            try {
+                CallSocket.validateLiveKitUrl(badLk, allowLoopbackHttp = false)
+                fail("Expected refusal for $badLk")
+            } catch (_: IllegalArgumentException) {
+                // Expected.
+            }
+        }
+        // Loopback allowed ONLY when explicit test flag is enabled.
+        assertEquals(
+            "ws://127.0.0.1:7880",
+            CallSocket.validateLiveKitUrl("ws://127.0.0.1:7880", allowLoopbackHttp = true),
+        )
+        assertFalse(E2eeId.encodeBase64(ByteArray(32) { 1 }).isEmpty())
+    }
+}
