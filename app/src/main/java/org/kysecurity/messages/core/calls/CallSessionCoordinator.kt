@@ -370,6 +370,11 @@ class CallSessionCoordinator(
                     disconnectSfuInternal()
                     if (stateLock.withLock { disposed }) return
                 }
+                val lkUrl = resp.livekitUrl?.takeIf { it.isNotBlank() }
+                val lkToken = resp.livekitToken?.takeIf { it.isNotBlank() }
+                val hasRelayAccess = resp.mode == CallMode.SFU_LIVEKIT &&
+                    lkUrl != null &&
+                    lkToken != null
                 stateLock.withLock {
                     callId = resp.callId
                     myPeerId = resp.peerId.ifBlank { localUserId }
@@ -377,16 +382,25 @@ class CallSessionCoordinator(
                     mode = resp.mode
                     sfuSticky = resp.sfuSticky
                     if (resp.iceServers.isNotEmpty()) iceServers = resp.iceServers
+                    val wantedProtect = protectIp || protectIpPending
+                    if (hasRelayAccess) {
+                        protectIp = wantedProtect
+                        protectIpPending = false
+                    } else {
+                        protectIp = false
+                        protectIpPending = wantedProtect
+                    }
                     notice = ""
                 }
+                clearProtectIpTimer()
                 syncPeersMeta(resp.peers)
                 stateLock.withLock { callKeys }?.resyncAfterReconnect()
-                if (resp.mode == CallMode.SFU_LIVEKIT &&
-                    !resp.livekitUrl.isNullOrBlank() &&
-                    !resp.livekitToken.isNullOrBlank()
-                ) {
-                    relayOrHold { connectSfuForCurrentCall(resp.livekitUrl, resp.livekitToken) }
+                if (hasRelayAccess) {
+                    relayOrHold { connectSfuForCurrentCall(lkUrl, lkToken) }
                 } else {
+                    if (stateLock.withLock { protectIpPending }) {
+                        scheduleProtectIpTimeout()
+                    }
                     reconcileP2PLinks()
                     if (sameP2PSeat) {
                         val (selfId, rId, cId) = stateLock.withLock { Triple(myPeerId, roomId, callId) }
@@ -402,9 +416,11 @@ class CallSessionCoordinator(
                 }
                 throw ce
             } catch (_: Throwable) {
+                clearProtectIpTimer()
                 media.closeAllP2P()
                 disconnectSfuInternal()
                 stateLock.withLock {
+                    protectIpPending = false
                     notice = "Call connection interrupted — leave and join again to reconnect."
                 }
             } finally {
@@ -1044,10 +1060,27 @@ class CallSessionCoordinator(
                 // Keep the encrypted SFU connection up and hold the downgrade for user consent.
                 stateLock.withLock { heldRelay = retrySfu }
             }
+            syncChangedMediaAfterTransition(appliedAudio = a, appliedVideo = v)
             emit()
         } finally {
             stateLock.withLock {
                 if (relayCall == targetCallId) relayCall = ""
+            }
+        }
+    }
+
+    private suspend fun syncChangedMediaAfterTransition(appliedAudio: Boolean, appliedVideo: Boolean) {
+        mediaToggleMutex.withLock {
+            val (gone, wantAudio, wantVideo) = stateLock.withLock {
+                Triple(disposed, audioEnabled, videoEnabled)
+            }
+            if (gone) return@withLock
+            if (wantAudio != appliedAudio) {
+                media.setLocalAudioEnabled(wantAudio)
+            }
+            if (stateLock.withLock { disposed }) return@withLock
+            if (wantVideo != appliedVideo) {
+                media.setLocalVideoEnabled(wantVideo)
             }
         }
     }
@@ -1103,6 +1136,7 @@ class CallSessionCoordinator(
             sendSignal = { to, kind, data -> signalSocket()?.sendCallSignal(rId, cId, to, kind, data) },
             onIceFailed = { signalSocket()?.sendCallIceFailed(rId, cId) },
         )
+        syncChangedMediaAfterTransition(appliedAudio = a, appliedVideo = v)
     }
 
     private fun syncPeersMeta(peers: List<CallPeer>) {

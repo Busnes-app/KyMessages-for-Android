@@ -1011,4 +1011,142 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun reconnectRecoveryIntoSfuReconcilesPendingProtectIpAndClearsTimer() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            rejoin = { _, _, _, _ ->
+                CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_recover_sfu",
+                    roomId = "room_1",
+                    peerId = "alice",
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 2,
+                    sfuSticky = true,
+                    iceServers = emptyList(),
+                    livekitUrl = "wss://livekit.example",
+                    livekitToken = "tok2",
+                    livekitRoom = "r1",
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                )
+            },
+            onChange = {},
+            protectIpTimeoutMs = 5_000L,
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_recover_sfu",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false, protectIp = true))
+            assertTrue("Expected protectIpPending while waiting for relay", coord.currentSnapshot().protectIpPending)
+            assertFalse("Expected protectIp false before SFU", coord.currentSnapshot().protectIp)
+
+            coord.handleSharedSocketReconnect()
+
+            val snap = coord.currentSnapshot()
+            assertEquals(CallMode.SFU_LIVEKIT, snap.mode)
+            assertTrue("Expected protectIp true after recovering into SFU", snap.protectIp)
+            assertFalse("Expected protectIpPending cleared after recovering into SFU", snap.protectIpPending)
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun toggleDuringInFlightSfuTransitionReappliesLatestMediaState() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_toggle_race",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+
+            val sfuEntered = CompletableDeferred<Unit>()
+            val sfuBlock = CompletableDeferred<Unit>()
+            media.sfuEntered = sfuEntered
+            media.sfuBlock = sfuBlock
+
+            // Start SFU migration (captures audio=true, video=false).
+            val migJob = launch(Dispatchers.Default) {
+                coord.handleMigrateSync(
+                    CallMigratePayload(
+                        callId = "call_toggle_race",
+                        roomId = "room_1",
+                        targetMode = CallMode.SFU_LIVEKIT,
+                        epoch = 2,
+                        reason = "hide_ip",
+                        livekitUrl = "wss://livekit.example",
+                        livekitToken = "tok",
+                        livekitRoom = "r1",
+                        iceServers = emptyList(),
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                    ),
+                )
+            }
+            sfuEntered.await()
+
+            // Toggle video ON and audio OFF while connectSfu is still in flight with stale flags.
+            coord.toggleVideo()
+            coord.toggleAudio()
+            assertEquals(listOf(true), media.videoUpdates)
+            assertEquals(listOf(false), media.audioUpdates)
+
+            // Let connectSfu finish with its stale (audio=true, video=false); post-transition sync
+            // must reapply the latest desired flags (audio=false, video=true).
+            sfuBlock.complete(Unit)
+            migJob.join()
+
+            assertEquals("Expected backend video to be reapplied to true after SFU connect", true, media.videoUpdates.last())
+            assertEquals("Expected backend audio to be reapplied to false after SFU connect", false, media.audioUpdates.last())
+            assertTrue("Expected reapplied video update after SFU connect", media.videoUpdates.size >= 2)
+            assertTrue("Expected reapplied audio update after SFU connect", media.audioUpdates.size >= 2)
+            assertEquals(coord.currentSnapshot().video, media.videoUpdates.last())
+            assertEquals(coord.currentSnapshot().audio, media.audioUpdates.last())
+        } finally {
+            coord.dispose()
+        }
+    }
 }
