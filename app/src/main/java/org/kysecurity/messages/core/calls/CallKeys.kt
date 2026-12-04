@@ -56,17 +56,14 @@ class KeyFanout(vararg initial: CallKeySink) : CallKeySink {
     private val currentPeers = LinkedHashMap<String, Pair<Int, ByteArray>>()
 
     fun attach(sink: CallKeySink) {
-        val (sendSnap, peersSnap) = lock.withLock {
+        lock.withLock {
             sinks += sink
-            val s = currentSend?.let { it.first to it.second.copyOf() }
-            val p = currentPeers.mapValues { (_, v) -> v.first to v.second.copyOf() }
-            s to p
-        }
-        for ((peer, entry) in peersSnap) {
-            sink.setPeerKey(peer, entry.first, entry.second)
-        }
-        if (sendSnap != null) {
-            sink.setSendKey(sendSnap.first, sendSnap.second)
+            for ((peer, entry) in currentPeers) {
+                sink.setPeerKey(peer, entry.first, entry.second.copyOf())
+            }
+            currentSend?.let { send ->
+                sink.setSendKey(send.first, send.second.copyOf())
+            }
         }
     }
 
@@ -76,36 +73,32 @@ class KeyFanout(vararg initial: CallKeySink) : CallKeySink {
 
     override fun setSendKey(index: Int, rawCallKey: ByteArray) {
         val copy = rawCallKey.copyOf()
-        val snapshot = lock.withLock {
+        lock.withLock {
             currentSend = index to copy
-            sinks.toList()
+            for (s in sinks) s.setSendKey(index, copy.copyOf())
         }
-        for (s in snapshot) s.setSendKey(index, copy.copyOf())
     }
 
     override fun suspendSend() {
-        val snapshot = lock.withLock {
+        lock.withLock {
             currentSend = null
-            sinks.toList()
+            for (s in sinks) s.suspendSend()
         }
-        for (s in snapshot) s.suspendSend()
     }
 
     override fun setPeerKey(peerId: String, index: Int, rawCallKey: ByteArray) {
         val copy = rawCallKey.copyOf()
-        val snapshot = lock.withLock {
+        lock.withLock {
             currentPeers[peerId] = index to copy
-            sinks.toList()
+            for (s in sinks) s.setPeerKey(peerId, index, copy.copyOf())
         }
-        for (s in snapshot) s.setPeerKey(peerId, index, copy.copyOf())
     }
 
     override fun dropPeer(peerId: String) {
-        val snapshot = lock.withLock {
+        lock.withLock {
             currentPeers.remove(peerId)
-            sinks.toList()
+            for (s in sinks) s.dropPeer(peerId)
         }
-        for (s in snapshot) s.dropPeer(peerId)
     }
 }
 
@@ -215,8 +208,7 @@ class CallKeys(
         val hellosToSend = ArrayList<String>()
         val earlyHellos = ArrayList<Pair<String, String>>()
         val peersToCheck = ArrayList<String>()
-        var needRotate = false
-        var hadDepartures = false
+        var mintedRotation: Triple<Int, ByteArray, List<String>>? = null
 
         lock.withLock {
             if (closed) return scope.launch {}
@@ -232,7 +224,6 @@ class CallKeys(
                 departed[p] = if (p in departed && departed[p] != u) "" else u
             }
             if (left.isNotEmpty()) {
-                hadDepartures = true
                 for (peer in members.keys) {
                     sink.dropPeer(peer)
                     taken.remove(peer)
@@ -246,7 +237,10 @@ class CallKeys(
             if (left.isNotEmpty() || joined.isNotEmpty()) {
                 peersToCheck.addAll(members.keys)
                 gone = (gone + left.keys).filter { it !in now }.takeLast(CallKeyWire.MAX_GONE)
-                needRotate = true
+                // Mint the next generation and suspend sending atomically inside the same lock
+                // acquisition as departure revocation so no concurrent rotation can install a
+                // superseded send key.
+                mintedRotation = mintRotationLocked(suspend = left.isNotEmpty())
             }
             for ((peer, user) in joined) {
                 members[peer] = user
@@ -262,7 +256,9 @@ class CallKeys(
         for (peer in peersToCheck) {
             checkPeer(peer)
         }
-        val rotateJob = if (needRotate) rotate(suspend = hadDepartures) else null
+        val rotateJob = mintedRotation?.let { (gen, rawCopy, peersNow) ->
+            launchRotation(gen, rawCopy, peersNow)
+        }
         for (peer in hellosToSend) {
             sendSignal(peer, CallKeyWire.Device(crypto.deviceId))
         }
@@ -367,7 +363,7 @@ class CallKeys(
     }
 
     fun close() {
-        val peersToDrop = lock.withLock {
+        lock.withLock {
             if (closed) return
             closed = true
             val peers = members.keys.toList()
@@ -377,11 +373,10 @@ class CallKeys(
             named.clear()
             taken.clear()
             early.clear()
-            peers
-        }
-        sink.suspendSend()
-        for (peer in peersToDrop) {
-            sink.dropPeer(peer)
+            sink.suspendSend()
+            for (peer in peers) {
+                sink.dropPeer(peer)
+            }
         }
         if (ownedScope) {
             scope.cancel()
@@ -399,7 +394,6 @@ class CallKeys(
 
     private fun checkPeer(peer: String) {
         var missingToAsk: List<String>? = null
-        var keyToInstall: Pair<Int, ByteArray>? = null
         lock.withLock {
             if (closed) return
             val k = latest[peer] ?: return
@@ -410,36 +404,40 @@ class CallKeys(
                 missingToAsk = missing.take(CallKeyWire.MAX_GONE)
             } else {
                 taken[peer] = k.generation
-                keyToInstall = k.generation to E2eeId.decodeBase64(k.key)
+                sink.setPeerKey(peer, k.generation, E2eeId.decodeBase64(k.key))
             }
         }
         missingToAsk?.let { ask ->
             sendSignal(peer, CallKeyWire.Ask(ask))
-            return
-        }
-        keyToInstall?.let { (gen, bytes) ->
-            sink.setPeerKey(peer, gen, bytes)
         }
     }
 
-    private fun rotate(suspend: Boolean): Job {
-        val (gen, rawCopy, peersNow) = lock.withLock {
-            if (closed) return scope.launch {}
-            generation++
-            raw = ByteArray(CallFrameFormat.KEY_BYTES).also { random.nextBytes(it) }
-            Triple(generation, raw.copyOf(), devices.keys.toList())
-        }
+    private fun mintRotationLocked(suspend: Boolean): Triple<Int, ByteArray, List<String>> {
+        generation++
+        raw = ByteArray(CallFrameFormat.KEY_BYTES).also { random.nextBytes(it) }
         if (suspend) {
             sink.suspendSend()
         }
-        return scope.launch {
+        return Triple(generation, raw.copyOf(), devices.keys.toList())
+    }
+
+    private fun launchRotation(gen: Int, rawCopy: ByteArray, peersNow: List<String>): Job =
+        scope.launch {
             val jobs = peersNow.map { p -> launch { deliver(p, tries = 3, answer = null) } }
             for (j in jobs) j.join()
-            val stillCurrent = lock.withLock { !closed && generation == gen }
-            if (stillCurrent) {
-                sink.setSendKey(gen, rawCopy)
+            lock.withLock {
+                if (!closed && generation == gen) {
+                    sink.setSendKey(gen, rawCopy)
+                }
             }
         }
+
+    private fun rotate(suspend: Boolean): Job {
+        val minted = lock.withLock {
+            if (closed) return scope.launch {}
+            mintRotationLocked(suspend = suspend)
+        }
+        return launchRotation(minted.first, minted.second, minted.third)
     }
 
     private suspend fun deliver(peer: String, tries: Int, answer: List<String>?) {

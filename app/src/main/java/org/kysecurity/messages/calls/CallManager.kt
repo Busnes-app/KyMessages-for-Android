@@ -171,6 +171,7 @@ class CallManager(
             }
 
             val displayName = account.displayName.ifBlank { account.username.ifBlank { account.userId } }
+            var createdCoord: CallSessionCoordinator? = null
             val coord = CallSessionCoordinator(
                 localUserId = account.userId,
                 localDisplayName = displayName,
@@ -203,16 +204,25 @@ class CallManager(
                     }
                 },
                 onChange = { snap ->
-                    _activeCall.value = snap
-                    CallForegroundService.start(appContext, cameraActive = snap.video)
+                    val origin = createdCoord
+                    if (origin != null && coordinator === origin) {
+                        _activeCall.value = snap
+                        CallForegroundService.start(appContext, cameraActive = snap.video)
+                    }
                 },
                 onEnded = {
+                    val ended = createdCoord
                     scope.launch {
-                        opMutex.withLock { cleanupEndedCallLocked() }
+                        opMutex.withLock {
+                            if (ended != null && coordinator === ended) {
+                                cleanupEndedCallLocked()
+                            }
+                        }
                     }
                 },
                 parentScope = scope,
             )
+            createdCoord = coord
             coordinator = coord
             CallForegroundService.start(appContext, cameraActive = video)
             coord.start(joinResp, InitialCallMedia(audio = true, video = video, protectIp = protectIp))

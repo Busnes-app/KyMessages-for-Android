@@ -54,7 +54,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -511,32 +513,43 @@ private fun WebRtcVideoSurface(
     mirror: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    var rendererRef: TextureViewRenderer? = remember { null }
-    DisposableEffect(track, eglBaseContext) {
-        onDispose {
-            rendererRef?.let { r ->
-                runCatching { track.removeSink(r) }
-                runCatching { r.release() }
+    key(eglBaseContext) {
+        var renderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
+
+        DisposableEffect(renderer, track) {
+            val view = renderer
+            if (view != null) {
+                runCatching { track.addSink(view) }
             }
-            rendererRef = null
+            onDispose {
+                if (view != null) {
+                    runCatching { track.removeSink(view) }
+                }
+            }
         }
+
+        AndroidView(
+            modifier = modifier,
+            factory = { ctx ->
+                TextureViewRenderer(ctx).apply {
+                    init(eglBaseContext, null)
+                    setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                    setMirror(mirror)
+                    setEnableHardwareScaler(true)
+                    renderer = this
+                }
+            },
+            update = { view ->
+                view.setMirror(mirror)
+            },
+            onRelease = { view ->
+                if (renderer === view) {
+                    renderer = null
+                }
+                runCatching { view.release() }
+            },
+        )
     }
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            TextureViewRenderer(ctx).apply {
-                init(eglBaseContext, null)
-                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                setMirror(mirror)
-                setEnableHardwareScaler(true)
-                runCatching { track.addSink(this) }
-                rendererRef = this
-            }
-        },
-        update = { view ->
-            view.setMirror(mirror)
-        },
-    )
 }
 
 @Composable

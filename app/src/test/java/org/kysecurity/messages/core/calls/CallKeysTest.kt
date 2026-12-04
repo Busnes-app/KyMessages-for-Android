@@ -19,6 +19,11 @@ import org.kysecurity.messages.core.crypto.InMemoryCryptoStorage
 import org.kysecurity.messages.core.crypto.IncompatibleCallClientException
 import org.kysecurity.messages.core.crypto.VodozemacAccount
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Tests `kymessages.call_key.v3` Olm + X-Wing sealing/opening in [CryptoEngine], explicit refusal
@@ -229,5 +234,124 @@ class CallKeysTest {
         bobKeys.close()
         carolCrypto.close()
         assertTrue("Unexpected CallKeys errors: $errors", errors.isEmpty())
+    }
+
+    @Test
+    fun rotationOverlappingDepartureCannotRestoreRevokedSendKey() = runBlocking {
+        // Repeat with tightly staggered barriers so any race between rotation key install and
+        // concurrent departure revocation is exercised deterministically.
+        repeat(25) { round ->
+            val sealGen3Entered = CountDownLatch(1)
+            val releaseGen3 = CountDownLatch(1)
+            val racedCrypto = object : CallCrypto {
+                override val deviceId: String = "DEV_ALICE_02"
+                override fun seal(userId: String, deviceId: String, key: CallKey): String {
+                    if (key.generation == 3 && userId == "carol") {
+                        sealGen3Entered.countDown()
+                        releaseGen3.await(5, TimeUnit.SECONDS)
+                    }
+                    return "sealed-g${key.generation}"
+                }
+
+                override fun open(fromUserId: String, sealed: String): CallKey = error("not used")
+            }
+
+            val events = CopyOnWriteArrayList<String>()
+            val activeSendGen = AtomicReference<Int?>(null)
+            val recordingSink = object : CallKeySink {
+                override fun setSendKey(index: Int, rawCallKey: ByteArray) {
+                    activeSendGen.set(index)
+                    events += "send:$index"
+                }
+
+                override fun suspendSend() {
+                    activeSendGen.set(null)
+                    events += "suspend"
+                }
+
+                override fun setPeerKey(peerId: String, index: Int, rawCallKey: ByteArray) = Unit
+                override fun dropPeer(peerId: String) = Unit
+            }
+
+            val racedFanout = KeyFanout(recordingSink)
+            val racedKeys = CallKeys(
+                callId = "call_overlap_$round",
+                roomId = "room_1",
+                crypto = racedCrypto,
+                sink = racedFanout,
+                sendSignal = { _, _ -> },
+                onError = { fail("Unexpected CallKeys error: $it") },
+                retryDelayMs = 1L,
+            )
+            racedKeys.start().join() // gen 1
+            racedKeys.setMembers(mapOf("p_bob" to "bob", "p_carol" to "carol")).join() // gen 2
+            racedKeys.onSignal("p_bob", CallKeyWire.Device("DEV_BOB_0001").toJson()).join()
+            racedKeys.onSignal("p_carol", CallKeyWire.Device("DEV_CAROL_01").toJson()).join()
+
+            // Start gen-3 rotation (includes Carol); blocks while sealing to Carol.
+            val joinDaveJob = racedKeys.setMembers(
+                mapOf("p_bob" to "bob", "p_carol" to "carol", "p_dave" to "dave"),
+            )
+            assertTrue("Expected gen-3 seal to begin", sealGen3Entered.await(5, TimeUnit.SECONDS))
+
+            // Concurrently release gen-3 delivery and depart Carol (gen 4 + suspendSend).
+            val departJob = launch(Dispatchers.Default) {
+                racedKeys.setMembers(mapOf("p_bob" to "bob", "p_dave" to "dave")).join()
+            }
+            releaseGen3.countDown()
+            joinDaveJob.join()
+            departJob.join()
+
+            val suspendIdx = events.indexOfLast { it == "suspend" }
+            assertTrue("Expected departure suspend event, got $events", suspendIdx >= 0)
+            val afterSuspend = events.subList(suspendIdx + 1, events.size)
+            assertTrue(
+                "Revoked generation 3 send key must never be installed after departure suspend: $events",
+                afterSuspend.none { it == "send:3" || it == "send:2" || it == "send:1" },
+            )
+            assertEquals("Final installed generation must be post-departure gen 4", 4, activeSendGen.get())
+            racedKeys.close()
+        }
+    }
+
+    @Test
+    fun keyFanoutSerializesUpdatesAndRevocation() = runBlocking {
+        // Verify that a slow sink update cannot overtake a subsequent suspendSend/dropPeer on KeyFanout.
+        val cipher = CallFrameCipher()
+        val fanout = KeyFanout(cipher)
+        val gen1Key = ByteArray(CallFrameFormat.KEY_BYTES) { 0x11 }
+        val gen2Key = ByteArray(CallFrameFormat.KEY_BYTES) { 0x22 }
+        val plain = ByteArray(32) { it.toByte() }
+
+        repeat(50) {
+            val start = CountDownLatch(1)
+            val t1 = Thread {
+                start.await()
+                fanout.setSendKey(1, gen1Key)
+                fanout.setPeerKey("p_carol", 1, gen1Key)
+            }
+            val t2 = Thread {
+                start.await()
+                fanout.setSendKey(2, gen2Key)
+                fanout.suspendSend()
+                fanout.dropPeer("p_carol")
+            }
+            t1.start()
+            t2.start()
+            start.countDown()
+            t1.join(5_000)
+            t2.join(5_000)
+
+            // Now apply a final deterministic revocation and verify no stale key remains active.
+            fanout.suspendSend()
+            fanout.dropPeer("p_carol")
+            assertNull("Cipher must not encrypt after KeyFanout.suspendSend()", cipher.encryptOutgoing(CallMediaKind.AUDIO, plain))
+
+            // A newly attached sink must also observe the exact post-revocation state (no send key, no p_carol).
+            val lateCipher = CallFrameCipher()
+            fanout.attach(lateCipher)
+            assertNull("Late-attached sink must not receive revoked send key", lateCipher.encryptOutgoing(CallMediaKind.AUDIO, plain))
+            fanout.detach(lateCipher)
+        }
     }
 }

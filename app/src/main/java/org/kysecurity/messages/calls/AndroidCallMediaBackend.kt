@@ -126,6 +126,10 @@ class AndroidCallMediaBackend(
     private var p2pAudioEnabled: Boolean = true
     private var p2pVideoEnabled: Boolean = false
     private var p2pSendSignal: ((toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit)? = null
+    @Volatile
+    private var p2pIceServers: List<CallIceServer> = emptyList()
+    @Volatile
+    private var p2pOnIceFailed: (() -> Unit)? = null
     private var usingFrontCamera: Boolean = true
     private var speakerphoneEnabled: Boolean = false
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
@@ -134,6 +138,7 @@ class AndroidCallMediaBackend(
         val peerId: String,
         val pc: PeerConnection,
         val framed: Boolean,
+        var configuredIceServers: List<CallIceServer> = emptyList(),
         val pendingCandidates: MutableList<IceCandidate> = ArrayList(),
         val senderCryptors: MutableMap<String, FrameCryptor> = LinkedHashMap(),
         val receiverCryptors: MutableMap<String, FrameCryptor> = LinkedHashMap(),
@@ -355,6 +360,8 @@ class AndroidCallMediaBackend(
         p2pAudioEnabled = audioEnabled
         p2pVideoEnabled = videoEnabled
         p2pSendSignal = sendSignal
+        p2pIceServers = iceServers
+        p2pOnIceFailed = onIceFailed
         ensurePeerFactoryLocked(myPeerId, keyFanout)
         ensureP2PLocalMediaLocked(audioEnabled, videoEnabled)
 
@@ -371,9 +378,10 @@ class AndroidCallMediaBackend(
             if (pid == myPeerId) continue
             val wantFramed = pid in framedPeerIds
             if (!wantFramed && pid !in unencryptedPeerIds) continue
-            val existedBefore = p2pLinks[pid]?.let { it.framed == wantFramed } == true
+            val prevLink = p2pLinks[pid]
             val link = ensureP2PLinkLocked(pid, wantFramed, iceServers, sendSignal, onIceFailed)
-            if ((!existedBefore && myPeerId < pid) || pid in forceOfferPeerIds) {
+            val createdOrReplaced = link !== prevLink
+            if ((createdOrReplaced && myPeerId < pid) || pid in forceOfferPeerIds) {
                 toOffer += link
             }
         }
@@ -397,9 +405,16 @@ class AndroidCallMediaBackend(
             if (existing != null && existing.framed == framed) {
                 existing
             } else {
-                // Create on demand for incoming offers before reconcileP2P runs (with empty iceServers fallback).
+                // Create on demand for incoming offers before reconcileP2P runs using any preserved
+                // ICE servers and failure callback; reconcileP2P will update or replace if needed.
                 if (peerFactory == null) return
-                ensureP2PLinkLocked(fromPeerId, framed, emptyList(), sendSignal) {}
+                ensureP2PLinkLocked(
+                    peerId = fromPeerId,
+                    framed = framed,
+                    iceServers = p2pIceServers,
+                    sendSignal = sendSignal,
+                    onIceFailed = { p2pOnIceFailed?.invoke() },
+                )
             }
         }
         link.negotiationMutex.withLock {
@@ -545,8 +560,21 @@ class AndroidCallMediaBackend(
         onIceFailed: () -> Unit,
     ): P2PLink {
         val existing = p2pLinks[peerId]
-        if (existing != null && existing.framed == framed) return existing
-        if (existing != null) closeP2PLinkLocked(peerId)
+        if (existing != null && existing.framed == framed) {
+            if (existing.configuredIceServers == iceServers || iceServers.isEmpty()) {
+                return existing
+            }
+            val updatedConfig = PeerConnection.RTCConfiguration(toWebRtcIceServers(iceServers)).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            }
+            if (runCatching { existing.pc.setConfiguration(updatedConfig) }.getOrDefault(false)) {
+                existing.configuredIceServers = iceServers
+                return existing
+            }
+            closeP2PLinkLocked(peerId)
+        } else if (existing != null) {
+            closeP2PLinkLocked(peerId)
+        }
 
         val factory = peerFactory ?: error("PeerConnectionFactory not initialized")
         val rtcIce = toWebRtcIceServers(iceServers)
@@ -578,7 +606,7 @@ class AndroidCallMediaBackend(
                             link.disconnectTimer?.cancel()
                             link.disconnectTimer = null
                         }
-                        PeerConnection.IceConnectionState.FAILED -> onIceFailed()
+                        PeerConnection.IceConnectionState.FAILED -> (p2pOnIceFailed ?: onIceFailed).invoke()
                         PeerConnection.IceConnectionState.DISCONNECTED -> {
                             if (link.disconnectTimer == null) {
                                 link.disconnectTimer = scope.launch {
@@ -586,7 +614,7 @@ class AndroidCallMediaBackend(
                                     if (p2pLinks[peerId] === link &&
                                         link.pc.iceConnectionState() == PeerConnection.IceConnectionState.DISCONNECTED
                                     ) {
-                                        onIceFailed()
+                                        (p2pOnIceFailed ?: onIceFailed).invoke()
                                     }
                                 }
                             }
@@ -618,7 +646,7 @@ class AndroidCallMediaBackend(
             },
         ) ?: error("Could not create PeerConnection for $peerId")
 
-        link = P2PLink(peerId = peerId, pc = pc, framed = framed)
+        link = P2PLink(peerId = peerId, pc = pc, framed = framed, configuredIceServers = iceServers)
         p2pLinks[peerId] = link
 
         p2pAudioTrack?.let { pc.addTrack(it, listOf("kymessages-stream")) }
@@ -763,6 +791,9 @@ class AndroidCallMediaBackend(
         p2pAudioSource = null
         runCatching { peerFactory?.dispose() }
         peerFactory = null
+        p2pIceServers = emptyList()
+        p2pOnIceFailed = null
+        p2pSendSignal = null
         updateP2PRenderState()
     }
 
