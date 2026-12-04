@@ -34,6 +34,7 @@ class CallSessionCoordinatorTest {
         val sfuConnects = CopyOnWriteArrayList<Boolean>() // e2ee flag for each connectSfu call
         val sfuEndpoints = CopyOnWriteArrayList<Pair<String, String>>() // (url, token) for each connectSfu call
         var sfuDisconnects = 0
+        var p2pCloses = 0
         var lastFramedPeers: Set<String> = emptySet()
         var lastUnencryptedPeers: Set<String> = emptySet()
         var lastForceOfferPeers: Set<String> = emptySet()
@@ -137,7 +138,9 @@ class CallSessionCoordinatorTest {
         var throwOnAudioEnable: Throwable? = null
         var throwOnVideoEnable: Throwable? = null
 
-        override suspend fun closeAllP2P() = Unit
+        override suspend fun closeAllP2P() {
+            p2pCloses++
+        }
         override fun allActiveP2PLinksGuarded(): Boolean = guarded
         override suspend fun setLocalAudioEnabled(enabled: Boolean) {
             audioEntered?.complete(Unit)
@@ -2140,6 +2143,7 @@ class CallSessionCoordinatorTest {
                 peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
             )
             coord.start(join, InitialCallMedia(audio = true, video = true))
+            val disconnectsBefore = media.sfuDisconnects
 
             // Force reconcileP2P to throw during SFU-to-P2P step-down delivered via the event queue.
             media.throwOnNextReconcileP2P = IllegalStateException("camera busy on step-down")
@@ -2178,13 +2182,28 @@ class CallSessionCoordinatorTest {
             while ("carol" !in coord.currentSnapshot().tiles.map { it.id } && System.currentTimeMillis() < deadline) {
                 delay(15)
             }
+            val snap = coord.currentSnapshot()
             assertTrue(
                 "Subsequent CallState must still be processed after a recoverable event failure",
-                "carol" in coord.currentSnapshot().tiles.map { it.id },
+                "carol" in snap.tiles.map { it.id },
+            )
+            assertEquals(
+                "Failed SFU-to-P2P step-down must keep mode on SFU_LIVEKIT",
+                CallMode.SFU_LIVEKIT,
+                snap.mode,
+            )
+            assertEquals(
+                "Failed SFU-to-P2P step-down must not disconnect the active SFU",
+                disconnectsBefore,
+                media.sfuDisconnects,
             )
             assertTrue(
-                "Recoverable step-down error should surface in notice, got '${coord.currentSnapshot().notice}'",
-                coord.currentSnapshot().notice.contains("camera busy on step-down"),
+                "Failed SFU-to-P2P step-down must clean up any partial P2P links",
+                media.p2pCloses >= 1,
+            )
+            assertTrue(
+                "Recoverable step-down error should surface in notice, got '${snap.notice}'",
+                snap.notice.contains("camera busy on step-down"),
             )
         } finally {
             coord.dispose()

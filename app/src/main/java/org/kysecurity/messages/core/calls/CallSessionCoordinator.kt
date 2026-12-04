@@ -835,6 +835,30 @@ class CallSessionCoordinator(
             }
             emit()
             try {
+                // Make-before-break: reconcile P2P links BEFORE committing P2P mode or disconnecting SFU,
+                // so a failure leaves the call cleanly on the existing SFU transport instead of split state.
+                val reconciled = try {
+                    reconcileP2PLinks()
+                    true
+                } catch (ce: CancellationException) {
+                    withContext(NonCancellable) { runCatching { media.closeAllP2P() } }
+                    throw ce
+                } catch (e: Throwable) {
+                    runCatching { media.closeAllP2P() }
+                    stateLock.withLock {
+                        heldGuests.clear()
+                        if (!disposed) {
+                            notice = "Direct handoff failed: ${e.message ?: "could not reconcile media"}"
+                        }
+                    }
+                    if (!stateLock.withLock { disposed }) {
+                        reapplyCurrentMediaState()
+                    }
+                    false
+                }
+                if (!reconciled || stateLock.withLock { disposed }) return
+                disconnectSfuInternal()
+                if (stateLock.withLock { disposed }) return
                 stateLock.withLock {
                     mode = CallMode.P2P_MESH
                     appliedSfuEpoch = 0
@@ -844,21 +868,10 @@ class CallSessionCoordinator(
                         notice = "Switched to direct connection — IP protection is off"
                     }
                 }
-                reconcileP2PLinks()
-                disconnectSfuInternal()
-                if (stateLock.withLock { disposed }) return
                 // Reapply latest desired audio/video flags after SFU disconnects so any toggle
                 // applied while both transports were active is reflected on P2P tracks too.
                 reapplyCurrentMediaState()
-                signalSocket()?.sendCallMigrated(rId, cId, mig.epoch)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Throwable) {
-                stateLock.withLock {
-                    if (!disposed) {
-                        notice = "Direct handoff failed: ${e.message ?: "could not reconcile media"}"
-                    }
-                }
+                runCatching { signalSocket()?.sendCallMigrated(rId, cId, mig.epoch) }
             } finally {
                 stateLock.withLock {
                     migrating = false
