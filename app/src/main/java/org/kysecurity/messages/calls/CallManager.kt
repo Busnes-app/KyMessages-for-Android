@@ -199,7 +199,7 @@ class CallManager internal constructor(
             }
             if (closed || callEpoch.get() != myEpoch) return@withLock
 
-            var joinedOnServer = false
+            var joinAttemptedOnServer = false
             var localCoord: CallSessionCoordinator? = null
             var localMedia: CallMediaBackend? = null
             try {
@@ -209,6 +209,10 @@ class CallManager internal constructor(
                 if (sfuAvail) _sfuAvailable.value = true
 
                 val joinResp = withContext(Dispatchers.IO) {
+                    // Mark attempted BEFORE the blocking HTTP call so if the caller coroutine is
+                    // cancelled while joinCall succeeds on the server (withContext discards the
+                    // response), the catch block still issues an idempotent server leaveCall.
+                    joinAttemptedOnServer = true
                     callApi.joinCall(
                         roomId = roomId,
                         audio = true,
@@ -217,7 +221,6 @@ class CallManager internal constructor(
                         protectIp = protectIp,
                     )
                 }
-                joinedOnServer = true
                 if (closed || callEpoch.get() != myEpoch) {
                     withContext(NonCancellable) {
                         runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
@@ -357,11 +360,11 @@ class CallManager internal constructor(
                             runCatching { localMedia.close() }
                         }
                     }
-                    if (joinedOnServer) {
+                    if (joinAttemptedOnServer) {
                         runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                     }
                 }
-                if (!closed && callEpoch.get() == myEpoch) {
+                if (e !is kotlinx.coroutines.CancellationException && !closed && callEpoch.get() == myEpoch) {
                     _callError.value = e.message ?: "Could not start encrypted call."
                 }
             } finally {

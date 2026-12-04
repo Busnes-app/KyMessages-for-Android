@@ -319,4 +319,72 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun cancelledJoinCallStillSendsServerLeave() = runBlocking {
+        val joinEntered = CompletableDeferred<Unit>()
+        val joinRelease = CompletableDeferred<Unit>()
+        val leftRooms = CopyOnWriteArrayList<String>()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, sfuAvailable = false, iceServers = emptyList())
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse {
+                joinEntered.complete(Unit)
+                runBlocking { joinRelease.await() }
+                return CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_orphan",
+                    roomId = roomId,
+                    peerId = "alice",
+                    mode = CallMode.P2P_MESH,
+                    epoch = 1,
+                    sfuSticky = false,
+                    iceServers = emptyList(),
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    peers = listOf(alicePeer()),
+                )
+            }
+
+            override fun leaveCall(roomId: String) {
+                leftRooms += roomId
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { FakeBackend() },
+            onForegroundService = { _, _ -> },
+            sharedSocketOverride = NoopTransport(),
+        )
+        try {
+            val callerJob = launch(Dispatchers.Default) {
+                manager.startOrJoinCall(roomId = "room_orphan", video = false)
+            }
+            joinEntered.await()
+            // Cancel the caller coroutine (e.g., Activity recreation) while blocking joinCall is in flight.
+            callerJob.cancel()
+            joinRelease.complete(Unit)
+            callerJob.join()
+
+            assertTrue("Expected server leaveCall when joinCall completed on a cancelled caller", "room_orphan" in leftRooms)
+            assertNull("No local call should remain active", manager.activeCall.value)
+        } finally {
+            manager.close()
+        }
+    }
 }

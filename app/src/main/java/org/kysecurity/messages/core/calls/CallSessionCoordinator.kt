@@ -145,6 +145,9 @@ class CallSessionCoordinator(
 ) {
     private val stateLock = ReentrantLock()
     private val transitionMutex = Mutex()
+    // Serializes local audio/video toggle state flips with their backend calls so rapid toggles
+    // always reach the media backend in the exact same order as snapshot updates.
+    private val mediaToggleMutex = Mutex()
     private val coordJob = SupervisorJob(parentScope?.coroutineContext?.get(Job))
     private val scope = CoroutineScope(coordJob + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
     // Separate from coordJob so immediate abort (which cancels coordJob) can still complete
@@ -796,30 +799,34 @@ class CallSessionCoordinator(
     }
 
     suspend fun toggleAudio() = runBoundToCoordinator {
-        val next = stateLock.withLock {
-            if (disposed) return@runBoundToCoordinator
-            audioEnabled = !audioEnabled
-            audioEnabled
-        }
-        if (stateLock.withLock { disposed }) return@runBoundToCoordinator
-        media.setLocalAudioEnabled(next)
-        if (!stateLock.withLock { disposed }) {
-            sendMediaUpdate()
-            emit()
+        mediaToggleMutex.withLock {
+            val next = stateLock.withLock {
+                if (disposed) return@withLock null
+                audioEnabled = !audioEnabled
+                audioEnabled
+            } ?: return@withLock
+            if (stateLock.withLock { disposed }) return@withLock
+            media.setLocalAudioEnabled(next)
+            if (!stateLock.withLock { disposed }) {
+                sendMediaUpdate()
+                emit()
+            }
         }
     }
 
     suspend fun toggleVideo() = runBoundToCoordinator {
-        val next = stateLock.withLock {
-            if (disposed) return@runBoundToCoordinator
-            videoEnabled = !videoEnabled
-            videoEnabled
-        }
-        if (stateLock.withLock { disposed }) return@runBoundToCoordinator
-        media.setLocalVideoEnabled(next)
-        if (!stateLock.withLock { disposed }) {
-            sendMediaUpdate()
-            emit()
+        mediaToggleMutex.withLock {
+            val next = stateLock.withLock {
+                if (disposed) return@withLock null
+                videoEnabled = !videoEnabled
+                videoEnabled
+            } ?: return@withLock
+            if (stateLock.withLock { disposed }) return@withLock
+            media.setLocalVideoEnabled(next)
+            if (!stateLock.withLock { disposed }) {
+                sendMediaUpdate()
+                emit()
+            }
         }
     }
 

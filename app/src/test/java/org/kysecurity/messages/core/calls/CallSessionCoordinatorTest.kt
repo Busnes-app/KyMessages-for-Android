@@ -121,10 +121,20 @@ class CallSessionCoordinatorTest {
             sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
         ) = Unit
 
+        val audioUpdates = CopyOnWriteArrayList<Boolean>()
+        val videoUpdates = CopyOnWriteArrayList<Boolean>()
+        var toggleDelayMs = 0L
+
         override suspend fun closeAllP2P() = Unit
         override fun allActiveP2PLinksGuarded(): Boolean = guarded
-        override suspend fun setLocalAudioEnabled(enabled: Boolean) = Unit
-        override suspend fun setLocalVideoEnabled(enabled: Boolean) = Unit
+        override suspend fun setLocalAudioEnabled(enabled: Boolean) {
+            if (toggleDelayMs > 0L) delay(toggleDelayMs)
+            audioUpdates += enabled
+        }
+        override suspend fun setLocalVideoEnabled(enabled: Boolean) {
+            if (toggleDelayMs > 0L) delay(toggleDelayMs)
+            videoUpdates += enabled
+        }
         override suspend fun switchCamera() = Unit
         override fun setSpeakerphoneEnabled(enabled: Boolean) = Unit
         override fun stopCaptureImmediately() {
@@ -955,5 +965,50 @@ class CallSessionCoordinatorTest {
         kotlinx.coroutines.withTimeout(5_000L) { endedDeferred.await() }
         assertTrue("Expected media.close() to complete on call end", media.closes >= 1)
         assertTrue("Expected blocked SFU connect to cancel on call end", media.sfuCancelled >= 1)
+    }
+
+    @Test
+    fun rapidVideoAndAudioTogglesApplyToBackendInSnapshotOrder() = runBlocking {
+        val media = RecordingMediaBackend().apply { toggleDelayMs = 10L }
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_toggle_order",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+
+            val videoJobs = (1..6).map { launch(Dispatchers.Default) { coord.toggleVideo() } }
+            val audioJobs = (1..6).map { launch(Dispatchers.Default) { coord.toggleAudio() } }
+            videoJobs.forEach { it.join() }
+            audioJobs.forEach { it.join() }
+
+            assertEquals("Expected strict alternating video updates", listOf(true, false, true, false, true, false), media.videoUpdates)
+            assertEquals("Expected strict alternating audio updates", listOf(false, true, false, true, false, true), media.audioUpdates)
+            assertEquals("Final backend video state must match snapshot", coord.currentSnapshot().video, media.videoUpdates.last())
+            assertEquals("Final backend audio state must match snapshot", coord.currentSnapshot().audio, media.audioUpdates.last())
+        } finally {
+            coord.dispose()
+        }
     }
 }
