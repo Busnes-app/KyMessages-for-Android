@@ -25,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -36,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import livekit.org.webrtc.AudioSource
 import livekit.org.webrtc.AudioTrack
 import livekit.org.webrtc.Camera2Enumerator
@@ -102,6 +104,9 @@ class AndroidCallMediaBackend(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mediaMutex = Mutex()
+    // Serializes SFU connect/disconnect handshakes without holding mediaMutex across room.connect()
+    // so local audio/video toggles remain responsive on the active P2P call during slow relay setup.
+    private val sfuConnectMutex = Mutex()
     private val eglBase: EglBase = EglBase.create()
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
 
@@ -111,6 +116,12 @@ class AndroidCallMediaBackend(
     // --- SFU state ---
     @Volatile
     private var sfuRoom: Room? = null
+    @Volatile
+    private var sfuRoomConnected: Boolean = false
+    @Volatile
+    private var sfuAudioDesired: Boolean = true
+    @Volatile
+    private var sfuVideoDesired: Boolean = false
     private var sfuEventsJob: Job? = null
     @Volatile
     private var sfuKeyProvider: RawCallKeyProvider? = null
@@ -201,131 +212,165 @@ class AndroidCallMediaBackend(
         keyFanout: KeyFanout?,
         audioEnabled: Boolean,
         videoEnabled: Boolean,
-    ) = mediaMutex.withLock {
-        if (stopped.get()) return@withLock
-        disconnectSfuLocked()
-        if (stopped.get()) return@withLock
+    ) = sfuConnectMutex.withLock {
         val validatedUrl = CallSocket.validateLiveKitUrl(url, allowLoopbackLiveKit)
         val okHttp = okHttpForLiveKitUrl(validatedUrl)
-
-        var roomRef: Room? = null
-        val keyProvider = if (e2ee) {
-            RawCallKeyProvider(selfPeerId = myPeerId) { newSlot ->
-                roomRef?.let { r -> RawCallKeyProvider.syncRoomLocalSendKeyIndex(r, myPeerId, newSlot) }
-            }
-        } else {
-            null
-        }
-        val roomOptions = RoomOptions(
-            adaptiveStream = false,
-            dynacast = true,
-            e2eeOptions = keyProvider?.let { E2EEOptions(keyProvider = it) },
-            videoTrackCaptureDefaults = LocalVideoTrackOptions(
-                position = if (usingFrontCamera) CameraPosition.FRONT else CameraPosition.BACK,
-            ),
-        )
-        val overrides = LiveKitOverrides(
-            okHttpClient = okHttp,
-            eglBase = eglBase,
-        )
-        val room = LiveKit.create(appContext, roomOptions, overrides)
-        roomRef = room
-        sfuRoom = room
-        sfuKeyProvider = keyProvider
-        sfuFanout = keyFanout
-        sfuSelfPeerId = myPeerId
-        if (stopped.get()) {
-            disconnectSfuLocked()
-            return@withLock
-        }
-
-        if (keyProvider != null) {
-            // Enable E2EE BEFORE connecting or publishing any track so no plaintext frame ever leaves.
-            room.e2eeManager?.enableE2EE(true)
-            keyFanout?.attach(keyProvider)
-        }
-
         val lkIce = toWebRtcIceServers(iceServers)
         val connectOptions = ConnectOptions(
             autoSubscribe = true,
             iceServers = lkIce.ifEmpty { null },
         )
 
-        sfuEventsJob = scope.launch {
-            room.events.collect { event ->
-                if (stopped.get()) return@collect
-                when (event) {
-                    is RoomEvent.TrackSubscribed,
-                    is RoomEvent.TrackUnsubscribed,
-                    is RoomEvent.ParticipantDisconnected,
-                    is RoomEvent.TrackMuted,
-                    is RoomEvent.TrackUnmuted,
-                    -> syncSfuRenderTracks(room)
-                    is RoomEvent.TrackPublished -> {
-                        if (keyProvider != null) {
-                            RawCallKeyProvider.syncRoomLocalSendKeyIndex(
-                                room = room,
-                                selfPeerId = myPeerId,
-                                slot = keyProvider.currentSendIndex(),
-                            )
+        var room: Room? = null
+        var keyProvider: RawCallKeyProvider? = null
+        mediaMutex.withLock {
+            if (stopped.get()) return@withLock
+            disconnectSfuLocked()
+            if (stopped.get()) return@withLock
+
+            sfuAudioDesired = audioEnabled
+            sfuVideoDesired = videoEnabled
+
+            var roomRef: Room? = null
+            val kp = if (e2ee) {
+                RawCallKeyProvider(selfPeerId = myPeerId) { newSlot ->
+                    roomRef?.let { r -> RawCallKeyProvider.syncRoomLocalSendKeyIndex(r, myPeerId, newSlot) }
+                }
+            } else {
+                null
+            }
+            val roomOptions = RoomOptions(
+                adaptiveStream = false,
+                dynacast = true,
+                e2eeOptions = kp?.let { E2EEOptions(keyProvider = it) },
+                videoTrackCaptureDefaults = LocalVideoTrackOptions(
+                    position = if (usingFrontCamera) CameraPosition.FRONT else CameraPosition.BACK,
+                ),
+            )
+            val overrides = LiveKitOverrides(
+                okHttpClient = okHttp,
+                eglBase = eglBase,
+            )
+            val createdRoom = LiveKit.create(appContext, roomOptions, overrides)
+            roomRef = createdRoom
+            room = createdRoom
+            keyProvider = kp
+            sfuRoom = createdRoom
+            sfuRoomConnected = false
+            sfuKeyProvider = kp
+            sfuFanout = keyFanout
+            sfuSelfPeerId = myPeerId
+            if (stopped.get()) {
+                disconnectSfuLocked()
+                room = null
+                return@withLock
+            }
+
+            if (kp != null) {
+                // Enable E2EE BEFORE connecting or publishing any track so no plaintext frame ever leaves.
+                createdRoom.e2eeManager?.enableE2EE(true)
+                keyFanout?.attach(kp)
+            }
+
+            sfuEventsJob = scope.launch {
+                createdRoom.events.collect { event ->
+                    if (stopped.get()) return@collect
+                    when (event) {
+                        is RoomEvent.TrackSubscribed,
+                        is RoomEvent.TrackUnsubscribed,
+                        is RoomEvent.ParticipantDisconnected,
+                        is RoomEvent.TrackMuted,
+                        is RoomEvent.TrackUnmuted,
+                        -> syncSfuRenderTracks(createdRoom)
+                        is RoomEvent.TrackPublished -> {
+                            if (kp != null) {
+                                RawCallKeyProvider.syncRoomLocalSendKeyIndex(
+                                    room = createdRoom,
+                                    selfPeerId = myPeerId,
+                                    slot = kp.currentSendIndex(),
+                                )
+                            }
+                            syncSfuRenderTracks(createdRoom)
                         }
-                        syncSfuRenderTracks(room)
+                        else -> Unit
                     }
-                    else -> Unit
                 }
             }
         }
+        val activeRoom = room ?: return@withLock
 
         var releasedP2PCamera = false
         try {
-            room.connect(validatedUrl, token, connectOptions)
-            if (stopped.get()) {
-                disconnectSfuLocked()
-                return@withLock
-            }
-            if (keyProvider != null) {
-                val mgr = room.e2eeManager
-                    ?: throw IllegalStateException("LiveKit E2EEManager was not initialized for encrypted SFU call.")
-                if (!mgr.enabled) {
-                    mgr.enableE2EE(true)
-                }
-            }
-            if (audioEnabled && !stopped.get() && hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                runCatching { room.localParticipant.setMicrophoneEnabled(true) }
-            }
-            if (stopped.get()) {
-                disconnectSfuLocked()
-                return@withLock
-            }
-            if (videoEnabled && !stopped.get() && hasPermission(Manifest.permission.CAMERA)) {
-                // Release any active P2P Camera2 capturer before LiveKit opens the same camera sensor.
-                if (p2pCapturer != null) {
-                    releaseP2PCameraCapturerLocked()
-                    releasedP2PCamera = true
-                }
-                if (stopped.get()) {
-                    disconnectSfuLocked()
+            // Perform the network handshake OUTSIDE mediaMutex so local mute/camera controls
+            // continue updating any active P2P tracks immediately while the relay connects.
+            activeRoom.connect(validatedUrl, token, connectOptions)
+
+            mediaMutex.withLock {
+                if (stopped.get() || sfuRoom !== activeRoom) {
+                    if (sfuRoom === activeRoom) {
+                        disconnectSfuLocked()
+                    } else {
+                        runCatching { activeRoom.disconnect() }
+                        runCatching { activeRoom.release() }
+                    }
                     return@withLock
                 }
-                room.localParticipant.setCameraEnabled(true)
+                sfuRoomConnected = true
+                if (keyProvider != null) {
+                    val mgr = activeRoom.e2eeManager
+                        ?: throw IllegalStateException("LiveKit E2EEManager was not initialized for encrypted SFU call.")
+                    if (!mgr.enabled) {
+                        mgr.enableE2EE(true)
+                    }
+                }
+                val wantAudio = sfuAudioDesired
+                val wantVideo = sfuVideoDesired
+                if (wantAudio && !stopped.get() && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                    runCatching { activeRoom.localParticipant.setMicrophoneEnabled(true) }
+                }
+                if (stopped.get() || sfuRoom !== activeRoom) {
+                    if (sfuRoom === activeRoom) disconnectSfuLocked()
+                    return@withLock
+                }
+                if (wantVideo && !stopped.get() && hasPermission(Manifest.permission.CAMERA)) {
+                    // Release any active P2P Camera2 capturer before LiveKit opens the same camera sensor.
+                    if (p2pCapturer != null) {
+                        releaseP2PCameraCapturerLocked()
+                        releasedP2PCamera = true
+                    }
+                    if (stopped.get() || sfuRoom !== activeRoom) {
+                        if (sfuRoom === activeRoom) disconnectSfuLocked()
+                        return@withLock
+                    }
+                    activeRoom.localParticipant.setCameraEnabled(true)
+                }
+                if (stopped.get() || sfuRoom !== activeRoom) {
+                    if (sfuRoom === activeRoom) disconnectSfuLocked()
+                    return@withLock
+                }
+                keyProvider?.let { kp ->
+                    RawCallKeyProvider.syncRoomLocalSendKeyIndex(
+                        room = activeRoom,
+                        selfPeerId = myPeerId,
+                        slot = kp.currentSendIndex(),
+                    )
+                }
+                syncSfuRenderTracks(activeRoom)
+                applyAudioRoute(speakerphoneEnabled)
             }
-            if (stopped.get()) {
-                disconnectSfuLocked()
-                return@withLock
-            }
-            if (keyProvider != null) {
-                RawCallKeyProvider.syncRoomLocalSendKeyIndex(
-                    room = room,
-                    selfPeerId = myPeerId,
-                    slot = keyProvider.currentSendIndex(),
-                )
-            }
-            syncSfuRenderTracks(room)
-            applyAudioRoute(speakerphoneEnabled)
         } catch (e: Throwable) {
-            disconnectSfuLocked()
-            if (!stopped.get() && releasedP2PCamera && p2pCapturer == null && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
-                restartP2PCameraCapturerLocked()
+            withContext(NonCancellable) {
+                mediaMutex.withLock {
+                    if (sfuRoom === activeRoom) {
+                        disconnectSfuLocked()
+                    } else {
+                        runCatching { activeRoom.disconnect() }
+                        runCatching { activeRoom.release() }
+                    }
+                    if (!stopped.get() && releasedP2PCamera && p2pCapturer == null && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+                        restartP2PCameraCapturerLocked()
+                    }
+                }
             }
             throw e
         }
@@ -336,6 +381,7 @@ class AndroidCallMediaBackend(
     }
 
     private fun disconnectSfuLocked() {
+        sfuRoomConnected = false
         sfuEventsJob?.cancel()
         sfuEventsJob = null
         val kp = sfuKeyProvider
@@ -909,7 +955,11 @@ class AndroidCallMediaBackend(
         if (stopped.get()) return
         link.negotiationMutex.withLock {
             if (stopped.get() || p2pLinks[link.peerId] !== link) return@withLock
-            if (resendUnanswered && link.pc.remoteDescription != null) return@withLock
+            if (resendUnanswered &&
+                shouldSkipResendOffer(link.pc.signalingState(), link.pc.remoteDescription != null)
+            ) {
+                return@withLock
+            }
             try {
                 guardP2PLink(link)
                 val desc = if (resendUnanswered && link.pc.localDescription?.type == SessionDescription.Type.OFFER) {
@@ -1051,7 +1101,7 @@ class AndroidCallMediaBackend(
             }
             return
         }
-        if (sfuRoom != null) return
+        if (sfuRoom != null && sfuRoomConnected) return
         _renderState.update {
             it.copy(
                 localVideoTrack = p2pVideoTrack.takeIf { p2pVideoEnabled },
@@ -1065,6 +1115,7 @@ class AndroidCallMediaBackend(
         // Latch terminal stopped state FIRST so any concurrent connect/reconcile/toggle refuses
         // to create, enable, or publish tracks; then immediately revoke send keys and stop capture.
         stopped.set(true)
+        sfuRoomConnected = false
         runCatching { sfuEventsJob?.cancel() }
         runCatching { sfuKeyProvider?.suspendSend() }
         runCatching { p2pKeyProvider?.suspendSend() }
@@ -1076,13 +1127,16 @@ class AndroidCallMediaBackend(
             link.disconnectTimer = null
             runCatching { link.pc.close() }
         }
-        sfuRoom?.localParticipant?.let { lp ->
-            for ((_, track) in lp.audioTrackPublications) {
-                runCatching { (track as? LocalAudioTrack)?.rtcTrack?.setEnabled(false) }
+        sfuRoom?.let { r ->
+            r.localParticipant.let { lp ->
+                for ((_, track) in lp.audioTrackPublications) {
+                    runCatching { (track as? LocalAudioTrack)?.rtcTrack?.setEnabled(false) }
+                }
+                for ((_, track) in lp.videoTrackPublications) {
+                    runCatching { (track as? LocalVideoTrack)?.rtcTrack?.setEnabled(false) }
+                }
             }
-            for ((_, track) in lp.videoTrackPublications) {
-                runCatching { (track as? LocalVideoTrack)?.rtcTrack?.setEnabled(false) }
-            }
+            runCatching { r.disconnect() }
         }
         _renderState.update {
             it.copy(
@@ -1116,8 +1170,9 @@ class AndroidCallMediaBackend(
     override suspend fun setLocalAudioEnabled(enabled: Boolean) {
         mediaMutex.withLock {
             if (stopped.get()) return@withLock
+            sfuAudioDesired = enabled
             p2pAudioEnabled = enabled
-            val room = sfuRoom
+            val room = sfuRoom.takeIf { sfuRoomConnected }
             if (room != null) {
                 if (!enabled || hasPermission(Manifest.permission.RECORD_AUDIO)) {
                     runCatching { room.localParticipant.setMicrophoneEnabled(enabled) }
@@ -1127,7 +1182,7 @@ class AndroidCallMediaBackend(
                 }
             }
             // Also update any existing P2P audio track so mutes/unmutes during SFU↔P2P handoff
-            // apply to both transports before the previous transport disconnects.
+            // (including while room.connect() is still in flight) apply immediately.
             p2pAudioTrack?.setEnabled(enabled)
         }
     }
@@ -1149,8 +1204,9 @@ class AndroidCallMediaBackend(
 
     override suspend fun setLocalVideoEnabled(enabled: Boolean) = mediaMutex.withLock {
         if (stopped.get()) return@withLock
+        sfuVideoDesired = enabled
         p2pVideoEnabled = enabled
-        val room = sfuRoom
+        val room = sfuRoom.takeIf { sfuRoomConnected }
         if (room != null) {
             if (!enabled || hasPermission(Manifest.permission.CAMERA)) {
                 runCatching { room.localParticipant.setCameraEnabled(enabled) }
@@ -1190,7 +1246,7 @@ class AndroidCallMediaBackend(
     override suspend fun switchCamera() = mediaMutex.withLock {
         if (stopped.get()) return@withLock
         usingFrontCamera = !usingFrontCamera
-        val room = sfuRoom
+        val room = sfuRoom.takeIf { sfuRoomConnected }
         if (room != null) {
             val cam = room.localParticipant.videoTrackPublications
                 .firstOrNull { (pub, _) -> pub.source == Track.Source.CAMERA }
@@ -1332,5 +1388,17 @@ class AndroidCallMediaBackend(
 
     companion object {
         private val webrtcInitialized = AtomicBoolean(false)
+
+        /**
+         * Returns true when an unanswered-offer retransmit should be skipped: only when there is no
+         * outstanding local offer (`signalingState != HAVE_LOCAL_OFFER`) and a remote description is
+         * already negotiated. An outstanding mid-call renegotiation offer (e.g., enabling video
+         * after an audio-only call) has `HAVE_LOCAL_OFFER` alongside the previous remote description
+         * and MUST be resent.
+         */
+        internal fun shouldSkipResendOffer(
+            signalingState: PeerConnection.SignalingState,
+            hasRemoteDescription: Boolean,
+        ): Boolean = signalingState != PeerConnection.SignalingState.HAVE_LOCAL_OFFER && hasRemoteDescription
     }
 }

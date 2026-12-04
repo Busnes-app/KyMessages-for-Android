@@ -479,4 +479,43 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun shouldSkipResendOfferResendsUnansweredRenegotiationWithExistingRemoteDescription() {
+        assertFalse(
+            "Mid-call renegotiation offer (HAVE_LOCAL_OFFER with prior remoteDescription) must be resent",
+            AndroidCallMediaBackend.shouldSkipResendOffer(
+                livekit.org.webrtc.PeerConnection.SignalingState.HAVE_LOCAL_OFFER,
+                hasRemoteDescription = true,
+            ),
+        )
+        assertFalse(
+            "Initial unanswered local offer must be resent",
+            AndroidCallMediaBackend.shouldSkipResendOffer(
+                livekit.org.webrtc.PeerConnection.SignalingState.HAVE_LOCAL_OFFER,
+                hasRemoteDescription = false,
+            ),
+        )
+        assertFalse(
+            "Unnegotiated stable link with no remote description must send an offer",
+            AndroidCallMediaBackend.shouldSkipResendOffer(
+                livekit.org.webrtc.PeerConnection.SignalingState.STABLE,
+                hasRemoteDescription = false,
+            ),
+        )
+        assertTrue(
+            "Completed stable negotiation with remote description should skip resend",
+            AndroidCallMediaBackend.shouldSkipResendOffer(
+                livekit.org.webrtc.PeerConnection.SignalingState.STABLE,
+                hasRemoteDescription = true,
+            ),
+        )
+        assertTrue(
+            "Link answering a remote offer should skip resend",
+            AndroidCallMediaBackend.shouldSkipResendOffer(
+                livekit.org.webrtc.PeerConnection.SignalingState.HAVE_REMOTE_OFFER,
+                hasRemoteDescription = true,
+            ),
+        )
+    }
 }
