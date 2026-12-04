@@ -679,8 +679,8 @@ class CallSessionCoordinator(
     private suspend fun applyMigration(mig: CallMigratePayload) {
         val shouldIgnore = stateLock.withLock {
             if (disposed || mig.roomId != roomId) return@withLock true
-            if (roomSocket != null && mig.callId != callId) return@withLock true
-            if (callId.isNotEmpty() && mig.callId == callId && mig.epoch < epoch) return@withLock true
+            if (callId.isEmpty() || mig.callId != callId) return@withLock true
+            if (mig.epoch < epoch) return@withLock true
             if (mig.iceServers.isNotEmpty()) iceServers = mig.iceServers
             false
         }

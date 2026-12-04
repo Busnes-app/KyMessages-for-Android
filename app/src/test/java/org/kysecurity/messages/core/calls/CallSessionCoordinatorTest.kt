@@ -1672,4 +1672,59 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun delayedMigrationForPreviousCallIdIsRejected() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val replacementJoin = CallJoinResponse(
+                callWsPath = null, // shared socket
+                callId = "call_new_2",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(replacementJoin, InitialCallMedia(audio = true, video = false))
+
+            // Deliver a delayed SFU migration belonging to a previous call in the same room.
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_old_1",
+                    roomId = "room_1",
+                    epoch = 5,
+                    targetMode = CallMode.SFU_LIVEKIT,
+                    reason = "escalating",
+                    livekitUrl = "wss://lk-old.example",
+                    livekitToken = "tok-old",
+                    livekitRoom = "r-old",
+                    iceServers = listOf(CallIceServer(listOf("turn:old.example"))),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+
+            assertTrue("Stale migration for previous call must not connect SFU", media.sfuEndpoints.isEmpty())
+            assertEquals("Active call must remain in P2P_MESH", CallMode.P2P_MESH, coord.currentSnapshot().mode)
+            assertEquals("Active callId must remain unchanged", "call_new_2", coord.currentSnapshot().callId)
+        } finally {
+            coord.dispose()
+        }
+    }
 }
