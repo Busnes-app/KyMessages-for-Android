@@ -565,11 +565,14 @@ class AndroidCallMediaBackend(
         }
         if (videoEnabled && p2pVideoTrack == null && hasPermission(Manifest.permission.CAMERA)) {
             startP2PCameraLocked(factory)
-        } else {
-            if (videoEnabled && p2pCapturer == null && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+        } else if (videoEnabled) {
+            if (p2pCapturer == null && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
                 restartP2PCameraCapturerLocked()
             }
-            p2pVideoTrack?.setEnabled(videoEnabled)
+            p2pVideoTrack?.setEnabled(true)
+        } else {
+            p2pVideoTrack?.setEnabled(false)
+            releaseP2PCameraCapturerLocked()
         }
         applyAudioRoute(speakerphoneEnabled)
     }
@@ -949,6 +952,7 @@ class AndroidCallMediaBackend(
                 }
             } else {
                 p2pVideoTrack?.setEnabled(false)
+                releaseP2PCameraCapturerLocked()
             }
             updateP2PRenderState()
         }
