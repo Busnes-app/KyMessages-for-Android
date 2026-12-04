@@ -169,12 +169,23 @@ class CallSessionCoordinator(
     init {
         scope.launch {
             for (ev in eventQueue) {
-                transitionMutex.withLock {
-                    when (ev) {
-                        is QueuedEvent.State -> applyCallState(ev.state)
-                        is QueuedEvent.Signal -> applySignal(ev.signal)
-                        is QueuedEvent.Migrate -> applyMigration(ev.mig)
+                try {
+                    transitionMutex.withLock {
+                        when (ev) {
+                            is QueuedEvent.State -> applyCallState(ev.state)
+                            is QueuedEvent.Signal -> applySignal(ev.signal)
+                            is QueuedEvent.Migrate -> applyMigration(ev.mig)
+                        }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Throwable) {
+                    stateLock.withLock {
+                        if (!disposed) {
+                            notice = e.message?.takeIf { it.isNotBlank() } ?: "Call update failed."
+                        }
+                    }
+                    emit()
                 }
             }
         }
@@ -654,13 +665,56 @@ class CallSessionCoordinator(
         }
     }
 
+    private fun preValidateAndRevokeOnMigrate(mig: CallMigratePayload) {
+        if (mig.peers.isEmpty()) return
+        var keysToRevoke: CallKeys? = null
+        var nextMembers: Map<String, String>? = null
+        var departedPeers: Set<String> = emptySet()
+
+        stateLock.withLock {
+            if (disposed || mig.roomId != roomId) return
+            if (callId.isEmpty() || mig.callId != callId || mig.epoch < epoch) return
+            val incomingByPeer = mig.peers.associateBy { it.peerKey }
+            val departed = LinkedHashSet<String>()
+            for ((pid, prev) in peersMeta) {
+                if (isSelfPeer(prev)) continue
+                val cur = incomingByPeer[pid]
+                if (cur == null || cur.userId != prev.userId) {
+                    departed += pid
+                }
+            }
+            if (departed.isNotEmpty()) {
+                departedPeers = departed
+                val k = callKeys
+                if (k != null && k.callId == callId) {
+                    val mems = LinkedHashMap<String, String>()
+                    for (p in mig.peers) {
+                        if (!isSelfPeer(p) && !p.isGuest) {
+                            mems[p.peerKey] = p.userId
+                        }
+                    }
+                    keysToRevoke = k
+                    nextMembers = mems
+                }
+            }
+        }
+        if (departedPeers.isNotEmpty()) {
+            nextMembers?.let { mems -> keysToRevoke?.setMembers(mems) }
+            runCatching { media.revokeP2PPeersImmediately(departedPeers) }
+        }
+    }
+
     fun handleMigrate(mig: CallMigratePayload) {
+        preValidateAndRevokeOnMigrate(mig)
         eventQueue.trySend(QueuedEvent.Migrate(mig))
     }
 
-    suspend fun handleMigrateSync(mig: CallMigratePayload) = runBoundToCoordinator {
-        transitionMutex.withLock {
-            applyMigration(mig)
+    suspend fun handleMigrateSync(mig: CallMigratePayload) {
+        preValidateAndRevokeOnMigrate(mig)
+        runBoundToCoordinator {
+            transitionMutex.withLock {
+                applyMigration(mig)
+            }
         }
     }
 
@@ -797,6 +851,14 @@ class CallSessionCoordinator(
                 // applied while both transports were active is reflected on P2P tracks too.
                 reapplyCurrentMediaState()
                 signalSocket()?.sendCallMigrated(rId, cId, mig.epoch)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                stateLock.withLock {
+                    if (!disposed) {
+                        notice = "Direct handoff failed: ${e.message ?: "could not reconcile media"}"
+                    }
+                }
             } finally {
                 stateLock.withLock {
                     migrating = false
@@ -1271,13 +1333,22 @@ class CallSessionCoordinator(
     }
 
     private fun syncPeersMeta(peers: List<CallPeer>) {
-        val (keysToUpdate, membersMap, startJob) = stateLock.withLock {
+        val (departedPeers, keysToUpdate, membersMap, startJob) = stateLock.withLock {
+            val incomingByPeer = peers.associateBy { it.peerKey }
+            val departed = LinkedHashSet<String>()
+            for ((pid, prev) in peersMeta) {
+                if (isSelfPeer(prev)) continue
+                val cur = incomingByPeer[pid]
+                if (cur == null || cur.userId != prev.userId) {
+                    departed += pid
+                }
+            }
             peersMeta.clear()
             for (p in peers) {
                 peersMeta[p.peerKey] = p
             }
             if (crypto == null || keyFanout == null || disposed || callId.isEmpty()) {
-                return@withLock Triple(null, emptyMap<String, String>(), false)
+                return@withLock Data4(departed, null, emptyMap<String, String>(), false)
             }
             var started = false
             if (callKeys?.callId != callId) {
@@ -1303,7 +1374,12 @@ class CallSessionCoordinator(
                     mems[p.peerKey] = p.userId
                 }
             }
-            Triple(callKeys, mems, started)
+            Data4(departed, callKeys, mems, started)
+        }
+        if (departedPeers.isNotEmpty()) {
+            // Immediately close departed peers' P2P connections (including consented guest links
+            // that are not protected by call-key rotation) before any handshake proceeds.
+            runCatching { media.revokeP2PPeersImmediately(departedPeers) }
         }
         if (keysToUpdate != null) {
             if (startJob) keysToUpdate.start()

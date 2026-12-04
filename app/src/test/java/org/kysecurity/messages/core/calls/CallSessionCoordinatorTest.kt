@@ -46,6 +46,7 @@ class CallSessionCoordinatorTest {
         var sfuCancelled = 0
         val revokedP2PPeers = CopyOnWriteArrayList<String>()
         var throwOnNextP2PSignal: Throwable? = null
+        var throwOnNextReconcileP2P: Throwable? = null
         var sfuBlock: CompletableDeferred<Unit>? = null
         var sfuEntered: CompletableDeferred<Unit>? = null
         var attachedFanout: KeyFanout? = null
@@ -96,6 +97,11 @@ class CallSessionCoordinatorTest {
             sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
             onIceFailed: () -> Unit,
         ) {
+            val err = throwOnNextReconcileP2P
+            if (err != null) {
+                throwOnNextReconcileP2P = null
+                throw err
+            }
             if (keyFanout != null) attachedFanout = keyFanout
             lastFramedPeers = framedPeerIds
             lastUnencryptedPeers = unencryptedPeerIds
@@ -2008,6 +2014,177 @@ class CallSessionCoordinatorTest {
             assertTrue(
                 "Failed camera enable must surface an actionable notice, got '${coord.currentSnapshot().notice}'",
                 coord.currentSnapshot().notice.contains("camera busy"),
+            )
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sfuMigrationRemovingConsentedGuestImmediatelyRevokesGuestP2PLink() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_guest_depart_mig",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(
+                    peer("alice", "Alice"),
+                    peer("bob", "Bob"),
+                    peer("guest_1", "Guest", guest = true),
+                ),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            // User explicitly consents so guest_1 has an active unencrypted P2P link.
+            coord.allowWithoutE2EE()
+            assertTrue("Expected active guest P2P link", "guest_1" in media.lastUnencryptedPeers)
+
+            // SFU migration arrives removing guest_1, and SFU handshake blocks.
+            val sfuEntered = CompletableDeferred<Unit>()
+            val sfuBlock = CompletableDeferred<Unit>()
+            media.sfuEntered = sfuEntered
+            media.sfuBlock = sfuBlock
+            val migJob = launch(Dispatchers.Default) {
+                coord.handleMigrateSync(
+                    CallMigratePayload(
+                        callId = "call_guest_depart_mig",
+                        roomId = "room_1",
+                        epoch = 2,
+                        targetMode = CallMode.SFU_LIVEKIT,
+                        reason = "escalating",
+                        livekitUrl = "wss://lk.example",
+                        livekitToken = "tok",
+                        livekitRoom = "r1",
+                        iceServers = emptyList(),
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                    ),
+                )
+            }
+            sfuEntered.await()
+
+            // BEFORE the SFU handshake finishes, the departed guest's P2P link MUST already be revoked!
+            assertTrue(
+                "Removed consented guest P2P link must be closed immediately before SFU handshake completes",
+                "guest_1" in media.revokedP2PPeers,
+            )
+
+            // Deliver the subsequent CallState while still blocked; then release SFU handshake.
+            coord.handleCallState(
+                CallState(
+                    callId = "call_guest_depart_mig",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 2,
+                    sfuSticky = true,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            sfuBlock.complete(Unit)
+            migJob.join()
+            assertEquals(CallEncryption.E2EE, coord.currentSnapshot().encryption)
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun recoverableEventFailureDoesNotKillEventQueueConsumer() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_queue_survive",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = true))
+
+            // Force reconcileP2P to throw during SFU-to-P2P step-down delivered via the event queue.
+            media.throwOnNextReconcileP2P = IllegalStateException("camera busy on step-down")
+            coord.handleMigrate(
+                CallMigratePayload(
+                    callId = "call_queue_survive",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "step_down",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+
+            // Deliver a subsequent CallState adding Carol; the consumer MUST still be alive to process it.
+            coord.handleCallState(
+                CallState(
+                    callId = "call_queue_survive",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.P2P_MESH,
+                    epoch = 2,
+                    sfuSticky = false,
+                    sfuAvailable = true,
+                    livekitUrl = null,
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                ),
+            )
+
+            val deadline = System.currentTimeMillis() + 5_000L
+            while ("carol" !in coord.currentSnapshot().tiles.map { it.id } && System.currentTimeMillis() < deadline) {
+                delay(15)
+            }
+            assertTrue(
+                "Subsequent CallState must still be processed after a recoverable event failure",
+                "carol" in coord.currentSnapshot().tiles.map { it.id },
+            )
+            assertTrue(
+                "Recoverable step-down error should surface in notice, got '${coord.currentSnapshot().notice}'",
+                coord.currentSnapshot().notice.contains("camera busy on step-down"),
             )
         } finally {
             coord.dispose()

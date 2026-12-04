@@ -325,14 +325,22 @@ class AndroidCallMediaBackend(
                 }
                 val wantAudio = sfuAudioDesired
                 val wantVideo = sfuVideoDesired
-                if (wantAudio && !stopped.get() && hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                    runCatching { activeRoom.localParticipant.setMicrophoneEnabled(true) }
+                if (wantAudio && !stopped.get()) {
+                    if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                        throw IllegalStateException("Microphone permission is required.")
+                    }
+                    // Propagate microphone publication failure so the call does not appear unmuted
+                    // while sending no audio.
+                    activeRoom.localParticipant.setMicrophoneEnabled(true)
                 }
                 if (stopped.get() || sfuRoom !== activeRoom) {
                     if (sfuRoom === activeRoom) disconnectSfuLocked()
                     return@withLock
                 }
-                if (wantVideo && !stopped.get() && hasPermission(Manifest.permission.CAMERA)) {
+                if (wantVideo && !stopped.get()) {
+                    if (!hasPermission(Manifest.permission.CAMERA)) {
+                        throw IllegalStateException("Camera permission is required.")
+                    }
                     // Release any active P2P Camera2 capturer before LiveKit opens the same camera sensor.
                     if (p2pCapturer != null) {
                         releaseP2PCameraCapturerLocked()
