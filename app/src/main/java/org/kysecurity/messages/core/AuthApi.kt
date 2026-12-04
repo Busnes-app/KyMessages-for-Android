@@ -590,7 +590,7 @@ class AuthApi(
     }
 
     companion object {
-        const val HOSTED_ORIGIN = "https://chat.krotri.app"
+        const val HOSTED_ORIGIN = "https://messages.krotri.app"
         private const val MAX_RESPONSE_BYTES = 64 * 1024
         private const val MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
     }

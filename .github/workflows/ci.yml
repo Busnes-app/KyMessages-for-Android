@@ -42,6 +42,7 @@ jobs:
           ./gradlew
           testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest
           lintPlayDebug lintGithubDebug lintFdroidDebug
+          compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin
           checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug
           checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
       - name: dependency verification metadata is unchanged
