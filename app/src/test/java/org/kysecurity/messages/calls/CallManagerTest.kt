@@ -123,6 +123,7 @@ class CallManagerTest {
             keyFanout: KeyFanout?,
             audioEnabled: Boolean,
             videoEnabled: Boolean,
+            staged: Boolean,
             sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
             onIceFailed: () -> Unit,
         ) = Unit

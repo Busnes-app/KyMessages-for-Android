@@ -151,6 +151,8 @@ class AndroidCallMediaBackend(
     private var p2pSurfaceHelper: SurfaceTextureHelper? = null
     private var p2pAudioEnabled: Boolean = true
     private var p2pVideoEnabled: Boolean = false
+    @Volatile
+    private var p2pStaged: Boolean = false
     private var p2pSendSignal: ((toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit)? = null
     @Volatile
     private var p2pIceServers: List<CallIceServer> = emptyList()
@@ -177,6 +179,7 @@ class AndroidCallMediaBackend(
         @Volatile var guarded: Boolean = false,
         var disconnectTimer: Job? = null,
         val iceStatus: MutableStateFlow<P2PIceStatus> = MutableStateFlow(P2PIceStatus.CONNECTING),
+        val remoteAudioTracks: MutableList<AudioTrack> = CopyOnWriteArrayList(),
         val remoteVideoTracks: MutableList<VideoTrack> = CopyOnWriteArrayList(),
     )
 
@@ -473,27 +476,30 @@ class AndroidCallMediaBackend(
         runCatching { r?.disconnect() }
         runCatching { r?.release() }
         kp?.dispose()
-        // Reconcile P2P track states now that LiveKit has disconnected and released the camera sensor.
-        p2pAudioTrack?.setEnabled(p2pAudioEnabled && !stopped.get())
-        if (!stopped.get() && p2pLinks.isNotEmpty() && p2pVideoEnabled && hasPermission(Manifest.permission.CAMERA)) {
-            val factory = peerFactory
-            val restarted = runCatching {
-                if (p2pVideoTrack == null && factory != null) {
-                    startP2PCameraLocked(factory)
-                    p2pVideoTrack?.let { attachP2PTrackToMissingLinksLocked(it) }
-                } else if (p2pCapturer == null && p2pVideoSource != null) {
-                    restartP2PCameraCapturerLocked()
+        // Reconcile P2P track states now that LiveKit has disconnected and released the camera sensor,
+        // unless P2P is still staged awaiting activateStagedP2P() + reapplyCurrentMediaState().
+        if (!p2pStaged) {
+            p2pAudioTrack?.setEnabled(p2pAudioEnabled && !stopped.get())
+            if (!stopped.get() && p2pLinks.isNotEmpty() && p2pVideoEnabled && hasPermission(Manifest.permission.CAMERA)) {
+                val factory = peerFactory
+                val restarted = runCatching {
+                    if (p2pVideoTrack == null && factory != null) {
+                        startP2PCameraLocked(factory)
+                        p2pVideoTrack?.let { attachP2PTrackToMissingLinksLocked(it) }
+                    } else if (p2pCapturer == null && p2pVideoSource != null) {
+                        restartP2PCameraCapturerLocked()
+                    }
+                }.isSuccess
+                if (restarted && p2pCapturer != null) {
+                    p2pVideoTrack?.setEnabled(true)
+                } else {
+                    p2pVideoEnabled = false
+                    p2pVideoTrack?.setEnabled(false)
                 }
-            }.isSuccess
-            if (restarted && p2pCapturer != null) {
-                p2pVideoTrack?.setEnabled(true)
             } else {
-                p2pVideoEnabled = false
                 p2pVideoTrack?.setEnabled(false)
+                releaseP2PCameraCapturerLocked()
             }
-        } else {
-            p2pVideoTrack?.setEnabled(false)
-            releaseP2PCameraCapturerLocked()
         }
         _renderState.update {
             if (stopped.get()) {
@@ -565,6 +571,7 @@ class AndroidCallMediaBackend(
         keyFanout: KeyFanout?,
         audioEnabled: Boolean,
         videoEnabled: Boolean,
+        staged: Boolean,
         sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
         onIceFailed: () -> Unit,
     ) = mediaMutex.withLock {
@@ -574,18 +581,22 @@ class AndroidCallMediaBackend(
         p2pSendSignal = sendSignal
         p2pIceServers = iceServers
         p2pOnIceFailed = onIceFailed
-        // Release the LiveKit SFU camera before opening the P2P Camera2 capturer on step-down.
-        if (videoEnabled) {
+        p2pStaged = staged
+        val effectiveAudio = if (staged) false else audioEnabled
+        val effectiveVideo = if (staged) false else videoEnabled
+        // When activating P2P video directly (not staged while SFU owns the camera),
+        // release any LiveKit SFU camera before opening the P2P Camera2 capturer.
+        if (effectiveVideo) {
             sfuRoom?.let { activeSfu ->
                 runCatching { activeSfu.localParticipant.setCameraEnabled(false) }
             }
         }
         if (stopped.get()) return@withLock
         ensurePeerFactoryLocked(myPeerId, keyFanout)
-        ensureP2PLocalMediaLocked(audioEnabled, videoEnabled)
+        ensureP2PLocalMediaLocked(effectiveAudio, effectiveVideo)
         if (stopped.get()) return@withLock
-        p2pAudioEnabled = audioEnabled
-        p2pVideoEnabled = videoEnabled
+        p2pAudioEnabled = effectiveAudio
+        p2pVideoEnabled = effectiveVideo
 
         val desired = framedPeerIds + unencryptedPeerIds
         for (existingPeer in p2pLinks.keys.toList()) {
@@ -984,13 +995,24 @@ class AndroidCallMediaBackend(
                     if (link.framed) {
                         runCatching { guardP2PLink(link) }.onFailure { return }
                     }
-                    if (track is VideoTrack) {
-                        val tid = track.id()
-                        link.remoteVideoTracks.removeAll {
-                            it.id() == tid || runCatching { it.state() == MediaStreamTrack.State.ENDED }.getOrDefault(false)
+                    when (track) {
+                        is AudioTrack -> {
+                            val tid = track.id()
+                            link.remoteAudioTracks.removeAll {
+                                it.id() == tid || runCatching { it.state() == MediaStreamTrack.State.ENDED }.getOrDefault(false)
+                            }
+                            link.remoteAudioTracks.add(track)
+                            // Keep candidate P2P audio muted while SFU is still the active transport.
+                            runCatching { track.setEnabled(!p2pStaged && !stopped.get()) }
                         }
-                        link.remoteVideoTracks.add(track)
-                        updateP2PRenderState()
+                        is VideoTrack -> {
+                            val tid = track.id()
+                            link.remoteVideoTracks.removeAll {
+                                it.id() == tid || runCatching { it.state() == MediaStreamTrack.State.ENDED }.getOrDefault(false)
+                            }
+                            link.remoteVideoTracks.add(track)
+                            updateP2PRenderState()
+                        }
                     }
                 }
 
@@ -1182,6 +1204,18 @@ class AndroidCallMediaBackend(
         p2pIceServers = emptyList()
         p2pOnIceFailed = null
         p2pSendSignal = null
+        p2pStaged = false
+        updateP2PRenderState()
+    }
+
+    override suspend fun activateStagedP2P() = mediaMutex.withLock {
+        if (stopped.get()) return@withLock
+        p2pStaged = false
+        for (link in p2pLinks.values) {
+            for (audioTrack in link.remoteAudioTracks) {
+                runCatching { audioTrack.setEnabled(true) }
+            }
+        }
         updateP2PRenderState()
     }
 
@@ -1383,10 +1417,12 @@ class AndroidCallMediaBackend(
                 }
             }
             sfuAudioDesired = enabled
-            p2pAudioEnabled = enabled
-            // Also update any existing P2P audio track so mutes/unmutes during SFU↔P2P handoff
-            // (including while room.connect() is still in flight) apply immediately.
-            p2pAudioTrack?.setEnabled(enabled)
+            if (!p2pStaged) {
+                p2pAudioEnabled = enabled
+            }
+            // Keep candidate P2P audio muted while SFU is still the active transport; otherwise
+            // update any existing P2P audio track immediately (e.g. during P2P->SFU connect).
+            p2pAudioTrack?.setEnabled(enabled && !p2pStaged)
         }
     }
 
@@ -1413,14 +1449,28 @@ class AndroidCallMediaBackend(
         val room = sfuRoom.takeIf { sfuRoomConnected }
         if (room != null) {
             if (enabled) {
-                // Propagate enable/publish failures so toggleVideo() does not advertise an active
-                // camera when LiveKit failed to publish video.
-                room.localParticipant.setCameraEnabled(true)
+                var releasedP2PCamera = false
+                if (p2pCapturer != null) {
+                    releaseP2PCameraCapturerLocked()
+                    releasedP2PCamera = true
+                }
+                try {
+                    // Propagate enable/publish failures so toggleVideo() does not advertise an active
+                    // camera when LiveKit failed to publish video.
+                    room.localParticipant.setCameraEnabled(true)
+                } catch (t: Throwable) {
+                    if (releasedP2PCamera && !stopped.get() && !p2pStaged && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
+                        runCatching { restartP2PCameraCapturerLocked() }
+                    }
+                    throw t
+                }
             } else {
                 runCatching { room.localParticipant.setCameraEnabled(false) }
             }
             sfuVideoDesired = enabled
-            p2pVideoEnabled = enabled
+            if (!p2pStaged) {
+                p2pVideoEnabled = enabled
+            }
             sfuKeyProvider?.let { kp ->
                 RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
             }

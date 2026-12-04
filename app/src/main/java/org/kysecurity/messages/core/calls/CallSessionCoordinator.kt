@@ -73,9 +73,16 @@ interface CallMediaBackend {
         keyFanout: KeyFanout?,
         audioEnabled: Boolean,
         videoEnabled: Boolean,
+        staged: Boolean = false,
         sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
         onIceFailed: () -> Unit,
     )
+
+    /**
+     * Promotes staged candidate P2P links (created with `staged = true` during SFU-to-P2P
+     * step-down) to the active transport after the SFU disconnects, unmuting remote P2P audio.
+     */
+    suspend fun activateStagedP2P() = Unit
 
     suspend fun handleP2PSignal(
         fromPeerId: String,
@@ -257,6 +264,8 @@ class CallSessionCoordinator(
     private var roomSocket: CallSignalTransport? = null
     private var mediaReady = false
     private var disposed = false
+    // Test hook invoked inside reconcileP2PLinks right before acquiring mediaToggleMutex.
+    internal var onBeforeReconcileMediaLock: (suspend () -> Unit)? = null
 
     private fun signalSocket(): CallSignalTransport? = stateLock.withLock { roomSocket } ?: sharedSocket()
 
@@ -847,7 +856,7 @@ class CallSessionCoordinator(
         forceOfferPeerIds: Set<String> = emptySet(),
     ): Job? {
         val updatedRequired = try {
-            reconcileP2PLinks(forceOfferPeerIds = forceOfferPeerIds)
+            reconcileP2PLinks(forceOfferPeerIds = forceOfferPeerIds, staged = true)
         } catch (ce: CancellationException) {
             withContext(NonCancellable) { cancelPendingP2PStepDown(closeP2P = true) }
             stateLock.withLock {
@@ -1073,11 +1082,12 @@ class CallSessionCoordinator(
                 migrationReason = "stepping_down_to_p2p"
             }
             emit()
-            // Make-before-break: reconcile P2P links AND wait for ICE connectivity BEFORE
-            // disconnecting SFU or committing P2P mode, releasing transitionMutex while awaiting
-            // ICE so incoming OFFER/ANSWER/ICE signals and roster updates are processed without deadlocking.
+            // Make-before-break: stage candidate P2P links (audio muted, camera still owned by SFU)
+            // AND wait for ICE connectivity BEFORE disconnecting SFU or committing P2P mode,
+            // releasing transitionMutex while awaiting ICE so incoming OFFER/ANSWER/ICE signals
+            // and roster updates are processed without deadlocking.
             val requiredPeers = try {
-                reconcileP2PLinks()
+                reconcileP2PLinks(staged = true)
             } catch (ce: CancellationException) {
                 withContext(NonCancellable) { runCatching { media.closeAllP2P() } }
                 stateLock.withLock {
@@ -1197,8 +1207,9 @@ class CallSessionCoordinator(
                 notice = "Switched to direct connection — IP protection is off"
             }
         }
-        // Reapply latest desired audio/video flags after SFU disconnects so any toggle
-        // applied while both transports were active is reflected on P2P tracks too.
+        // Promote staged P2P links to active now that SFU has disconnected and released the camera,
+        // then apply the latest desired local audio/video state under mediaToggleMutex.
+        media.activateStagedP2P()
         reapplyCurrentMediaState()
         runCatching { signalSocket()?.sendCallMigrated(rId, cId, stepDownEpoch) }
         if (!stateLock.withLock { disposed }) emit()
@@ -1705,8 +1716,11 @@ class CallSessionCoordinator(
         }
     }
 
-    private suspend fun reconcileP2PLinks(forceOfferPeerIds: Set<String> = emptySet()): Set<String> {
-        val (selfId, rId, cId, peersList, framedIds, unencIds, ice, fanout, a, v) = stateLock.withLock {
+    private suspend fun reconcileP2PLinks(
+        forceOfferPeerIds: Set<String> = emptySet(),
+        staged: Boolean = false,
+    ): Set<String> {
+        val (selfId, rId, cId, peersList, framedIds, unencIds, ice, fanout) = stateLock.withLock {
             if (disposed) return emptySet()
             val activeIds = peersMeta.keys
             heldGuests.retainAll { pid -> pid in activeIds && peersMeta[pid]?.isGuest == true }
@@ -1723,28 +1737,35 @@ class CallSessionCoordinator(
                     heldGuests += pid
                 }
             }
-            Data10(
+            Data8(
                 myPeerId, roomId, callId, peersMeta.values.toList(),
-                framed, unenc, iceServers, keyFanout, audioEnabled, videoEnabled,
+                framed, unenc, iceServers, keyFanout,
             )
         }
         if (stateLock.withLock { disposed }) return emptySet()
-        media.reconcileP2P(
-            myPeerId = selfId,
-            roomId = rId,
-            callId = cId,
-            peers = peersList,
-            framedPeerIds = framedIds,
-            unencryptedPeerIds = unencIds,
-            forceOfferPeerIds = forceOfferPeerIds,
-            iceServers = ice,
-            keyFanout = fanout,
-            audioEnabled = a,
-            videoEnabled = v,
-            sendSignal = { to, kind, data -> signalSocket()?.sendCallSignal(rId, cId, to, kind, data) },
-            onIceFailed = { signalSocket()?.sendCallIceFailed(rId, cId) },
-        )
-        syncChangedMediaAfterTransition(appliedAudio = a, appliedVideo = v)
+        onBeforeReconcileMediaLock?.invoke()
+        // Serialize track activation with local audio/video toggles so reconciliation can never
+        // pass stale enabled flags after a completed mute or camera-off operation.
+        mediaToggleMutex.withLock {
+            val (gone, a, v) = stateLock.withLock { Triple(disposed, audioEnabled, videoEnabled) }
+            if (gone) return emptySet()
+            media.reconcileP2P(
+                myPeerId = selfId,
+                roomId = rId,
+                callId = cId,
+                peers = peersList,
+                framedPeerIds = framedIds,
+                unencryptedPeerIds = unencIds,
+                forceOfferPeerIds = forceOfferPeerIds,
+                iceServers = ice,
+                keyFanout = fanout,
+                audioEnabled = if (staged) false else a,
+                videoEnabled = if (staged) false else v,
+                staged = staged,
+                sendSignal = { to, kind, data -> signalSocket()?.sendCallSignal(rId, cId, to, kind, data) },
+                onIceFailed = { signalSocket()?.sendCallIceFailed(rId, cId) },
+            )
+        }
         return framedIds + unencIds
     }
 
@@ -1907,8 +1928,8 @@ class CallSessionCoordinator(
     private data class Data5<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
     private data class Data6<A, B, C, D, E, F>(val a: A, val b: B, val c: C, val d: D, val e: E, val f: F)
     private data class Data7<A, B, C, D, E, F, G>(val a: A, val b: B, val c: C, val d: D, val e: E, val f: F, val g: G)
-    private data class Data10<A, B, C, D, E, F, G, H, I, J>(
+    private data class Data8<A, B, C, D, E, F, G, H>(
         val a: A, val b: B, val c: C, val d: D, val e: E,
-        val f: F, val g: G, val h: H, val i: I, val j: J,
+        val f: F, val g: G, val h: H,
     )
 }

@@ -37,6 +37,8 @@ class CallSessionCoordinatorTest {
         var sfuDisconnects = 0
         var sfuConnected = false
         var p2pCloses = 0
+        var p2pStagedActivations = 0
+        val reconcileCalls = CopyOnWriteArrayList<Triple<Boolean, Boolean, Boolean>>() // (audio, video, staged)
         var throwOnNextSfuConnect: Throwable? = null
         var disconnectExistingOnSfuConnectError = false
         var liveConnectedP2PPeers: Set<String>? = null
@@ -126,6 +128,7 @@ class CallSessionCoordinatorTest {
             keyFanout: KeyFanout?,
             audioEnabled: Boolean,
             videoEnabled: Boolean,
+            staged: Boolean,
             sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
             onIceFailed: () -> Unit,
         ) {
@@ -134,10 +137,15 @@ class CallSessionCoordinatorTest {
                 throwOnNextReconcileP2P = null
                 throw err
             }
+            reconcileCalls += Triple(audioEnabled, videoEnabled, staged)
             if (keyFanout != null) attachedFanout = keyFanout
             lastFramedPeers = framedPeerIds
             lastUnencryptedPeers = unencryptedPeerIds
             lastForceOfferPeers = forceOfferPeerIds
+        }
+
+        override suspend fun activateStagedP2P() {
+            p2pStagedActivations++
         }
 
         override suspend fun handleP2PSignal(
@@ -1350,17 +1358,20 @@ class CallSessionCoordinatorTest {
 
     @Test
     fun muteAndVideoOffDuringSfuToP2PHandoffLeaveP2PTracksDisabledAfterSfuDisconnect() = runBlocking {
-        val reconcileEntered = CompletableDeferred<Unit>()
-        val reconcileRelease = CompletableDeferred<Unit>()
+        val awaitEntered = CompletableDeferred<Unit>()
+        val awaitRelease = CompletableDeferred<Boolean>()
 
-        // Dual-transport fake where controls apply only to SFU while SFU is still connected,
-        // verifying that post-disconnect reconciliation leaves P2P tracks disabled.
+        // Dual-transport fake verifying staged P2P tracks remain muted/off during SFU-to-P2P
+        // handoff and stay disabled after cutover when muted/camera-off while SFU was active.
         val dualBackend = object : CallMediaBackend {
             var sfuActive = false
             var sfuAudio = false
             var sfuVideo = false
             var p2pAudio = false
             var p2pVideo = false
+            var p2pStaged = false
+            var p2pEverEnabledAudio = false
+            var p2pEverEnabledVideo = false
 
             override suspend fun connectSfu(
                 url: String,
@@ -1396,13 +1407,24 @@ class CallSessionCoordinatorTest {
                 keyFanout: KeyFanout?,
                 audioEnabled: Boolean,
                 videoEnabled: Boolean,
+                staged: Boolean,
                 sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
                 onIceFailed: () -> Unit,
             ) {
+                p2pStaged = staged
                 p2pAudio = audioEnabled
                 p2pVideo = videoEnabled
-                reconcileEntered.complete(Unit)
-                reconcileRelease.await()
+                if (audioEnabled) p2pEverEnabledAudio = true
+                if (videoEnabled) p2pEverEnabledVideo = true
+            }
+
+            override suspend fun awaitP2PConnected(peerIds: Set<String>, timeoutMs: Long): Boolean {
+                awaitEntered.complete(Unit)
+                return awaitRelease.await()
+            }
+
+            override suspend fun activateStagedP2P() {
+                p2pStaged = false
             }
 
             override suspend fun handleP2PSignal(
@@ -1420,6 +1442,7 @@ class CallSessionCoordinatorTest {
             ) = Unit
 
             override suspend fun closeAllP2P() {
+                p2pStaged = false
                 p2pAudio = false
                 p2pVideo = false
             }
@@ -1427,11 +1450,21 @@ class CallSessionCoordinatorTest {
             override fun allActiveP2PLinksGuarded(): Boolean = true
 
             override suspend fun setLocalAudioEnabled(enabled: Boolean) {
-                if (sfuActive) sfuAudio = enabled else p2pAudio = enabled
+                if (sfuActive) {
+                    sfuAudio = enabled
+                } else {
+                    p2pAudio = enabled
+                    if (enabled) p2pEverEnabledAudio = true
+                }
             }
 
             override suspend fun setLocalVideoEnabled(enabled: Boolean) {
-                if (sfuActive) sfuVideo = enabled else p2pVideo = enabled
+                if (sfuActive) {
+                    sfuVideo = enabled
+                } else {
+                    p2pVideo = enabled
+                    if (enabled) p2pEverEnabledVideo = true
+                }
             }
 
             override suspend fun switchCamera() = Unit
@@ -1487,19 +1520,26 @@ class CallSessionCoordinatorTest {
                     ),
                 )
             }
-            reconcileEntered.await()
-            assertTrue("P2P tracks started enabled during handoff", dualBackend.p2pAudio && dualBackend.p2pVideo)
+            awaitEntered.await()
+            assertTrue("Candidate P2P must be staged during handoff", dualBackend.p2pStaged)
+            assertFalse("Candidate P2P audio must stay muted while SFU is active", dualBackend.p2pAudio)
+            assertFalse("Candidate P2P video must stay off while SFU owns camera", dualBackend.p2pVideo)
 
-            // Mute audio and disable camera while SFU is still connected and P2P reconciliation is in flight.
+            // Mute audio and disable camera while SFU is still connected and P2P ICE is in flight.
             coord.toggleAudio()
             coord.toggleVideo()
+            assertFalse(dualBackend.sfuAudio)
+            assertFalse(dualBackend.sfuVideo)
 
-            reconcileRelease.complete(Unit)
+            awaitRelease.complete(true)
             stepDownJob.join()
 
             assertFalse("SFU must be disconnected after step-down", dualBackend.sfuActive)
+            assertFalse("P2P must be promoted from staged after step-down", dualBackend.p2pStaged)
             assertFalse("P2P audio track must be disabled after SFU disconnect", dualBackend.p2pAudio)
             assertFalse("P2P video track must be disabled after SFU disconnect", dualBackend.p2pVideo)
+            assertFalse("P2P audio must never have been enabled during or after muted handoff", dualBackend.p2pEverEnabledAudio)
+            assertFalse("P2P video must never have been enabled during or after video-off handoff", dualBackend.p2pEverEnabledVideo)
             assertFalse("Snapshot audio must be disabled", coord.currentSnapshot().audio)
             assertFalse("Snapshot video must be disabled", coord.currentSnapshot().video)
         } finally {
@@ -2822,6 +2862,195 @@ class CallSessionCoordinatorTest {
             assertTrue("Recovered SFU must be connected", media.isSfuConnected())
             assertEquals("wss://lk-recovered.example" to "tok_recovered", media.sfuEndpoints.last())
             assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun p2pReconciliationNeverReenablesMutedAudioOrDisabledVideo() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_no_stale_reenable",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = true))
+
+            // Pause P2P reconciliation deterministically right before track activation, complete
+            // mute + camera-off, then resume reconciliation and verify neither track is re-enabled.
+            val reconcilePaused = CompletableDeferred<Unit>()
+            val reconcileResume = CompletableDeferred<Unit>()
+            coord.onBeforeReconcileMediaLock = {
+                reconcilePaused.complete(Unit)
+                reconcileResume.await()
+            }
+
+            val stateJob = launch(Dispatchers.Default) {
+                coord.handleCallStateSync(
+                    CallState(
+                        callId = "call_no_stale_reenable",
+                        roomId = "room_1",
+                        active = true,
+                        mode = CallMode.P2P_MESH,
+                        epoch = 1,
+                        sfuSticky = false,
+                        sfuAvailable = false,
+                        livekitUrl = null,
+                        ended = false,
+                        peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                    ),
+                )
+            }
+            withTimeout(5_000L) { reconcilePaused.await() }
+
+            coord.toggleAudio()
+            coord.toggleVideo()
+            assertFalse(coord.currentSnapshot().audio)
+            assertFalse(coord.currentSnapshot().video)
+
+            media.reconcileCalls.clear()
+            media.audioUpdates.clear()
+            media.videoUpdates.clear()
+            reconcileResume.complete(Unit)
+            stateJob.join()
+
+            assertEquals(1, media.reconcileCalls.size)
+            val (reconciledAudio, reconciledVideo, staged) = media.reconcileCalls.single()
+            assertFalse("Reconciliation must never re-enable muted audio", reconciledAudio)
+            assertFalse("Reconciliation must never re-enable disabled video", reconciledVideo)
+            assertFalse(staged)
+            assertTrue("No post-mute audio enable allowed", media.audioUpdates.none { it })
+            assertTrue("No post-camera-off video enable allowed", media.videoUpdates.none { it })
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun stagedP2PStepDownGatesAudioAndCameraUntilCutover() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val cutoverComplete = CompletableDeferred<Unit>()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { snap ->
+                if (snap.mode == CallMode.P2P_MESH && !snap.migrating && !cutoverComplete.isCompleted) {
+                    cutoverComplete.complete(Unit)
+                }
+            },
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_staged_stepdown",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok",
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = true))
+            val disconnectsBefore = media.sfuDisconnects
+            media.reconcileCalls.clear()
+            media.audioUpdates.clear()
+            media.videoUpdates.clear()
+
+            val firstEntered = CompletableDeferred<Set<String>>()
+            val secondEntered = CompletableDeferred<Set<String>>()
+            val secondGate = CompletableDeferred<Boolean>()
+            media.p2pConnectHandler = { peerIds, timeoutMs ->
+                if (peerIds == setOf("bob")) {
+                    firstEntered.complete(peerIds)
+                    kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { CompletableDeferred<Boolean>().await() } == true
+                } else {
+                    secondEntered.complete(peerIds)
+                    kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { secondGate.await() } == true
+                }
+            }
+
+            coord.handleMigrate(
+                CallMigratePayload(
+                    callId = "call_staged_stepdown",
+                    roomId = "room_1",
+                    epoch = 2,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "step_down",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals(setOf("bob"), withTimeout(5_000L) { firstEntered.await() })
+            assertEquals(listOf(Triple(false, false, true)), media.reconcileCalls.toList())
+            assertEquals(0, media.p2pStagedActivations)
+
+            // Roster update during pending step-down must also keep P2P staged (audio/video off).
+            coord.handleCallState(
+                CallState(
+                    callId = "call_staged_stepdown",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 2,
+                    sfuSticky = false,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                ),
+            )
+            assertEquals(setOf("bob", "carol"), withTimeout(5_000L) { secondEntered.await() })
+            assertEquals(
+                listOf(Triple(false, false, true), Triple(false, false, true)),
+                media.reconcileCalls.toList(),
+            )
+            assertEquals(disconnectsBefore, media.sfuDisconnects)
+            assertEquals(0, media.p2pStagedActivations)
+
+            // Complete ICE barrier: SFU disconnects, staged P2P activates, and local audio/video reapply.
+            secondGate.complete(true)
+            withTimeout(5_000L) { cutoverComplete.await() }
+
+            assertEquals(CallMode.P2P_MESH, coord.currentSnapshot().mode)
+            assertEquals(disconnectsBefore + 1, media.sfuDisconnects)
+            assertEquals(1, media.p2pStagedActivations)
+            assertEquals(true, media.audioUpdates.lastOrNull())
+            assertEquals(true, media.videoUpdates.lastOrNull())
         } finally {
             coord.dispose()
         }
