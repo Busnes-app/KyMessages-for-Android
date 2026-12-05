@@ -17,6 +17,25 @@ class MissingRecipientKeysException(
     val missingDevices: List<Pair<String, String>>,
 ) : Exception("Could not claim one-time or fallback keys for ${missingDevices.size} recipient device(s).")
 
+open class CallKeyException(message: String) : Exception(message)
+
+class IncompatibleCallClientException(
+    message: String = CryptoEngine.OLD_CALL_CLIENT,
+) : CallKeyException(message)
+
+/**
+ * Per-sender 256-bit call media key (`kymessages.call_key.v3`, unpadded standard base64)
+ * distributed over Olm + X-Wing (`e2ee_key` signal, spec §7). `gone` names departed peers
+ * guaranteed never to hold a copy of this key.
+ */
+data class CallKey(
+    val roomId: String,
+    val callId: String,
+    val generation: Int,
+    val key: String,
+    val gone: List<String>,
+)
+
 enum class IdentityState {
     NO_IDENTITY,
     UNVERIFIED,
@@ -1469,6 +1488,269 @@ class CryptoEngine private constructor(
         }
     }
 
+    /**
+     * Seals this participant's `kymessages.call_key.v3` call media key over Olm + X-Wing to a
+     * single verified recipient device (spec §7). Returns `null` if the device is not on its
+     * user's final signed list, lacks an X-Wing key, or has no claimable Olm key. Throws
+     * [NotVerifiedException] unless this device is itself verified in the same query.
+     */
+    fun sealCallKey(
+        targetUserId: String,
+        targetDeviceId: String,
+        callKey: CallKey,
+    ): String? = lock.withLock {
+        require(callKey.roomId.isNotEmpty() && callKey.roomId.length <= 128) { "Invalid call key roomId" }
+        require(callKey.callId.isNotEmpty() && callKey.callId.length <= 128) { "Invalid call key callId" }
+        require(callKey.generation >= 0) { "Invalid call key generation" }
+        require(CALL_KEY_REGEX.matches(callKey.key)) { "Invalid call key encoding" }
+        require(callKey.gone.size <= MAX_CALL_GONE && callKey.gone.all { it.isNotEmpty() && it.length <= 64 }) {
+            "Invalid call key gone list"
+        }
+
+        val snap = loadMutableSnapshotLocked()
+        val local = snap.localIdentity ?: throw NotVerifiedException()
+        val ids = if (targetUserId == userId) listOf(userId) else listOf(targetUserId, userId)
+        val batches = queryInBatches(ids)
+        val tenantId = batches.first().tenantId
+
+        val stagedEval = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
+        val contactSights = stagedEval.newMasterPins.filterKeys { it != userId }
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        val masterPriv = E2eeId.masterFromSeed(masterSeed)
+        val syncedCounter = syncPinsLocked(
+            snap = snap,
+            local = local,
+            masterSeed = masterSeed,
+            masterPriv = masterPriv,
+            sights = contactSights,
+        )
+        snap.localIdentity = local.copy(pinsCounter = syncedCounter)
+
+        val evaluation = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
+        val selfTrusted = evaluation.trustedTargets.any {
+            it.userId == userId &&
+                it.deviceId == deviceId &&
+                it.curve25519 == curve25519 &&
+                it.ed25519 == ed25519 &&
+                (it.xwingKey == null || it.xwingKey == xwingPublicBase64)
+        }
+        if (!selfTrusted) throw NotVerifiedException()
+
+        evaluation.commitTo(snap.trustState)
+        val target = evaluation.trustedTargets.firstOrNull { t ->
+            t.userId == targetUserId &&
+                t.deviceId == targetDeviceId &&
+                t.userId !in snap.trustState.pendingChanges &&
+                checkAndPinDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
+        }
+        saveSnapshotLocked(snap)
+
+        // No X-Wing key, no call key: a classical-only copy would be exposed to harvest-now-decrypt-later.
+        val xwingB64 = target?.xwingKey ?: return null
+        openOlmSessions(snap, listOf(target))
+        val found = latestOlmSession(snap, target.curve25519) ?: return null
+        val (storeKey, olm) = found
+        try {
+            val xwPub = XWing.parsePublicKey(E2eeId.decodeBase64(xwingB64))
+            val ref = E2eeId.CallKeyRef(
+                senderUser = userId,
+                senderDevice = deviceId,
+                senderKey = curve25519,
+                recipientUser = target.userId,
+                recipientDevice = target.deviceId,
+                roomId = callKey.roomId,
+                callId = callKey.callId,
+                generation = callKey.generation.toString(),
+            )
+            val sealedKey = E2eeId.encodeBase64(
+                E2eeId.sealCallKey(xwPub, ref, callKey.key.toByteArray(Charsets.UTF_8)),
+            )
+            val payload = JSONObject()
+                .put("type", CALL_KEY_TYPE)
+                .put("sender_user_id", userId)
+                .put("sender_device_id", deviceId)
+                .put("sender_ed25519", ed25519)
+                .put("recipient_user_id", target.userId)
+                .put("recipient_device_id", target.deviceId)
+                .put("recipient_ed25519", target.ed25519)
+                .put(
+                    "content",
+                    JSONObject()
+                        .put("room_id", callKey.roomId)
+                        .put("call_id", callKey.callId)
+                        .put("generation", callKey.generation)
+                        .put("gone", JSONArray(callKey.gone))
+                        .put("sealed_key", sealedKey),
+                )
+            val enc = olm.encrypt(payload.toString())
+            // Persist the Olm ratchet before the signal leaves so a message key is never reused.
+            snap.olmSessions[storeKey] = OlmSessionEntry(olm.pickle(pickleKey), clockMs())
+            saveSnapshotLocked(snap)
+            JSONObject()
+                .put("algorithm", "olm.v1")
+                .put("sender_key", curve25519)
+                .put("sender_device_id", deviceId)
+                .put("type", enc.type)
+                .put("body", enc.ciphertext)
+                .toString()
+        } finally {
+            olm.close()
+        }
+    }
+
+    /**
+     * Opens a `kymessages.call_key.v3` signal sealed by [sealCallKey] (spec §7).
+     * Verifies the sender live against its user's signed device list (no send-time fallback),
+     * persists the Olm ratchet before parsing inner fields, refuses `kymessages.call_key.v2`
+     * with [IncompatibleCallClientException], and opens the X-Wing-sealed key bound to both ends.
+     */
+    fun openCallKey(fromUserId: String, sealed: String): CallKey {
+        val (preKey, callKey) = lock.withLock {
+            val c = try {
+                JSONObject(sealed)
+            } catch (_: Exception) {
+                throw CallKeyException("Malformed call key")
+            }
+            val alg = c.opt("algorithm") as? String
+            val senderKey = c.opt("sender_key") as? String
+            val senderDeviceId = c.opt("sender_device_id") as? String
+            val rawMsgType = c.opt("type")
+            val msgType = if (rawMsgType is Int || rawMsgType is Long) rawMsgType.toInt() else -1
+            val body = c.opt("body") as? String
+            if (alg != "olm.v1" ||
+                senderKey.isNullOrEmpty() || senderKey.length > 64 ||
+                senderDeviceId.isNullOrEmpty() || senderDeviceId.length > 64 ||
+                (msgType != 0 && msgType != 1) ||
+                body.isNullOrEmpty() || body.length > 8192
+            ) {
+                throw CallKeyException("Malformed call key")
+            }
+
+            val snap = loadMutableSnapshotLocked()
+            val ids = listOf(fromUserId)
+            val batches = queryInBatches(ids)
+            val tenantId = batches.first().tenantId
+            val local = snap.localIdentity
+            if (local != null) {
+                val staged = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
+                val contactSights = staged.newMasterPins.filterKeys { it != userId }
+                val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+                val masterPriv = E2eeId.masterFromSeed(masterSeed)
+                val syncedCounter = syncPinsLocked(
+                    snap = snap,
+                    local = local,
+                    masterSeed = masterSeed,
+                    masterPriv = masterPriv,
+                    sights = contactSights,
+                )
+                snap.localIdentity = local.copy(pinsCounter = syncedCounter)
+            }
+            val evaluation = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
+            evaluation.commitTo(snap.trustState)
+            val sender = evaluation.trustedTargets.firstOrNull { t ->
+                t.userId == fromUserId &&
+                    t.deviceId == senderDeviceId &&
+                    t.curve25519 == senderKey &&
+                    t.userId !in snap.trustState.pendingChanges &&
+                    checkAndPinDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
+            }
+            if (sender == null) {
+                saveSnapshotLocked(snap)
+                throw CallKeyException("Call key from an unverified device")
+            }
+
+            val (plaintext, usedPreKey) = try {
+                olmDecrypt(snap, sender.curve25519, msgType, body)
+            } catch (_: Exception) {
+                saveSnapshotLocked(snap)
+                throw CallKeyException("Call key does not open")
+            }
+            saveSnapshotLocked(snap)
+
+            val p = try {
+                JSONObject(plaintext)
+            } catch (_: Exception) {
+                throw CallKeyException("Call key addressed elsewhere")
+            }
+            val pType = p.opt("type") as? String
+            if (pType == CALL_KEY_TYPE_V2) {
+                throw IncompatibleCallClientException(OLD_CALL_CLIENT)
+            }
+            val content = p.opt("content") as? JSONObject
+            if (pType != CALL_KEY_TYPE ||
+                p.opt("sender_user_id") != sender.userId ||
+                p.opt("sender_device_id") != sender.deviceId ||
+                p.opt("sender_ed25519") != sender.ed25519 ||
+                p.opt("recipient_user_id") != userId ||
+                p.opt("recipient_device_id") != deviceId ||
+                p.opt("recipient_ed25519") != ed25519 ||
+                content == null
+            ) {
+                throw CallKeyException("Call key addressed elsewhere")
+            }
+
+            val roomId = content.opt("room_id") as? String
+            val callId = content.opt("call_id") as? String
+            val rawGen = content.opt("generation")
+            val generation = if (rawGen is Int) {
+                rawGen
+            } else if (rawGen is Long && rawGen in 0L..Int.MAX_VALUE.toLong()) {
+                rawGen.toInt()
+            } else {
+                -1
+            }
+            val sealedKey = content.opt("sealed_key") as? String
+            val goneArr = content.opt("gone") as? JSONArray
+            if (roomId.isNullOrEmpty() || roomId.length > 128 ||
+                callId.isNullOrEmpty() || callId.length > 128 ||
+                generation < 0 ||
+                sealedKey.isNullOrEmpty() || sealedKey.length > 8192 ||
+                goneArr == null || goneArr.length() > MAX_CALL_GONE
+            ) {
+                throw CallKeyException("Malformed call key")
+            }
+            val gone = ArrayList<String>(goneArr.length())
+            for (i in 0 until goneArr.length()) {
+                val g = goneArr.opt(i) as? String
+                if (g.isNullOrEmpty() || g.length > 64) {
+                    throw CallKeyException("Malformed call key")
+                }
+                gone += g
+            }
+
+            val ref = E2eeId.CallKeyRef(
+                senderUser = sender.userId,
+                senderDevice = sender.deviceId,
+                senderKey = sender.curve25519,
+                recipientUser = userId,
+                recipientDevice = deviceId,
+                roomId = roomId,
+                callId = callId,
+                generation = generation.toString(),
+            )
+            val keyStr = try {
+                val xwPriv = XWing.fromSeed(E2eeId.decodeBase64(snap.xwingSeedBase64))
+                E2eeId.openCallKey(xwPriv, ref, E2eeId.decodeBase64(sealedKey)).toString(Charsets.UTF_8)
+            } catch (_: Exception) {
+                throw CallKeyException("Call key does not open")
+            }
+            if (!CALL_KEY_REGEX.matches(keyStr)) {
+                throw CallKeyException("Malformed call key")
+            }
+            usedPreKey to CallKey(
+                roomId = roomId,
+                callId = callId,
+                generation = generation,
+                key = keyStr,
+                gone = gone,
+            )
+        }
+        if (preKey) {
+            runCatching { publishKeys() }
+        }
+        return callKey
+    }
+
     fun deleteDeviceAndClear() = lock.withLock {
         server.deleteDevice(deviceId)
         clearSnapshotLocked()
@@ -1871,6 +2153,12 @@ class CryptoEngine private constructor(
     companion object {
         const val ROOM_KEY_TYPE = "kymessages.room_key.v1"
         const val ROOM_KEY_TYPE_V2 = "kymessages.room_key.v2"
+        const val CALL_KEY_TYPE = "kymessages.call_key.v3"
+        const val CALL_KEY_TYPE_V2 = "kymessages.call_key.v2"
+        const val OLD_CALL_CLIENT =
+            "Someone in this call has an older version of the app, so you cannot hear or see each other. They need to update or reload it."
+        private const val MAX_CALL_GONE = 64
+        private val CALL_KEY_REGEX = Regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$")
         const val ROTATE_AFTER_MESSAGES = 100L
         const val ROTATE_AFTER_MS = 7L * 24L * 60L * 60L * 1000L
         private const val KEY_QUERY_BATCH_SIZE = 25

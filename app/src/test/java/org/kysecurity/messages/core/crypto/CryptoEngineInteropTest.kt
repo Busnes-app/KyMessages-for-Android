@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class CryptoEngineInteropTest {
 
-    private class FakeKeyServer(private val tenantId: String = "tenant_interop") {
+    internal class FakeKeyServer(private val tenantId: String = "tenant_interop") {
         private val nextMailId = AtomicLong(1L)
         private val nextPairingNum = AtomicLong(1L)
 

@@ -19,6 +19,13 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven {
+            url = uri("https://jitpack.io")
+            content {
+                // Scoped exclusively to livekit-android's pinned audioswitch fork.
+                includeModule("com.github.davidliu", "audioswitch")
+            }
+        }
     }
 }
 

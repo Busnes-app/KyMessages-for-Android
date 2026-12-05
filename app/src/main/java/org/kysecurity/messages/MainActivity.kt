@@ -1,12 +1,15 @@
 package org.kysecurity.messages
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -52,10 +55,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.ui.AppShell
+import org.kysecurity.messages.ui.CallScreen
 import org.kysecurity.messages.ui.KyMessagesTheme
 import org.kysecurity.messages.ui.SettingsScreen
 import org.kysecurity.messages.ui.SignInScreen
@@ -78,6 +83,50 @@ class MainActivity : ComponentActivity() {
     private var pendingDownloadDescriptor: FileAttachmentDescriptor? = null
     private var pendingDownloadAttachmentId: String? = null
     private var notificationPermissionRequested = false
+    private var inPictureInPicture by mutableStateOf(false)
+    private var showCallScreen by mutableStateOf(true)
+    private var pendingCallLaunch: Pair<String, Boolean>? = null
+    private var pendingEnableVideo = false
+
+    private val callPermissionsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            val pending = pendingCallLaunch
+            val enableVideoAfterGrant = pendingEnableVideo
+            pendingCallLaunch = null
+            pendingEnableVideo = false
+
+            if (pending != null) {
+                val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                if (!micGranted) {
+                    Toast.makeText(this, getString(R.string.call_permission_mic_required), Toast.LENGTH_LONG).show()
+                    return@registerForActivityResult
+                }
+                val camGranted = results[Manifest.permission.CAMERA] == true ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                val wantVideo = pending.second && camGranted
+                if (pending.second && !camGranted) {
+                    Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
+                }
+                startCallWithPermissions(pending.first, wantVideo)
+                return@registerForActivityResult
+            }
+            if (enableVideoAfterGrant) {
+                val camGranted = results[Manifest.permission.CAMERA] == true ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                if (camGranted) {
+                    val app = application as KyMessagesApp
+                    val active = app.signInController.account.value ?: return@registerForActivityResult
+                    lifecycleScope.launch {
+                        val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+                        val mgr = app.callManagerFor(active, engine)
+                        mgr.toggleVideo()
+                    }
+                } else {
+                    Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -139,6 +188,12 @@ class MainActivity : ComponentActivity() {
             outState.putString(STATE_PENDING_DOWNLOAD_ATTACHMENT_ID, id)
         }
         outState.putBoolean(STATE_NOTIFICATION_PERM_REQUESTED, notificationPermissionRequested)
+        outState.putBoolean(STATE_SHOW_CALL_SCREEN, showCallScreen)
+        pendingCallLaunch?.let { (roomId, video) ->
+            outState.putString(STATE_PENDING_CALL_ROOM, roomId)
+            outState.putBoolean(STATE_PENDING_CALL_VIDEO, video)
+        }
+        outState.putBoolean(STATE_PENDING_ENABLE_VIDEO, pendingEnableVideo)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,6 +214,12 @@ class MainActivity : ComponentActivity() {
             }
             pendingDownloadAttachmentId = state.getString(STATE_PENDING_DOWNLOAD_ATTACHMENT_ID)
             notificationPermissionRequested = state.getBoolean(STATE_NOTIFICATION_PERM_REQUESTED, false)
+            showCallScreen = state.getBoolean(STATE_SHOW_CALL_SCREEN, true)
+            val callRoom = state.getString(STATE_PENDING_CALL_ROOM)
+            if (!callRoom.isNullOrBlank()) {
+                pendingCallLaunch = callRoom to state.getBoolean(STATE_PENDING_CALL_VIDEO, false)
+            }
+            pendingEnableVideo = state.getBoolean(STATE_PENDING_ENABLE_VIDEO, false)
         }
 
         val app = application as KyMessagesApp
@@ -266,6 +327,13 @@ class MainActivity : ComponentActivity() {
 
                             is EngineLoadState.Ready -> {
                         val chatEngine = state.engine
+                        val callManager = remember(active.origin, active.userId, active.sessionToken, chatEngine) {
+                            app.callManagerFor(active, chatEngine)
+                        }
+                        val activeCall by callManager.activeCall.collectAsState()
+                        val activeCallsByRoom by callManager.activeCallsByRoom.collectAsState()
+                        val callRenderState by callManager.renderState.collectAsState()
+                        val callError by callManager.callError.collectAsState()
                         val pendingRecoveryKey by app.pendingRecoveryKey.collectAsState()
                         val roomDrafts by app.roomDrafts.collectAsState()
                         val sendingRoomIds by app.sendingRoomIds.collectAsState()
@@ -276,6 +344,15 @@ class MainActivity : ComponentActivity() {
                             null
                         }
                         val currentVisibleRoomId by rememberUpdatedState(visibleRoomId)
+
+                        LaunchedEffect(callError) {
+                            val err = callError ?: return@LaunchedEffect
+                            Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                            callManager.clearError()
+                        }
+                        LaunchedEffect(activeCall != null, showCallScreen) {
+                            updateAutoPipParams(activeCall != null && showCallScreen)
+                        }
                         DisposableEffect(chatEngine) {
                             var refreshJob: Job? = null
                             val unsubscribe = chatEngine.addCacheListener {
@@ -296,7 +373,7 @@ class MainActivity : ComponentActivity() {
                                 refreshJob?.cancel()
                             }
                         }
-                        LaunchedEffect(chatEngine) {
+                        LaunchedEffect(chatEngine, callManager) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                 !notificationPermissionRequested &&
                                 ContextCompat.checkSelfPermission(
@@ -309,25 +386,69 @@ class MainActivity : ComponentActivity() {
                             }
                             withContext(Dispatchers.IO) {
                                 runCatching { chatEngine.crypto.publishKeys() }
+                                runCatching { callManager.ensureSocketConnected() }
                             }
                             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                                 while (isActive) {
                                     withContext(Dispatchers.IO) {
                                         runCatching {
                                             val rooms = chatEngine.syncBootstrap()
+                                            callManager.updateBootstrapCalls(
+                                                chatEngine.lastBootstrapCalls,
+                                                chatEngine.lastBootstrapSfuAvailable,
+                                            )
                                             val unread = rooms.sumOf { it.unreadCount.coerceAtLeast(0) }
                                             app.messageNotifier.showUnreadSummary(unread)
                                         }
                                         val activeRoom = currentVisibleRoomId
                                         if (activeRoom != null) {
                                             runCatching { chatEngine.syncRoomPage(activeRoom, markRead = false) }
+                                            runCatching { callManager.refreshRoomCallState(activeRoom) }
                                         }
                                     }
                                     delay(FOREGROUND_REFRESH_INTERVAL_MS)
                                 }
                             }
                         }
-                        if (showSettings) {
+                        val callSnapshot = activeCall
+                        if (callSnapshot != null && (showCallScreen || inPictureInPicture)) {
+                            val callRoomName = remember(callSnapshot.roomId, chatEngine) {
+                                runCatching {
+                                    chatEngine.cachedRooms().firstOrNull { it.id == callSnapshot.roomId }?.name
+                                }.getOrNull().orEmpty().ifBlank { callSnapshot.roomId }
+                            }
+                            BackHandler(enabled = !inPictureInPicture) {
+                                showCallScreen = false
+                            }
+                            CallScreen(
+                                roomName = callRoomName,
+                                snapshot = callSnapshot,
+                                renderState = callRenderState,
+                                inPictureInPicture = inPictureInPicture,
+                                onToggleAudio = { lifecycleScope.launch { callManager.toggleAudio() } },
+                                onToggleVideo = {
+                                    if (!callSnapshot.video &&
+                                        ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) !=
+                                        PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        pendingEnableVideo = true
+                                        callPermissionsLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                                    } else {
+                                        lifecycleScope.launch { callManager.toggleVideo() }
+                                    }
+                                },
+                                onSwitchCamera = { lifecycleScope.launch { callManager.switchCamera() } },
+                                onToggleSpeakerphone = { callManager.toggleSpeakerphone() },
+                                onToggleProtectIp = { lifecycleScope.launch { callManager.toggleProtectIp() } },
+                                onAllowWithoutE2EE = { lifecycleScope.launch { callManager.allowWithoutE2EE() } },
+                                onEnterPip = { enterCallPictureInPicture() },
+                                onMinimize = { showCallScreen = false },
+                                onLeave = {
+                                    showCallScreen = true
+                                    lifecycleScope.launch { callManager.leaveCall() }
+                                },
+                            )
+                        } else if (showSettings) {
                             SettingsScreen(
                                 account = active,
                                 crypto = chatEngine.crypto,
@@ -361,6 +482,12 @@ class MainActivity : ComponentActivity() {
                                 onBack = { showSettings = false },
                             )
                         } else {
+                            val miniRoomName = remember(callSnapshot?.roomId, chatEngine) {
+                                val rid = callSnapshot?.roomId ?: return@remember ""
+                                runCatching {
+                                    chatEngine.cachedRooms().firstOrNull { it.id == rid }?.name
+                                }.getOrNull().orEmpty().ifBlank { rid }
+                            }
                             AppShell(
                                 account = active,
                                 chatEngine = chatEngine,
@@ -370,6 +497,17 @@ class MainActivity : ComponentActivity() {
                                 onSelectRoom = { selectedRoomId = it },
                                 roomDrafts = roomDrafts,
                                 sendingRoomIds = sendingRoomIds,
+                                activeCallsByRoom = activeCallsByRoom,
+                                minimizedCall = callSnapshot,
+                                minimizedCallRoomName = miniRoomName,
+                                onExpandActiveCall = { showCallScreen = true },
+                                onLeaveActiveCall = {
+                                    showCallScreen = true
+                                    lifecycleScope.launch { callManager.leaveCall() }
+                                },
+                                onStartCall = { roomId, video ->
+                                    requestStartCall(roomId, video)
+                                },
                                 onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(rid, draft) },
                                 onSendTextMessage = { rid, text, replyId ->
                                     app.sendRoomTextMessage(chatEngine, rid, text, replyId)
@@ -378,6 +516,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = {
                                     showSettings = false
+                                    showCallScreen = true
                                     destination = TopDestination.CHATS
                                     selectedRoomId = null
                                     app.messageNotifier.showUnreadSummary(0)
@@ -411,6 +550,68 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPictureInPicture = isInPictureInPictureMode
+    }
+
+    private fun updateAutoPipParams(enabled: Boolean) {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        runCatching {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(9, 16))
+                .setAutoEnterEnabled(enabled)
+                .build()
+            setPictureInPictureParams(params)
+        }
+    }
+
+    private fun enterCallPictureInPicture() {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        runCatching {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(9, 16))
+                .setAutoEnterEnabled(true)
+                .build()
+            enterPictureInPictureMode(params)
+        }
+    }
+
+    private fun requestStartCall(roomId: String, video: Boolean) {
+        val needed = ArrayList<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            needed += Manifest.permission.RECORD_AUDIO
+        }
+        if (video &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            needed += Manifest.permission.CAMERA
+        }
+        if (needed.isNotEmpty()) {
+            pendingCallLaunch = roomId to video
+            callPermissionsLauncher.launch(needed.toTypedArray())
+            return
+        }
+        startCallWithPermissions(roomId, video)
+    }
+
+    private fun startCallWithPermissions(roomId: String, video: Boolean) {
+        val app = application as KyMessagesApp
+        val active = app.signInController.account.value ?: return
+        showCallScreen = true
+        lifecycleScope.launch {
+            val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+            val mgr = app.callManagerFor(active, engine)
+            mgr.startOrJoinCall(roomId = roomId, video = video)
         }
     }
 
@@ -512,6 +713,10 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_UPLOAD_REPLY = "pending_upload_reply"
         const val STATE_PENDING_DOWNLOAD_ATTACHMENT_ID = "pending_download_attachment_id"
         const val STATE_NOTIFICATION_PERM_REQUESTED = "notification_perm_requested"
+        const val STATE_SHOW_CALL_SCREEN = "show_call_screen"
+        const val STATE_PENDING_CALL_ROOM = "pending_call_room"
+        const val STATE_PENDING_CALL_VIDEO = "pending_call_video"
+        const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }
 }

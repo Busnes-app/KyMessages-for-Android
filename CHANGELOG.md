@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- End-to-end encrypted 1:1 and group voice & video calls using LiveKit `FrameCryptor` (`io.livekit:livekit-android:2.31.0`) for both LiveKit SFU and P2P calls, post-quantum `kymessages.call_key.v3` (X-Wing inside Olm) key exchange with departure barrier, explicit `v2` client refusal, per-call guest consent boundary, Hide IP relay escalation, Picture-in-Picture, active-call mini-bar, and unexported foreground call service.
 - Link the private vulnerability reporting form from the security policy.
 
 - Initial Android scaffold (`org.kysecurity.messages`) with `play` (Krotri Chat), `github`, and `fdroid` (KyMessages) brand flavors.
