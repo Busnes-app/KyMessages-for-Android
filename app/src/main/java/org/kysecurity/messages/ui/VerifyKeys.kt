@@ -54,13 +54,16 @@ fun VerifyKeysDialog(chat: ChatSession, roomId: String, onDismiss: () -> Unit) {
     var error by remember(roomId) { mutableStateOf<String?>(null) }
     var busy by remember(roomId) { mutableStateOf(false) }
     var tick by remember(roomId) { mutableIntStateOf(0) }
+    // A failed load shows only the error and Retry, never "nobody else is in this chat".
+    var loadError by remember(roomId) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(chat, roomId, tick) {
-        members = try {
-            withContext(Dispatchers.IO) { chat.roomContactKeys(roomId) }
+        try {
+            members = withContext(Dispatchers.IO) { chat.roomContactKeys(roomId) }
+            loadError = null
         } catch (e: Exception) {
-            error = e.message ?: "Could not load keys."
-            emptyList()
+            members = null
+            loadError = e.message ?: "Could not load keys."
         }
     }
 
@@ -73,7 +76,12 @@ fun VerifyKeysDialog(chat: ChatSession, roomId: String, onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val list = members
+                val failed = loadError
                 when {
+                    failed != null -> {
+                        Text(failed, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { contentDescription = failed })
+                        OutlinedButton(onClick = { loadError = null; tick++ }) { Text(stringResource(R.string.chat_engine_retry)) }
+                    }
                     list == null -> Text(stringResource(R.string.verify_keys_loading))
                     list.isEmpty() -> Text(stringResource(R.string.verify_keys_nobody))
                     else -> for (m in list) {
