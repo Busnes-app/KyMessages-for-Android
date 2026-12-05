@@ -128,9 +128,9 @@ private fun ContactKeyPanel(m: RoomContactKey, enabled: Boolean, onMark: (Boolea
                 modifier = Modifier.testTag("verify-state-${m.userId}"),
             )
             Text(stringResource(R.string.verify_keys_safety_number), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            // Twelve groups of five, four to a line, as people read them out.
+            // Twelve groups of five, three to a line (four lines), as people read them out; fits a phone.
             Text(
-                text = key.safetyNumber.split(" ").chunked(4).joinToString("\n") { it.joinToString("  ") },
+                text = key.safetyNumber.split(" ").chunked(3).joinToString("\n") { it.joinToString("  ") },
                 fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
