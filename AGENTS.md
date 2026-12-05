@@ -8,7 +8,7 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 
 - Application ID `org.kysecurity.messages` (fixed; never rename).
 - Channel build flavors:
-  - `play`: Krotri Chat (launcher label `Chat`, default theme `heather-pair`, operator line `"Krotri is operated by busnes.app LLC. Built on Ky Technologies."`).
+  - `play`: Krotri Chat (launcher label `Chat`, default theme `heather-pair`, operator line `"Krotri, built on Ky Technologies."`).
   - `github` and `fdroid`: KyMessages (launcher label `KyMessages`, default theme `busnes-pair`, operator line `"Built on Ky Technologies."`).
 - Brand build metadata lives in `app/brand-build.json` and `app/brand-build-krotri.json` (generated from `ky-ui`), with Play-only palette and Krotri launcher icons in `app/src/play/res/`, Krotri Google Play store art in `store/play/en-US/images/` (`icon.png`, `featureGraphic.png`), Ky arch launcher icons in `app/src/main/res/`, and Ky F-Droid metadata in `fastlane/metadata/android/en-US/`.
 

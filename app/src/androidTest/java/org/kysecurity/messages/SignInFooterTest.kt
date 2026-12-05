@@ -85,9 +85,8 @@ class SignInFooterTest {
                         ?.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
                     layout = operatorLineLayout(a)
                 }
-                // Krotri's line overflows 360dp even at 8sp with font scale 2, so it wraps once, at 8sp; Ky's shorter line still fits.
-                assertEquals("operator line rows", if (krotri) 2 else 1, layout.lineCount)
-                if (krotri) assertEquals(8f, layout.layoutInput.style.fontSize.value, 0.01f)
+                // Both lines ("Krotri, built on Ky Technologies." since 5 Dec) fit 360dp at font scale 2 by 8sp, so neither wraps.
+                assertEquals("operator line rows", 1, layout.lineCount)
                 // Every character laid out, no row cut off below, no row wider than the text node.
                 // (hasVisualOverflow is not usable: a centred line narrower than the box reports width overflow.)
                 assertEquals("operator line is cut short", BuildConfig.OPERATOR_LINE.length, layout.getLineEnd(layout.lineCount - 1))
@@ -95,8 +94,8 @@ class SignInFooterTest {
                 for (i in 0 until layout.lineCount) {
                     assertTrue("operator line row $i is clipped", layout.getLineRight(i) - layout.getLineLeft(i) <= layout.size.width + 0.5f)
                 }
-                // Owner, 4 Dec: "busnes.app" and "LLC" never on two lines; nor "Ky" and "Technologies".
-                for (phrase in listOfNotNull("busnes.app\u00a0LLC".takeIf { krotri }, "Ky\u00a0Technologies")) {
+                // Owner, 4 Dec: "Ky" and "Technologies" never on two lines.
+                for (phrase in listOf("Ky\u00a0Technologies")) {
                     val start = BuildConfig.OPERATOR_LINE.indexOf(phrase)
                     assertTrue("\"$phrase\" is not in the operator line", start >= 0)
                     assertEquals("\"$phrase\" splits across rows", layout.getLineForOffset(start), layout.getLineForOffset(start + phrase.length - 1))
