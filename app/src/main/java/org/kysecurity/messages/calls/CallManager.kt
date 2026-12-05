@@ -364,15 +364,11 @@ class CallManager internal constructor(
                     return@withLock
                 }
 
-                coord.start(joinResp, InitialCallMedia(audio = true, video = video, protectIp = protectIp))
-                synchronized(callStateLock) {
-                    if (!closed && callEpoch.get() == myEpoch && coordinator === coord && startupBufferEpoch == myEpoch) {
-                        startupBufferRoomId = null
-                        while (startupBufferedEvents.isNotEmpty()) {
-                            deliverEventToCoordinator(coord, startupBufferedEvents.removeFirst())
-                        }
-                    }
-                }
+                coord.start(
+                    joinResp = joinResp,
+                    initialMedia = InitialCallMedia(audio = true, video = video, protectIp = protectIp),
+                    onIdentityReady = { drainStartupBuffer(myEpoch, coord) },
+                )
                 if (closed || callEpoch.get() != myEpoch) {
                     withContext(NonCancellable) {
                         runCatching { coord.abortImmediately() }
@@ -384,6 +380,10 @@ class CallManager internal constructor(
                             runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                         }
                     }
+                } else if (coord.isDisposed()) {
+                    cleanupEndedCallLocked()
+                } else {
+                    drainStartupBuffer(myEpoch, coord)
                 }
             } catch (e: Throwable) {
                 withContext(NonCancellable) {
@@ -560,18 +560,26 @@ class CallManager internal constructor(
         }
     }
 
+    private fun drainStartupBuffer(expectedEpoch: Long, target: CallSessionCoordinator) {
+        synchronized(callStateLock) {
+            if (!closed && callEpoch.get() == expectedEpoch && coordinator === target && startupBufferEpoch == expectedEpoch) {
+                startupBufferRoomId = null
+                while (startupBufferedEvents.isNotEmpty()) {
+                    deliverEventToCoordinator(target, startupBufferedEvents.removeFirst())
+                }
+            }
+        }
+    }
+
     private fun routeCallEvent(roomId: String, event: CallWireEvent) {
-        val target = synchronized(callStateLock) {
+        synchronized(callStateLock) {
             if (startupBufferRoomId != null) {
                 if (roomId == startupBufferRoomId && startupBufferedEvents.size < 256) {
                     startupBufferedEvents.addLast(event)
                 }
-                null
-            } else {
-                coordinator
+                return
             }
-        }
-        if (target != null) {
+            val target = coordinator ?: return
             deliverEventToCoordinator(target, event)
         }
     }

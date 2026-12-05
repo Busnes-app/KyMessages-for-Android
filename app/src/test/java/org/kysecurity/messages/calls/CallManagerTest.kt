@@ -652,4 +652,92 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun serverEndedCallDuringBlockedSfuStartupAbortsHandshakeAndEndsCall() = runBlocking {
+        val blockSfu = CompletableDeferred<Unit>()
+        val sfuStarted = CompletableDeferred<Unit>()
+        val fakeBackend = FakeBackend(blockSfu = blockSfu, sfuStarted = sfuStarted)
+        val foregroundEvents = CopyOnWriteArrayList<Boolean>()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, sfuAvailable = true, iceServers = emptyList())
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_blocked_sfu",
+                roomId = roomId,
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok_blocked",
+                livekitRoom = "r1",
+                peers = listOf(alicePeer()),
+            )
+
+            override fun leaveCall(roomId: String) = Unit
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { fakeBackend },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { active, _ -> foregroundEvents += active },
+        )
+        try {
+            val joinJob = launch(Dispatchers.Default) {
+                manager.startOrJoinCall(roomId = "room_sfu_end", video = true)
+            }
+            withTimeout(5_000L) { sfuStarted.await() }
+            assertEquals("call_blocked_sfu", manager.activeCall.value?.callId)
+
+            // Server terminates the call while connectSfu() is still blocked.
+            // Because startup events drain as soon as call identity is initialized, this must
+            // reach CallSessionCoordinator.preValidateAndRevokeOnCallState() immediately and
+            // cancel the stalled SFU handshake without waiting for blockSfu.
+            manager.dispatchSharedEventForTest(
+                CallWireEvent.CallStateEvent(
+                    roomId = "room_sfu_end",
+                    state = CallState(
+                        callId = "call_blocked_sfu",
+                        roomId = "room_sfu_end",
+                        active = false,
+                        mode = CallMode.SFU_LIVEKIT,
+                        epoch = 1,
+                        sfuSticky = true,
+                        sfuAvailable = true,
+                        livekitUrl = "wss://lk.example",
+                        ended = true,
+                        peers = emptyList(),
+                    ),
+                ),
+            )
+
+            withTimeout(5_000L) { joinJob.join() }
+
+            assertTrue("Blocked SFU handshake must be cancelled on server call termination", fakeBackend.sfuCancelled.get() >= 1)
+            assertTrue("Immediate capture stop must run on server call termination", fakeBackend.immediateStops.get() >= 1)
+            assertTrue("Backend must be closed when startup terminates", fakeBackend.closes.get() >= 1)
+            assertNull("Active call UI state must clear immediately", manager.activeCall.value)
+            assertNull("Server-ended call must not surface a startup error banner", manager.callError.value)
+            assertEquals("Foreground call service must stop", false, foregroundEvents.lastOrNull())
+        } finally {
+            blockSfu.complete(Unit)
+            manager.close()
+        }
+    }
 }

@@ -319,7 +319,13 @@ class CallSessionCoordinator(
         }
     }
 
-    suspend fun start(joinResp: CallJoinResponse, initialMedia: InitialCallMedia) = runBoundToCoordinator {
+    fun isDisposed(): Boolean = stateLock.withLock { disposed }
+
+    suspend fun start(
+        joinResp: CallJoinResponse,
+        initialMedia: InitialCallMedia,
+        onIdentityReady: () -> Unit = {},
+    ) = runBoundToCoordinator {
         transitionMutex.withLock {
             if (stateLock.withLock { disposed }) return@withLock
             var effectiveJoin = joinResp
@@ -374,6 +380,8 @@ class CallSessionCoordinator(
             }
             syncPeersMeta(effectiveJoin.peers)
             emit()
+            onIdentityReady()
+            if (stateLock.withLock { disposed }) return@withLock
 
             try {
                 if (hasRelayAccess) {
