@@ -3581,4 +3581,171 @@ class CallSessionCoordinatorTest {
             protectedCoord.dispose()
         }
     }
+
+    @Test
+    fun duplicateSfuMigrationDoesNotRevokeSubsequentlyJoinedPeer() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val crypto = FakeCallCrypto()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = crypto,
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_dup_sfu_mig",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+
+            val epoch2SfuMig = CallMigratePayload(
+                callId = "call_dup_sfu_mig",
+                roomId = "room_1",
+                epoch = 2,
+                targetMode = CallMode.SFU_LIVEKIT,
+                reason = "escalating",
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok_epoch2",
+                livekitRoom = "r1",
+                iceServers = emptyList(),
+                peers = listOf(peer("alice", "Alice")),
+            )
+            coord.handleMigrateSync(epoch2SfuMig)
+            assertEquals(CallMode.SFU_LIVEKIT, coord.currentSnapshot().mode)
+            assertEquals(1, media.sfuConnects.size)
+
+            val droppedPeers = CopyOnWriteArrayList<String>()
+            var suspendCount = 0
+            val sink = object : CallKeySink {
+                override fun setSendKey(index: Int, rawCallKey: ByteArray) = Unit
+                override fun suspendSend() {
+                    suspendCount++
+                }
+                override fun setPeerKey(peerId: String, index: Int, rawCallKey: ByteArray) = Unit
+                override fun dropPeer(peerId: String) {
+                    droppedPeers += peerId
+                }
+            }
+            val fanout = requireNotNull(media.attachedFanout) { "Expected KeyFanout attached on E2EE SFU call" }
+            fanout.attach(sink)
+
+            // Bob joins at epoch 2 after the SFU migration has already been applied.
+            coord.handleCallStateSync(
+                CallState(
+                    callId = "call_dup_sfu_mig",
+                    roomId = "room_1",
+                    active = true,
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 2,
+                    sfuSticky = true,
+                    sfuAvailable = true,
+                    livekitUrl = "wss://lk.example",
+                    ended = false,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+                ),
+            )
+            assertEquals(setOf("alice", "bob"), coord.currentSnapshot().tiles.map { it.id }.toSet())
+
+            val suspendsBefore = suspendCount
+            val dropsBefore = droppedPeers.size
+            val revokesBefore = media.revokedP2PPeers.size
+
+            // Redeliver the already-applied epoch-2 SFU migration without Bob: prevalidation MUST
+            // ignore the duplicate instead of revoking Bob's keys or P2P link.
+            coord.handleMigrateSync(epoch2SfuMig)
+
+            // Also verify an incomplete SFU migration (blank token) that applyMigration ignores
+            // does not pre-revoke Bob.
+            coord.handleMigrateSync(
+                epoch2SfuMig.copy(
+                    epoch = 3,
+                    livekitToken = null,
+                ),
+            )
+
+            assertEquals("Duplicate/incomplete SFU migration must not revoke Bob's P2P link", revokesBefore, media.revokedP2PPeers.size)
+            assertEquals("Duplicate/incomplete SFU migration must not drop Bob's call key", dropsBefore, droppedPeers.size)
+            assertEquals("Duplicate/incomplete SFU migration must not suspend local send key", suspendsBefore, suspendCount)
+            assertEquals(
+                "Bob must remain in the call roster after duplicate SFU migration",
+                setOf("alice", "bob"),
+                coord.currentSnapshot().tiles.map { it.id }.toSet(),
+            )
+            assertEquals("Duplicate SFU migration must not reconnect SFU", 1, media.sfuConnects.size)
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun sharedSocketReconnectFailurePreservesWorkingP2PConnection() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            rejoin = { _, _, _, _ -> throw IllegalStateException("HTTP 503 temporary outage") },
+            onChange = {},
+        )
+        try {
+            val join = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_p2p_rejoin_fail",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(join, InitialCallMedia(audio = true, video = false))
+            assertEquals(CallMode.P2P_MESH, coord.currentSnapshot().mode)
+            assertEquals(0, media.p2pCloses)
+
+            // Transient REST rejoin failure during shared-socket reconnect must keep the
+            // working P2P seat and connections alive instead of tearing them down.
+            coord.handleSharedSocketReconnect()
+
+            val snap = coord.currentSnapshot()
+            assertEquals("Transient rejoin failure must not close working P2P links", 0, media.p2pCloses)
+            assertEquals("Transient rejoin failure must not disconnect SFU", 0, media.sfuDisconnects)
+            assertEquals("Working P2P mode must be preserved", CallMode.P2P_MESH, snap.mode)
+            assertEquals(
+                "Active P2P roster must remain intact",
+                setOf("alice", "bob"),
+                snap.tiles.map { it.id }.toSet(),
+            )
+            assertTrue(
+                "Expected direct-connection preservation notice, got '${snap.notice}'",
+                snap.notice.contains("keeping direct connection"),
+            )
+        } finally {
+            coord.dispose()
+        }
+    }
 }

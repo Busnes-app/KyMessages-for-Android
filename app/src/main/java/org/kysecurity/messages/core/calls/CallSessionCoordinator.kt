@@ -470,6 +470,10 @@ class CallSessionCoordinator(
                 null
             }
         }
+        val prevP2P = stateLock.withLock {
+            mode == CallMode.P2P_MESH && mediaReady
+        }
+        var acceptedRejoin = false
         try {
             cancelPendingP2PStepDown(closeP2P = prevRelay != null)
             stateLock.withLock {
@@ -503,6 +507,7 @@ class CallSessionCoordinator(
                     throw IllegalStateException("Relay credentials missing on rejoin")
                 }
             }
+            acceptedRejoin = true
             val effectiveMode = if (hasRelayAccess) CallMode.SFU_LIVEKIT else CallMode.P2P_MESH
             if (!sameP2PSeat && !hasRelayAccess) {
                 media.closeAllP2P()
@@ -570,7 +575,9 @@ class CallSessionCoordinator(
             }
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
-                runCatching { media.closeAllP2P() }
+                if (acceptedRejoin || !prevP2P) {
+                    runCatching { media.closeAllP2P() }
+                }
                 if (prevRelay == null || !media.isSfuConnected()) {
                     disconnectSfuInternal()
                 }
@@ -590,6 +597,16 @@ class CallSessionCoordinator(
                     protectIpPending = false
                     notice = "Signalling reconnected, but relay refresh failed — keeping current connection."
                 }
+            } else if (!acceptedRejoin && prevP2P) {
+                // Keep the already-working P2P seat and links live when the signalling refresh
+                // fails before a replacement join response is accepted.
+                val revertProtectIp = stateLock.withLock {
+                    val wasPending = protectIpPending
+                    protectIpPending = false
+                    notice = "Signalling reconnected, but session refresh failed — keeping direct connection."
+                    wasPending
+                }
+                if (revertProtectIp) sendMediaUpdate()
             } else {
                 media.closeAllP2P()
                 disconnectSfuInternal()
@@ -803,6 +820,10 @@ class CallSessionCoordinator(
         stateLock.withLock {
             if (disposed || mig.roomId != roomId) return
             if (callId.isEmpty() || mig.callId != callId || mig.epoch < epoch) return
+            if (mig.targetMode == CallMode.SFU_LIVEKIT) {
+                if (mig.livekitUrl.isNullOrBlank() || mig.livekitToken.isNullOrBlank()) return
+                if (mode == CallMode.SFU_LIVEKIT && sfuConnected && mig.epoch <= appliedSfuEpoch) return
+            }
             val incomingByPeer = mig.peers.associateBy { it.peerKey }
             val departed = LinkedHashSet<String>()
             for ((pid, prev) in peersMeta) {
