@@ -70,7 +70,7 @@ import org.kysecurity.messages.R
 import org.kysecurity.messages.RoomComposerDraft
 import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.chat.CachedMessage
-import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.chat.ChatSession
 import org.kysecurity.messages.core.chat.DecryptState
 import org.kysecurity.messages.core.chat.DirectoryUser
 import org.kysecurity.messages.core.chat.ReadAckResult
@@ -81,7 +81,7 @@ import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatsTabContent(
-    chatEngine: ChatEngine,
+    chatEngine: ChatSession,
     selectedRoomId: String?,
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
@@ -378,7 +378,7 @@ private fun NewChatDialog(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RoomConversationScreen(
-    chatEngine: ChatEngine,
+    chatEngine: ChatSession,
     roomId: String,
     roomName: String,
     composerDraft: RoomComposerDraft,

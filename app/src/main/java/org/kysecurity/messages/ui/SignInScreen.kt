@@ -81,7 +81,8 @@ fun SignInScreen(
     onBrowserSsoOpened: () -> Unit,
     onPasswordSignIn: (origin: String, username: String, password: CharArray) -> Unit,
     onSubmitMfa: (code: String, isRecoveryCode: Boolean) -> Unit,
-    onPairDevice: (PairPayload) -> Unit,
+    onSubmitManualPairing: (String) -> Unit,
+    onEnterDemo: () -> Unit,
 ) {
     val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
     var selectedTab by rememberSaveable { mutableStateOf(defaultTab) }
@@ -228,6 +229,18 @@ fun SignInScreen(
                                 ) {
                                     Text(stringResource(R.string.signin_open_sso, BuildConfig.ACCOUNT_BRAND_NAME))
                                 }
+                                if (BuildConfig.DEFAULT_HOSTED) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            clearErrors()
+                                            selectedTab = SignInTab.PAIR
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.signin_enter_code))
+                                    }
+                                }
                                 OutlinedButton(
                                     onClick = {
                                         clearErrors()
@@ -240,6 +253,18 @@ fun SignInScreen(
                                     Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
                                     Spacer(modifier = Modifier.widthIn(min = 8.dp))
                                     Text(stringResource(R.string.signin_scan_qr))
+                                }
+                                if (BuildConfig.DEFAULT_HOSTED) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            clearErrors()
+                                            onEnterDemo()
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.signin_try_demo))
+                                    }
                                 }
                             }
 
@@ -563,21 +588,36 @@ fun SignInScreen(
                                     value = pairPayloadText,
                                     onValueChange = { pairPayloadText = it },
                                     enabled = !busy,
-                                    label = { Text(stringResource(R.string.signin_pair_payload_label)) },
-                                    placeholder = { Text(stringResource(R.string.signin_pair_payload_placeholder)) },
+                                    label = {
+                                        Text(
+                                            stringResource(
+                                                if (BuildConfig.DEFAULT_HOSTED) {
+                                                    R.string.signin_enter_code
+                                                } else {
+                                                    R.string.signin_pair_payload_label
+                                                },
+                                            ),
+                                        )
+                                    },
+                                    placeholder = {
+                                        Text(
+                                            stringResource(
+                                                if (BuildConfig.DEFAULT_HOSTED) {
+                                                    R.string.signin_pair_code_placeholder
+                                                } else {
+                                                    R.string.signin_pair_payload_placeholder
+                                                },
+                                            ),
+                                        )
+                                    },
                                     minLines = 2,
                                     maxLines = 4,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                                 Button(
                                     onClick = {
-                                        val parsed = PairPayload.parse(pairPayloadText)
-                                        if (parsed == null) {
-                                            localError = "Enter a valid HTTPS pairing QR payload or kymessages://pair link."
-                                            return@Button
-                                        }
                                         clearErrors()
-                                        onPairDevice(parsed)
+                                        onSubmitManualPairing(pairPayloadText)
                                     },
                                     enabled = !busy && pairPayloadText.isNotBlank(),
                                     modifier = Modifier.fillMaxWidth(),

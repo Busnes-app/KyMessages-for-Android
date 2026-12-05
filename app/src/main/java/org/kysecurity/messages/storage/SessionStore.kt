@@ -9,7 +9,7 @@ import org.kysecurity.messages.ui.Themes
 import java.io.File
 import java.nio.charset.StandardCharsets
 
-enum class AuthMode { SESSION, PAIRED_DEVICE }
+enum class AuthMode { SESSION, PAIRED_DEVICE, DEMO }
 
 data class StoredAccount(
     val origin: String,
@@ -39,10 +39,12 @@ class SessionStore(context: Context) {
             } finally {
                 raw.fill(0)
             }
+            val mode = AuthMode.valueOf(json.getString("authMode"))
+            if (mode == AuthMode.DEMO) return null
             StoredAccount(
                 origin = json.getString("origin"),
                 pin = json.optString("pin", "").ifBlank { null },
-                authMode = AuthMode.valueOf(json.getString("authMode")),
+                authMode = mode,
                 userId = json.optString("userId", ""),
                 username = json.optString("username", ""),
                 displayName = json.optString("displayName", ""),
@@ -58,6 +60,7 @@ class SessionStore(context: Context) {
 
     @Synchronized
     fun save(account: StoredAccount) {
+        require(account.authMode != AuthMode.DEMO) { "Demo sessions must never be persisted." }
         val json = JSONObject()
             .put("origin", account.origin)
             .put("pin", account.pin ?: "")

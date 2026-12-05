@@ -11,9 +11,16 @@ import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.LoginOutcome
+import org.kysecurity.messages.core.ManualPairRejection
+import org.kysecurity.messages.core.ManualPairRoute
+import org.kysecurity.messages.core.ManualPairRouter
 import org.kysecurity.messages.core.PairPayload
+import org.kysecurity.messages.core.ReviewExchangeResult
+import org.kysecurity.messages.core.ReviewFailure
+import org.kysecurity.messages.core.ReviewPairing
 import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.VerifiedPairing
+import org.kysecurity.messages.core.chat.DemoChat
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -32,6 +39,10 @@ class SignInController(
     private val loadSession: () -> StoredAccount?,
     private val saveSession: (StoredAccount) -> Unit,
     private val clearSession: () -> Unit,
+    private val clearDemoState: () -> Unit = {},
+    private val reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
+    private val reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
+    private val allowLoopbackReviewHttp: Boolean = false,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) {
@@ -66,6 +77,7 @@ class SignInController(
      */
     fun validateRestoredSession() {
         val restored = _account.value ?: return
+        if (restored.authMode == AuthMode.DEMO) return
         if (restored.sessionToken.isBlank()) {
             runCatching { clearSession() }
             _account.value = null
@@ -164,6 +176,81 @@ class SignInController(
         }
     }
 
+    fun enterDemo() {
+        if (_busy.value) return
+        _error.value = null
+        _pendingMfa.value = null
+        _awaitingSsoPair.value = false
+        pendingPairing = null
+        clearDemoState()
+        _account.value = StoredAccount(
+            origin = DemoChat.DEMO_ORIGIN,
+            pin = null,
+            authMode = AuthMode.DEMO,
+            userId = DemoChat.DEMO_USER_ID,
+            username = DemoChat.DEMO_USERNAME,
+            displayName = DemoChat.DEMO_DISPLAY_NAME,
+            role = DemoChat.DEMO_ROLE,
+            orgId = "",
+            sessionToken = "",
+            deviceName = DemoChat.DEMO_DEVICE_NAME,
+        )
+    }
+
+    fun submitManualPairing(raw: String, deviceName: String = "Android") {
+        if (_busy.value) return
+        when (val route = ManualPairRouter.route(raw, reviewPairUrl, reviewAppOrigin, allowLoopbackReviewHttp)) {
+            is ManualPairRoute.Rejected -> {
+                _error.value = when (route.reason) {
+                    ManualPairRejection.EMPTY -> "Enter a pairing code or link."
+                    ManualPairRejection.MALFORMED_REVIEW_CODE ->
+                        "Pairing code must start with KR- followed by at least 20 valid characters."
+                    ManualPairRejection.REVIEW_UNAVAILABLE ->
+                        "Review pairing codes are not supported in this build."
+                    ManualPairRejection.DEMO_ORIGIN_REQUIRES_REVIEW_CODE ->
+                        "Enter a KR- review code to pair with the demo server."
+                    ManualPairRejection.INVALID_PAIR_PAYLOAD ->
+                        "Enter a valid HTTPS pairing QR payload or kymessages://pair link."
+                }
+            }
+            is ManualPairRoute.Normal -> pairDevice(route.payload, deviceName)
+            is ManualPairRoute.Review -> pairWithReviewCode(route, deviceName)
+        }
+    }
+
+    private fun pairWithReviewCode(route: ManualPairRoute.Review, deviceName: String) {
+        if (_busy.value) return
+        _busy.value = true
+        _error.value = null
+        scope.launch(ioDispatcher) {
+            try {
+                when (val exchanged = ReviewPairing.exchange(route, authApi, allowLoopbackReviewHttp)) {
+                    is ReviewExchangeResult.Failed -> {
+                        _error.value = when (exchanged.reason) {
+                            ReviewFailure.INVALID_CODE -> "Pairing code was not recognized or has expired."
+                            ReviewFailure.ORIGIN_MISMATCH -> "Server returned an unexpected pairing target."
+                            ReviewFailure.INVALID_RESPONSE -> "Server returned an invalid pairing response."
+                            ReviewFailure.UNREACHABLE -> "Could not reach the pairing service. Try again."
+                        }
+                    }
+                    is ReviewExchangeResult.Ready -> {
+                        val payload = exchanged.payload
+                        val verified = authApi.verifyPairing(payload, deviceName).also {
+                            pendingPairing = payload to it
+                        }
+                        val session = authApi.completePairing(verified)
+                        commitSession(session)
+                        pendingPairing = null
+                    }
+                }
+            } catch (e: Exception) {
+                _error.value = e.message ?: "Device pairing failed."
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
     fun pairDevice(payload: PairPayload, deviceName: String = "Android") {
         if (_busy.value) return
         _busy.value = true
@@ -189,12 +276,16 @@ class SignInController(
 
     fun signOut() {
         val previous = _account.value
-        clearSession()
         _account.value = null
         _awaitingSsoPair.value = false
         _pendingMfa.value = null
         pendingPairing = null
         _error.value = null
+        if (previous?.authMode == AuthMode.DEMO) {
+            clearDemoState()
+            return
+        }
+        clearSession()
         if (previous != null && previous.sessionToken.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {

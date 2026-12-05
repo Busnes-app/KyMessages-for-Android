@@ -42,12 +42,12 @@ private data class SyncWriteResult(
  * on-device search with server freshness pruning, and zero-plaintext unread notification checks.
  */
 class ChatEngine(
-    val userId: String,
+    override val userId: String,
     private val chatApi: ChatServerClient,
     val crypto: CryptoEngine,
     private val storage: ChatStorage,
     private val cacheLock: ReentrantLock = ReentrantLock(),
-) {
+) : ChatSession {
     private val closed = AtomicBoolean(false)
     private var cachedSnapshot: ChatSnapshot? = null
     private val cacheListeners = CopyOnWriteArrayList<() -> Unit>()
@@ -87,7 +87,7 @@ class ChatEngine(
      * Registers a listener invoked after any committed local cache update (sync, send, upload,
      * edit, delete, or search prune). Returns an unsubscribe callback.
      */
-    fun addCacheListener(listener: () -> Unit): () -> Unit {
+    override fun addCacheListener(listener: () -> Unit): () -> Unit {
         cacheListeners += listener
         return { cacheListeners.remove(listener) }
     }
@@ -145,7 +145,7 @@ class ChatEngine(
         return result
     }
 
-    fun syncBootstrap(): List<RoomSummary> {
+    override fun syncBootstrap(): List<RoomSummary> {
         // Drain any pending to-device room keys before updating room summaries.
         runCatching { crypto.receiveToDevice() }
         val myBootstrapGen = bootstrapGeneration.incrementAndGet()
@@ -199,9 +199,9 @@ class ChatEngine(
         return rooms
     }
 
-    fun listDirectoryUsers(): List<DirectoryUser> = chatApi.listUsers()
+    override fun listDirectoryUsers(): List<DirectoryUser> = chatApi.listUsers()
 
-    fun createChannel(name: String, topic: String = "", isPrivate: Boolean = false, memberIds: List<String> = emptyList()): RoomSummary {
+    override fun createChannel(name: String, topic: String, isPrivate: Boolean, memberIds: List<String>): RoomSummary {
         val created = chatApi.createChannel(name, topic, isPrivate, memberIds)
         withCacheWrite(dirtyRoomIds = emptySet()) { snap ->
             localRoomCreations[created.id] = roomMutationVersion.incrementAndGet()
@@ -210,7 +210,7 @@ class ChatEngine(
         return created
     }
 
-    fun startDm(targetUserId: String): RoomSummary {
+    override fun startDm(targetUserId: String): RoomSummary {
         require(targetUserId.isNotBlank()) { "Target user ID cannot be empty." }
         val dm = chatApi.getOrCreateDm(targetUserId)
         if (dm.kind != "dm") {
@@ -230,13 +230,13 @@ class ChatEngine(
         return dm
     }
 
-    fun cachedRooms(): List<RoomSummary> = withCacheRead { it.rooms.values.toList() }
+    override fun cachedRooms(): List<RoomSummary> = withCacheRead { it.rooms.values.toList() }
 
-    fun cachedMessages(roomId: String): List<CachedMessage> = withCacheRead { snap ->
+    override fun cachedMessages(roomId: String): List<CachedMessage> = withCacheRead { snap ->
         snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
     }
 
-    fun cachedRoomPage(roomId: String): RoomSyncPage = withCacheRead { snap ->
+    override fun cachedRoomPage(roomId: String): RoomSyncPage = withCacheRead { snap ->
         val msgs = snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
         val oldestBoundary = snap.oldestSyncedSeqByRoom[roomId]
             ?: (msgs.firstOrNull()?.seq ?: 0L)
@@ -278,10 +278,10 @@ class ChatEngine(
      * Uses `syncedSeqByRoom[roomId]` (the last contiguous server-sync sequence, kept separate
      * from locally sent messages) so local sends before catch-up never skip incoming messages.
      */
-    fun syncRoomPage(
+    override fun syncRoomPage(
         roomId: String,
-        limit: Int = 50,
-        markRead: Boolean = true,
+        limit: Int,
+        markRead: Boolean,
     ): RoomSyncPage = roomSyncLock(roomId).withLock {
         runCatching { crypto.receiveToDevice() }
         val (prevSyncedSeq, existingCached) = withCacheRead { snap ->
@@ -439,7 +439,7 @@ class ChatEngine(
      * a committed server acknowledgement ([ReadAckResult.ACKNOWLEDGED]), and a transient failure
      * ([ReadAckResult.FAILED]) so visible screens can retry with backoff.
      */
-    fun acknowledgeRoomReadUpToSynced(roomId: String, maxSeq: Long? = null): ReadAckResult {
+    override fun acknowledgeRoomReadUpToSynced(roomId: String, maxSeq: Long?): ReadAckResult {
         val (syncedSeq, roomSummary) = withCacheRead { snap ->
             (snap.syncedSeqByRoom[roomId] ?: 0L) to snap.rooms[roomId]
         }
@@ -498,7 +498,7 @@ class ChatEngine(
      * fetched-page boundary (or an explicit [beforeSeq] override), decrypts, and merges into the
      * local cache.
      */
-    fun loadOlderMessages(roomId: String, limit: Int = 50, beforeSeq: Long? = null): RoomSyncPage =
+    override fun loadOlderMessages(roomId: String, limit: Int, beforeSeq: Long?): RoomSyncPage =
         roomSyncLock(roomId).withLock {
             val cursor = beforeSeq ?: withCacheRead { snap ->
                 snap.oldestSyncedSeqByRoom[roomId]?.takeIf { it > 0L }
@@ -712,7 +712,7 @@ class ChatEngine(
         return members
     }
 
-    fun deleteMessage(roomId: String, messageId: String) {
+    override fun deleteMessage(roomId: String, messageId: String) {
         chatApi.deleteMessage(roomId, messageId)
         locallyDeletedMessages += deletedKey(roomId, messageId)
         val changed = cacheLock.withLock {
@@ -740,7 +740,7 @@ class ChatEngine(
      * Runs on-device search over cached decrypted messages and validates every candidate ID
      * with `POST /api/v1/messages/state` so deleted, edited, or left-room messages never appear.
      */
-    fun searchOnDevice(query: String, limit: Int = 50): List<SearchHit> {
+    override fun searchOnDevice(query: String, limit: Int): List<SearchHit> {
         val local = withCacheRead { snap -> OnDeviceSearch.searchLocal(snap, query, limit) }
         if (local.isEmpty()) return emptyList()
         val states = chatApi.messageStates(local.map { it.message.id })

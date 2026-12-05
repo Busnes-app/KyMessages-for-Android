@@ -22,9 +22,12 @@
     <string name="signin_sso_pair_step">Browser sign-in opened. After signing in on the web, generate a device pairing QR code and scan it or paste the pairing payload below to finish Android sign-in.</string>
     <string name="signin_no_browser">No browser is installed to open SSO sign-in. Use device pairing instead.</string>
     <string name="signin_scan_qr">Scan pairing QR code</string>
+    <string name="signin_enter_code">Enter pairing code</string>
     <string name="signin_pair_payload_label">Pairing link or QR payload</string>
     <string name="signin_pair_payload_placeholder">kymessages://pair?host=https://...&amp;secret=...</string>
+    <string name="signin_pair_code_placeholder">KR-XXXXX-XXXXX-XXXXX-XXXXX or pairing link</string>
     <string name="signin_pair_button">Pair this device</string>
+    <string name="signin_try_demo">Try demo</string>
     <string name="signin_back">Change account</string>
     <string name="signin_back_to_account">Back</string>
     <string name="legal_eula">EULA</string>
@@ -47,7 +50,10 @@
     <string name="settings_rail_right">Right (default)</string>
     <string name="settings_rail_left">Left</string>
     <string name="settings_server">Server</string>
+    <string name="settings_demo_server">Demo mode</string>
     <string name="settings_auth_mode">Connection</string>
+    <string name="settings_demo_connection">Offline sample data on this device</string>
+    <string name="settings_exit_demo">Exit demo</string>
     <string name="settings_device_name">Device name</string>
     <string name="settings_user_id">User ID</string>
     <string name="settings_device_id">Device ID</string>
@@ -81,6 +87,8 @@
     <string name="e2ee_state_none">Encryption identity not set up yet</string>
     <string name="e2ee_state_unverified">This device is not verified yet</string>
     <string name="e2ee_state_verified">Verified device (post-quantum hybrid identity)</string>
+    <string name="e2ee_state_demo">Verified device (offline demo)</string>
+    <string name="demo_attachment_disabled">Attachments are disabled in demo mode.</string>
     <string name="e2ee_state_moved">Your encryption identity changed on another device</string>
     <string name="e2ee_setup_button">Set up encryption</string>
     <string name="e2ee_recovery_save_notice">Save this recovery key now. It will not be shown again:</string>
