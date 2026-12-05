@@ -56,6 +56,7 @@ if b:
 shot() {
   local name="$1"
   local expected="$2"
+  local live="${3:-}"
   local file="$out/$form-$mode-$name.png"
   local found=
   for _ in $(seq 30); do
@@ -68,6 +69,13 @@ shot() {
   done
   [ -n "$found" ] || { echo "screen $name never showed '$expected' ($form, $mode)" >&2; exit 1; }
   rm -f "$file"
+  if [ "$live" = "live" ]; then
+    # Live call screens tick a 1-second timer, so two consecutive frames differ by design.
+    sleep 1
+    "$adb" -s "$serial" exec-out screencap -p > "$file"
+    prev=$file
+    return
+  fi
   for _ in $(seq 30); do
     "$adb" -s "$serial" exec-out screencap -p > "$file.new"
     if ! cmp -s "$file.new" "$prev" && cmp -s "$file.new" "$file"; then
@@ -145,7 +153,7 @@ for form in phone tablet; do
     tap "# general"
     shot 04-conversation "Welcome to $brand"
     tap "Start voice call"
-    shot 05-call "End-to-end encrypted"
+    shot 05-call "End-to-end encrypted" live
     tap "Leave call"
     tap "Search"
     shot 06-search "Search messages"

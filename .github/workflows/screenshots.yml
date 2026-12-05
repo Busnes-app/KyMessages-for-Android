@@ -68,6 +68,8 @@ jobs:
             echo "Artifact: [screenshots-${{ matrix.channel }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts) (download and open \`index.html\` offline)."
             echo ""
             for f in build/screenshots/*/gallery-summary.md; do
-              [ -f "$f" ] && cat "$f"
+              if [ -f "$f" ]; then
+                cat "$f"
+              fi
             done
           } >> "$GITHUB_STEP_SUMMARY"
