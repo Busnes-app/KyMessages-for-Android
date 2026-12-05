@@ -201,6 +201,16 @@ class ChatEngine(
 
     override fun listDirectoryUsers(): List<DirectoryUser> = chatApi.listUsers()
 
+    override fun roomContactKeys(roomId: String): List<RoomContactKey> {
+        val members = chatApi.getRoom(roomId).memberIds.distinct().filter { it != userId }
+        val names = runCatching { chatApi.listUsers().associate { it.id to it.displayName.ifBlank { it.username } } }.getOrDefault(emptyMap())
+        val keys = crypto.contactKeys().associateBy { it.userId }
+        return members.map { RoomContactKey(it, names[it] ?: it, keys[it]) }
+    }
+
+    override fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean) =
+        crypto.markContactVerified(contactUserId, fingerprint, verified)
+
     override fun createChannel(name: String, topic: String, isPrivate: Boolean, memberIds: List<String>): RoomSummary {
         val created = chatApi.createChannel(name, topic, isPrivate, memberIds)
         withCacheWrite(dirtyRoomIds = emptySet()) { snap ->

@@ -52,6 +52,16 @@ data class IdentityStatusSnapshot(
     val pendingChanges: List<PendingIdentityChange> = emptyList(),
 )
 
+/** KM-2 H3: a pinned contact's key and this user's own, to compare by safety number. */
+data class ContactKey(
+    val userId: String,
+    val ownFingerprint: String,
+    val theirFingerprint: String,
+    val verified: Boolean,
+) {
+    val safetyNumber: String get() = SafetyNumber.digits(ownFingerprint, theirFingerprint)
+}
+
 data class SetupIdentityResult(
     val recoveryKey: String,
     val fingerprintHex: String,
@@ -692,6 +702,48 @@ class CryptoEngine private constructor(
         saveSnapshotLocked(snap)
     }
 
+    /**
+     * KM-2 H3: the pinned contacts to compare by safety number, after a pin sync so a mark made on
+     * another of the user's devices shows (a failed sync shows this device's view). A contact
+     * with a pending key change is left out: the change prompt shows instead. Empty until this
+     * device is verified.
+     */
+    fun contactKeys(): List<ContactKey> = lock.withLock {
+        runCatching { syncPins() }
+        val snap = loadMutableSnapshotLocked()
+        val local = snap.localIdentity ?: return@withLock emptyList()
+        snap.pinRecords.entries
+            .filter { (uid, r) -> uid != userId && uid !in snap.trustState.pendingChanges && isValidFingerprintHex(r.fingerprint) }
+            .sortedBy { it.key }
+            .map { (uid, r) -> ContactKey(uid, local.fingerprintHex, r.fingerprint, r.verified) }
+    }
+
+    /**
+     * Marks [contactUserId]'s pinned key verified (or not), only if it is still exactly
+     * [fingerprint]. The mark is part of the synced pin set, so the user's other devices (web
+     * too) see it; it is stored here only once the signed shared write took it.
+     */
+    fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean) = lock.withLock {
+        val snap = loadMutableSnapshotLocked()
+        val local = snap.localIdentity ?: throw NotVerifiedException()
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        val counter = syncPinsLocked(
+            snap = snap,
+            local = local,
+            masterSeed = masterSeed,
+            masterPriv = E2eeId.masterFromSeed(masterSeed),
+            verify = PinVerify(contactUserId, fingerprint, verified),
+        )
+        snap.localIdentity = local.copy(pinsCounter = counter)
+        saveSnapshotLocked(snap)
+    }
+
+    private data class PinVerify(
+        val userId: String,
+        val fingerprint: String,
+        val verified: Boolean,
+    )
+
     private data class PinAccept(
         val userId: String,
         val previousFingerprint: String,
@@ -770,6 +822,7 @@ class CryptoEngine private constructor(
         sights: Map<String, String> = emptyMap(),
         accept: PinAccept? = null,
         initialRemote: ServerMasterIdentity? = null,
+        verify: PinVerify? = null,
     ): Long {
         val pinsMarkKey = "${local.tenantId}\n${local.fingerprintHex}\n${local.version}"
         for (attempt in 0 until 3) {
@@ -869,11 +922,19 @@ class CryptoEngine private constructor(
                 if (a != null && r != null) {
                     if (a.fingerprint == r.fingerprint) {
                         val newer = if (r.n > a.n) r else a
+                        // The newer mark wins; two different marks at one count read as not verified.
+                        val verified = when {
+                            a.vn == r.vn -> a.verified && r.verified
+                            a.vn > r.vn -> a.verified
+                            else -> r.verified
+                        }
                         val combined = ContactPinRecord(
                             fingerprint = a.fingerprint,
                             n = maxOf(a.n, r.n),
                             accepted = a.accepted || r.accepted,
                             prev = newer.prev,
+                            verified = verified && maxOf(a.vn, r.vn) > 0L,
+                            vn = maxOf(a.vn, r.vn),
                         )
                         merged[uid] = combined
                         snap.pinRecords[uid] = combined
@@ -939,6 +1000,18 @@ class CryptoEngine private constructor(
                 }
             }
 
+            // A mark applies only to exactly the shared pin it was made on, with no change pending.
+            var marked: ContactPinRecord? = null
+            if (verify != null) {
+                val m = merged[verify.userId]
+                if (m == null || m.fingerprint != verify.fingerprint || verify.userId in snap.trustState.pendingChanges) {
+                    saveSnapshotLocked(snap)
+                    throw IdentityMismatchException("This key changed; compare it again.")
+                }
+                marked = m.copy(verified = verify.verified, vn = m.vn + 1L)
+                merged[verify.userId] = marked
+            }
+
             var finalCounter = remoteMaster.pinsCounter
             val mergedCanon = canonicalPinSetJson(merged)
             val remoteCanon = canonicalPinSetJson(remotePins)
@@ -977,6 +1050,7 @@ class CryptoEngine private constructor(
                     snap.trustState.pinnedMasters[uid] = pin.fingerprint
                 }
             }
+            if (verify != null && marked != null) snap.pinRecords[verify.userId] = marked
             val took = acceptedPin ?: adoptedPin
             if (accept != null && took != null) {
                 snap.pinRecords[accept.userId] = took
@@ -2190,8 +2264,20 @@ class CryptoEngine private constructor(
                     val n = raw.optLong("n", 0L)
                     val accepted = raw.optBoolean("accepted", false)
                     val prev = raw.optString("prev", "").takeIf { it.isNotEmpty() }
-                    if (isValidFingerprintHex(fp) && n >= 1L && (prev == null || isValidFingerprintHex(prev))) {
-                        out[uid] = ContactPinRecord(fingerprint = fp, n = n, accepted = accepted, prev = prev)
+                    // KM-2 H3 mark, as Chat web writes it: a boolean and a non-negative count.
+                    val verified = raw.opt("verified")
+                    val vn = raw.opt("vn")
+                    val markOk = (verified == null || verified is Boolean) &&
+                        (vn == null || (vn is Number && vn.toDouble() == vn.toLong().toDouble() && vn.toLong() >= 0L))
+                    if (isValidFingerprintHex(fp) && n >= 1L && (prev == null || isValidFingerprintHex(prev)) && markOk) {
+                        out[uid] = ContactPinRecord(
+                            fingerprint = fp,
+                            n = n,
+                            accepted = accepted,
+                            prev = prev,
+                            verified = verified == true,
+                            vn = (vn as? Number)?.toLong() ?: 0L,
+                        )
                     }
                 } else if (raw is String && isValidFingerprintHex(raw)) {
                     out[uid] = ContactPinRecord(fingerprint = raw, n = 1L, accepted = false)
@@ -2213,6 +2299,10 @@ class CryptoEngine private constructor(
                 sb.append(",\"n\":").append(r.n)
                 if (!r.prev.isNullOrEmpty()) {
                     sb.append(",\"prev\":").append(JSONObject.quote(r.prev))
+                }
+                if (r.vn > 0L) {
+                    sb.append(",\"verified\":").append(r.verified)
+                    sb.append(",\"vn\":").append(r.vn)
                 }
                 sb.append('}')
             }

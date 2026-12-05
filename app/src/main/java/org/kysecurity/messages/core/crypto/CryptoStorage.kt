@@ -68,11 +68,18 @@ data class PendingQrAdoption(
     val backupSeedBase64: String,
 )
 
+/**
+ * A pinned contact, as in the synced pin set Chat web writes. [verified] (KM-2 H3) says the user
+ * compared exactly [fingerprint] out of band; [vn] counts its changes, so the newest mark wins
+ * across the user's devices. A changed key starts a new record without it.
+ */
 data class ContactPinRecord(
     val fingerprint: String,
     val n: Long = 1L,
     val accepted: Boolean = false,
     val prev: String? = null,
+    val verified: Boolean = false,
+    val vn: Long = 0L,
 )
 
 /**
@@ -191,6 +198,7 @@ class CryptoSnapshot(
                         .put("n", r.n)
                         .put("accepted", r.accepted)
                     if (!r.prev.isNullOrEmpty()) obj.put("prev", r.prev)
+                    if (r.vn > 0L) obj.put("verified", r.verified).put("vn", r.vn)
                     put(k, obj)
                 }
             },
@@ -354,6 +362,8 @@ class CryptoSnapshot(
                             n = n,
                             accepted = r.optBoolean("accepted", false),
                             prev = r.optString("prev", "").takeIf { it.isNotEmpty() },
+                            verified = r.optBoolean("verified", false),
+                            vn = r.optLong("vn", 0L).coerceAtLeast(0L),
                         )
                     }
                 }

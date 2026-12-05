@@ -1,0 +1,197 @@
+{
+ "domain": "ky-kt/safety-number/v1",
+ "framing": "SHA-256(domain || 0x00 || app || 0x00 || min(a,b) || max(a,b)); digits = digest mod 10^60, big-endian, 12 groups of 5; qr = domain:app:hex(digest)",
+ "numbers": [
+  {
+   "note": "app separation: same pair, kymessages",
+   "app": "kymessages",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9",
+   "digest": "6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb",
+   "digits": "63212 13521 30846 05092 06344 14697 20038 95164 66488 08286 01896 91115",
+   "qr": "ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb"
+  },
+  {
+   "note": "app separation: same pair, kynotes",
+   "app": "kynotes",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9",
+   "digest": "b449425eb8145d287fbd883f1970f1a927cf3bd4803b8330fe8f9eb0780967fb",
+   "digits": "74188 35393 47041 61106 13661 00395 50467 90634 05814 96337 57823 24219",
+   "qr": "ky-kt/safety-number/v1:kynotes:b449425eb8145d287fbd883f1970f1a927cf3bd4803b8330fe8f9eb0780967fb"
+  },
+  {
+   "note": "app separation: same pair, kydrive",
+   "app": "kydrive",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9",
+   "digest": "666a00febdda7ac864645eeaaa38e0a51382c6407a4e156506db8c521254152c",
+   "digits": "23733 20688 84307 80637 72603 46953 58016 78966 12447 53860 22144 29996",
+   "qr": "ky-kt/safety-number/v1:kydrive:666a00febdda7ac864645eeaaa38e0a51382c6407a4e156506db8c521254152c"
+  },
+  {
+   "note": "leading zeros kept in digits",
+   "app": "kymessages",
+   "a": "3ee91d35918b1c87da8dc3e7895fa76a865c2acfdb1f406a706f0bc1bd5a0a69",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9",
+   "digest": "6a1fbf3c578394e176ddb241be1b0e2d242d71e71b4acfce560c78564b3d558f",
+   "digits": "00002 10023 23839 39935 22140 68969 30086 47054 65325 60390 01844 17679",
+   "qr": "ky-kt/safety-number/v1:kymessages:6a1fbf3c578394e176ddb241be1b0e2d242d71e71b4acfce560c78564b3d558f"
+  },
+  {
+   "note": "fingerprints differing only in the last byte",
+   "app": "kydrive",
+   "a": "0000000000000000000000000000000000000000000000000000000000000001",
+   "b": "0000000000000000000000000000000000000000000000000000000000000002",
+   "digest": "9d561d817aab9b87fdfa6f2deefacb37d5ba9355c142161f1fc45f41726db497",
+   "digits": "84816 10074 00444 54105 11116 46912 37812 11884 47111 37922 65910 81623",
+   "qr": "ky-kt/safety-number/v1:kydrive:9d561d817aab9b87fdfa6f2deefacb37d5ba9355c142161f1fc45f41726db497"
+  },
+  {
+   "note": "a sorts after b",
+   "app": "kynotes",
+   "a": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "b": "0000000000000000000000000000000000000000000000000000000000000000",
+   "digest": "b54eabb0e653a13c909ce45a1fd7b4282503677a04282933a90b11dfb5e4df0a",
+   "digits": "27872 91201 84982 94924 81853 04464 79539 29364 91999 86488 47699 06442",
+   "qr": "ky-kt/safety-number/v1:kynotes:b54eabb0e653a13c909ce45a1fd7b4282503677a04282933a90b11dfb5e4df0a"
+  }
+ ],
+ "invalid": [
+  {
+   "note": "empty app",
+   "app": "",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9"
+  },
+  {
+   "note": "app case",
+   "app": "KyMessages",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9"
+  },
+  {
+   "note": "app padding",
+   "app": "kymessages ",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9"
+  },
+  {
+   "note": "unknown app",
+   "app": "kychat",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9"
+  },
+  {
+   "note": "short a",
+   "app": "kymessages",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9"
+  },
+  {
+   "note": "long b",
+   "app": "kymessages",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce900"
+  },
+  {
+   "note": "empty b",
+   "app": "kymessages",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": ""
+  },
+  {
+   "note": "same fingerprint twice",
+   "app": "kymessages",
+   "a": "0101010101010101010101010101010101010101010101010101010101010101",
+   "b": "0101010101010101010101010101010101010101010101010101010101010101"
+  }
+ ],
+ "qr": {
+  "app": "kymessages",
+  "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+  "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9",
+  "cases": [
+   {
+    "note": "the contact's own code",
+    "qr": "ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb",
+    "result": "ok"
+   },
+   {
+    "note": "changed digest",
+    "qr": "ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ce0",
+    "result": "mismatch"
+   },
+   {
+    "note": "wrong account",
+    "qr": "ky-kt/safety-number/v1:kymessages:491af925d1d6dd9645041aa22b1920c7eb4fa3952ebcbcc24d40fb5bd4c031ee",
+    "result": "mismatch"
+   },
+   {
+    "note": "same pair, other app",
+    "qr": "ky-kt/safety-number/v1:kynotes:b449425eb8145d287fbd883f1970f1a927cf3bd4803b8330fe8f9eb0780967fb",
+    "result": "mismatch"
+   },
+   {
+    "note": "empty",
+    "qr": "",
+    "result": "malformed"
+   },
+   {
+    "note": "trailing newline",
+    "qr": "ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb\n",
+    "result": "malformed"
+   },
+   {
+    "note": "leading space",
+    "qr": " ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb",
+    "result": "malformed"
+   },
+   {
+    "note": "extra field (peer identifier)",
+    "qr": "ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb:bob",
+    "result": "malformed"
+   },
+   {
+    "note": "uppercase hex",
+    "qr": "ky-kt/safety-number/v1:kymessages:6576406D38F23BFA5B93C9EA4C9B670776DECA1F200797B336377DE112182CEB",
+    "result": "malformed"
+   },
+   {
+    "note": "short digest",
+    "qr": "ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182c",
+    "result": "malformed"
+   },
+   {
+    "note": "long digest",
+    "qr": "ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb00",
+    "result": "malformed"
+   },
+   {
+    "note": "non-hex digit",
+    "qr": "ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceg",
+    "result": "malformed"
+   },
+   {
+    "note": "unknown version",
+    "qr": "ky-kt/safety-number/v2:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb",
+    "result": "malformed"
+   },
+   {
+    "note": "unknown app",
+    "qr": "ky-kt/safety-number/v1:kychat:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb",
+    "result": "malformed"
+   },
+   {
+    "note": "decimal digits instead of digest",
+    "qr": "ky-kt/safety-number/v1:kymessages:632121352130846050920634414697200389516466488082860189691115",
+    "result": "malformed"
+   },
+   {
+    "note": "URL",
+    "qr": "https://example.com/ky-kt/safety-number/v1:kymessages:6576406d38f23bfa5b93c9ea4c9b670776deca1f200797b336377de112182ceb",
+    "result": "malformed"
+   }
+  ]
+ }
+}

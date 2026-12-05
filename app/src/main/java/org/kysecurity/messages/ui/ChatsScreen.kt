@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -402,6 +403,8 @@ private fun RoomConversationScreen(
     var lastLatestMessageId by remember(roomId) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var verifying by remember(roomId) { mutableStateOf(false) }
+    if (verifying) VerifyKeysDialog(chatEngine, roomId) { verifying = false }
 
     fun sync() {
         busy = true
@@ -513,6 +516,9 @@ private fun RoomConversationScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { verifying = true }) {
+                        Icon(Icons.Rounded.VerifiedUser, contentDescription = stringResource(R.string.verify_keys_action))
+                    }
                     IconButton(onClick = { onStartCall(false) }) {
                         Icon(Icons.Rounded.Call, contentDescription = stringResource(R.string.call_start_voice))
                     }
