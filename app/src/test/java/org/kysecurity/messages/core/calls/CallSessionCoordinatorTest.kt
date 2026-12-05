@@ -3494,4 +3494,91 @@ class CallSessionCoordinatorTest {
             coord.dispose()
         }
     }
+
+    @Test
+    fun incompleteSfuJoinResponseFallsBackToP2PModeAndAcceptsSignals() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            // SFU join response missing livekitToken must fall back to P2P_MESH mode so
+            // incoming SDP/ICE signals are accepted instead of discarded by applySignal().
+            val incompleteJoin = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_incomplete_sfu",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = null,
+                livekitRoom = "r1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            coord.start(incompleteJoin, InitialCallMedia(audio = true, video = false, protectIp = false))
+            assertEquals("Incomplete SFU join must switch mode to P2P_MESH", CallMode.P2P_MESH, coord.currentSnapshot().mode)
+            assertEquals(setOf("bob"), media.lastFramedPeers)
+
+            coord.handleSignalSync(
+                CallSignal(
+                    callId = "call_incomplete_sfu",
+                    roomId = "room_1",
+                    fromPeerId = "bob",
+                    toPeerId = "alice",
+                    kind = CallSignalKind.OFFER,
+                    payload = JSONObject().put("type", "offer").put("sdp", "v=0"),
+                ),
+            )
+            assertEquals("Incoming P2P SDP offer must be accepted after fallback", 1, media.p2pSignalsHandled)
+        } finally {
+            coord.dispose()
+        }
+
+        // When IP protection was requested, an incomplete SFU join must fail closed instead of falling back to P2P.
+        val protectedMedia = RecordingMediaBackend()
+        val protectedCoord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = protectedMedia,
+            sharedSocket = { transport },
+            onChange = {},
+        )
+        try {
+            val incompleteProtectedJoin = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_incomplete_sfu_ip",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            )
+            val err = runCatching {
+                protectedCoord.start(incompleteProtectedJoin, InitialCallMedia(audio = true, video = false, protectIp = true))
+            }.exceptionOrNull()
+            assertNotNull("IP-protected call with missing relay credentials must fail closed", err)
+            assertTrue("No P2P peers may be reconciled when IP-protected relay credentials are missing", protectedMedia.lastFramedPeers.isEmpty())
+        } finally {
+            protectedCoord.dispose()
+        }
+    }
 }

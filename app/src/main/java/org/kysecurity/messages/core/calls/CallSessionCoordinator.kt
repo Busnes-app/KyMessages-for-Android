@@ -344,20 +344,31 @@ class CallSessionCoordinator(
             }
             if (stateLock.withLock { disposed }) return@withLock
 
+            val lkUrl = effectiveJoin.livekitUrl?.takeIf { it.isNotBlank() }
+            val lkToken = effectiveJoin.livekitToken?.takeIf { it.isNotBlank() }
+            val hasRelayAccess = effectiveJoin.mode == CallMode.SFU_LIVEKIT &&
+                lkUrl != null &&
+                lkToken != null
+            if (effectiveJoin.mode == CallMode.SFU_LIVEKIT && !hasRelayAccess && initialMedia.protectIp) {
+                withContext(NonCancellable) { disposeInternal() }
+                throw IllegalStateException("Relay credentials missing for IP-protected call; try again.")
+            }
+            val effectiveMode = if (hasRelayAccess) CallMode.SFU_LIVEKIT else CallMode.P2P_MESH
+
             stateLock.withLock {
                 epoch = effectiveJoin.epoch
                 appliedSfuEpoch = 0
                 callId = effectiveJoin.callId
                 roomId = effectiveJoin.roomId
                 myPeerId = effectiveJoin.peerId.ifBlank { localUserId }
-                mode = effectiveJoin.mode
+                mode = effectiveMode
                 sfuSticky = effectiveJoin.sfuSticky
                 iceServers = effectiveJoin.iceServers
                 audioEnabled = initialMedia.audio
                 videoEnabled = initialMedia.video
                 mediaStateVersion++
-                protectIp = initialMedia.protectIp && effectiveJoin.mode == CallMode.SFU_LIVEKIT
-                protectIpPending = initialMedia.protectIp && effectiveJoin.mode != CallMode.SFU_LIVEKIT
+                protectIp = initialMedia.protectIp && effectiveMode == CallMode.SFU_LIVEKIT
+                protectIpPending = initialMedia.protectIp && effectiveMode != CallMode.SFU_LIVEKIT
                 startedAtMs = clockMs()
                 mediaReady = true
             }
@@ -365,14 +376,9 @@ class CallSessionCoordinator(
             emit()
 
             try {
-                if (effectiveJoin.mode == CallMode.SFU_LIVEKIT &&
-                    !effectiveJoin.livekitUrl.isNullOrBlank() &&
-                    !effectiveJoin.livekitToken.isNullOrBlank()
-                ) {
-                    val url = effectiveJoin.livekitUrl
-                    val token = effectiveJoin.livekitToken
+                if (hasRelayAccess) {
                     val targetEpoch = effectiveJoin.epoch
-                    relayOrHold { connectSfuForCurrentCall(url, token, targetEpoch) }
+                    relayOrHold { connectSfuForCurrentCall(lkUrl, lkToken, targetEpoch) }
                 } else {
                     if (stateLock.withLock { protectIpPending }) {
                         scheduleProtectIpTimeout()
@@ -492,6 +498,12 @@ class CallSessionCoordinator(
             val hasRelayAccess = resp.mode == CallMode.SFU_LIVEKIT &&
                 lkUrl != null &&
                 lkToken != null
+            if (resp.mode == CallMode.SFU_LIVEKIT && !hasRelayAccess) {
+                if (prevRelay != null || stateLock.withLock { protectIp || protectIpPending }) {
+                    throw IllegalStateException("Relay credentials missing on rejoin")
+                }
+            }
+            val effectiveMode = if (hasRelayAccess) CallMode.SFU_LIVEKIT else CallMode.P2P_MESH
             if (!sameP2PSeat && !hasRelayAccess) {
                 media.closeAllP2P()
                 disconnectSfuInternal()
@@ -502,7 +514,7 @@ class CallSessionCoordinator(
                 myPeerId = resp.peerId.ifBlank { localUserId }
                 epoch = resp.epoch
                 if (!hasRelayAccess) appliedSfuEpoch = 0
-                mode = resp.mode
+                mode = effectiveMode
                 sfuSticky = resp.sfuSticky
                 if (resp.iceServers.isNotEmpty()) iceServers = resp.iceServers
                 val wantedProtect = protectIp || protectIpPending
