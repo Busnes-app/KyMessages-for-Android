@@ -56,9 +56,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.calls.CallManager
+import org.kysecurity.messages.core.calls.CallSnapshot
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
+import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
 import org.kysecurity.messages.ui.KyMessagesTheme
@@ -223,6 +225,12 @@ class MainActivity : ComponentActivity() {
         }
 
         val app = application as KyMessagesApp
+        if (BuildConfig.ALLOW_SCREENSHOTS &&
+            intent?.getBooleanExtra("demo_mode", false) == true &&
+            app.signInController.account.value == null
+        ) {
+            app.signInController.enterDemo()
+        }
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
 
@@ -259,14 +267,148 @@ class MainActivity : ComponentActivity() {
                         onSubmitMfa = { code, isRecovery ->
                             app.signInController.submitMfa(code, isRecovery)
                         },
-                        onPairDevice = { payload ->
+                        onSubmitManualPairing = { raw ->
                             val label = listOf(Build.MANUFACTURER, Build.MODEL)
                                 .filter { it.isNotBlank() }
                                 .joinToString(" ")
                                 .ifBlank { "Android" }
-                            app.signInController.pairDevice(payload, label)
+                            app.signInController.submitManualPairing(raw, label)
+                        },
+                        onEnterDemo = {
+                            app.signInController.enterDemo()
                         },
                     )
+
+                    active.authMode == AuthMode.DEMO -> {
+                        val demoSession = remember { app.demoChatSession() }
+                        val roomDrafts by app.roomDrafts.collectAsState()
+                        var demoCall by remember { mutableStateOf<CallSnapshot?>(null) }
+                        var demoSpeaker by remember { mutableStateOf(false) }
+                        val exitDemo: () -> Unit = {
+                            demoCall = null
+                            demoSpeaker = false
+                            showSettings = false
+                            showCallScreen = true
+                            destination = TopDestination.CHATS
+                            selectedRoomId = null
+                            app.signInController.signOut()
+                        }
+                        val activeDemoCall = demoCall
+                        if (activeDemoCall != null && showCallScreen) {
+                            val callRoomName = remember(activeDemoCall.roomId, demoSession) {
+                                demoSession.cachedRooms().firstOrNull { it.id == activeDemoCall.roomId }?.name
+                                    .orEmpty().ifBlank { activeDemoCall.roomId }
+                            }
+                            BackHandler { showCallScreen = false }
+                            CallScreen(
+                                roomName = callRoomName,
+                                snapshot = activeDemoCall,
+                                renderState = null,
+                                inPictureInPicture = false,
+                                speakerphoneOverride = demoSpeaker,
+                                onToggleAudio = {
+                                    val nextAudio = !activeDemoCall.audio
+                                    demoCall = activeDemoCall.copy(
+                                        audio = nextAudio,
+                                        tiles = activeDemoCall.tiles.map { t ->
+                                            if (t.isLocal) t.copy(audio = nextAudio) else t
+                                        },
+                                    )
+                                },
+                                onToggleVideo = {
+                                    val nextVideo = !activeDemoCall.video
+                                    demoCall = activeDemoCall.copy(
+                                        video = nextVideo,
+                                        tiles = activeDemoCall.tiles.map { t ->
+                                            if (t.isLocal) t.copy(video = nextVideo) else t
+                                        },
+                                    )
+                                },
+                                onSwitchCamera = {},
+                                onToggleSpeakerphone = { demoSpeaker = !demoSpeaker },
+                                onToggleProtectIp = {
+                                    demoCall = activeDemoCall.copy(protectIp = !activeDemoCall.protectIp)
+                                },
+                                onAllowWithoutE2EE = {},
+                                onEnterPip = { showCallScreen = false },
+                                onMinimize = { showCallScreen = false },
+                                onLeave = {
+                                    demoCall = null
+                                    demoSpeaker = false
+                                    showCallScreen = true
+                                },
+                            )
+                        } else if (showSettings) {
+                            SettingsScreen(
+                                account = active,
+                                crypto = null,
+                                themeSelection = themeSelection,
+                                railOnRight = railOnRight,
+                                pendingRecoveryKey = null,
+                                onSetupIdentity = {},
+                                onAcknowledgeRecoveryKey = {},
+                                pendingQrVerification = PendingQrVerification(),
+                                onStartQrOffer = { error("Unavailable in demo mode") },
+                                onPollQrPeer = { null },
+                                onApproveQrPeer = { _, _ -> },
+                                onJoinQrVerification = { error("Unavailable in demo mode") },
+                                onPollFinishQrJoin = { null },
+                                onCancelQrVerification = {},
+                                scannedQrText = null,
+                                onClearScannedQr = {},
+                                onRequestScanQr = {},
+                                onSelectTheme = { next -> themeSelection = next },
+                                onSelectRailOnRight = { onRight -> railOnRight = onRight },
+                                onExitDemo = exitDemo,
+                                onBack = { showSettings = false },
+                            )
+                        } else {
+                            val miniRoomName = remember(activeDemoCall?.roomId, demoSession) {
+                                val rid = activeDemoCall?.roomId ?: return@remember ""
+                                demoSession.cachedRooms().firstOrNull { it.id == rid }?.name
+                                    .orEmpty().ifBlank { rid }
+                            }
+                            AppShell(
+                                account = active,
+                                chatSession = demoSession,
+                                destination = destination,
+                                onSelectDestination = { destination = it },
+                                selectedRoomId = selectedRoomId,
+                                onSelectRoom = { selectedRoomId = it },
+                                roomDrafts = roomDrafts,
+                                sendingRoomIds = emptySet(),
+                                activeCallsByRoom = emptyMap(),
+                                minimizedCall = activeDemoCall,
+                                minimizedCallRoomName = miniRoomName,
+                                onExpandActiveCall = { showCallScreen = true },
+                                onLeaveActiveCall = {
+                                    demoCall = null
+                                    demoSpeaker = false
+                                    showCallScreen = true
+                                },
+                                onStartCall = { roomId, video ->
+                                    demoCall = demoSession.startDemoCall(roomId, video)
+                                    showCallScreen = true
+                                },
+                                onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(rid, draft) },
+                                onSendTextMessage = { rid, text, replyId ->
+                                    demoSession.sendTextMessage(rid, text, replyId)
+                                    app.updateRoomDraft(rid, RoomComposerDraft())
+                                },
+                                railOnRight = railOnRight,
+                                onOpenSettings = { showSettings = true },
+                                onSignOut = exitDemo,
+                                onRequestPickAttachment = { _, _ ->
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        getString(R.string.demo_attachment_disabled),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                                onDownloadAttachment = {},
+                            )
+                        }
+                    }
 
                     else -> {
                         var engineInitAttempt by remember(active.origin, active.userId, active.sessionToken) {
@@ -490,7 +632,7 @@ class MainActivity : ComponentActivity() {
                             }
                             AppShell(
                                 account = active,
-                                chatEngine = chatEngine,
+                                chatSession = chatEngine,
                                 destination = destination,
                                 onSelectDestination = { destination = it },
                                 selectedRoomId = selectedRoomId,

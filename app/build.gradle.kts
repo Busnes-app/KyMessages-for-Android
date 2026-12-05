@@ -60,6 +60,17 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     // Krotri's legal pages, linked above the operator line; Ky builds have none.
     buildConfigField("String", "EULA_URL", if (profile == "krotri") "\"https://krotri.com/eula.html\"" else "\"\"")
     buildConfigField("String", "PRIVACY_URL", if (profile == "krotri") "\"https://krotri.com/privacy.html\"" else "\"\"")
+    // Krotri store-reviewer pairing endpoint and pinned demo origin; Ky builds refuse KR- codes.
+    buildConfigField(
+        "String",
+        "REVIEW_PAIR_URL",
+        if (profile == "krotri") "\"https://id.demo.krotri.app/review/pair\"" else "\"\"",
+    )
+    buildConfigField(
+        "String",
+        "REVIEW_APP_ORIGIN",
+        if (profile == "krotri") "\"https://chat.demo.krotri.app\"" else "\"\"",
+    )
     resValue("string", "brand_name", productName)
     // Under the phone icon: launcherLabel (Chat on Play/Krotri, KyMessages on Ky).
     resValue("string", "app_name", launcherLabel)

@@ -28,13 +28,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.R
-import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.chat.ChatSession
 import org.kysecurity.messages.core.chat.SearchHit
 import org.kysecurity.messages.core.chat.SenderIdentityFormat
 
 @Composable
 fun OnDeviceSearchScreen(
-    chatEngine: ChatEngine,
+    chatEngine: ChatSession,
     onOpenRoom: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()

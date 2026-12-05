@@ -87,6 +87,7 @@ fun CallScreen(
     snapshot: CallSnapshot,
     renderState: CallVideoRenderState?,
     inPictureInPicture: Boolean,
+    speakerphoneOverride: Boolean? = null,
     onToggleAudio: () -> Unit,
     onToggleVideo: () -> Unit,
     onSwitchCamera: () -> Unit,
@@ -161,7 +162,7 @@ fun CallScreen(
         bottomBar = {
             CallControlsBar(
                 snapshot = snapshot,
-                speakerphoneEnabled = renderState?.speakerphoneEnabled == true,
+                speakerphoneEnabled = speakerphoneOverride ?: (renderState?.speakerphoneEnabled == true),
                 onToggleAudio = onToggleAudio,
                 onToggleVideo = onToggleVideo,
                 onSwitchCamera = onSwitchCamera,

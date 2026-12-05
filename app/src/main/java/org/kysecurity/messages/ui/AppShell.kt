@@ -40,7 +40,7 @@ import org.kysecurity.messages.R
 import org.kysecurity.messages.RoomComposerDraft
 import org.kysecurity.messages.core.calls.CallSnapshot
 import org.kysecurity.messages.core.calls.CallState
-import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.chat.ChatSession
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -56,7 +56,7 @@ enum class TopDestination { CHATS, SEARCH }
 @Composable
 fun AppShell(
     account: StoredAccount,
-    chatEngine: ChatEngine,
+    chatSession: ChatSession,
     destination: TopDestination,
     onSelectDestination: (TopDestination) -> Unit,
     selectedRoomId: String?,
@@ -103,7 +103,7 @@ fun AppShell(
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             DestinationContent(
                                 destination = destination,
-                                chatEngine = chatEngine,
+                                chatSession = chatSession,
                                 selectedRoomId = selectedRoomId,
                                 onSelectRoom = {
                                     onSelectRoom(it)
@@ -175,7 +175,7 @@ fun AppShell(
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         DestinationContent(
                             destination = destination,
-                            chatEngine = chatEngine,
+                            chatSession = chatSession,
                             selectedRoomId = selectedRoomId,
                             onSelectRoom = {
                                 onSelectRoom(it)
@@ -239,7 +239,7 @@ private fun AppRail(
 @Composable
 private fun DestinationContent(
     destination: TopDestination,
-    chatEngine: ChatEngine,
+    chatSession: ChatSession,
     selectedRoomId: String?,
     onSelectRoom: (String?) -> Unit,
     roomDrafts: Map<String, RoomComposerDraft>,
@@ -253,7 +253,7 @@ private fun DestinationContent(
 ) {
     when (destination) {
         TopDestination.CHATS -> ChatsTabContent(
-            chatEngine = chatEngine,
+            chatEngine = chatSession,
             selectedRoomId = selectedRoomId,
             onSelectRoom = onSelectRoom,
             roomDrafts = roomDrafts,
@@ -266,7 +266,7 @@ private fun DestinationContent(
             onStartCall = onStartCall,
         )
         TopDestination.SEARCH -> OnDeviceSearchScreen(
-            chatEngine = chatEngine,
+            chatEngine = chatSession,
             onOpenRoom = { roomId -> onSelectRoom(roomId) },
         )
     }

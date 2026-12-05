@@ -18,6 +18,7 @@ import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.chat.DemoChatSession
 import org.kysecurity.messages.core.chat.HttpChatServerClient
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.CryptoEngine
@@ -32,6 +33,7 @@ import org.kysecurity.messages.notifications.MessageNotifier
 import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
+import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
@@ -70,6 +72,8 @@ class KyMessagesApp : Application() {
     private var cachedEngineEntry: Pair<String, ChatEngine>? = null
     @Volatile
     private var cachedCallManagerEntry: Pair<String, CallManager>? = null
+    @Volatile
+    private var demoChatSessionInstance: DemoChatSession? = null
     private val cachedChatEngine: ChatEngine?
         get() = cachedEngineEntry?.second
     private val engineInitLock = ReentrantLock()
@@ -413,9 +417,22 @@ class KyMessagesApp : Application() {
                 clearChatEngine()
                 sessionStore.clear()
             },
+            clearDemoState = {
+                demoChatSessionInstance = null
+                clearInFlightUiState()
+            },
         )
-        if (signInController.account.value != null) {
+        if (signInController.account.value?.let { it.authMode != AuthMode.DEMO } == true) {
             UnreadPollScheduler.schedule(this)
+        }
+    }
+
+    fun demoChatSession(): DemoChatSession {
+        demoChatSessionInstance?.let { return it }
+        return synchronized(this) {
+            demoChatSessionInstance ?: DemoChatSession(BuildConfig.BRAND_NAME).also {
+                demoChatSessionInstance = it
+            }
         }
     }
 
@@ -426,8 +443,8 @@ class KyMessagesApp : Application() {
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
             val active = signInController.account.value ?: sessionStore.load()
-            if (active == null) {
-                UnreadPollScheduler.cancel(this@KyMessagesApp)
+            if (active == null || active.authMode == AuthMode.DEMO) {
+                if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
                 return@launch
             }
             val unread = runCatching {

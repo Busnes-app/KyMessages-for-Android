@@ -1,0 +1,75 @@
+name: screenshots
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'app/src/main/**'
+      - 'app/src/play/**'
+      - 'app/build.gradle.kts'
+      - 'app/brand-build*.json'
+      - 'scripts/capture-screenshots.sh'
+      - '.github/workflows/screenshots.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [Play, Fdroid]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          cache-read-only: true
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: install emulator and system image
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" emulator platform-tools \
+            "system-images;android-36;google_apis;x86_64" > /dev/null
+      - run: bash scripts/capture-screenshots.sh ${{ matrix.channel }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshots-${{ matrix.channel }}
+          path: build/screenshots/*/
+          if-no-files-found: error
+      - name: Publish screen gallery summary
+        if: always()
+        run: |
+          {
+            echo "## Screen gallery: \`screenshots-${{ matrix.channel }}\`"
+            echo ""
+            echo "Artifact: [screenshots-${{ matrix.channel }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts) (download and open \`index.html\` offline)."
+            echo ""
+            for f in build/screenshots/*/gallery-summary.md; do
+              if [ -f "$f" ]; then
+                cat "$f"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

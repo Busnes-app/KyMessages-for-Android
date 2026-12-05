@@ -18,6 +18,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -45,7 +46,7 @@ import org.kysecurity.messages.storage.StoredAccount
 @Composable
 fun SettingsScreen(
     account: StoredAccount,
-    crypto: CryptoEngine,
+    crypto: CryptoEngine?,
     themeSelection: ThemeSelection,
     railOnRight: Boolean,
     pendingRecoveryKey: String?,
@@ -63,6 +64,7 @@ fun SettingsScreen(
     onRequestScanQr: () -> Unit,
     onSelectTheme: (ThemeSelection) -> Unit,
     onSelectRailOnRight: (Boolean) -> Unit,
+    onExitDemo: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val availablePairs = Themes.pairsForBrand(BuildConfig.BRAND_PROFILE)
@@ -95,10 +97,11 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            val isDemo = account.authMode == AuthMode.DEMO
             SettingsCard(title = stringResource(R.string.settings_account)) {
                 KeyValueRow(
                     label = stringResource(R.string.settings_server),
-                    value = account.origin,
+                    value = if (isDemo) stringResource(R.string.settings_demo_server) else account.origin,
                 )
                 KeyValueRow(
                     label = stringResource(R.string.signin_username_label),
@@ -109,8 +112,14 @@ fun SettingsScreen(
                     value = when (account.authMode) {
                         AuthMode.PAIRED_DEVICE -> "Paired device"
                         AuthMode.SESSION -> "Signed-in session"
+                        AuthMode.DEMO -> stringResource(R.string.settings_demo_connection)
                     },
                 )
+                if (isDemo && onExitDemo != null) {
+                    OutlinedButton(onClick = onExitDemo) {
+                        Text(stringResource(R.string.settings_exit_demo))
+                    }
+                }
             }
 
             SettingsCard(title = stringResource(R.string.settings_devices)) {
@@ -126,22 +135,32 @@ fun SettingsScreen(
                 }
             }
 
-            EncryptionSettingsCard(
-                crypto = crypto,
-                pendingRecoveryKey = pendingRecoveryKey,
-                onSetupIdentity = onSetupIdentity,
-                onAcknowledgeRecoveryKey = onAcknowledgeRecoveryKey,
-                pendingQrVerification = pendingQrVerification,
-                onStartQrOffer = onStartQrOffer,
-                onPollQrPeer = onPollQrPeer,
-                onApproveQrPeer = onApproveQrPeer,
-                onJoinQrVerification = onJoinQrVerification,
-                onPollFinishQrJoin = onPollFinishQrJoin,
-                onCancelQrVerification = onCancelQrVerification,
-                onRequestScanQr = onRequestScanQr,
-                scannedQrText = scannedQrText,
-                onClearScannedQr = onClearScannedQr,
-            )
+            if (crypto != null) {
+                EncryptionSettingsCard(
+                    crypto = crypto,
+                    pendingRecoveryKey = pendingRecoveryKey,
+                    onSetupIdentity = onSetupIdentity,
+                    onAcknowledgeRecoveryKey = onAcknowledgeRecoveryKey,
+                    pendingQrVerification = pendingQrVerification,
+                    onStartQrOffer = onStartQrOffer,
+                    onPollQrPeer = onPollQrPeer,
+                    onApproveQrPeer = onApproveQrPeer,
+                    onJoinQrVerification = onJoinQrVerification,
+                    onPollFinishQrJoin = onPollFinishQrJoin,
+                    onCancelQrVerification = onCancelQrVerification,
+                    onRequestScanQr = onRequestScanQr,
+                    scannedQrText = scannedQrText,
+                    onClearScannedQr = onClearScannedQr,
+                )
+            } else {
+                SettingsCard(title = stringResource(R.string.settings_encryption)) {
+                    Text(
+                        text = stringResource(R.string.e2ee_state_demo),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
 
             SettingsCard(title = stringResource(R.string.settings_appearance)) {
                 Text(

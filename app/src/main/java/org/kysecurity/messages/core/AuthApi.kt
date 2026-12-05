@@ -193,6 +193,29 @@ class AuthApi(
     fun redeemPairing(payload: PairPayload, deviceName: String = "Android"): SignedInSession =
         completePairing(verifyPairing(payload, deviceName))
 
+    fun exchangeReviewCode(
+        endpointOrigin: String,
+        path: String,
+        code: String,
+        app: String = ReviewPairing.APP_ID,
+    ): JSONObject {
+        val validOrigin = requireOrigin(endpointOrigin)
+        requireRelativePath(path)
+        val payload = JSONObject()
+            .put("code", code)
+            .put("app", app)
+            .toString()
+        val resp = request(
+            method = "POST",
+            url = "$validOrigin$path",
+            body = payload,
+        )
+        if (resp.code !in 200..299) {
+            throw AuthApiException(resp.code, extractError(resp.body, "Review pairing failed (${resp.code})"))
+        }
+        return parseObject(resp.body, "Invalid review pairing response")
+    }
+
     fun loginWithPassword(
         origin: String,
         username: String,
