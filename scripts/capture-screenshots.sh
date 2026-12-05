@@ -152,6 +152,9 @@ for form in phone tablet; do
     shot 03-chats "# general"
     tap "# general"
     shot 04-conversation "Welcome to $brand"
+    tap "Verify keys"
+    shot 04v-verify-keys "Safety number"
+    tap "Close"
     tap "Start voice call"
     shot 05-call "End-to-end encrypted" live
     tap "Leave call"

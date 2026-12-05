@@ -4,6 +4,7 @@ import org.kysecurity.messages.core.calls.CallEncryption
 import org.kysecurity.messages.core.calls.CallMode
 import org.kysecurity.messages.core.calls.CallParticipantTile
 import org.kysecurity.messages.core.calls.CallSnapshot
+import org.kysecurity.messages.core.crypto.ContactKey
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -17,6 +18,7 @@ object DemoChat {
     const val DEMO_DISPLAY_NAME = "Demo User"
     const val DEMO_ROLE = "demo"
     const val DEMO_DEVICE_NAME = "This device (demo)"
+    const val DEMO_FINGERPRINT = "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90"
 }
 
 class DemoChatSession(brandName: String) : ChatSession {
@@ -211,6 +213,23 @@ class DemoChatSession(brandName: String) : ChatSession {
     override fun syncBootstrap(): List<RoomSummary> = cachedRooms()
 
     override fun listDirectoryUsers(): List<DirectoryUser> = directory
+
+    // Fixed sample fingerprints (ky-primitives' safety-number vectors), held in memory only.
+    private val demoKeys = linkedMapOf(
+        "demo-maya" to ContactKey("demo-maya", DemoChat.DEMO_FINGERPRINT, "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9", false),
+        "demo-alex" to ContactKey("demo-alex", DemoChat.DEMO_FINGERPRINT, "3ee91d35918b1c87da8dc3e7895fa76a865c2acfdb1f406a706f0bc1bd5a0a69", true),
+    )
+
+    override fun roomContactKeys(roomId: String): List<RoomContactKey> = synchronized(lock) {
+        val members = snapshot.dmPeerByRoom[roomId]?.let { listOf(it) } ?: directory.map { it.id }
+        members.map { id -> RoomContactKey(id, directory.firstOrNull { it.id == id }?.displayName ?: id, demoKeys[id]) }
+    }
+
+    override fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean) = synchronized(lock) {
+        val k = demoKeys[contactUserId]
+        require(k != null && k.theirFingerprint == fingerprint) { "This key changed; compare it again." }
+        demoKeys[contactUserId] = k.copy(verified = verified)
+    }
 
     override fun createChannel(
         name: String,
