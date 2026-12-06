@@ -1,5 +1,8 @@
 # KyMessages for Android
 
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17534/badge)](https://www.bestpractices.dev/projects/17534)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Busnes-app/KyMessages-for-Android/badge)](https://scorecard.dev/viewer/?uri=github.com/Busnes-app/KyMessages-for-Android)
+
 Native Android client (`org.kysecurity.messages`) for [KyMessages-Native](https://github.com/Busnes-app/KyMessages-Native) — end-to-end encrypted chat, attachments, and calls.
 
 ## Build Flavors
