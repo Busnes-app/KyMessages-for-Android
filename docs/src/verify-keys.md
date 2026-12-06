@@ -1,0 +1,20 @@
+# Verify keys and encryption backup
+
+## Contact key verification (safety numbers)
+
+1. Open a conversation and choose **Verify keys**.
+2. The screen lists the room's other members with:
+   - The suite's shared v1 safety number (`ky-kt/safety-number/v1`, SHA-256, app label `kymessages` — matching Chat web), formatted in groups for out-of-band comparison.
+   - Both identity fingerprints.
+   - A verified mark you can toggle once you have confirmed the number out of band.
+3. Verified marks are stored inside the synced sealed contact pin set (`verified` + change counter `vn`). A higher `vn` wins; a conflicting tie reads as unverified. A mark applies only to the exact pinned key with no key change pending; accepting a key change starts a new unverified record.
+
+## Key changes and trust evaluation
+
+- `TrustEvaluator` tracks per-contact device lists and pin-set high-water marks to detect unexpected identity changes, forks, or rollbacks after initial trust-on-first-use (TOFU) observation.
+- Demo mode displays fixed sample keys in memory so you can preview the verification UI without touching real keys.
+
+## Key backup and QR device transfer
+
+- Open **Settings → Encryption & device verification** (`EncryptionSettingsCard`) to manage your device identity, post-quantum X-Wing key backup, and two-layer QR transfer (`kymessages.qr-transfer.v1`) when linking a new device.
+- Keep your recovery key or backup secret outside the server; the server only stores ciphertext it cannot decrypt.

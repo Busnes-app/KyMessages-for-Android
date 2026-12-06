@@ -72,6 +72,7 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 - On-device tests (`connectedPlayDebugAndroidTest` / `am instrument`): `FrameCryptorDeviceInteropTest`, `SignInFooterTest`, and optional `LivePwaCallDeviceProofTest` (when passed `interopOrigin`/`interopRoomId`/`interopPass`/`interopCertPin`).
 - Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'`
 - Unsigned release assembly & Play-Services / cert-fixture / JNI ABI checks: `./gradlew :app:assembleRelease`
+- Documentation manual build and local link/fragment check: `mdbook build docs && python3 scripts/check-docs.py`
 
 ## Child DOX Index
 
