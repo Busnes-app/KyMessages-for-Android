@@ -14,7 +14,7 @@ class LargeFontNarrowScreen : AutoCloseable {
     private val oldWidthDp = instrumentation.targetContext.applicationContext.resources.configuration.screenWidthDp
 
     init {
-        val (width, height) = Regex("Physical size: (\\d+x(\\d+))").find(shell("wm size"))!!.destructured
+        val (width, height) = Regex("Physical size: (\\d+)x(\\d+)").find(shell("wm size"))!!.destructured
         val narrow = 360 * instrumentation.targetContext.resources.displayMetrics.densityDpi / 160
         if (width.toInt() > narrow) shell("wm size ${narrow}x$height")
         shell("settings put system font_scale 2.0")
