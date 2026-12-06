@@ -1,0 +1,16 @@
+# Summary
+
+- [Introduction](introduction.md)
+- [Getting started](getting-started.md)
+  - [Device pairing](pairing.md)
+- [Chats, attachments and search](chats.md)
+- [Voice and video calls](calls.md)
+- [Verify keys and encryption backup](verify-keys.md)
+- [Settings and sign-out](settings.md)
+- [Troubleshooting](troubleshooting.md)
+- [Privacy and security](security.md)
+- [Architecture and API reference](architecture.md)
+- [Development and testing](development.md)
+- [Versions and releases](releases.md)
+- [Contributing](contributing.md)
+- [Licences](licences.md)
