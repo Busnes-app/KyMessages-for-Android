@@ -264,13 +264,11 @@ class ChatEngine(
      * without placing attachment keys into saved instance state.
      */
     fun findAttachmentDescriptor(attachmentId: String): FileAttachmentDescriptor? = withCacheRead { snap ->
-        for (roomMessages in snap.messagesByRoom.values) {
-            for (msg in roomMessages.values) {
-                val found = msg.attachments().firstOrNull { it.blob.attachmentId == attachmentId }
-                if (found != null) return@withCacheRead found
-            }
-        }
-        null
+        snap.messagesByRoom.values
+            .asSequence()
+            .flatMap { it.values.asSequence() }
+            .flatMap { it.attachments().asSequence() }
+            .firstOrNull { it.blob.attachmentId == attachmentId }
     }
 
     /**
