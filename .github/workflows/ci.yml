@@ -61,16 +61,11 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew \
-            testPlayDebugUnitTest \
-            lintPlayDebug lintFdroidDebug \
+            testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
+            lintPlayDebug lintGithubDebug lintFdroidDebug \
             compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin \
             checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
             checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
-          ./gradlew \
-            testGithubDebugUnitTest testFdroidDebugUnitTest \
-            --tests 'org.kysecurity.messages.ui.SignInTabsTest' \
-            --tests 'org.kysecurity.messages.core.ReviewPairingTest' \
-            --tests 'org.kysecurity.messages.SourceRulesTest'
       - name: dependency verification metadata is unchanged
         run: git diff --exit-code -- gradle/verification-metadata.xml
       - name: unit test report
