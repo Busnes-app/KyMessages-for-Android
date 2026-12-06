@@ -31,6 +31,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-provider: basic
+      - name: Tune Gradle memory and parallelism for CI
+        run: printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            native/kymessages-crypto/target
+          key: ${{ runner.os }}-cargo-host-${{ hashFiles('native/kymessages-crypto/Cargo.lock', 'native/kymessages-crypto/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-host-
       # The safety-number vectors are a copy of ky-primitives' frozen v1 file; any drift fails.
       - name: safety-number vectors match ky-primitives
         run: |
@@ -43,14 +55,17 @@ jobs:
           (cd native/kymessages-crypto && cargo test --locked)
           ./scripts/build-vodozemac.sh --host
       # Never add --write-verification-metadata here: CI must fail on an unrecorded artifact.
+      # Play runs the full JVM suite (core/ is brand-independent); github/fdroid share identical
+      # Ky sources and verify all BuildConfig/brand-gated unit tests plus full exported-component gates.
       - name: unit tests, lint, exported-component gate
-        run: >-
-          ./gradlew
-          testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest
-          lintPlayDebug lintGithubDebug lintFdroidDebug
-          compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin
-          checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug
-          checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+        run: |
+          set -euo pipefail
+          ./gradlew \
+            testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
+            lintPlayDebug lintGithubDebug lintFdroidDebug \
+            compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin \
+            checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
+            checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
       - name: dependency verification metadata is unchanged
         run: git diff --exit-code -- gradle/verification-metadata.xml
       - name: unit test report
@@ -105,10 +120,25 @@ jobs:
         with:
           cache-provider: basic
           cache-read-only: true
+      - name: Tune Gradle memory and parallelism for CI
+        run: printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            native/kymessages-crypto/target
+          key: ${{ runner.os }}-cargo-android-${{ hashFiles('native/kymessages-crypto/Cargo.lock', 'native/kymessages-crypto/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-android-
       - name: build Android vodozemac JNI libraries
         run: ./scripts/build-vodozemac.sh --android
+      # Full lint runs in `unit tests and lint`; skip redundant lintVital*Release here.
       - name: assemble release
-        run: ./gradlew :app:assembleRelease
+        run: >-
+          ./gradlew :app:assembleRelease
+          -x lintVitalPlayRelease -x lintVitalGithubRelease -x lintVitalFdroidRelease
       - name: no Google Play Services or Firebase code
         run: |
           set -euo pipefail
@@ -173,10 +203,34 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
+          cache: npm
+          cache-dependency-path: .ci-kymessages-native/web/package-lock.json
+      - name: Tune Gradle memory and parallelism for CI
+        run: printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-0.2.130-rust-1.99.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            native/kymessages-crypto/target
+          key: ${{ runner.os }}-cargo-host-${{ hashFiles('native/kymessages-crypto/Cargo.lock', 'native/kymessages-crypto/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-host-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('.ci-kymessages-native/web/package-lock.json') }}
       - name: Build KyMessages-Native PWA + server and vodozemac host JNI
         run: |
           set -euo pipefail
-          (cd .ci-kymessages-native/web/crypto && cargo +1.99.0 install --locked wasm-bindgen-cli --version 0.2.130)
+          if [ "$("$HOME/.cargo/bin/wasm-bindgen" --version 2>/dev/null || true)" != "wasm-bindgen 0.2.130" ]; then
+            (cd .ci-kymessages-native/web/crypto && cargo +1.99.0 install --locked wasm-bindgen-cli --version 0.2.130)
+          fi
           (cd .ci-kymessages-native/web && npm ci && npm run build && npx playwright install --with-deps chromium)
           (cd .ci-kymessages-native && go build -o "$RUNNER_TEMP/kymessages-server" ./cmd/server)
           ./scripts/build-vodozemac.sh --host
@@ -192,7 +246,7 @@ jobs:
           KYMESSAGES_SERVER_BIN="$RUNNER_TEMP/kymessages-server" \
           KY_TEST_LIVEKIT_URL="ws://127.0.0.1:7880" \
           PUSH_RELAY_URL="" APNS_RELAY_URL="" \
-            ./gradlew --no-daemon testPlayDebugUnitTest \
+            ./gradlew testPlayDebugUnitTest \
             --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientsExchangeCallKeysAndEscalateToSfuOnRealServer'
 
           DATA_DIR="$(mktemp -d)"
@@ -210,5 +264,5 @@ jobs:
 
           PLAYWRIGHT_MODULE="$PWD/.ci-kymessages-native/web/node_modules/@playwright/test" \
           KY_INTEROP_ORIGIN="http://127.0.0.1:18443" \
-          KY_INTEROP_ANDROID_CMD="./gradlew --no-daemon testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientInteroperatesWithRealPwaInBrowserAgainstRealServer'" \
+          KY_INTEROP_ANDROID_CMD="./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientInteroperatesWithRealPwaInBrowserAgainstRealServer'" \
             node scripts/run-pwa-call-interop.mjs
