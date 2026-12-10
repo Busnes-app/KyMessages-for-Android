@@ -34,7 +34,6 @@ import org.junit.runner.RunWith
 import org.kysecurity.messages.core.AccountProfile
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.SignedInSession
-import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatSnapshot
 import org.kysecurity.messages.core.chat.RoomSummary
@@ -55,8 +54,6 @@ import org.kysecurity.messages.storage.KeyringSubkeyStore
 import org.kysecurity.messages.storage.StoredAccount
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -77,7 +74,7 @@ import java.util.concurrent.atomic.AtomicReference
 class KeyringLockGateInstrumentedTest {
     private lateinit var app: KyMessagesApp
     private var harnessBackup: KyMessagesApp.TestHarnessBackup? = null
-    private var serverSocket: ServerSocket? = null
+    private var httpsServer: LoopbackHttpsServer? = null
     private var serverThread: Thread? = null
     private val serverRunning = AtomicBoolean(false)
     private val forbiddenApiHits = CopyOnWriteArrayList<String>()
@@ -93,9 +90,10 @@ class KeyringLockGateInstrumentedTest {
         forbiddenApiHits.clear()
         bootstrapResponseJson = """{"rooms":[]}"""
         keyMasterResponseJson = null
-        val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        serverSocket = ss
-        testOrigin = "http://127.0.0.1:${ss.localPort}"
+        val srv = LoopbackHttpsServer.bind()
+        httpsServer = srv
+        val ss = srv.serverSocket
+        testOrigin = srv.origin
         serverRunning.set(true)
         serverThread = Thread {
             while (serverRunning.get()) {
@@ -196,7 +194,8 @@ class KeyringLockGateInstrumentedTest {
     @After
     fun tearDown() {
         serverRunning.set(false)
-        runCatching { serverSocket?.close() }
+        httpsServer?.close()
+        httpsServer = null
         serverThread?.join(1_000)
         harnessBackup?.let { app.restoreTestHarness(it) }
         harnessBackup = null
@@ -254,11 +253,10 @@ class KeyringLockGateInstrumentedTest {
         account: StoredAccount,
         vault: KeyringVault,
     ) {
-        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val api = AuthApi(tls = httpsServer!!.tls)
         val coord = KeyringHandoffCoordinator(
             authApi = api,
             vault = vault,
-            allowLoopbackHttp = true,
             onCommitSession = {},
             onUnlockCrypto = { _, _, _ -> error("onUnlockCrypto must not run when locked") },
         )

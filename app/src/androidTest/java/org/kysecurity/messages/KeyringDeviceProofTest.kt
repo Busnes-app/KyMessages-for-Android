@@ -27,7 +27,6 @@ import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.KeyringServerConfig
 import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.SignInMode
-import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.crypto.XWing
 import org.kysecurity.messages.core.keyring.AllowedBrowser
 import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
@@ -46,8 +45,6 @@ import org.kysecurity.messages.storage.KeyringSubkeyStore
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
@@ -165,8 +162,9 @@ class KeyringDeviceProofTest {
         var lastPk = ""
         val state = "device-state-1"
         val running = AtomicBoolean(true)
-        val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        val origin = "http://127.0.0.1:${ss.localPort}"
+        val httpsServer = LoopbackHttpsServer.bind()
+        val ss = httpsServer.serverSocket
+        val origin = httpsServer.origin
 
         val serverThread = Thread {
             while (running.get()) {
@@ -254,12 +252,11 @@ class KeyringDeviceProofTest {
         serverThread.start()
 
         try {
-            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val api = AuthApi(tls = httpsServer.tls)
             var unlockedBytes: ByteArray? = null
             val coord = KeyringHandoffCoordinator(
                 authApi = api,
                 vault = store,
-                allowLoopbackHttp = true,
                 onCommitSession = {},
                 onUnlockCrypto = { _, _, key ->
                     unlockedBytes = key.copyOf()
@@ -374,8 +371,9 @@ class KeyringDeviceProofTest {
         var lastPk = ""
         val state = "device-lock-state-1"
         val running = AtomicBoolean(true)
-        val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        val origin = "http://127.0.0.1:${ss.localPort}"
+        val httpsServer = LoopbackHttpsServer.bind()
+        val ss = httpsServer.serverSocket
+        val origin = httpsServer.origin
 
         val serverThread = Thread {
             while (running.get()) {
@@ -463,11 +461,10 @@ class KeyringDeviceProofTest {
         serverThread.start()
 
         try {
-            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val api = AuthApi(tls = httpsServer.tls)
             val coord = KeyringHandoffCoordinator(
                 authApi = api,
                 vault = deviceLockStore,
-                allowLoopbackHttp = true,
                 onCommitSession = {},
                 onUnlockCrypto = { _, _, _ -> 1 },
             )
@@ -572,7 +569,6 @@ class KeyringDeviceProofTest {
             val loadCoord = KeyringHandoffCoordinator(
                 authApi = api,
                 vault = lockedLoadStore,
-                allowLoopbackHttp = true,
                 onCommitSession = {},
                 onUnlockCrypto = { _, _, _ -> 1 },
             )
