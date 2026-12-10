@@ -137,11 +137,15 @@ object ChatKeyringCrypto {
                     0
                 }
                 IdentityState.NO_IDENTITY -> {
+                    // Cross-signing needs this device registered with the key server first.
+                    crypto.publishKeys()
                     crypto.setupIdentityWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup, reset = false)
                     0
                 }
-                IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED ->
+                IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> {
+                    crypto.publishKeys()
                     crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup).restoredSessions
+                }
             }
         } finally {
             secrets.wipe()

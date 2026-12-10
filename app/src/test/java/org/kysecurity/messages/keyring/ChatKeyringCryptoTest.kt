@@ -34,8 +34,9 @@ class ChatKeyringCryptoTest {
         val outcome = ChatKeyringCrypto.verify(
             fence = fence,
             open = {
-                // publish = true registers the device with the fake server, which cross-signing needs.
-                CryptoEngine.open("chat-u1", server.clientFor("chat-u1"), FencedCryptoStorage(storage, fence), publish = true)
+                // publish = false as in the app: verification itself must register the device before
+                // cross-signing, or the real key server answers "not found".
+                CryptoEngine.open("chat-u1", server.clientFor("chat-u1"), FencedCryptoStorage(storage, fence), publish = false)
                     .also { engine = it }
             },
             scope = scope,

@@ -332,9 +332,10 @@ class KeyringDeviceProofTest {
             awaitTrue { port.persisted == null }
             assertTrue(store.hasCachedSubkey())
             lc.onRejection(origin, "device-bearer-tok", 401, "session_revoked", "/api/v1/rooms")
-            awaitTrue { !store.hasCachedSubkey() }
+            // The Tier 1 wipe ends with the store wipe; wait for that, then check everything.
+            awaitTrue { port.wipedStores == 1 }
+            assertFalse(store.hasCachedSubkey())
             assertEquals(emptyList<String>(), keyringArtifacts(context))
-            assertEquals(1, port.wipedStores)
         } finally {
             running.set(false)
             runCatching { ss.close() }
