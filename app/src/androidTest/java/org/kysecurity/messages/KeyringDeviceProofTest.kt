@@ -287,11 +287,10 @@ class KeyringDeviceProofTest {
                 }
             }
             val km = context.getSystemService(KeyguardManager::class.java)
-            if (km?.isDeviceLocked == true && coord.state.value is KeyringUiState.Locked) {
-                // Hardware Keystore2 setUnlockedDeviceRequired(true) refused pending-seed seal while
-                // the phone is at its lock screen; coordinator transitioned cleanly to Locked with no crash.
-                return@runBlocking
-            }
+            assertFalse(
+                "Test device/emulator must be unlocked (deviceLocked=0) for Android Keystore tests",
+                km?.isDeviceLocked == true,
+            )
             assertTrue(
                 "Expected AwaitingBrowser on unlocked device; got ${coord.state.value}",
                 coord.state.value is KeyringUiState.AwaitingBrowser,
@@ -492,11 +491,10 @@ class KeyringDeviceProofTest {
                 }
             }
             val km = context.getSystemService(KeyguardManager::class.java)
-            if (km?.isDeviceLocked == true && coord.state.value is KeyringUiState.Locked) {
-                // Hardware Keystore2 setUnlockedDeviceRequired(true) refused pending-seed seal while
-                // the phone is at its lock screen; coordinator transitioned cleanly to Locked with no crash.
-                return@runBlocking
-            }
+            assertFalse(
+                "Test device/emulator must be unlocked (deviceLocked=0) for Android Keystore tests",
+                km?.isDeviceLocked == true,
+            )
             assertTrue(
                 "Expected AwaitingBrowser on unlocked device; got ${coord.state.value}",
                 coord.state.value is KeyringUiState.AwaitingBrowser,
@@ -524,21 +522,18 @@ class KeyringDeviceProofTest {
                 }
             }
             val terminal = coord.state.value
-            if (km?.isDeviceSecure == true) {
-                assertTrue(
-                    "D1 CryptoObject flow must end cleanly in Locked(requiresDeviceAuth=true) without crashing or sticking in Exchanging; got $terminal",
-                    terminal is KeyringUiState.Locked && terminal.requiresDeviceAuth,
-                )
-                assertTrue(
-                    "D1 saveSubkey must initialize a real timeout-0 Keystore cipher accepted by BiometricPrompt.CryptoObject",
-                    sealCryptoObjectAccepted.get(),
-                )
-            } else {
-                assertTrue(
-                    "D1 flow on device without lock screen must fail closed cleanly to Locked; got $terminal",
-                    terminal is KeyringUiState.Locked,
-                )
-            }
+            assertTrue(
+                "Test device/emulator must have a screen lock configured (isDeviceSecure=true) to exercise D1 CryptoObject",
+                km?.isDeviceSecure == true,
+            )
+            assertTrue(
+                "D1 CryptoObject flow must end cleanly in Locked(requiresDeviceAuth=true) without crashing or sticking in Exchanging; got $terminal",
+                terminal is KeyringUiState.Locked && terminal.requiresDeviceAuth,
+            )
+            assertTrue(
+                "D1 saveSubkey must initialize a real timeout-0 Keystore cipher accepted by BiometricPrompt.CryptoObject",
+                sealCryptoObjectAccepted.get(),
+            )
 
             // Also prove that when a cached subkey exists on disk and D1 CryptoObject auth is
             // declined on unlockFromCache, the coordinator returns Locked(requiresDeviceAuth=true)

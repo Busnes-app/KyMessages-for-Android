@@ -1,14 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Configure an unlocked screen lock on the emulator so D1 Keystore
-# BiometricPrompt.CryptoObject tests run with isDeviceSecure=true and deviceLocked=0.
+# 1) Assemble APKs BEFORE unlocking the emulator so a multi-minute cold Gradle build in CI
+#    cannot let the emulator's default 30s screen timeout auto-lock the device before tests start.
+./gradlew --no-daemon "$@" assemblePlayDebug assemblePlayDebugAndroidTest
+
+# 2) Keep the emulator display permanently awake and disable auto-lock for the test run.
 adb shell settings put global hide_error_dialogs 1 </dev/null
+adb shell svc power stayon true </dev/null
+adb shell settings put global stay_on_while_plugged_in 7 </dev/null
+adb shell settings put system screen_off_timeout 1800000 </dev/null
+adb shell settings put secure lock_screen_lock_after_timeout 1800000 </dev/null
+adb shell input keyevent KEYCODE_WAKEUP </dev/null
+adb shell wm dismiss-keyguard </dev/null || true
+
+# 3) Configure PIN 1234 (idempotent) so isDeviceSecure=true for D1 CryptoObject tests,
+#    then verify the emulator is awake and unlocked immediately before instrumentation starts.
 if ! adb shell locksettings verify --old 1234 </dev/null 2>/dev/null | grep -qi 'verified'; then
   adb shell locksettings set-pin 1234 </dev/null
 fi
+adb shell input keyevent KEYCODE_WAKEUP </dev/null
 if ! adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
-  adb shell input keyevent KEYCODE_WAKEUP </dev/null
   adb shell input keyevent KEYCODE_MENU </dev/null
   sleep 1
   adb shell input text 1234 </dev/null
@@ -20,7 +32,13 @@ if ! adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
     sleep 1
   done
 fi
+adb shell wm dismiss-keyguard </dev/null || true
 adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'
+adb shell dumpsys power </dev/null | grep -q 'mWakefulness=Awake'
 
+# 4) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
 ./gradlew --no-daemon "$@" connectedPlayDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.messages.KeyringLockGateInstrumentedTest,org.kysecurity.messages.KeyringDeviceProofTest
+
+# 5) Confirm the emulator stayed unlocked throughout the entire test run.
+adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'

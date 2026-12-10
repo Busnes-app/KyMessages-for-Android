@@ -390,8 +390,11 @@ class KeyringLockGateInstrumentedTest {
         installHarness(selfHosted, staticVault(SubkeyLoadResult.Missing, hasCached = false))
 
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            val texts = awaitComposeTexts(scenario, requiredText = selfHostedRoom)
-            assertTrue("Self-hosted account must open AppShell and show cached room; saw $texts", texts.any { it.contains(selfHostedRoom) })
+            val texts = awaitComposeTexts(scenario, requiredText = selfHostedRoom, timeoutMs = 20_000L)
+            assertTrue(
+                "Self-hosted account must open AppShell and show cached room; saw $texts (engine=${app.peekChatEngine(selfHosted) != null})",
+                texts.any { it.contains(selfHostedRoom) },
+            )
             assertFalse("Self-hosted account must not show keyring lock screen", texts.any { it.contains("Encryption keys locked") })
             assertNotNull("Self-hosted account must construct ChatEngine as before", app.peekChatEngine(selfHosted))
         }
@@ -400,9 +403,10 @@ class KeyringLockGateInstrumentedTest {
     @Test
     fun realKeyringSubkeyStoreWipeDuringSuspendedLoadAndSaveLeavesNoArtifacts() = runBlocking {
         val km = app.getSystemService(KeyguardManager::class.java)
-        if (km?.isDeviceLocked == true) {
-            return@runBlocking
-        }
+        assertFalse(
+            "Test device/emulator must be unlocked (deviceLocked=0) for Android Keystore tests",
+            km?.isDeviceLocked == true,
+        )
         val scope = KeyringSubkeyScope(
             issuer = "https://id.staging.krotri.app",
             orgId = "org-race",
@@ -584,9 +588,10 @@ class KeyringLockGateInstrumentedTest {
     @Test
     fun staleSavePromptCompletingAfterNewerSavePreservesNewerCache() = runBlocking {
         val km = app.getSystemService(KeyguardManager::class.java)
-        if (km?.isDeviceLocked == true) {
-            return@runBlocking
-        }
+        assertFalse(
+            "Test device/emulator must be unlocked (deviceLocked=0) for Android Keystore tests",
+            km?.isDeviceLocked == true,
+        )
         val scope1 = KeyringSubkeyScope(
             issuer = "https://id.staging.krotri.app",
             orgId = "org-gen-1",
