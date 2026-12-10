@@ -71,10 +71,6 @@ sealed class KeyringUiState {
         val restoredSessions: Int = 0,
     ) : KeyringUiState()
 
-    data class Skipped(
-        val reason: String,
-    ) : KeyringUiState()
-
     /**
      * Triggered when `PUT /api/v1/keys/master` returns `403 reauthentication_required` (`e2eeFresh`)
      * on the first keyring provisioning attempt; callers re-run `/native/start` ONCE with `fresh=true`.
@@ -99,7 +95,7 @@ sealed class KeyringUiState {
 
 data class KeyringSessionCommit(
     val session: SignedInSession,
-    val scope: KeyringSubkeyScope?,
+    val scope: KeyringSubkeyScope,
     val keyringState: String,
 )
 
@@ -716,24 +712,16 @@ class KeyringHandoffCoordinator(
         )
 
         if (!exchange.handoffExpected) {
-            try {
-                onCommitSession(
-                    KeyringSessionCommit(
-                        session = session,
-                        scope = null,
-                        keyringState = profile.keyringState ?: "skipped",
-                    ),
-                )
-            } catch (e: Exception) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Could not save signed-in session.",
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = true,
-                )
-                return
-            }
-            _state.value = KeyringUiState.Skipped("Keyring handoff was not requested for this sign-in.")
+            // Spec #422 §2.3 & §8.1 + KyIdentity oauth_handlers.go:239-246: in hosted multi-tenant
+            // mode, every request carrying `keyring_pk` receives the `keyring_handoff` claim.
+            // `handoff_expected=false` here means the server misbehaved or is not a valid keyring
+            // server -> fail closed (Locked, no session committed, no subkey cached, no fallback).
+            _state.value = KeyringUiState.Locked(
+                reason = "Server did not confirm keyring handoff for this sign-in. Sign in again.",
+                origin = flow.origin,
+                host = host,
+                allowRetry = true,
+            )
             return
         }
 
@@ -760,24 +748,14 @@ class KeyringHandoffCoordinator(
         }
 
         if (!binding.handoffExpected) {
-            try {
-                onCommitSession(
-                    KeyringSessionCommit(
-                        session = session,
-                        scope = null,
-                        keyringState = profile.keyringState ?: "skipped",
-                    ),
-                )
-            } catch (e: Exception) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Could not save signed-in session.",
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = true,
-                )
-                return
-            }
-            _state.value = KeyringUiState.Skipped("Keyring handoff was declined.")
+            // Same fail-closed rule on the binding claim: never commit a keyless hosted session
+            // and never fall back to per-app recovery-key E2EE.
+            _state.value = KeyringUiState.Locked(
+                reason = "Server declined keyring handoff for this sign-in. Sign in again.",
+                origin = flow.origin,
+                host = host,
+                allowRetry = true,
+            )
             return
         }
 

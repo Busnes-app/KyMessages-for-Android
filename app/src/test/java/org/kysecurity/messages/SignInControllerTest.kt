@@ -313,4 +313,77 @@ class SignInControllerTest {
         assertEquals(Triple(0, 0, 0), runValidation(503, """{"error":"upstream"}""", expectCleared = false))
         assertEquals(Triple(0, 0, 0), runValidation(200, """{"apps":[]}""", expectCleared = false))
     }
+
+    @Test
+    fun commitKeyringSessionRequiresCompleteVerifiedScope() {
+        var saved: StoredAccount? = null
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { null },
+            saveSession = { saved = it },
+            clearSession = { saved = null },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        val session = org.kysecurity.messages.core.SignedInSession(
+            origin = origin,
+            pin = null,
+            sessionToken = "tok-hosted",
+            user = org.kysecurity.messages.core.AccountProfile(
+                id = "u-1",
+                username = "alice",
+                displayName = "Alice",
+                role = "user",
+                orgId = "org-1",
+                keyringState = "ready",
+            ),
+            deviceName = "TestPhone",
+            paired = false,
+        )
+
+        var rejected = false
+        try {
+            controller.commitKeyringSession(
+                org.kysecurity.messages.core.keyring.KeyringSessionCommit(
+                    session = session,
+                    scope = org.kysecurity.messages.core.keyring.KeyringSubkeyScope(
+                        issuer = "",
+                        orgId = "org-1",
+                        userId = "u-1",
+                        clientId = "kymessages",
+                        keyringVersion = "26142ca4-a93c-4dc3-b314-dad35b7fb82f",
+                        keyVersion = 1,
+                    ),
+                    keyringState = "ready",
+                ),
+            )
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue("commitKeyringSession must reject incomplete scope", rejected)
+        assertNull(saved)
+
+        val validScope = org.kysecurity.messages.core.keyring.KeyringSubkeyScope(
+            issuer = "https://id.krotri.app",
+            orgId = "org-1",
+            userId = "u-1",
+            clientId = "kymessages",
+            keyringVersion = "26142ca4-a93c-4dc3-b314-dad35b7fb82f",
+            keyVersion = 1,
+        )
+        controller.commitKeyringSession(
+            org.kysecurity.messages.core.keyring.KeyringSessionCommit(
+                session = session,
+                scope = validScope,
+                keyringState = "ready",
+            ),
+        )
+        assertNotNull(saved)
+        assertTrue(saved!!.hostedKeyring)
+        assertEquals("https://id.krotri.app", saved!!.keyringIssuer)
+        assertEquals("org-1", saved!!.keyringOrgId)
+        assertEquals("u-1", saved!!.keyringSubject)
+        assertEquals("kymessages", saved!!.keyringClientId)
+        assertEquals("ready", saved!!.keyringState)
+    }
 }

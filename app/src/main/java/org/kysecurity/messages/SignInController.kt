@@ -339,6 +339,15 @@ class SignInController(
     }
 
     fun commitKeyringSession(commit: KeyringSessionCommit) {
+        val scope = commit.scope
+        require(
+            scope.issuer.isNotBlank() &&
+                scope.orgId.isNotBlank() &&
+                scope.userId.isNotBlank() &&
+                scope.clientId.isNotBlank(),
+        ) {
+            "Hosted keyring session requires a complete verified keyring scope."
+        }
         val session = commit.session
         val stored = StoredAccount(
             origin = session.origin,
@@ -353,11 +362,11 @@ class SignInController(
             deviceName = session.deviceName,
             hostedKeyring = true,
             keyringUnverifiedBuild = false,
-            keyringIssuer = commit.scope?.issuer.orEmpty(),
-            keyringOrgId = commit.scope?.orgId.orEmpty(),
-            keyringSubject = commit.scope?.userId.orEmpty(),
-            keyringClientId = commit.scope?.clientId.orEmpty(),
-            keyringState = commit.keyringState,
+            keyringIssuer = scope.issuer,
+            keyringOrgId = scope.orgId,
+            keyringSubject = scope.userId,
+            keyringClientId = scope.clientId,
+            keyringState = commit.keyringState.ifBlank { "ready" },
         )
         saveSession(stored)
         _pendingMfa.value = null

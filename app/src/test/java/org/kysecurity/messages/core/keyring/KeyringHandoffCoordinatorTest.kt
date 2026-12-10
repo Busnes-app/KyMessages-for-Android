@@ -111,6 +111,7 @@ class KeyringHandoffCoordinatorTest {
     private var lastState = ""
     private var returnCodeExpired = false
     private var returnHandoffExpected = true
+    private var returnBindingHandoffExpected = true
     private val nonce = "nonce-test-123"
     private val keyringVersion = "26142ca4-a93c-4dc3-b314-dad35b7fb82f"
     private val subkey = ByteArray(32) { (0x20 + it).toByte() }
@@ -209,7 +210,7 @@ class KeyringHandoffCoordinatorTest {
                 ex,
                 200,
                 JSONObject()
-                    .put("handoff_expected", returnHandoffExpected)
+                    .put("handoff_expected", returnBindingHandoffExpected)
                     .put("issuer", issuerOrigin)
                     .put("org_id", "kyid-org-9")
                     .put("user_id", "kyid-sub-42")
@@ -312,7 +313,7 @@ class KeyringHandoffCoordinatorTest {
         val finalState = awaitState(coord) { it is KeyringUiState.Ready }
         assertEquals(KeyringUiState.Ready(3), finalState)
         assertEquals(1, commits.size)
-        assertEquals("kyid-sub-42", commits[0].scope?.userId)
+        assertEquals("kyid-sub-42", commits[0].scope.userId)
         assertArrayEquals(subkey, unlockedSubkey)
         assertTrue(vault.hasCachedSubkey())
         assertNull(vault.pending)
@@ -774,5 +775,97 @@ class KeyringHandoffCoordinatorTest {
         assertTrue(job.isCancelled)
         assertFalse("Cancellation must NOT wipe cached subkey", blockingVault.wiped)
         assertTrue(blockingVault.hasCachedSubkey())
+    }
+
+    @Test
+    fun exchangeHandoffExpectedFalseFailsClosedWithoutCommittingSession() = runBlocking {
+        returnHandoffExpected = false
+        val commits = CopyOnWriteArrayList<KeyringSessionCommit>()
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = { commits.add(it) },
+            onUnlockCrypto = { _, _, _ -> error("must not unlock crypto on handoff_expected=false") },
+        )
+        assertTrue(
+            coord.beginSignIn(
+                origin = origin,
+                settings = hostedSettings(),
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        awaitState(coord) { it is KeyringUiState.AwaitingBrowser }
+        coord.deliverCallback(sealPacketForCurrentStart())
+        val locked = awaitState(coord) { it is KeyringUiState.Locked }
+        assertTrue("handoff_expected=false on exchange must fail closed to Locked; got $locked", locked is KeyringUiState.Locked)
+        assertEquals("handoff_expected=false on exchange must never commit a session", 0, commits.size)
+        assertFalse("handoff_expected=false on exchange must never cache a subkey", vault.hasCachedSubkey())
+    }
+
+    @Test
+    fun bindingHandoffExpectedFalseFailsClosedWithoutCommittingSession() = runBlocking {
+        returnHandoffExpected = true
+        returnBindingHandoffExpected = false
+        val commits = CopyOnWriteArrayList<KeyringSessionCommit>()
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = { commits.add(it) },
+            onUnlockCrypto = { _, _, _ -> error("must not unlock crypto on binding handoff_expected=false") },
+        )
+        assertTrue(
+            coord.beginSignIn(
+                origin = origin,
+                settings = hostedSettings(),
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        awaitState(coord) { it is KeyringUiState.AwaitingBrowser }
+        coord.deliverCallback(sealPacketForCurrentStart())
+        val locked = awaitState(coord) { it is KeyringUiState.Locked }
+        assertTrue("handoff_expected=false on binding must fail closed to Locked; got $locked", locked is KeyringUiState.Locked)
+        assertEquals("handoff_expected=false on binding must never commit a session", 0, commits.size)
+        assertFalse("handoff_expected=false on binding must never cache a subkey", vault.hasCachedSubkey())
+    }
+
+    @Test
+    fun selfHostedServerNeverEntersKeyringCoordinator() = runBlocking {
+        val commits = CopyOnWriteArrayList<KeyringSessionCommit>()
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = { commits.add(it) },
+            onUnlockCrypto = { _, _, _ -> error("self-hosted server must never enter keyring coordinator") },
+        )
+        val selfHostedSettings = ServerSettings(
+            origin = origin,
+            appName = "Self-Hosted Chat",
+            ssoEnabled = true,
+            captchaProvider = "none",
+            signInMode = SignInMode.PASSWORD,
+            keyring = null,
+        )
+        val handled = coord.beginSignIn(
+            origin = origin,
+            settings = selfHostedSettings,
+            preflightResult = AppLinkPreflightResult.Verified,
+            browserSelection = BrowserSelection.Direct(chrome),
+            onLaunchBrowser = { _, _ -> error("self-hosted server must never launch keyring Custom Tab") },
+        )
+        assertFalse("Self-hosted server must not be handled by keyring coordinator", handled)
+        assertEquals(KeyringUiState.Idle, coord.state.value)
+        assertEquals(0, startCount.get())
+        assertEquals(0, commits.size)
+        assertNull(vault.pending)
     }
 }
