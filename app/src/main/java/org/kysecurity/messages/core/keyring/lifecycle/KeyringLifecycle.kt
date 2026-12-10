@@ -390,6 +390,8 @@ class KeyringLifecycle(
         pendingFlow = null
         vault.clearPendingFlow()
         picker = null
+        // A flow can outlive the process, so an unlock may be running: the callback supersedes it.
+        bump()
         if (clockMs() > flow.expiresAtMs) {
             flow.wipe()
             (parsed as? CallbackParseResult.Success)?.fragment?.wipe()
@@ -494,7 +496,7 @@ class KeyringLifecycle(
 
     private fun handoff(e: Event.Handoff) {
         if (e.epoch != epoch) return dispose(e)
-        val f = WriteFence().also { fence = it }
+        val f = newFence()
         val seal = vault.beginSeal(e.scope)
         val ep = epoch
         setState(KeyringUiState.Unlocking)
@@ -617,7 +619,7 @@ class KeyringLifecycle(
                 setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
             }
             is SubkeyOpenResult.Loaded -> {
-                val f = WriteFence().also { fence = it }
+                val f = newFence()
                 val ep = epoch
                 work(ep, cleanup = { f.close() }) {
                     val outcome = try {
@@ -798,6 +800,12 @@ class KeyringLifecycle(
         if (!_state.value.inProgress()) return
         val origin = lastOrigin()?.let { KeyringOriginPolicy.normalizeOrigin(it) }
         setState(KeyringUiState.Locked(reason = reason, origin = origin, host = origin?.let { KeyringOriginPolicy.hostOf(it) }))
+    }
+
+    /** At most one verification fence is live, so every bump reaches it. */
+    private fun newFence(): WriteFence {
+        closeFence()
+        return WriteFence().also { fence = it }
     }
 
     /** A completion closes only the fence its own verification used, never a newer one. */

@@ -304,6 +304,45 @@ class KeyringLifecycleTest {
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
     }
 
+    @Test
+    fun callbackDuringAnAutoUnlockLeavesOneTrackedVerificationAndSignOutStopsBoth() = runTest {
+        // Process died while the browser was open: the pending flow survives on disk.
+        val beforeDeath = lifecycle()
+        assertTrue(beforeDeath.beginSignIn(request()))
+        advanceUntilIdle()
+        assertNotNull(vault.pending)
+
+        // Relaunch: the restored session auto-unlocks from the cache while the user finishes in the browser.
+        vault.seed()
+        val unlockGate = CompletableDeferred<Unit>().also { app.verifyGates += it }
+        val signInGate = CompletableDeferred<Unit>().also { app.verifyGates += it }
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        lc.deliverCallback(server.callback())
+        advanceUntilIdle()
+        assertEquals(2, app.verifyCalls)
+        assertFalse("the callback supersedes the unlock", app.fences[0].isOpen)
+
+        // The superseded unlock finishing must not disturb the sign-in.
+        unlockGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Unlocking, lc.state.value)
+        assertTrue(app.fences[1].isOpen)
+
+        lc.signOut()
+        advanceUntilIdle()
+        assertTrue("every verification fence is closed", app.fences.none { it.isOpen })
+
+        signInGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("both late writes are refused", 2, app.fencedWritesRefused)
+        assertTrue("nothing re-persisted after the wipe", app.store.isEmpty())
+        assertNull(vault.active)
+        assertNull(app.persisted)
+        assertEquals(0, app.publishCount)
+    }
+
     // ---- Every epoch bump leaves a retryable state ----
 
     @Test
