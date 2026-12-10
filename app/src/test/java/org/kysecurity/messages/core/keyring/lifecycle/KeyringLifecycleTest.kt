@@ -468,7 +468,9 @@ class KeyringLifecycleTest {
         val owned = vault.loadedFlows.last()
         assertTrue("the seed is wiped even though the clear failed", owned.seed.all { it == 0.toByte() })
 
-        // Its copy is still on disk, but this process never loads it again.
+        // Its copy is still on disk. Even once the disk recovers, this process never loads it again.
+        vault.clearPendingError = null
+        assertNotNull(vault.pending)
         val tokens = server.tokenCount
         assertFalse(lc.deliverCallback(server.callback()).also { advanceUntilIdle() }.await())
         assertEquals("no second exchange from the abandoned flow", tokens, server.tokenCount)
