@@ -35,6 +35,7 @@ import org.kysecurity.messages.core.crypto.QrVerificationJoin
 import org.kysecurity.messages.core.crypto.QrVerificationOffer
 import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
+import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -64,6 +65,10 @@ fun SettingsScreen(
     onRequestScanQr: () -> Unit,
     onSelectTheme: (ThemeSelection) -> Unit,
     onSelectRailOnRight: (Boolean) -> Unit,
+    keyringState: KeyringUiState = KeyringUiState.Idle,
+    requireDeviceLockForKeyring: Boolean = false,
+    onToggleRequireDeviceLockForKeyring: (Boolean) -> Unit = {},
+    onUnlockKeyring: () -> Unit = {},
     onExitDemo: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
@@ -151,6 +156,11 @@ fun SettingsScreen(
                     onRequestScanQr = onRequestScanQr,
                     scannedQrText = scannedQrText,
                     onClearScannedQr = onClearScannedQr,
+                    account = account,
+                    keyringState = keyringState,
+                    requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                    onToggleRequireDeviceLockForKeyring = onToggleRequireDeviceLockForKeyring,
+                    onUnlockKeyring = onUnlockKeyring,
                 )
             } else {
                 SettingsCard(title = stringResource(R.string.settings_encryption)) {

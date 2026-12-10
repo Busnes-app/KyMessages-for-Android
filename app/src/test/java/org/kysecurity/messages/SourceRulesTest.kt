@@ -126,4 +126,39 @@ class SourceRulesTest {
             assertTrue("$section must not include anything", !body.contains("<include"))
         }
     }
+
+    @Test
+    fun minSdkIsPinnedAt31OrHigherAndKeyringAppLinkManifestGuardsHold() {
+        val gradle = File("build.gradle.kts").readText()
+        val minSdkMatch = Regex("""minSdk\s*=\s*(\d+)""").find(gradle)
+        assertTrue("minSdk must be declared in app/build.gradle.kts", minSdkMatch != null)
+        assertTrue("minSdk must be >= 31 for DomainVerificationManager", minSdkMatch!!.groupValues[1].toInt() >= 31)
+
+        // KeyringCallbackActivity must be exported HTTPS App Link ONLY (never a custom scheme).
+        val cbBlock = Regex(
+            """<activity[^>]*android:name="\.KeyringCallbackActivity"[^>]*>.*?</activity>""",
+            RegexOption.DOT_MATCHES_ALL,
+        ).find(manifest)?.value
+        assertTrue("KeyringCallbackActivity must be declared in AndroidManifest.xml", cbBlock != null)
+        for (required in listOf(
+            """android:exported="true"""",
+            """android:launchMode="singleTask"""",
+            """android:excludeFromRecents="true"""",
+            """android:noHistory="true"""",
+            """android:autoVerify="true"""",
+            """android:scheme="https"""",
+            """android:host="chat.krotri.app"""",
+            """android:path="/auth/android/callback"""",
+        )) {
+            assertTrue("KeyringCallbackActivity lacks $required", cbBlock!!.contains(required))
+        }
+        assertFalse(
+            "KeyringCallbackActivity must never accept a custom URL scheme",
+            Regex("""android:scheme="(?!https")""").containsMatchIn(cbBlock!!),
+        )
+
+        val stagingManifest = File("src/staging/AndroidManifest.xml").readText()
+        assertTrue("staging manifest must autoVerify chat.staging.krotri.app", stagingManifest.contains("""android:host="chat.staging.krotri.app""""))
+        assertTrue("staging manifest must set autoVerify=true", stagingManifest.contains("""android:autoVerify="true""""))
+    }
 }

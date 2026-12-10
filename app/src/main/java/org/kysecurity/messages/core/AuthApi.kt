@@ -2,6 +2,8 @@ package org.kysecurity.messages.core
 
 import org.json.JSONException
 import org.json.JSONObject
+import org.kysecurity.messages.core.keyring.KeyringBinding
+import org.kysecurity.messages.core.keyring.KeyringProtocol
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -14,12 +16,19 @@ enum class SignInMode { HOSTED, EMAIL, PASSWORD }
 
 enum class SignInRouteKind { SSO, PASSWORD }
 
+data class KeyringServerConfig(
+    val issuer: String,
+    val clientId: String,
+    val redirectUri: String,
+)
+
 data class ServerSettings(
     val origin: String,
     val appName: String,
     val signInMode: SignInMode,
     val ssoEnabled: Boolean,
     val captchaProvider: String,
+    val keyring: KeyringServerConfig? = null,
 )
 
 data class AccountProfile(
@@ -28,7 +37,28 @@ data class AccountProfile(
     val displayName: String,
     val role: String,
     val orgId: String,
+    val keyringState: String? = null,
 )
+
+data class NativeKeyringStartResponse(
+    val authorizeUrl: String,
+    val state: String,
+)
+
+data class NativeKeyringExchangeResponse(
+    val token: String,
+    val userId: String,
+    val orgId: String,
+    val handoffExpected: Boolean,
+)
+
+enum class SessionCheckStatus {
+    VALID,
+    REVOKED,
+    EXPIRED,
+    UNAUTHENTICATED,
+    TRANSIENT_ERROR,
+}
 
 data class SignedInSession(
     val origin: String,
@@ -51,7 +81,11 @@ sealed class LoginOutcome {
     data class MfaRequired(val origin: String, val pin: String?, val mfaToken: String) : LoginOutcome()
 }
 
-class AuthApiException(val statusCode: Int, message: String) : IOException(message)
+class AuthApiException(
+    val statusCode: Int,
+    message: String,
+    val errorCode: String? = null,
+) : IOException(message)
 
 /**
  * HTTP client for KyMessages-Native discovery, SSO initiation, QR device pairing,
@@ -86,12 +120,26 @@ class AuthApi(
             "email" -> SignInMode.EMAIL
             else -> SignInMode.PASSWORD
         }
+        val keyringObj = json.optJSONObject("keyring")
+        val keyring = if (keyringObj != null) {
+            val issuer = keyringObj.optString("issuer", "").trim()
+            val clientId = keyringObj.optString("client_id", "").trim()
+            val redirectUri = keyringObj.optString("redirect_uri", "").trim()
+            if (issuer.isNotEmpty() && clientId.isNotEmpty()) {
+                KeyringServerConfig(issuer = issuer, clientId = clientId, redirectUri = redirectUri)
+            } else {
+                null
+            }
+        } else {
+            null
+        }
         return ServerSettings(
             origin = validOrigin,
             appName = json.optString("app_name", ""),
             signInMode = mode,
             ssoEnabled = json.optBoolean("sso_enabled", false),
             captchaProvider = json.optString("captcha_provider", "none").lowercase(),
+            keyring = keyring,
         )
     }
 
@@ -109,7 +157,14 @@ class AuthApi(
             throw AuthApiException(429, "Too many sign-in attempts. Wait a minute and try again.")
         }
         if (resp.code == 404) {
-            return SignInRouteKind.PASSWORD
+            // Hosted multi-tenant cells gate /api/auth/sign-in-route as single-mode-only (404);
+            // fall back to /api/settings so Ky-flavour builds can sign in to hosted Krotri Chat.
+            val settings = runCatching { fetchSettings(validOrigin, pin) }.getOrNull()
+            return if (settings != null && (settings.signInMode == SignInMode.HOSTED || settings.ssoEnabled)) {
+                SignInRouteKind.SSO
+            } else {
+                SignInRouteKind.PASSWORD
+            }
         }
         if (resp.code != 200) {
             throw AuthApiException(resp.code, extractError(resp.body, "Could not check sign-in method (${resp.code})"))
@@ -299,7 +354,11 @@ class AuthApi(
             pin = pin,
         )
         if (resp.code != 200) {
-            throw AuthApiException(resp.code, extractError(resp.body, "Session check failed (${resp.code})"))
+            throw AuthApiException(
+                resp.code,
+                extractError(resp.body, "Session check failed (${resp.code})"),
+                extractErrorCode(resp.body),
+            )
         }
         val json = parseObject(resp.body, "Invalid /api/auth/me response")
         if (!json.optBoolean("authenticated", false)) {
@@ -307,7 +366,177 @@ class AuthApi(
         }
         val user = json.optJSONObject("user")
             ?: throw AuthApiException(resp.code, "Missing user profile in response")
-        return parseUser(user)
+        val keyringState = json.optString("keyring", "").ifBlank { null }
+        return parseUser(user).copy(keyringState = keyringState)
+    }
+
+    /**
+     * Checks an authenticated route (`GET /api/v1/suite/apps`) so `KyMessages-Native`'s
+     * `writeAuthError` distinguishes `401 session_revoked` (must wipe Keystore subkey & local E2EE
+     * caches) from `401 session_expired` (keep Keystore subkey intact for re-authentication) and
+     * generic `401`.
+     */
+    fun checkSessionStatus(origin: String, sessionToken: String, pin: String? = null): SessionCheckStatus {
+        val validOrigin = requireOrigin(origin)
+        return try {
+            val resp = request(
+                method = "GET",
+                url = "$validOrigin/api/v1/suite/apps",
+                bearerToken = sessionToken,
+                pin = pin,
+            )
+            when {
+                resp.code in 200..299 -> SessionCheckStatus.VALID
+                resp.code == 401 -> when (extractErrorCode(resp.body)) {
+                    "session_revoked" -> SessionCheckStatus.REVOKED
+                    "session_expired" -> SessionCheckStatus.EXPIRED
+                    else -> SessionCheckStatus.UNAUTHENTICATED
+                }
+                resp.code == 403 -> SessionCheckStatus.REVOKED
+                else -> SessionCheckStatus.TRANSIENT_ERROR
+            }
+        } catch (_: Exception) {
+            SessionCheckStatus.TRANSIENT_ERROR
+        }
+    }
+
+    /**
+     * Wave 3 native keyring start (`POST /api/sso/kyidentity/native/start`, spec §2.3 step 3).
+     * Never uses GET so `keyring_pk` never reaches an access log.
+     */
+    fun startNativeKeyringSignIn(
+        origin: String,
+        keyringPk: String,
+        codeChallenge: String,
+        fresh: Boolean = false,
+        pin: String? = null,
+    ): NativeKeyringStartResponse {
+        val validOrigin = requireOrigin(origin)
+        require(keyringPk.length == KeyringProtocol.XWING_PK_B64_LEN) { "Invalid X-Wing public key." }
+        require(codeChallenge.isNotBlank()) { "Missing PKCE code_challenge." }
+        val payload = JSONObject()
+            .put("keyring_pk", keyringPk)
+            .put("code_challenge", codeChallenge)
+            .put("code_challenge_method", "S256")
+            .apply { if (fresh) put("fresh", true) }
+            .toString()
+        val resp = request(
+            method = "POST",
+            url = "$validOrigin/api/sso/kyidentity/native/start",
+            body = payload,
+            pin = pin,
+        )
+        if (resp.code == 429) {
+            throw AuthApiException(429, "Too many sign-in attempts. Wait a minute and try again.", "rate_limited")
+        }
+        if (resp.code != 200) {
+            throw AuthApiException(
+                resp.code,
+                extractError(resp.body, "Could not start sign-in (${resp.code})"),
+                extractErrorCode(resp.body),
+            )
+        }
+        val json = parseObject(resp.body, "Invalid native sign-in start response")
+        val authorizeUrl = json.optString("authorize_url", "")
+        val state = json.optString("state", "")
+        if (authorizeUrl.isBlank() || state.isBlank()) {
+            throw AuthApiException(502, "Incomplete native sign-in start response")
+        }
+        return NativeKeyringStartResponse(authorizeUrl = authorizeUrl, state = state)
+    }
+
+    /**
+     * Wave 3 native keyring code exchange (`POST /api/sso/kyidentity/native/exchange`, spec §2.3 step 7).
+     * Never transmits `#kh=` to the app server.
+     */
+    fun exchangeNativeKeyringCode(
+        origin: String,
+        code: String,
+        state: String,
+        codeVerifier: String,
+        keyringPk: String,
+        pin: String? = null,
+    ): NativeKeyringExchangeResponse {
+        val validOrigin = requireOrigin(origin)
+        val payload = JSONObject()
+            .put("code", code)
+            .put("state", state)
+            .put("code_verifier", codeVerifier)
+            .put("keyring_pk", keyringPk)
+            .toString()
+        val resp = request(
+            method = "POST",
+            url = "$validOrigin/api/sso/kyidentity/native/exchange",
+            body = payload,
+            pin = pin,
+        )
+        if (resp.code != 200) {
+            throw AuthApiException(
+                resp.code,
+                extractError(resp.body, "Could not complete sign-in (${resp.code})"),
+                extractErrorCode(resp.body),
+            )
+        }
+        val json = parseObject(resp.body, "Invalid native sign-in exchange response")
+        val token = json.optString("token", "")
+        val userId = json.optString("user_id", "")
+        val orgId = json.optString("org_id", "")
+        if (token.isBlank() || userId.isBlank() || orgId.isBlank()) {
+            throw AuthApiException(502, "Incomplete native sign-in exchange response")
+        }
+        return NativeKeyringExchangeResponse(
+            token = token,
+            userId = userId,
+            orgId = orgId,
+            handoffExpected = json.optBoolean("handoff_expected", false),
+        )
+    }
+
+    /**
+     * Claims the single-use 60-second keyring binding (`POST /api/auth/sso/keyring-binding`,
+     * Bearer-authenticated, no CSRF). Returns `null` on `404` (expired or replayed).
+     */
+    fun claimKeyringBinding(
+        origin: String,
+        sessionToken: String,
+        pin: String? = null,
+    ): KeyringBinding? {
+        val validOrigin = requireOrigin(origin)
+        for (attempt in 0..2) {
+            val resp = request(
+                method = "POST",
+                url = "$validOrigin/api/auth/sso/keyring-binding",
+                body = "{}",
+                bearerToken = sessionToken,
+                pin = pin,
+            )
+            if (resp.code == 404) return null
+            if (resp.code == 429 && attempt < 2) {
+                val waitSec = (resp.retryAfterSec ?: 1L).coerceIn(1L, 10L)
+                Thread.sleep(waitSec * 1000L)
+                continue
+            }
+            if (resp.code != 200) {
+                throw AuthApiException(
+                    resp.code,
+                    extractError(resp.body, "Could not claim keyring binding (${resp.code})"),
+                    extractErrorCode(resp.body),
+                )
+            }
+            val json = parseObject(resp.body, "Invalid keyring binding response")
+            return KeyringBinding(
+                handoffExpected = json.optBoolean("handoff_expected", false),
+                issuer = json.optString("issuer", ""),
+                orgId = json.optString("org_id", ""),
+                userId = json.optString("user_id", ""),
+                clientId = json.optString("client_id", ""),
+                redirectUri = json.optString("redirect_uri", ""),
+                code = json.optString("code", ""),
+                nonce = json.optString("nonce", ""),
+                keyringPk = json.optString("keyring_pk", ""),
+            )
+        }
+        throw AuthApiException(429, "Too many keyring binding requests", "rate_limited")
     }
 
     fun logout(origin: String, sessionToken: String, pin: String? = null) {
@@ -488,12 +717,14 @@ class AuthApi(
         val code: Int,
         val body: String,
         val setCookies: List<String>,
+        val retryAfterSec: Long? = null,
     )
 
     private data class HttpBytesResponse(
         val code: Int,
         val body: ByteArray,
         val setCookies: List<String>,
+        val retryAfterSec: Long? = null,
     )
 
     private fun request(
@@ -519,6 +750,7 @@ class AuthApi(
             code = raw.code,
             body = String(raw.body, StandardCharsets.UTF_8),
             setCookies = raw.setCookies,
+            retryAfterSec = raw.retryAfterSec,
         )
     }
 
@@ -563,7 +795,8 @@ class AuthApi(
                 .filterKeys { it.equals("Set-Cookie", ignoreCase = true) }
                 .values
                 .flatten()
-            return HttpBytesResponse(code = code, body = bytes, setCookies = cookies)
+            val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+            return HttpBytesResponse(code = code, body = bytes, setCookies = cookies, retryAfterSec = retryAfter)
         } finally {
             conn.disconnect()
         }
@@ -582,6 +815,15 @@ class AuthApi(
             ""
         }
         return if (parsed.isNotEmpty() && parsed.length <= 240) parsed else fallback
+    }
+
+    private fun extractErrorCode(body: String): String? {
+        val parsed = try {
+            JSONObject(body).optString("code", "").trim()
+        } catch (_: JSONException) {
+            ""
+        }
+        return parsed.takeIf { it.isNotEmpty() && it.length <= 64 }
     }
 
     private fun extractCookieValue(setCookies: List<String>, name: String): String? {

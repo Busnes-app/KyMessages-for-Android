@@ -82,6 +82,7 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
 // export exactly these; checkExportedComponents<Variant> fails on anything else.
 val allowedExportedComponents = setOf(
     "org.kysecurity.messages.MainActivity", // launcher
+    "org.kysecurity.messages.KeyringCallbackActivity", // verified HTTPS App Link callback for keyring handoff
     // Third-party; callers need the platform DUMP permission.
     "androidx.profileinstaller.ProfileInstallReceiver",
 )
@@ -103,6 +104,10 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // FLAG_SECURE is unconditional unless the debug type below overrides this.
         buildConfigField("boolean", "ALLOW_SCREENSHOTS", "false")
+        // Wave 3 hosted keyring origin & issuer pins (staging buildType overrides to staging hosts).
+        buildConfigField("boolean", "IS_STAGING", "false")
+        buildConfigField("String", "HOSTED_ORIGIN", "\"https://chat.krotri.app\"")
+        buildConfigField("String", "HOSTED_ISSUER", "\"https://id.krotri.app\"")
     }
 
     buildFeatures {
@@ -136,6 +141,13 @@ android {
             // Screenshot capture only: ./gradlew :app:assemblePlayDebug -PallowScreenshots=true
             val allowScreenshots = project.findProperty("allowScreenshots") == "true"
             buildConfigField("boolean", "ALLOW_SCREENSHOTS", allowScreenshots.toString())
+        }
+        create("staging") {
+            initWith(getByName("debug"))
+            matchingFallbacks += listOf("debug")
+            buildConfigField("boolean", "IS_STAGING", "true")
+            buildConfigField("String", "HOSTED_ORIGIN", "\"https://chat.staging.krotri.app\"")
+            buildConfigField("String", "HOSTED_ISSUER", "\"https://id.staging.krotri.app\"")
         }
         release {
             isMinifyEnabled = true

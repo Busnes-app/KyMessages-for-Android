@@ -18,9 +18,11 @@ import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.ReviewExchangeResult
 import org.kysecurity.messages.core.ReviewFailure
 import org.kysecurity.messages.core.ReviewPairing
+import org.kysecurity.messages.core.SessionCheckStatus
 import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.VerifiedPairing
 import org.kysecurity.messages.core.chat.DemoChat
+import org.kysecurity.messages.core.keyring.KeyringSessionCommit
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -40,6 +42,11 @@ class SignInController(
     private val saveSession: (StoredAccount) -> Unit,
     private val clearSession: () -> Unit,
     private val clearDemoState: () -> Unit = {},
+    private val onSessionRevoked: (StoredAccount) -> Unit = { clearSession() },
+    private val onSessionUnauthenticated: (StoredAccount) -> Unit = { onSessionRevoked(it) },
+    private val onSessionExpired: (StoredAccount) -> Unit = { clearSession() },
+    private val isHostedKeyringOrigin: (String) -> Boolean = { false },
+    private val isAppLinkVerified: (String) -> Boolean = { false },
     private val reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
     private val reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
     private val allowLoopbackReviewHttp: Boolean = false,
@@ -92,6 +99,7 @@ class SignInController(
                     displayName = profile.displayName,
                     role = profile.role,
                     orgId = profile.orgId,
+                    keyringState = profile.keyringState ?: restored.keyringState,
                 )
                 if (_account.value == restored && refreshed != restored) {
                     runCatching { saveSession(refreshed) }
@@ -99,7 +107,25 @@ class SignInController(
                 }
             } catch (e: AuthApiException) {
                 if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
-                    runCatching { clearSession() }
+                    if (restored.hostedKeyring) {
+                        val status = when (e.errorCode) {
+                            "session_revoked" -> SessionCheckStatus.REVOKED
+                            "session_expired" -> SessionCheckStatus.EXPIRED
+                            else -> authApi.checkSessionStatus(restored.origin, restored.sessionToken, restored.pin)
+                        }
+                        // Three-tier fail-closed 401 wipe rule (spec §4):
+                        // - Tier 1 (explicit `session_revoked`): wipe subkey, Keystore alias, AND local E2EE/chat caches.
+                        // - Tier 2 (any other 401, e.g. generic 401 / purged 100-day tombstone): wipe subkey,
+                        //   Keystore alias, and dead session token while preserving unsynced local stores.
+                        // - Tier 3 (explicit `session_expired` ONLY): preserve cached subkey & local stores.
+                        when (status) {
+                            SessionCheckStatus.REVOKED -> runCatching { onSessionRevoked(restored) }
+                            SessionCheckStatus.EXPIRED -> runCatching { onSessionExpired(restored) }
+                            else -> runCatching { onSessionUnauthenticated(restored) }
+                        }
+                    } else {
+                        runCatching { clearSession() }
+                    }
                     _account.value = null
                 }
             } catch (_: Exception) {
@@ -285,7 +311,11 @@ class SignInController(
             clearDemoState()
             return
         }
-        clearSession()
+        if (previous != null) {
+            onSessionRevoked(previous)
+        } else {
+            clearSession()
+        }
         if (previous != null && previous.sessionToken.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {
@@ -295,7 +325,37 @@ class SignInController(
         }
     }
 
+    fun commitKeyringSession(commit: KeyringSessionCommit) {
+        val session = commit.session
+        val stored = StoredAccount(
+            origin = session.origin,
+            pin = session.pin,
+            authMode = AuthMode.SESSION,
+            userId = session.user.id,
+            username = session.user.username,
+            displayName = session.user.displayName,
+            role = session.user.role,
+            orgId = session.user.orgId,
+            sessionToken = session.sessionToken,
+            deviceName = session.deviceName,
+            hostedKeyring = true,
+            keyringUnverifiedBuild = false,
+            keyringIssuer = commit.scope?.issuer.orEmpty(),
+            keyringOrgId = commit.scope?.orgId.orEmpty(),
+            keyringSubject = commit.scope?.userId.orEmpty(),
+            keyringClientId = commit.scope?.clientId.orEmpty(),
+            keyringState = commit.keyringState,
+        )
+        saveSession(stored)
+        _pendingMfa.value = null
+        _awaitingSsoPair.value = false
+        _error.value = null
+        _account.value = stored
+    }
+
     private fun commitSession(session: SignedInSession) {
+        val hostedKeyring = session.paired && isHostedKeyringOrigin(session.origin)
+        val unverifiedBuild = hostedKeyring && !isAppLinkVerified(session.origin)
         val stored = StoredAccount(
             origin = session.origin,
             pin = session.pin,
@@ -307,6 +367,9 @@ class SignInController(
             orgId = session.user.orgId,
             sessionToken = session.sessionToken,
             deviceName = session.deviceName,
+            hostedKeyring = hostedKeyring,
+            keyringUnverifiedBuild = unverifiedBuild,
+            keyringState = if (unverifiedBuild) "locked" else session.user.keyringState.orEmpty(),
         )
         // Persist before publishing to the UI so activity recreation never drops the session.
         saveSession(stored)

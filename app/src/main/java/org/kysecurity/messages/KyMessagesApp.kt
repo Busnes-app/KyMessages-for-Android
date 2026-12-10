@@ -15,7 +15,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.calls.CallManager
+import org.kysecurity.messages.core.AccountProfile
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.DemoChatSession
@@ -29,11 +31,17 @@ import org.kysecurity.messages.core.crypto.QrVerificationOffer
 import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
 import org.kysecurity.messages.core.crypto.SetupIdentityResult
+import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
+import org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.notifications.MessageNotifier
 import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
+import org.kysecurity.messages.storage.KeyringSubkeyStore
 import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
@@ -66,6 +74,10 @@ class KyMessagesApp : Application() {
     lateinit var signInController: SignInController
         private set
     lateinit var messageNotifier: MessageNotifier
+        private set
+    lateinit var keyringSubkeyStore: KeyringSubkeyStore
+        private set
+    lateinit var keyringCoordinator: KeyringHandoffCoordinator
         private set
 
     @Volatile
@@ -405,6 +417,41 @@ class KyMessagesApp : Application() {
         preferencesStore = PreferencesStore(this)
         authApi = DeviceTls.authApi()
         messageNotifier = MessageNotifier(this)
+        keyringSubkeyStore = KeyringSubkeyStore(
+            context = this,
+            requireDeviceLockProvider = { preferencesStore.requireDeviceLockForKeyring() },
+        )
+        keyringCoordinator = KeyringHandoffCoordinator(
+            authApi = authApi,
+            vault = keyringSubkeyStore,
+            stagingEnabled = BuildConfig.IS_STAGING,
+            onCommitSession = { commit ->
+                signInController.commitKeyringSession(commit)
+            },
+            onUnlockCrypto = { session, scope, subkey ->
+                val account = signInController.account.value ?: StoredAccount(
+                    origin = session.origin,
+                    pin = session.pin,
+                    authMode = AuthMode.SESSION,
+                    userId = session.user.id,
+                    username = session.user.username,
+                    displayName = session.user.displayName,
+                    role = session.user.role,
+                    orgId = session.user.orgId,
+                    sessionToken = session.sessionToken,
+                    deviceName = session.deviceName,
+                    hostedKeyring = true,
+                    keyringUnverifiedBuild = false,
+                    keyringIssuer = scope.issuer,
+                    keyringOrgId = scope.orgId,
+                    keyringSubject = scope.userId,
+                    keyringClientId = scope.clientId,
+                    keyringState = "ready",
+                )
+                val engine = chatEngineFor(account)
+                KeyringHandoffCoordinator.unlockOrProvisionChatCrypto(engine.crypto, scope, subkey)
+            },
+        )
         signInController = SignInController(
             authApi = authApi,
             loadSession = { sessionStore.load() },
@@ -421,10 +468,83 @@ class KyMessagesApp : Application() {
                 demoChatSessionInstance = null
                 clearInFlightUiState()
             },
+            onSessionRevoked = { revoked ->
+                UnreadPollScheduler.cancel(this)
+                keyringCoordinator.onSessionRevoked()
+                clearChatEngine()
+                if (revoked.hostedKeyring) {
+                    AndroidCryptoStorage.wipe(this, revoked.origin, revoked.userId)
+                    AndroidChatStorage.wipe(this, revoked.origin, revoked.userId)
+                }
+                sessionStore.clear()
+            },
+            onSessionUnauthenticated = { _ ->
+                // Tier 2 fail-closed wipe (spec §4): wipe cached Keystore subkey & dead session
+                // token so an offline-revoked phone past the 100-day tombstone cannot reuse its
+                // subkey, while preserving local E2EE/chat stores until re-auth confirms the account.
+                UnreadPollScheduler.cancel(this)
+                keyringCoordinator.onSessionRevoked()
+                clearChatEngine()
+                sessionStore.clear()
+            },
+            onSessionExpired = { _ ->
+                UnreadPollScheduler.cancel(this)
+                keyringCoordinator.onSessionExpired()
+                clearChatEngine()
+                sessionStore.clear()
+            },
+            isHostedKeyringOrigin = { origin ->
+                KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
+            },
+            isAppLinkVerified = { origin ->
+                val host = KeyringOriginPolicy.hostOf(origin)
+                host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
+            },
         )
         if (signInController.account.value?.let { it.authMode != AuthMode.DEMO } == true) {
             UnreadPollScheduler.schedule(this)
         }
+    }
+
+    /**
+     * Attempts to unlock or provision a hosted keyring session from the Keystore-cached subkey.
+     * Used on cold launch / resume when an authenticated hosted keyring session is restored.
+     */
+    suspend fun unlockHostedKeyringFromCache(account: StoredAccount): KeyringUiState {
+        val session = SignedInSession(
+            origin = account.origin,
+            pin = account.pin,
+            sessionToken = account.sessionToken,
+            user = AccountProfile(
+                id = account.userId,
+                username = account.username,
+                displayName = account.displayName,
+                role = account.role,
+                orgId = account.orgId,
+                keyringState = account.keyringState.ifBlank { null },
+            ),
+            deviceName = account.deviceName,
+            paired = account.authMode == AuthMode.PAIRED_DEVICE,
+        )
+        return keyringCoordinator.unlockFromCache(
+            session = session,
+            issuer = account.keyringIssuer,
+            orgId = account.keyringOrgId,
+            subject = account.keyringSubject,
+            clientId = account.keyringClientId,
+            unverifiedBuild = account.keyringUnverifiedBuild,
+        )
+    }
+
+    /**
+     * Toggles D1 opt-in (`setUserAuthenticationRequired`) for the cached keyring subkey.
+     * Wipes the existing Keystore key + wrapped subkey so the next keyring unlock re-wraps it
+     * under the new Keystore auth policy.
+     */
+    fun setRequireDeviceLockForKeyring(required: Boolean) {
+        if (preferencesStore.requireDeviceLockForKeyring() == required) return
+        preferencesStore.setRequireDeviceLockForKeyring(required)
+        keyringSubkeyStore.wipeSubkey()
     }
 
     fun demoChatSession(): DemoChatSession {

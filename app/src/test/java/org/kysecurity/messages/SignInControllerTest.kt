@@ -30,6 +30,10 @@ class SignInControllerTest {
     private val verifyCalls = AtomicInteger(0)
     private val failMeCallsRemaining = AtomicInteger(0)
     private val unauthMeCallsRemaining = AtomicInteger(0)
+    @Volatile
+    private var suiteAppsStatus = 200
+    @Volatile
+    private var suiteAppsBody = """{"apps":[]}"""
 
     @Before
     fun setUp() {
@@ -73,6 +77,11 @@ class SignInControllerTest {
         server.createContext("/api/auth/logout") { ex ->
             val body = """{"logged_out":true}""".toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/suite/apps") { ex ->
+            val body = suiteAppsBody.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(suiteAppsStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.start()
@@ -245,5 +254,52 @@ class SignInControllerTest {
 
         assertEquals(stored, controller.account.value)
         assertEquals(stored, persisted)
+    }
+
+    @Test
+    fun hostedKeyringFailClosedWipesOnRevokedAndGeneric401ButKeepsSubkeyOnSessionExpired() {
+        fun runValidation(status: Int, body: String): Triple<Int, Int, Int> {
+            unauthMeCallsRemaining.set(1)
+            suiteAppsStatus = status
+            suiteAppsBody = body
+            var revoked = 0
+            var unauthSubkeyWipe = 0
+            var expired = 0
+            val stored = StoredAccount(
+                origin = origin,
+                pin = null,
+                authMode = AuthMode.SESSION,
+                userId = "u-1",
+                username = "alice",
+                displayName = "Alice",
+                role = "user",
+                orgId = "org-1",
+                sessionToken = "tok-hosted",
+                deviceName = "TestPhone",
+                hostedKeyring = true,
+            )
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { stored },
+                saveSession = {},
+                clearSession = {},
+                onSessionRevoked = { revoked++ },
+                onSessionUnauthenticated = { unauthSubkeyWipe++ },
+                onSessionExpired = { expired++ },
+                ioDispatcher = Dispatchers.Unconfined,
+                scope = scope,
+            )
+            assertNull(controller.account.value)
+            return Triple(revoked, unauthSubkeyWipe, expired)
+        }
+
+        // Tier 1: explicit session_revoked -> wipes subkey + local E2EE/chat caches.
+        assertEquals(Triple(1, 0, 0), runValidation(401, """{"code":"session_revoked","error":"revoked"}"""))
+
+        // Tier 2: generic 401 (e.g. offline past 100-day tombstone purge) -> wipes subkey + token, preserves local stores.
+        assertEquals(Triple(0, 1, 0), runValidation(401, """{"error":"unauthorized"}"""))
+
+        // Tier 3: ONLY explicit session_expired keeps the cached subkey intact.
+        assertEquals(Triple(0, 0, 1), runValidation(401, """{"code":"session_expired","error":"expired"}"""))
     }
 }

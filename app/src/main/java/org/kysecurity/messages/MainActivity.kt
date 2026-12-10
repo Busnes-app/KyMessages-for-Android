@@ -56,10 +56,16 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.calls.CallManager
+import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.calls.CallSnapshot
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
+import org.kysecurity.messages.core.keyring.BrowserAllowList
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
+import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
@@ -233,6 +239,7 @@ class MainActivity : ComponentActivity() {
         }
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
+        var requireDeviceLockForKeyring by mutableStateOf(app.preferencesStore.requireDeviceLockForKeyring())
 
         setContent {
             KyMessagesTheme(selection = themeSelection) {
@@ -244,6 +251,11 @@ class MainActivity : ComponentActivity() {
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 val pendingMfa by app.signInController.pendingMfa.collectAsState()
+                val keyringState by app.keyringCoordinator.state.collectAsState()
+                LaunchedEffect(keyringState) {
+                    val stepUp = keyringState as? KeyringUiState.StepUpRequired ?: return@LaunchedEffect
+                    startKeyringSignIn(stepUp.origin, settings = null, fresh = true)
+                }
                 BackHandler(enabled = active != null && showSettings) {
                     showSettings = false
                 }
@@ -268,15 +280,22 @@ class MainActivity : ComponentActivity() {
                             app.signInController.submitMfa(code, isRecovery)
                         },
                         onSubmitManualPairing = { raw ->
-                            val label = listOf(Build.MANUFACTURER, Build.MODEL)
-                                .filter { it.isNotBlank() }
-                                .joinToString(" ")
-                                .ifBlank { "Android" }
-                            app.signInController.submitManualPairing(raw, label)
+                            app.signInController.submitManualPairing(raw, deviceLabel())
                         },
                         onEnterDemo = {
                             app.signInController.enterDemo()
                         },
+                        keyringState = keyringState,
+                        onStartKeyringSignIn = { origin, settings, fresh ->
+                            startKeyringSignIn(origin, settings, fresh)
+                        },
+                        onPickKeyringBrowser = { browser ->
+                            app.keyringCoordinator.launchPickedBrowser(browser) { _, url ->
+                                CustomTabsBrowserResolver.launchCustomTab(this@MainActivity, url, browser)
+                            }
+                        },
+                        onOpenAppLinkSettings = { pkg -> openAppLinkSettings(pkg) },
+                        onDismissKeyringState = { app.keyringCoordinator.resetToIdle() },
                     )
 
                     active.authMode == AuthMode.DEMO -> {
@@ -515,6 +534,16 @@ class MainActivity : ComponentActivity() {
                                 refreshJob?.cancel()
                             }
                         }
+                        LaunchedEffect(chatEngine, active.hostedKeyring, active.keyringUnverifiedBuild) {
+                            if (active.hostedKeyring) {
+                                val currentKs = app.keyringCoordinator.state.value
+                                if (currentKs !is KeyringUiState.Ready && currentKs !is KeyringUiState.Exchanging) {
+                                    withContext(Dispatchers.IO) {
+                                        app.unlockHostedKeyringFromCache(active)
+                                    }
+                                }
+                            }
+                        }
                         LaunchedEffect(chatEngine, callManager) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                 !notificationPermissionRequested &&
@@ -621,6 +650,15 @@ class MainActivity : ComponentActivity() {
                                     railOnRight = onRight
                                     app.preferencesStore.setRailOnRight(onRight)
                                 },
+                                keyringState = keyringState,
+                                requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                                onToggleRequireDeviceLockForKeyring = { required ->
+                                    requireDeviceLockForKeyring = required
+                                    app.setRequireDeviceLockForKeyring(required)
+                                },
+                                onUnlockKeyring = {
+                                    startKeyringSignIn(active.origin, settings = null, fresh = false)
+                                },
                                 onBack = { showSettings = false },
                             )
                         } else {
@@ -629,6 +667,16 @@ class MainActivity : ComponentActivity() {
                                 runCatching {
                                     chatEngine.cachedRooms().firstOrNull { it.id == rid }?.name
                                 }.getOrNull().orEmpty().ifBlank { rid }
+                            }
+                            val lockedBanner = when {
+                                active.hostedKeyring && active.keyringUnverifiedBuild -> {
+                                    val host = KeyringOriginPolicy.hostOf(active.origin).orEmpty()
+                                        .ifBlank { KeyringOriginPolicy.hostOf(BuildConfig.HOSTED_ORIGIN).orEmpty() }
+                                    stringResource(R.string.keyring_unverified_build_body, host, BuildConfig.BRAND_NAME)
+                                }
+                                active.hostedKeyring && keyringState is KeyringUiState.Locked ->
+                                    (keyringState as KeyringUiState.Locked).reason
+                                else -> null
                             }
                             AppShell(
                                 account = active,
@@ -685,6 +733,7 @@ class MainActivity : ComponentActivity() {
                                         saveAttachmentLauncher.launch(descriptor.name.ifBlank { "attachment" })
                                     }
                                 },
+                                keyringLockedBanner = lockedBanner,
                             )
                         }
                             }
@@ -693,6 +742,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as? KyMessagesApp)?.keyringCoordinator?.onHostActivityResumed()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -836,6 +890,38 @@ class MainActivity : ComponentActivity() {
             setOrientationLocked(false)
         }
         qrLauncher.launch(options)
+    }
+
+    private fun deviceLabel(): String = listOf(Build.MANUFACTURER, Build.MODEL)
+        .filter { it.isNotBlank() }
+        .joinToString(" ")
+        .ifBlank { "Android" }
+
+    private fun startKeyringSignIn(origin: String, settings: ServerSettings?, fresh: Boolean): Boolean {
+        val app = application as KyMessagesApp
+        val host = KeyringOriginPolicy.hostOf(origin) ?: return false
+        val preflight = AndroidAppLinkPreflight.check(this, host)
+        val selection = CustomTabsBrowserResolver.resolve(this)
+        return app.keyringCoordinator.beginSignIn(
+            origin = origin,
+            settings = settings,
+            preflightResult = preflight,
+            browserSelection = selection,
+            deviceName = deviceLabel(),
+            pin = null,
+            fresh = fresh,
+            onLaunchBrowser = { pkg, url ->
+                val allowed = BrowserAllowList.findByPackage(pkg) ?: return@beginSignIn false
+                CustomTabsBrowserResolver.launchCustomTab(this, url, allowed)
+            },
+        )
+    }
+
+    private fun openAppLinkSettings(targetPackageName: String) {
+        val intent = AndroidAppLinkPreflight.openByDefaultSettingsIntent(targetPackageName)
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, getString(R.string.keyring_link_handling_disabled_title), Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun openExternalHttps(url: String): Boolean {

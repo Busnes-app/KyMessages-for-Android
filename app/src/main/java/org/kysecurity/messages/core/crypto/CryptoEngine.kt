@@ -402,6 +402,147 @@ class CryptoEngine private constructor(
         )
     }
 
+    /**
+     * Hosted keyring first-device setup (spec §6, owner option b): wraps the freshly generated
+     * master and backup seeds under the two HKDF-derived keyring secrets (`master`, `backup`)
+     * instead of a user-facing 56-char recovery key. Matches `KyMessages-Native`
+     * `web/src/crypto/identity.ts:922-965` byte-for-byte.
+     */
+    fun setupIdentityWithKeyring(
+        masterSecret: ByteArray,
+        backupSecret: ByteArray,
+        reset: Boolean = false,
+    ): SetupIdentityResult = lock.withLock {
+        require(masterSecret.size == E2eeId.SECRET_BYTES && backupSecret.size == E2eeId.SECRET_BYTES) {
+            "Keyring wrap secrets must be ${E2eeId.SECRET_BYTES} bytes."
+        }
+        val snap = loadMutableSnapshotLocked()
+        val remote = server.getMaster()
+        val tenantId = remote.tenantId
+        val remoteMaster = remote.master
+
+        val expectedVersion = if (reset) {
+            remoteMaster?.version ?: 0L
+        } else {
+            if (remoteMaster != null) {
+                throw KeyServerConflictException("An encryption identity already exists; restore with keyring instead.")
+            }
+            0L
+        }
+        val nextVersion = expectedVersion + 1L
+        val masterSeed = E2eeId.masterSeed(HybridSig.generate())
+        val backupSeed = XWing.generate().seed
+        try {
+            val masterPriv = E2eeId.masterFromSeed(masterSeed)
+            val masterPub = masterPriv.publicKey
+            val masterKeyB64 = E2eeId.encodeBase64(masterPub.bytes)
+            val backupPriv = XWing.fromSeed(backupSeed)
+            val backupPubBytes = backupPriv.publicKey.bytes
+            val backupPubB64 = E2eeId.encodeBase64(backupPubBytes)
+
+            val selfSig = masterPriv.sign(E2eeId.DOMAIN_MASTER, E2eeId.masterSelfMessage(tenantId, userId, masterPub))
+            val backupSig = masterPriv.sign(
+                E2eeId.DOMAIN_BACKUP_KEY,
+                E2eeId.backupKeyMessage(tenantId, userId, nextVersion, backupPubBytes),
+            )
+            val wrappedMaster = E2eeId.wrapRecovery(masterSecret, "master-key", tenantId, userId, masterSeed)
+            val wrappedBackup = E2eeId.wrapRecovery(backupSecret, "backup-key", tenantId, userId, backupSeed)
+
+            // Self-verify unwrap before publishing, matching web `checkOwn`.
+            val checkMaster = E2eeId.unwrapRecovery(masterSecret, "master-key", tenantId, userId, wrappedMaster)
+            val checkBackup = E2eeId.unwrapRecovery(backupSecret, "backup-key", tenantId, userId, wrappedBackup)
+            try {
+                check(checkMaster.contentEquals(masterSeed) && checkBackup.contentEquals(backupSeed)) {
+                    "Keyring wrap self-check failed."
+                }
+            } finally {
+                checkMaster.fill(0)
+                checkBackup.fill(0)
+            }
+
+            val version = server.putMaster(
+                expectedVersion = expectedVersion,
+                masterKey = masterKeyB64,
+                selfSignature = E2eeId.encodeBase64(selfSig),
+                backupPublicKey = backupPubB64,
+                backupSignature = E2eeId.encodeBase64(backupSig),
+                wrappedMasterKey = E2eeId.encodeBase64(wrappedMaster),
+                wrappedBackupKey = E2eeId.encodeBase64(wrappedBackup),
+            )
+
+            val fp = E2eeId.fingerprintHex(masterPub)
+            val local = LocalMasterIdentity(
+                tenantId = tenantId,
+                version = version,
+                masterKeyBase64 = masterKeyB64,
+                fingerprintHex = fp,
+                masterSeedBase64 = E2eeId.encodeBase64(masterSeed),
+                backupPublicKeyBase64 = backupPubB64,
+                backupSeedBase64 = E2eeId.encodeBase64(backupSeed),
+                backupGeneration = 0L,
+                pinsCounter = 0L,
+            )
+            val previousLocal = snap.localIdentity
+            snap.localIdentity = local
+            snap.trustState.pinnedMasters[userId] = fp
+            if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
+                requeueVerifiedHistoryForBackup(snap)
+            }
+            snap.pendingIdentitySetup = null
+            saveSnapshotLocked(snap)
+            crossSignAndEnlistSelf(snap, local, masterPriv)
+            saveSnapshotLocked(snap)
+
+            SetupIdentityResult(
+                recoveryKey = "",
+                fingerprintHex = fp,
+                version = version,
+            )
+        } finally {
+            masterSeed.fill(0)
+            backupSeed.fill(0)
+        }
+    }
+
+    /**
+     * Hosted keyring restore (spec §6, owner option b): unwraps the server's master and backup
+     * seeds using the two HKDF-derived keyring secrets (`master`, `backup`). Fails closed if
+     * the server holds a pre-keyring recovery-key-wrapped identity (never silently resets).
+     */
+    fun restoreWithKeyring(masterSecret: ByteArray, backupSecret: ByteArray): RestoreResult = lock.withLock {
+        require(masterSecret.size == E2eeId.SECRET_BYTES && backupSecret.size == E2eeId.SECRET_BYTES) {
+            "Keyring wrap secrets must be ${E2eeId.SECRET_BYTES} bytes."
+        }
+        val remote = server.getMaster()
+        val m = remote.master ?: throw IllegalStateException("No encryption identity exists on the server yet.")
+        val tenantId = remote.tenantId
+        val masterSeed = E2eeId.unwrapRecovery(
+            masterSecret,
+            "master-key",
+            tenantId,
+            userId,
+            E2eeId.decodeBase64(m.wrappedMasterKey),
+        )
+        val backupSeed = try {
+            E2eeId.unwrapRecovery(
+                backupSecret,
+                "backup-key",
+                tenantId,
+                userId,
+                E2eeId.decodeBase64(m.wrappedBackupKey),
+            )
+        } catch (e: Exception) {
+            masterSeed.fill(0)
+            throw e
+        }
+        try {
+            adoptIdentityAndRestore(tenantId, m, masterSeed, backupSeed, expectedFingerprintHex = null)
+        } finally {
+            masterSeed.fill(0)
+            backupSeed.fill(0)
+        }
+    }
+
     fun restoreWithRecoveryKey(recoveryKeyText: String): RestoreResult = lock.withLock {
         val secret = E2eeId.parseRecoveryKey(recoveryKeyText)
         val remote = server.getMaster()

@@ -19,10 +19,14 @@ class AuthApiTest {
     private lateinit var api: AuthApi
 
     private var signInMode = "email"
+    private var ssoEnabled = true
+    private var signInRoute404 = false
     private var captchaProvider = "pow"
     private var requireMfa = false
     private var ssoRedirectUrl = "https://id.example.com/authorize?state=abc"
     private var logoutBearerSeen: String? = null
+    private var suiteAppsCode = 200
+    private var suiteAppsBody = """{"apps":[]}"""
 
     private val powSalt = "00112233445566778899aabbccddeeff"
     private val powNumber = 23
@@ -36,17 +40,36 @@ class AuthApiTest {
         server.createContext("/api/settings") { ex ->
             val body = JSONObject()
                 .put("app_name", "KyMessages Test")
-                .put("sso_enabled", true)
+                .put("sso_enabled", ssoEnabled)
                 .put("captcha_provider", captchaProvider)
-                .apply { if (signInMode.isNotEmpty()) put("sign_in_mode", signInMode) }
+                .apply {
+                    if (signInMode.isNotEmpty()) put("sign_in_mode", signInMode)
+                    if (signInMode == "hosted") {
+                        put(
+                            "keyring",
+                            JSONObject()
+                                .put("enabled", true)
+                                .put("issuer", "https://id.krotri.app")
+                                .put("client_id", "kymessages")
+                                .put("native_callback_path", "/auth/android/callback"),
+                        )
+                    }
+                }
                 .toString()
             respond(ex, 200, body)
         }
         server.createContext("/api/auth/sign-in-route") { ex ->
+            if (signInRoute404) {
+                respond(ex, 404, """{"error":"not found"}""")
+                return@createContext
+            }
             val req = JSONObject(ex.requestBody.readBytes().toString(StandardCharsets.UTF_8))
             val email = req.getString("email")
             val method = if (email.endsWith("@corp.example")) "sso" else "password"
             respond(ex, 200, JSONObject().put("method", method).toString())
+        }
+        server.createContext("/api/v1/suite/apps") { ex ->
+            respond(ex, suiteAppsCode, suiteAppsBody)
         }
         server.createContext("/api/sso/kyidentity/login") { ex ->
             respond(ex, 200, JSONObject().put("authorization_url", ssoRedirectUrl).toString())
@@ -204,6 +227,42 @@ class AuthApiTest {
         assertThrows(AuthApiException::class.java) {
             api.loginWithPassword(origin, "alice", "secret-pass".toCharArray())
         }
+    }
+
+    @Test
+    fun signInRoute404FallsBackToSettingsSsoOnHostedAndPasswordOnLocalOnly() {
+        signInRoute404 = true
+
+        // Hosted cell returns 404 on /api/auth/sign-in-route -> MUST fall back to SSO (Ky-flavour bug fix).
+        signInMode = "hosted"
+        ssoEnabled = true
+        assertEquals(SignInRouteKind.SSO, api.resolveSignInRoute(origin, "alice@krotri.example"))
+
+        // Also parse keyring block from /api/settings.
+        val settings = api.fetchSettings(origin)
+        assertEquals("https://id.krotri.app", settings.keyring?.issuer)
+        assertEquals("kymessages", settings.keyring?.clientId)
+
+        // Password-only self-hosted server with 404 and sso_enabled=false -> PASSWORD.
+        signInMode = "password"
+        ssoEnabled = false
+        assertEquals(SignInRouteKind.PASSWORD, api.resolveSignInRoute(origin, "bob@local.example"))
+    }
+
+    @Test
+    fun checkSessionStatusDistinguishesRevokedExpiredAndGeneric401() {
+        suiteAppsCode = 200
+        assertEquals(SessionCheckStatus.VALID, api.checkSessionStatus(origin, "tok"))
+
+        suiteAppsCode = 401
+        suiteAppsBody = """{"code":"session_revoked","error":"revoked"}"""
+        assertEquals(SessionCheckStatus.REVOKED, api.checkSessionStatus(origin, "tok"))
+
+        suiteAppsBody = """{"code":"session_expired","error":"expired"}"""
+        assertEquals(SessionCheckStatus.EXPIRED, api.checkSessionStatus(origin, "tok"))
+
+        suiteAppsBody = """{"error":"unauthorized"}"""
+        assertEquals(SessionCheckStatus.UNAUTHENTICATED, api.checkSessionStatus(origin, "tok"))
     }
 
     private fun respond(ex: com.sun.net.httpserver.HttpExchange, code: Int, body: String) {

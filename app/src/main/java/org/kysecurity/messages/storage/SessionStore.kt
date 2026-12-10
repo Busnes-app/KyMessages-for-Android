@@ -22,6 +22,13 @@ data class StoredAccount(
     val orgId: String,
     val sessionToken: String,
     val deviceName: String,
+    val hostedKeyring: Boolean = false,
+    val keyringUnverifiedBuild: Boolean = false,
+    val keyringIssuer: String = "",
+    val keyringOrgId: String = "",
+    val keyringSubject: String = "",
+    val keyringClientId: String = "",
+    val keyringState: String = "",
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
@@ -52,6 +59,13 @@ class SessionStore(context: Context) {
                 orgId = json.optString("orgId", ""),
                 sessionToken = json.optString("sessionToken", ""),
                 deviceName = json.optString("deviceName", "Android"),
+                hostedKeyring = json.optBoolean("hostedKeyring", false),
+                keyringUnverifiedBuild = json.optBoolean("keyringUnverifiedBuild", false),
+                keyringIssuer = json.optString("keyringIssuer", ""),
+                keyringOrgId = json.optString("keyringOrgId", ""),
+                keyringSubject = json.optString("keyringSubject", ""),
+                keyringClientId = json.optString("keyringClientId", ""),
+                keyringState = json.optString("keyringState", ""),
             )
         } catch (_: Exception) {
             null
@@ -72,6 +86,13 @@ class SessionStore(context: Context) {
             .put("orgId", account.orgId)
             .put("sessionToken", account.sessionToken)
             .put("deviceName", account.deviceName)
+            .put("hostedKeyring", account.hostedKeyring)
+            .put("keyringUnverifiedBuild", account.keyringUnverifiedBuild)
+            .put("keyringIssuer", account.keyringIssuer)
+            .put("keyringOrgId", account.keyringOrgId)
+            .put("keyringSubject", account.keyringSubject)
+            .put("keyringClientId", account.keyringClientId)
+            .put("keyringState", account.keyringState)
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
@@ -123,9 +144,17 @@ class PreferencesStore(context: Context) {
         prefs.edit().putBoolean(KEY_RAIL_RIGHT, onRight).apply()
     }
 
+    /** D1 opt-in: require device lock (biometric/credential) when unwrapping cached keyring subkey. */
+    fun requireDeviceLockForKeyring(): Boolean = prefs.getBoolean(KEY_KEYRING_REQUIRE_LOCK, false)
+
+    fun setRequireDeviceLockForKeyring(required: Boolean) {
+        prefs.edit().putBoolean(KEY_KEYRING_REQUIRE_LOCK, required).apply()
+    }
+
     companion object {
         private const val KEY_THEME_PAIR = "theme_pair"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_RAIL_RIGHT = "rail_on_right"
+        private const val KEY_KEYRING_REQUIRE_LOCK = "keyring_require_device_lock"
     }
 }

@@ -76,6 +76,7 @@ fun AppShell(
     onSignOut: () -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
+    keyringLockedBanner: String? = null,
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
@@ -92,6 +93,19 @@ fun AppShell(
                         VerticalDivider(color = MaterialTheme.colorScheme.outline)
                     }
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        if (!keyringLockedBanner.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = keyringLockedBanner,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
                         if (minimizedCall != null) {
                             ActiveCallMiniBar(
                                 snapshot = minimizedCall,
@@ -164,6 +178,19 @@ fun AppShell(
                 },
             ) { innerPadding ->
                 Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    if (!keyringLockedBanner.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = keyringLockedBanner,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
                     if (minimizedCall != null) {
                         ActiveCallMiniBar(
                             snapshot = minimizedCall,
