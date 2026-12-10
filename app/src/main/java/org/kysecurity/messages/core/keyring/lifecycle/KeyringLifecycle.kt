@@ -665,11 +665,14 @@ class KeyringLifecycle(
                 if (x is CancellationException) throw x
                 SessionCheck.TRANSIENT_ERROR
             }
+            // A session-route rejection is already Tier 2; the diagnostic can only raise it.
+            // A resource-only 403 escalates only on a definitive answer, never on a blip.
             val severity = when (check) {
                 SessionCheck.REVOKED -> Severity.REVOKED
                 SessionCheck.EXPIRED -> Severity.EXPIRED
-                SessionCheck.VALID -> if (resourceOnly) Severity.NONE else Severity.UNAUTHENTICATED
-                SessionCheck.UNAUTHENTICATED, SessionCheck.TRANSIENT_ERROR -> Severity.UNAUTHENTICATED
+                SessionCheck.UNAUTHENTICATED -> Severity.UNAUTHENTICATED
+                SessionCheck.VALID, SessionCheck.TRANSIENT_ERROR ->
+                    if (resourceOnly) Severity.NONE else Severity.UNAUTHENTICATED
             }
             post(Event.Diagnosed(s.identity, severity))
         }

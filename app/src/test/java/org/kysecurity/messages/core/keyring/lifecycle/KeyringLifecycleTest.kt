@@ -357,6 +357,36 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun resourceOnly403WithATransientDiagnosticKeepsTheSession() = runTest {
+        // A user denied one room, then a network blip: no definitive answer, so nothing changes.
+        vault.seed()
+        server.check = SessionCheck.TRANSIENT_ERROR
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 403, null, path = "/api/v1/rooms/r1")
+        advanceUntilIdle()
+        assertEquals(1, server.checkCalls)
+        assertNotNull("subkey kept", vault.active)
+        assertEquals("session kept", 0, app.clears)
+
+        // The session-route rule is untouched: an unknown 401 or session-route 403 is still Tier 2.
+        lc.reject("tok-0", 403, null, path = "/api/auth/me")
+        advanceUntilIdle()
+        assertNull(vault.active)
+        assertEquals(1, app.clears)
+    }
+
+    @Test
+    fun resourceOnly403EscalatesOnlyOnADefinitiveDiagnostic() = runTest {
+        vault.seed()
+        server.check = SessionCheck.UNAUTHENTICATED
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 403, null, path = "/api/v1/rooms/r1")
+        advanceUntilIdle()
+        assertNull("a definitive UNAUTHENTICATED is Tier 2", vault.active)
+        assertTrue(app.wipedStores.isEmpty())
+    }
+
+    @Test
     fun rejectionForASupersededSessionIsIgnored() = runTest {
         val lc = lifecycle(restored = Fx.session("tok-0"))
         signIn(lc)
