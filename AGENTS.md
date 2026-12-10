@@ -78,7 +78,7 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
   - Messaging/crypto: `KYMESSAGES_SERVER_BIN=/path/to/kymessages-server ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.crypto.RealKyMessagesServerCryptoTest'`
   - Calls + LiveKit SFU: `KYMESSAGES_SERVER_BIN=/path/to/kymessages-server KY_TEST_LIVEKIT_URL=ws://127.0.0.1:7880 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest'`
   - Real PWA + Android call interop (also runs in CI `calls-interop`): `scripts/run-pwa-call-interop.mjs`
-- On-device tests (`connectedPlayDebugAndroidTest` / `am instrument`): `KeyringLockGateInstrumentedTest` and `KeyringDeviceProofTest` (run automatically in CI `keyring-device-tests` on KVM API 35 emulator), plus `FrameCryptorDeviceInteropTest`, `SignInFooterTest`, and optional `LivePwaCallDeviceProofTest` (when passed `interopOrigin`/`interopRoomId`/`interopPass`/`interopCertPin`).
+- On-device tests (`connectedPlayDebugAndroidTest` / `am instrument`): `KeyringLockGateInstrumentedTest` and `KeyringDeviceProofTest` (run automatically in CI `keyring-device-tests` via `scripts/run-keyring-device-tests.sh` on KVM API 35 emulator), plus `FrameCryptorDeviceInteropTest`, `SignInFooterTest`, and optional `LivePwaCallDeviceProofTest` (when passed `interopOrigin`/`interopRoomId`/`interopPass`/`interopCertPin`).
 - Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'`
 - Unsigned release assembly & Play-Services / cert-fixture / JNI ABI checks: `./gradlew :app:assembleRelease`
 - Documentation manual build and local link/fragment check: `mdbook build docs && python3 scripts/check-docs.py`

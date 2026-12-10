@@ -314,26 +314,7 @@ jobs:
           target: google_apis
           arch: x86_64
           disable-animations: true
-          script: |
-            set -euo pipefail
-            adb shell settings put global hide_error_dialogs 1
-            adb shell locksettings set-pin 1234
-            if ! adb shell dumpsys trust | grep -q 'deviceLocked=0'; then
-              adb shell input keyevent KEYCODE_WAKEUP
-              adb shell input keyevent KEYCODE_MENU
-              sleep 1
-              adb shell input text 1234
-              adb shell input keyevent KEYCODE_ENTER
-              for i in $(seq 1 15); do
-                if adb shell dumpsys trust | grep -q 'deviceLocked=0'; then
-                  break
-                fi
-                sleep 1
-              done
-            fi
-            adb shell dumpsys trust | grep -q 'deviceLocked=0'
-            ./gradlew --no-daemon connectedPlayDebugAndroidTest \
-              -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.messages.KeyringLockGateInstrumentedTest,org.kysecurity.messages.KeyringDeviceProofTest
+          script: ./scripts/run-keyring-device-tests.sh
       - name: verify keyring device tests ran with zero failures or skips
         run: |
           python3 - <<'PY'
