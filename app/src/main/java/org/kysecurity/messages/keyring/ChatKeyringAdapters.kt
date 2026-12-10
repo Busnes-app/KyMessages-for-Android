@@ -1,0 +1,188 @@
+package org.kysecurity.messages.keyring
+
+import org.kysecurity.messages.core.AccountProfile
+import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.AuthApiException
+import org.kysecurity.messages.core.SessionCheckStatus
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.CryptoSnapshot
+import org.kysecurity.messages.core.crypto.CryptoStorage
+import org.kysecurity.messages.core.crypto.IdentityState
+import org.kysecurity.messages.core.crypto.KeyServerStepUpException
+import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
+import org.kysecurity.messages.core.keyring.KeyringBinding
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringProtocol
+import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringAccount
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringAdvert
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringProfile
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringServer
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringServerException
+import org.kysecurity.messages.core.keyring.lifecycle.NativeExchange
+import org.kysecurity.messages.core.keyring.lifecycle.NativeStart
+import org.kysecurity.messages.core.keyring.lifecycle.SessionCheck
+import org.kysecurity.messages.core.keyring.lifecycle.VerifyOutcome
+import org.kysecurity.messages.core.keyring.lifecycle.WriteFence
+import org.kysecurity.messages.core.keyring.toAdvert
+import org.kysecurity.messages.storage.AuthMode
+import org.kysecurity.messages.storage.StoredAccount
+
+/** Chat's [AuthApi] as the lifecycle's [KeyringServer]. Blocking calls; the lifecycle runs them on its work dispatcher. */
+class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
+    override suspend fun advert(origin: String, pin: String?): KeyringAdvert? = api().fetchSettings(origin, pin).toAdvert()
+
+    override suspend fun start(origin: String, keyringPk: String, codeChallenge: String, fresh: Boolean, pin: String?): NativeStart =
+        mapped { api().startNativeKeyringSignIn(origin, keyringPk, codeChallenge, fresh, pin).let { NativeStart(it.authorizeUrl, it.state) } }
+
+    override suspend fun exchange(
+        origin: String,
+        code: String,
+        state: String,
+        codeVerifier: String,
+        keyringPk: String,
+        pin: String?,
+    ): NativeExchange = mapped {
+        api().exchangeNativeKeyringCode(origin, code, state, codeVerifier, keyringPk, pin)
+            .let { NativeExchange(it.token, it.userId, it.orgId, it.handoffExpected) }
+    }
+
+    override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile =
+        api().fetchMe(origin, token, pin).toKeyringProfile()
+
+    override suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding? =
+        mapped { api().claimKeyringBinding(origin, token, pin) }
+
+    override suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck =
+        when (api().checkSessionStatus(origin, token, pin)) {
+            SessionCheckStatus.VALID -> SessionCheck.VALID
+            SessionCheckStatus.REVOKED -> SessionCheck.REVOKED
+            SessionCheckStatus.EXPIRED -> SessionCheck.EXPIRED
+            SessionCheckStatus.UNAUTHENTICATED -> SessionCheck.UNAUTHENTICATED
+            SessionCheckStatus.TRANSIENT_ERROR -> SessionCheck.TRANSIENT_ERROR
+        }
+
+    override suspend fun logout(origin: String, token: String, pin: String?) = api().logout(origin, token, pin)
+
+    private inline fun <T> mapped(block: () -> T): T = try {
+        block()
+    } catch (e: AuthApiException) {
+        throw KeyringServerException(e.statusCode, e.message ?: "Request failed (${e.statusCode}).", e.errorCode)
+    }
+}
+
+fun AccountProfile.toKeyringProfile() = KeyringProfile(id, username, displayName, role, orgId, keyringState)
+
+fun KeyringProfile.toAccountProfile() = AccountProfile(id, username, displayName, role, orgId, keyringState)
+
+/**
+ * A session saved before keyring support has no `hostedKeyring` flag. If it is for a compiled-in
+ * hosted origin, it is a hosted account all the same: hand it to the keyring lifecycle, which
+ * keeps it locked until a keyring sign-in (it has no cached subkey or scope).
+ */
+fun StoredAccount.migratedToKeyring(stagingEnabled: Boolean): StoredAccount =
+    if (!hostedKeyring && authMode != AuthMode.DEMO && KeyringOriginPolicy.isPinnedHostedOrigin(origin, stagingEnabled)) {
+        copy(hostedKeyring = true)
+    } else {
+        this
+    }
+
+fun StoredAccount.toHostedSession() = HostedSession(
+    origin = origin,
+    pin = pin,
+    token = sessionToken,
+    profile = KeyringProfile(userId, username, displayName, role, orgId, keyringState.ifBlank { null }),
+    deviceName = deviceName,
+    paired = authMode == AuthMode.PAIRED_DEVICE,
+    unverifiedBuild = keyringUnverifiedBuild,
+    account = if (keyringIssuer.isBlank()) null else KeyringAccount(keyringIssuer, keyringOrgId, keyringSubject, keyringClientId),
+    keyringState = keyringState,
+)
+
+fun HostedSession.toStoredAccount() = StoredAccount(
+    origin = origin,
+    pin = pin,
+    authMode = if (paired) AuthMode.PAIRED_DEVICE else AuthMode.SESSION,
+    userId = profile.id,
+    username = profile.username,
+    displayName = profile.displayName,
+    role = profile.role,
+    orgId = profile.orgId,
+    sessionToken = token,
+    deviceName = deviceName,
+    hostedKeyring = true,
+    keyringUnverifiedBuild = unverifiedBuild,
+    keyringIssuer = account?.issuer.orEmpty(),
+    keyringOrgId = account?.orgId.orEmpty(),
+    keyringSubject = account?.subject.orEmpty(),
+    keyringClientId = account?.clientId.orEmpty(),
+    keyringState = keyringState,
+)
+
+/** A [CryptoStorage] whose every access goes through [fence], so nothing lands after a wipe. */
+class FencedCryptoStorage(private val inner: CryptoStorage, private val fence: WriteFence) : CryptoStorage {
+    override fun pickleKey(): ByteArray = fence.write { inner.pickleKey() }
+    override fun load(): CryptoSnapshot = fence.write { inner.load() }
+    override fun save(snapshot: CryptoSnapshot) = fence.write { inner.save(snapshot) }
+    override fun seenOwner(slot: String): String? = fence.write { inner.seenOwner(slot) }
+    override fun recordSeenOwner(slot: String, messageId: String) = fence.write { inner.recordSeenOwner(slot, messageId) }
+    override fun clear() = fence.write { inner.clear() }
+}
+
+object ChatKeyringCrypto {
+    /**
+     * Derives Chat's `master` and `backup` wrap secrets from [subkey] and verifies, restores or
+     * provisions the identity, zeroing both secrets. Spec D2: a verified local identity is still
+     * checked against the server's keyring envelope, and a legacy one is never overwritten.
+     */
+    fun unlockOrProvision(crypto: CryptoEngine, scope: KeyringSubkeyScope, subkey: ByteArray): Int {
+        val secrets = KeyringProtocol.deriveChatWrapSecrets(
+            subkey = subkey,
+            orgId = scope.orgId,
+            userId = scope.userId,
+            keyVersion = scope.keyVersion,
+        )
+        try {
+            return when (crypto.identityStatus().state) {
+                IdentityState.VERIFIED -> {
+                    crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
+                    0
+                }
+                IdentityState.NO_IDENTITY -> {
+                    // Cross-signing needs this device registered with the key server first.
+                    crypto.publishKeys()
+                    crypto.setupIdentityWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup, reset = false)
+                    0
+                }
+                IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> {
+                    crypto.publishKeys()
+                    crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup).restoredSessions
+                }
+            }
+        } finally {
+            secrets.wipe()
+        }
+    }
+
+    /** Runs [ChatKeyringCrypto.unlockOrProvision] on an engine opened by [open], always closing it. */
+    fun verify(fence: WriteFence, open: () -> CryptoEngine, scope: KeyringSubkeyScope, subkey: ByteArray): VerifyOutcome {
+        val crypto = try {
+            open()
+        } catch (e: Exception) {
+            return VerifyOutcome.Failed(e.message)
+        }
+        fence.onClose { crypto.close() }
+        return try {
+            VerifyOutcome.Verified(unlockOrProvision(crypto, scope, subkey))
+        } catch (_: LegacyKeyIdentityException) {
+            VerifyOutcome.LegacyKey
+        } catch (_: KeyServerStepUpException) {
+            VerifyOutcome.StepUp
+        } catch (e: Exception) {
+            VerifyOutcome.Failed(e.message)
+        } finally {
+            crypto.close()
+        }
+    }
+}

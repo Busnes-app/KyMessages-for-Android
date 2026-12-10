@@ -12,6 +12,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,6 +47,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.PendingQrVerification
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.crypto.CryptoEngine
@@ -54,6 +57,9 @@ import org.kysecurity.messages.core.crypto.QrVerificationJoin
 import org.kysecurity.messages.core.crypto.QrVerificationOffer
 import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.storage.StoredAccount
 
 @Composable
 fun EncryptionSettingsCard(
@@ -71,6 +77,11 @@ fun EncryptionSettingsCard(
     onRequestScanQr: () -> Unit,
     scannedQrText: String?,
     onClearScannedQr: () -> Unit,
+    account: StoredAccount? = null,
+    keyringState: KeyringUiState = KeyringUiState.Idle,
+    requireDeviceLockForKeyring: Boolean = false,
+    onToggleRequireDeviceLockForKeyring: (Boolean) -> Unit = {},
+    onUnlockKeyring: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -171,7 +182,110 @@ fun EncryptionSettingsCard(
                 )
             }
 
-            if (pendingRecoveryKey != null) {
+            val isHostedKeyring = account?.hostedKeyring == true
+            val isUnverifiedBuild = isHostedKeyring && account.keyringUnverifiedBuild
+            val hostLabel = account?.origin?.let { KeyringOriginPolicy.hostOf(it) }.orEmpty()
+                .ifBlank { KeyringOriginPolicy.hostOf(BuildConfig.HOSTED_ORIGIN).orEmpty() }
+
+            if (isUnverifiedBuild) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.keyring_unverified_build_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.keyring_unverified_build_body,
+                                hostLabel,
+                                BuildConfig.BRAND_NAME,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                return@Column
+            }
+
+            if (isHostedKeyring) {
+                if (keyringState is KeyringUiState.Locked) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.keyring_locked_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = keyringState.reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            if (keyringState.allowRetry) {
+                                Button(
+                                    onClick = onUnlockKeyring,
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME))
+                                }
+                            }
+                        }
+                    }
+                } else if (snap != null && snap.state != IdentityState.VERIFIED) {
+                    Button(
+                        onClick = onUnlockKeyring,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME))
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f).padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.keyring_require_lock_title),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = stringResource(R.string.keyring_require_lock_summary),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = requireDeviceLockForKeyring,
+                        onCheckedChange = onToggleRequireDeviceLockForKeyring,
+                    )
+                }
+            }
+
+            if (pendingRecoveryKey != null && !isHostedKeyring) {
                 val recoveryCopiedMessage = stringResource(R.string.e2ee_recovery_copied)
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
@@ -210,7 +324,7 @@ fun EncryptionSettingsCard(
             }
 
             when (snap?.state) {
-                IdentityState.NO_IDENTITY -> {
+                IdentityState.NO_IDENTITY -> if (!isHostedKeyring) {
                     Button(
                         onClick = {
                             busy = true
@@ -234,7 +348,7 @@ fun EncryptionSettingsCard(
                     }
                 }
 
-                IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> {
+                IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> if (!isHostedKeyring) {
                     OutlinedTextField(
                         value = recoveryInput,
                         onValueChange = { recoveryInput = it },

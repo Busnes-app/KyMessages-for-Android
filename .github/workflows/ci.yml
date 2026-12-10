@@ -266,3 +266,85 @@ jobs:
           KY_INTEROP_ORIGIN="http://127.0.0.1:18443" \
           KY_INTEROP_ANDROID_CMD="./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientInteroperatesWithRealPwaInBrowserAgainstRealServer'" \
             node scripts/run-pwa-call-interop.mjs
+
+  keyring-device-tests:
+    name: keyring instrumented device tests
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PUSH_RELAY_URL: ''
+      APNS_RELAY_URL: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          cache-read-only: true
+      - name: Tune Gradle memory and parallelism for CI
+        run: printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            native/kymessages-crypto/target
+          key: ${{ runner.os }}-cargo-android-${{ hashFiles('native/kymessages-crypto/Cargo.lock', 'native/kymessages-crypto/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-android-
+      - name: build Android vodozemac JNI libraries
+        run: ./scripts/build-vodozemac.sh --android
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: run keyring lock-gate and Keystore device tests
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: ./scripts/run-keyring-device-tests.sh
+      - name: verify keyring device tests ran with zero failures or skips
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          reports = sorted(Path('app/build/outputs/androidTest-results').rglob('TEST-*.xml'))
+          assert reports, 'No androidTest XML reports found'
+          seen = {}
+          for report in reports:
+              root = ET.parse(report).getroot()
+              for tc in root.findall('.//testcase'):
+                  cls = tc.attrib.get('classname', '')
+                  name = tc.attrib.get('name', '')
+                  assert tc.find('failure') is None, f'Test failed: {cls}.{name}'
+                  assert tc.find('error') is None, f'Test errored: {cls}.{name}'
+                  assert tc.find('skipped') is None, f'Test skipped: {cls}.{name}'
+                  seen.setdefault(cls, set()).add(name)
+          gate = seen.get('org.kysecurity.messages.KeyringLockGateInstrumentedTest', set())
+          proof = seen.get('org.kysecurity.messages.KeyringDeviceProofTest', set())
+          assert len(gate) >= 8, f'Expected >=8 KeyringLockGateInstrumentedTest cases, got {sorted(gate)}'
+          assert len(proof) >= 6, f'Expected >=6 KeyringDeviceProofTest cases, got {sorted(proof)}'
+          print(f'Verified {len(gate)} KeyringLockGateInstrumentedTest and {len(proof)} KeyringDeviceProofTest cases passed.')
+          PY
+      - name: dependency verification metadata is unchanged
+        run: git diff --exit-code -- gradle/verification-metadata.xml
+      - name: keyring device test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keyring-device-test-results
+          path: app/build/outputs/androidTest-results/
+          if-no-files-found: ignore

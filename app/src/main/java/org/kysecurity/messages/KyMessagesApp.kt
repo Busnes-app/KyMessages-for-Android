@@ -3,6 +3,7 @@ package org.kysecurity.messages
 import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.AuthenticatedRejection
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.chat.DemoChatSession
@@ -29,15 +31,36 @@ import org.kysecurity.messages.core.crypto.QrVerificationOffer
 import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
 import org.kysecurity.messages.core.crypto.SetupIdentityResult
+import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.core.keyring.lifecycle.HostedAppPort
+import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.messages.core.keyring.lifecycle.PublishedEngine
+import org.kysecurity.messages.core.keyring.lifecycle.SubkeyVault
+import org.kysecurity.messages.core.keyring.lifecycle.VerifyOutcome
+import org.kysecurity.messages.core.keyring.lifecycle.WriteFence
+import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
+import org.kysecurity.messages.keyring.AuthApiKeyringServer
+import org.kysecurity.messages.keyring.ChatKeyringCrypto
+import org.kysecurity.messages.keyring.DeviceLockAuthenticator
+import org.kysecurity.messages.keyring.FencedCryptoStorage
+import org.kysecurity.messages.keyring.migratedToKeyring
+import org.kysecurity.messages.keyring.toHostedSession
+import org.kysecurity.messages.keyring.toStoredAccount
 import org.kysecurity.messages.notifications.MessageNotifier
 import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
+import org.kysecurity.messages.storage.KeyringSubkeyStore
 import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
 import java.io.ByteArrayOutputStream
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -67,6 +90,9 @@ class KyMessagesApp : Application() {
         private set
     lateinit var messageNotifier: MessageNotifier
         private set
+    @Volatile
+    lateinit var keyring: KeyringLifecycle
+        private set
 
     @Volatile
     private var cachedEngineEntry: Pair<String, ChatEngine>? = null
@@ -74,8 +100,10 @@ class KyMessagesApp : Application() {
     private var cachedCallManagerEntry: Pair<String, CallManager>? = null
     @Volatile
     private var demoChatSessionInstance: DemoChatSession? = null
+    @Volatile
+    private var activeActivityRef: WeakReference<ComponentActivity> = WeakReference(null)
     private val cachedChatEngine: ChatEngine?
-        get() = cachedEngineEntry?.second
+        get() = hosted.current()?.engine ?: cachedEngineEntry?.second
     private val engineInitLock = ReentrantLock()
     private val accountCacheLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val accountCryptoLocks = ConcurrentHashMap<String, ReentrantLock>()
@@ -405,9 +433,51 @@ class KyMessagesApp : Application() {
         preferencesStore = PreferencesStore(this)
         authApi = DeviceTls.authApi()
         messageNotifier = MessageNotifier(this)
+        // Local on purpose: only the lifecycle may reach the vault.
+        val vault = KeyringSubkeyStore(
+            context = this,
+            requireDeviceLockProvider = { preferencesStore.requireDeviceLockForKeyring() },
+            authenticateCipher = { cipher, aad, input ->
+                val activity = activeActivityRef.get() ?: return@KeyringSubkeyStore null
+                DeviceLockAuthenticator.authenticateAndDoFinal(
+                    activity = activity,
+                    title = getString(R.string.keyring_device_lock_prompt_title),
+                    subtitle = getString(R.string.keyring_device_lock_prompt_subtitle),
+                    cipher = cipher,
+                    aad = aad,
+                    input = input,
+                )
+            },
+        )
+        install(vault, sessionStore.load()?.migratedToKeyring(BuildConfig.IS_STAGING))
+        val restored = signInController.account.value
+        if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring) {
+            UnreadPollScheduler.schedule(this)
+        }
+    }
+
+    /** Builds the lifecycle and sign-in controller around one restored session, read once. */
+    private fun install(
+        vault: SubkeyVault,
+        restored: StoredAccount?,
+        port: HostedAppPort = hostedPort,
+        callbackHosts: Set<String> = setOfNotNull(KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)),
+    ) {
+        keyring = KeyringLifecycle(
+            server = AuthApiKeyringServer { authApi },
+            vault = vault,
+            app = port,
+            restored = restored?.takeIf { it.hostedKeyring }?.toHostedSession(),
+            scope = appScope,
+            actorDispatcher = Dispatchers.IO.limitedParallelism(1),
+            workDispatcher = Dispatchers.IO,
+            callbackHosts = callbackHosts,
+            sessionPaths = SESSION_PATHS,
+            stagingEnabled = BuildConfig.IS_STAGING,
+        )
         signInController = SignInController(
             authApi = authApi,
-            loadSession = { sessionStore.load() },
+            loadSession = { restored },
             saveSession = {
                 sessionStore.save(it)
                 UnreadPollScheduler.schedule(this)
@@ -421,10 +491,131 @@ class KyMessagesApp : Application() {
                 demoChatSessionInstance = null
                 clearInFlightUiState()
             },
+            hosted = keyringOwner,
+            isHostedKeyringOrigin = { origin ->
+                KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
+            },
+            isAppLinkVerified = { origin ->
+                val host = KeyringOriginPolicy.hostOf(origin)
+                host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
+            },
         )
-        if (signInController.account.value?.let { it.authMode != AuthMode.DEMO } == true) {
-            UnreadPollScheduler.schedule(this)
+        if (restored?.hostedKeyring == true) keyring.refreshProfile()
+    }
+
+    /** The sign-in controller's view of the lifecycle; hosted sessions are owned there. */
+    private val keyringOwner = object : HostedSessionOwner {
+        override fun onRejection(rejection: AuthenticatedRejection) = keyring.onRejection(
+            origin = rejection.origin,
+            token = rejection.bearerToken,
+            statusCode = rejection.statusCode,
+            errorCode = rejection.errorCode,
+            path = rejection.path,
+        )
+
+        override fun signOut() = keyring.signOut()
+
+        override fun adopt(account: StoredAccount) = keyring.adoptSession(account.toHostedSession())
+    }
+
+    /** Chat's half of the lifecycle. Every method but [HostedAppPort.verify] runs on the lifecycle's thread. */
+    private val hostedPort = object : HostedAppPort {
+        override fun persistSession(session: HostedSession) {
+            val stored = session.toStoredAccount()
+            sessionStore.save(stored)
+            signInController.publishHostedAccount(stored)
         }
+
+        override fun clearSession() {
+            if (signInController.account.value?.hostedKeyring == false) return
+            sessionStore.clear()
+            signInController.publishHostedAccount(null)
+        }
+
+        override suspend fun verify(
+            session: HostedSession,
+            scope: KeyringSubkeyScope,
+            subkey: ByteArray,
+            fence: WriteFence,
+        ): VerifyOutcome = ChatKeyringCrypto.verify(
+            fence = fence,
+            open = {
+                CryptoEngine.open(
+                    userId = session.profile.id,
+                    server = HttpKeyServerClient(authApi, session.origin, session.token, session.pin),
+                    storage = FencedCryptoStorage(AndroidCryptoStorage(this@KyMessagesApp, session.origin, session.profile.id), fence),
+                    publish = false,
+                    storageLock = cryptoLockFor(session.origin, session.profile.id),
+                )
+            },
+            scope = scope,
+            subkey = subkey,
+        )
+
+        override fun prepare(session: HostedSession) {
+            val account = session.toStoredAccount()
+            hosted.prepare(HostedEngine(accountEngineKey(account), buildEngine(account)))
+        }
+
+        override fun publish() {
+            hosted.publish()
+            UnreadPollScheduler.schedule(this@KyMessagesApp)
+        }
+
+        override fun unpublish() {
+            UnreadPollScheduler.cancel(this@KyMessagesApp)
+            hosted.unpublish()
+        }
+
+        override fun wipeLocalStores(session: HostedSession) {
+            AndroidCryptoStorage.wipe(this@KyMessagesApp, session.origin, session.profile.id)
+            AndroidChatStorage.wipe(this@KyMessagesApp, session.origin, session.profile.id)
+        }
+    }
+
+    internal data class TestHarnessBackup(val authApi: AuthApi, val keyring: KeyringLifecycle, val signInController: SignInController)
+
+    /** Swaps in a test server and vault, rebuilding the lifecycle around [restored]. */
+    internal fun installTestHarness(
+        testAuthApi: AuthApi,
+        testVault: SubkeyVault,
+        restored: StoredAccount?,
+        testPort: HostedAppPort = hostedPort,
+        testCallbackHosts: Set<String>? = null,
+    ): TestHarnessBackup {
+        val backup = TestHarnessBackup(authApi, keyring, signInController)
+        clearChatEngine()
+        authApi = testAuthApi
+        if (testCallbackHosts == null) install(testVault, restored, testPort) else install(testVault, restored, testPort, testCallbackHosts)
+        return backup
+    }
+
+    internal fun restoreTestHarness(backup: TestHarnessBackup) {
+        clearChatEngine()
+        authApi = backup.authApi
+        keyring = backup.keyring
+        signInController = backup.signInController
+    }
+
+    fun setActiveActivity(activity: ComponentActivity?) {
+        activeActivityRef = WeakReference(activity)
+    }
+
+    fun clearActiveActivity(activity: ComponentActivity) {
+        if (activeActivityRef.get() === activity) {
+            activeActivityRef = WeakReference(null)
+        }
+    }
+
+    /**
+     * D1 opt-in toggle. Refuses when the device has no screen lock. The lifecycle stores the new
+     * policy and wipes the old cache, so the next unlock wraps the subkey under the new policy.
+     */
+    fun setRequireDeviceLockForKeyring(required: Boolean): Boolean {
+        if (required && !DeviceLockAuthenticator.canAuthenticate(this)) return false
+        if (preferencesStore.requireDeviceLockForKeyring() == required) return true
+        keyring.changeDeviceLockPolicy { preferencesStore.setRequireDeviceLockForKeyring(required) }
+        return true
     }
 
     fun demoChatSession(): DemoChatSession {
@@ -442,7 +633,7 @@ class KyMessagesApp : Application() {
      */
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
-            val active = signInController.account.value ?: sessionStore.load()
+            val active = signInController.account.value ?: sessionStore.load()?.takeIf { !it.hostedKeyring }
             if (active == null || active.authMode == AuthMode.DEMO) {
                 if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
                 return@launch
@@ -464,28 +655,58 @@ class KyMessagesApp : Application() {
         }
     }
 
+    internal fun hasAnyCachedChatEngineForTest(): Boolean = cachedEngineEntry != null || hosted.current() != null
+
     private fun accountEngineKey(account: StoredAccount): String =
         "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
 
+    private fun cryptoLockFor(origin: String, userId: String): ReentrantLock =
+        accountCryptoLocks.computeIfAbsent("$origin\n$userId") { ReentrantLock() }
+
+    /** The hosted session's engine and the call manager built on it, published together. */
+    private class HostedEngine(val key: String, val engine: ChatEngine) {
+        var callManager: CallManager? = null
+    }
+
+    /**
+     * Hosted engines live only here. The lifecycle prepares one before Ready, publishes it after,
+     * and unpublishes it on leaving Ready; lookups read only the published reference, so they can
+     * never see an engine that is not Ready or that unpublish has started to close.
+     */
+    private val hosted = PublishedEngine<HostedEngine> { h ->
+        h.callManager?.close()
+        h.engine.close()
+        clearInFlightUiState()
+    }
+
+    private fun liveHosted(account: StoredAccount): HostedEngine? =
+        hosted.current()?.takeIf { it.key == accountEngineKey(account) }
+
     /**
      * Lock-free lookup of an already initialized [ChatEngine] for [account]; returns `null`
-     * on a cache miss so main-thread UI composition never blocks behind background Keystore or
-     * native crypto initialization.
+     * on a cache miss or whenever a hosted keyring account is not [KeyringUiState.Ready].
      */
     fun peekChatEngine(account: StoredAccount): ChatEngine? {
-        val key = accountEngineKey(account)
+        if (account.hostedKeyring) return liveHosted(account)?.engine
         val entry = cachedEngineEntry
-        return if (entry != null && entry.first == key) entry.second else null
+        return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
     }
 
     fun peekCallManager(account: StoredAccount): CallManager? {
-        val key = accountEngineKey(account)
+        if (account.hostedKeyring) return liveHosted(account)?.callManager
         val entry = cachedCallManagerEntry
-        return if (entry != null && entry.first == key) entry.second else null
+        return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
     }
 
     fun callManagerFor(account: StoredAccount, engine: ChatEngine): CallManager {
         val key = accountEngineKey(account)
+        if (account.hostedKeyring) {
+            // Same lock as unpublish: a manager attached here is closed with its engine.
+            return hosted.withLive { h ->
+                check(h.key == key && h.engine === engine) { "Hosted keyring must reach Ready before constructing CallManager." }
+                h.callManager ?: newCallManager(account, engine).also { h.callManager = it }
+            } ?: error("Hosted keyring must reach Ready before constructing CallManager.")
+        }
         cachedCallManagerEntry?.let { entry ->
             if (entry.first == key) return entry.second
         }
@@ -493,18 +714,25 @@ class KyMessagesApp : Application() {
             val current = cachedCallManagerEntry
             if (current != null && current.first == key) return@withLock current.second
             current?.second?.close()
-            val mgr = CallManager(
-                appContext = applicationContext,
-                account = account,
-                authApi = authApi,
-                crypto = engine.crypto,
-            )
-            cachedCallManagerEntry = key to mgr
-            mgr
+            newCallManager(account, engine).also { cachedCallManagerEntry = key to it }
         }
     }
 
+    private fun newCallManager(account: StoredAccount, engine: ChatEngine) = CallManager(
+        appContext = applicationContext,
+        account = account,
+        authApi = authApi,
+        crypto = engine.crypto,
+    )
+
+    /**
+     * The account's engine. For a hosted keyring account this only returns the engine the
+     * lifecycle published at Ready; it never builds one.
+     */
     fun chatEngineFor(account: StoredAccount): ChatEngine {
+        if (account.hostedKeyring) {
+            return liveHosted(account)?.engine ?: error("Hosted keyring must reach Ready before using ChatEngine.")
+        }
         val key = accountEngineKey(account)
         cachedEngineEntry?.let { entry ->
             if (entry.first == key) return entry.second
@@ -518,32 +746,33 @@ class KyMessagesApp : Application() {
                 current.second.close()
                 clearInFlightUiState()
             }
-
-            val accountLockKey = "${account.origin}\n${account.userId}"
-            val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
-            val sharedCryptoLock = accountCryptoLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
-            val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
-            val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
-            val crypto = CryptoEngine.open(
-                userId = account.userId,
-                server = keyServer,
-                storage = AndroidCryptoStorage(this, account.origin, account.userId),
-                publish = false,
-                storageLock = sharedCryptoLock,
-            )
-            val engine = ChatEngine(
-                userId = account.userId,
-                chatApi = chatApi,
-                crypto = crypto,
-                storage = AndroidChatStorage(this, account.origin, account.userId),
-                cacheLock = sharedCacheLock,
-            )
-            cachedEngineEntry = key to engine
-            engine
+            buildEngine(account).also { cachedEngineEntry = key to it }
         }
     }
 
+    private fun buildEngine(account: StoredAccount): ChatEngine {
+        val accountLockKey = "${account.origin}\n${account.userId}"
+        val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
+        val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
+        val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
+        val crypto = CryptoEngine.open(
+            userId = account.userId,
+            server = keyServer,
+            storage = AndroidCryptoStorage(this, account.origin, account.userId),
+            publish = false,
+            storageLock = cryptoLockFor(account.origin, account.userId),
+        )
+        return ChatEngine(
+            userId = account.userId,
+            chatApi = chatApi,
+            crypto = crypto,
+            storage = AndroidChatStorage(this, account.origin, account.userId),
+            cacheLock = sharedCacheLock,
+        )
+    }
+
     fun clearChatEngine() {
+        hosted.unpublish()
         engineInitLock.withLock {
             val prevCall = cachedCallManagerEntry?.second
             cachedCallManagerEntry = null
@@ -565,5 +794,10 @@ class KyMessagesApp : Application() {
         _roomDrafts.value = emptyMap()
         _pendingQrVerification.value = PendingQrVerification()
         jobsToCancel.forEach { it.cancel() }
+    }
+
+    companion object {
+        /** Routes whose 403 means the session itself was refused (spec §4). */
+        val SESSION_PATHS = setOf("/api/auth/me", "/api/v1/suite/apps", "/api/v1/bootstrap", "/api/v1/ws")
     }
 }

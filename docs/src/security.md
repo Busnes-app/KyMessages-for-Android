@@ -14,7 +14,7 @@ See the repository's [SECURITY.md](https://github.com/Busnes-app/KyMessages-for-
 - **Local storage:** Session tokens, device E2EE keys, vodozemac pickle keys, and the decrypted local message cache are sealed with Android Keystore AES-256-GCM (StrongBox when available, TEE otherwise).
 - **Transport:** All production HTTP and WebSocket connections (`DeviceTls.authApi()` and `DeviceTls.okHttpClientForHost()`) enforce Android system CAs, `CertFloor` (`RSA >= 2048`, `EC >= 256`, `SHA-2+` signatures), optional leaf-certificate SHA-256 pinning, and no HTTP redirects.
 - **Privacy hardening:** `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` excludes cloud backup and device transfer, `FLAG_SECURE` and `setHideOverlayWindows(true)` protect activities against screenshots and overlays, notifications contain unread counts only, and zero Google Play Services, Firebase, ads, or analytics SDKs are included.
-- **Minimal exported surface:** CI gates exported Android components (`checkExportedComponents<Variant>`) to `MainActivity` (launcher) and AndroidX `ProfileInstallReceiver` (platform `DUMP` permission).
+- **Minimal exported surface:** CI gates exported Android components (`checkExportedComponents<Variant>`) to `MainActivity` (launcher), `KeyringCallbackActivity` (verified HTTPS App Link callback for hosted keyring sign-in, no custom URL scheme), and AndroidX `ProfileInstallReceiver` (platform `DUMP` permission).
 
 ## Trust boundaries and limits
 

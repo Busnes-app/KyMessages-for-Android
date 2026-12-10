@@ -82,6 +82,7 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
 // export exactly these; checkExportedComponents<Variant> fails on anything else.
 val allowedExportedComponents = setOf(
     "org.kysecurity.messages.MainActivity", // launcher
+    "org.kysecurity.messages.KeyringCallbackActivity", // verified HTTPS App Link callback for keyring handoff
     // Third-party; callers need the platform DUMP permission.
     "androidx.profileinstaller.ProfileInstallReceiver",
 )
@@ -103,6 +104,11 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // FLAG_SECURE is unconditional unless the debug type below overrides this.
         buildConfigField("boolean", "ALLOW_SCREENSHOTS", "false")
+        // Wave 3 hosted keyring origin & issuer pins (staging buildType overrides to staging hosts).
+        buildConfigField("boolean", "IS_STAGING", "false")
+        buildConfigField("String", "HOSTED_ORIGIN", "\"https://chat.krotri.app\"")
+        buildConfigField("String", "HOSTED_ISSUER", "\"https://id.krotri.app\"")
+        manifestPlaceholders["keyringCallbackHost"] = "chat.krotri.app"
     }
 
     buildFeatures {
@@ -120,14 +126,17 @@ android {
             dimension = "channel"
             isDefault = true
             applyBrand("krotri", krotriBrand)
+            buildConfigField("boolean", "IS_PLAY_CHANNEL", "true")
         }
         create("github") {
             dimension = "channel"
             applyBrand("ky", kyBrand)
+            buildConfigField("boolean", "IS_PLAY_CHANNEL", "false")
         }
         create("fdroid") {
             dimension = "channel"
             applyBrand("ky", kyBrand)
+            buildConfigField("boolean", "IS_PLAY_CHANNEL", "false")
         }
     }
 
@@ -136,6 +145,14 @@ android {
             // Screenshot capture only: ./gradlew :app:assemblePlayDebug -PallowScreenshots=true
             val allowScreenshots = project.findProperty("allowScreenshots") == "true"
             buildConfigField("boolean", "ALLOW_SCREENSHOTS", allowScreenshots.toString())
+        }
+        create("staging") {
+            initWith(getByName("debug"))
+            matchingFallbacks += listOf("debug")
+            buildConfigField("boolean", "IS_STAGING", "true")
+            buildConfigField("String", "HOSTED_ORIGIN", "\"https://chat.staging.krotri.app\"")
+            buildConfigField("String", "HOSTED_ISSUER", "\"https://id.staging.krotri.app\"")
+            manifestPlaceholders["keyringCallbackHost"] = "chat.staging.krotri.app"
         }
         release {
             isMinifyEnabled = true
@@ -187,6 +204,7 @@ dependencies {
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.appcompat)
+    implementation(libs.androidx.browser)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.material)
     implementation(platform(libs.androidx.compose.bom))
@@ -213,6 +231,7 @@ dependencies {
     testRuntimeOnly(libs.junit.vintage)
     testRuntimeOnly(libs.junit.launcher)
     testImplementation(libs.org.json)
+    testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.bouncycastle.bcpkix)
     // Lint runs from its own classpath, which the root buildscript floors do not reach.
     constraints { libs.bundles.build.tool.floors.get().forEach { add("androidLintTool", it) } }
@@ -226,9 +245,15 @@ tasks.withType<Test>().configureEach {
 androidComponents.onVariants { variant ->
     val mergedManifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
     val allowed = allowedExportedComponents
-    val gate = tasks.register("checkExportedComponents${variant.name.replaceFirstChar { it.uppercase() }}") {
+    val variantName = variant.name
+    val expectedCallbackHost = if (variant.buildType == "staging") {
+        "chat.staging.krotri.app"
+    } else {
+        "chat.krotri.app"
+    }
+    val gate = tasks.register("checkExportedComponents${variantName.replaceFirstChar { it.uppercase() }}") {
         group = "verification"
-        description = "Fails if the merged manifest exports a component outside the allowlist."
+        description = "Fails if the merged manifest exports a component outside the allowlist or leaks a wrong-environment App Link host."
         inputs.file(mergedManifest).withPropertyName("mergedManifest")
         doLast {
             val ns = "http://schemas.android.com/apk/res/android"
@@ -250,6 +275,23 @@ androidComponents.onVariants { variant ->
                     "Exported components must be exactly allowedExportedComponents in " +
                         "app/build.gradle.kts. Unexpected: ${exported - allowed}. " +
                         "Listed but not exported: ${allowed - exported}.",
+                )
+            }
+            val activities = root.getElementsByTagName("activity")
+            val callbackHosts = (0 until activities.length)
+                .map { activities.item(it) as org.w3c.dom.Element }
+                .filter { it.getAttributeNS(ns, "name") == "org.kysecurity.messages.KeyringCallbackActivity" }
+                .flatMap { act ->
+                    val dataNodes = act.getElementsByTagName("data")
+                    (0 until dataNodes.length)
+                        .map { (dataNodes.item(it) as org.w3c.dom.Element).getAttributeNS(ns, "host") }
+                        .filter { it.isNotEmpty() }
+                }
+                .toSortedSet()
+            if (callbackHosts != sortedSetOf(expectedCallbackHost)) {
+                throw GradleException(
+                    "KeyringCallbackActivity App Link hosts for $variantName must be exactly " +
+                        "[$expectedCallbackHost], got $callbackHosts.",
                 )
             }
         }

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
+import org.kysecurity.messages.core.AuthenticatedRejection
 import org.kysecurity.messages.core.LoginOutcome
 import org.kysecurity.messages.core.ManualPairRejection
 import org.kysecurity.messages.core.ManualPairRoute
@@ -31,6 +32,18 @@ data class PendingMfa(
 )
 
 /**
+ * Owns hosted keyring sessions: the app's keyring lifecycle. Every hosted session write and
+ * every authenticated 401/403 goes there; this controller never touches a hosted session itself.
+ */
+interface HostedSessionOwner {
+    fun onRejection(rejection: AuthenticatedRejection)
+    fun signOut()
+
+    /** A hosted session obtained another way (QR pairing). */
+    fun adopt(account: StoredAccount)
+}
+
+/**
  * Application-scoped authentication coordinator so in-flight network requests and Keystore
  * persistence survive Activity recreation (rotation, font-size changes, backgrounding).
  */
@@ -40,6 +53,9 @@ class SignInController(
     private val saveSession: (StoredAccount) -> Unit,
     private val clearSession: () -> Unit,
     private val clearDemoState: () -> Unit = {},
+    private val hosted: HostedSessionOwner? = null,
+    private val isHostedKeyringOrigin: (String) -> Boolean = { false },
+    private val isAppLinkVerified: (String) -> Boolean = { false },
     private val reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
     private val reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
     private val allowLoopbackReviewHttp: Boolean = false,
@@ -65,19 +81,31 @@ class SignInController(
     private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null
 
     init {
+        // Hosted sessions get the spec §4 tiers from the lifecycle; it ignores tokens it does not own.
+        hosted?.let { owner -> authApi.onAuthenticatedRejection = owner::onRejection }
         if (_account.value != null) {
             validateRestoredSession()
         }
     }
 
+    /** Called only by the keyring lifecycle, which owns hosted sessions. */
+    fun publishHostedAccount(account: StoredAccount?) {
+        if (account != null) {
+            _pendingMfa.value = null
+            _awaitingSsoPair.value = false
+            _error.value = null
+        }
+        _account.value = account
+    }
+
     /**
-     * Validates a restored session asynchronously against `/api/auth/me`.
-     * Explicitly unauthenticated responses (401/403 or `authenticated=false`) clear the stale
-     * session and return the UI to sign-in; transient network or 5xx failures preserve it.
+     * Validates a restored self-hosted session against `/api/auth/me`. Explicitly
+     * unauthenticated responses (401/403 or `authenticated=false`) clear the stale session;
+     * transient network or 5xx failures preserve it. Hosted sessions are the lifecycle's.
      */
     fun validateRestoredSession() {
         val restored = _account.value ?: return
-        if (restored.authMode == AuthMode.DEMO) return
+        if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring) return
         if (restored.sessionToken.isBlank()) {
             runCatching { clearSession() }
             _account.value = null
@@ -276,11 +304,17 @@ class SignInController(
 
     fun signOut() {
         val previous = _account.value
-        _account.value = null
         _awaitingSsoPair.value = false
         _pendingMfa.value = null
         pendingPairing = null
         _error.value = null
+        if (previous?.hostedKeyring == true && hosted != null) {
+            hosted.signOut()
+            return
+        }
+        // No live session: a hosted one may still have left a subkey or stores after Tier 2/3.
+        if (previous == null) hosted?.signOut()
+        _account.value = null
         if (previous?.authMode == AuthMode.DEMO) {
             clearDemoState()
             return
@@ -296,6 +330,8 @@ class SignInController(
     }
 
     private fun commitSession(session: SignedInSession) {
+        val hostedKeyring = session.paired && isHostedKeyringOrigin(session.origin)
+        val unverifiedBuild = hostedKeyring && !isAppLinkVerified(session.origin)
         val stored = StoredAccount(
             origin = session.origin,
             pin = session.pin,
@@ -307,11 +343,18 @@ class SignInController(
             orgId = session.user.orgId,
             sessionToken = session.sessionToken,
             deviceName = session.deviceName,
+            hostedKeyring = hostedKeyring,
+            keyringUnverifiedBuild = unverifiedBuild,
+            keyringState = if (unverifiedBuild) "locked" else session.user.keyringState.orEmpty(),
         )
-        // Persist before publishing to the UI so activity recreation never drops the session.
-        saveSession(stored)
         _pendingMfa.value = null
         _awaitingSsoPair.value = false
+        if (hostedKeyring && hosted != null) {
+            hosted.adopt(stored)
+            return
+        }
+        // Persist before publishing to the UI so activity recreation never drops the session.
+        saveSession(stored)
         _account.value = stored
     }
 }

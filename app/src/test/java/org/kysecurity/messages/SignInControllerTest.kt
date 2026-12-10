@@ -14,30 +14,65 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.AuthenticatedRejection
 import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.Tls
+import org.kysecurity.messages.core.calls.HttpCallServerClient
+import org.kysecurity.messages.core.chat.HttpChatServerClient
+import org.kysecurity.messages.core.crypto.HttpKeyServerClient
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class SignInControllerTest {
     private lateinit var server: HttpServer
+    private lateinit var httpExecutor: java.util.concurrent.ExecutorService
     private lateinit var origin: String
     private lateinit var scope: CoroutineScope
     private val verifyCalls = AtomicInteger(0)
     private val failMeCallsRemaining = AtomicInteger(0)
     private val unauthMeCallsRemaining = AtomicInteger(0)
+    @Volatile
+    private var suiteAppsStatus = 200
+    @Volatile
+    private var suiteAppsBody = """{"apps":[]}"""
+    @Volatile
+    private var suiteAppsEntered: CountDownLatch? = null
+    @Volatile
+    private var suiteAppsRelease: CountDownLatch? = null
+    @Volatile
+    private var meDisplayName = "Alice"
+    @Volatile
+    private var roomsStatus = 200
+    @Volatile
+    private var roomsBody = """{"rooms":[]}"""
+    @Volatile
+    private var masterStatus = 200
+    @Volatile
+    private var masterBody = """{"tenant_id":"t-1","master":null}"""
+    @Volatile
+    private var callStateStatus = 200
+    @Volatile
+    private var callStateBody = """{"call":null,"sfu_available":false,"ice_servers":[]}"""
 
     @Before
     fun setUp() {
         verifyCalls.set(0)
         failMeCallsRemaining.set(0)
         unauthMeCallsRemaining.set(0)
+        suiteAppsEntered = null
+        suiteAppsRelease = null
+        meDisplayName = "Alice"
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        httpExecutor = java.util.concurrent.Executors.newCachedThreadPool()
+        server.executor = httpExecutor
         server.createContext("/api/devices/pair/verify") { ex ->
             val call = verifyCalls.incrementAndGet()
             val (code, text) = if (call == 1) {
@@ -64,7 +99,7 @@ class SignInControllerTest {
             }
             val body = JSONObject()
                 .put("authenticated", true)
-                .put("user", JSONObject().put("id", "u-1").put("username", "alice").put("display_name", "Alice").put("role", "user"))
+                .put("user", JSONObject().put("id", "u-1").put("username", "alice").put("display_name", meDisplayName).put("role", "user"))
                 .toString()
                 .toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(200, body.size.toLong())
@@ -75,6 +110,29 @@ class SignInControllerTest {
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
+        server.createContext("/api/v1/suite/apps") { ex ->
+            suiteAppsEntered?.countDown()
+            suiteAppsRelease?.await(5, TimeUnit.SECONDS)
+            val body = suiteAppsBody.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(suiteAppsStatus, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/rooms") { ex ->
+            val path = ex.requestURI.path
+            val (code, text) = if (path.contains("/calls/")) {
+                callStateStatus to callStateBody
+            } else {
+                roomsStatus to roomsBody
+            }
+            val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(code, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/keys/master") { ex ->
+            val body = masterBody.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(masterStatus, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
         server.start()
         origin = "http://127.0.0.1:${server.address.port}"
     }
@@ -83,6 +141,7 @@ class SignInControllerTest {
     fun tearDown() {
         scope.cancel()
         server.stop(0)
+        httpExecutor.shutdownNow()
     }
 
     @Test
@@ -245,5 +304,128 @@ class SignInControllerTest {
 
         assertEquals(stored, controller.account.value)
         assertEquals(stored, persisted)
+    }
+
+    private class RecordingOwner : HostedSessionOwner {
+        val rejections = CopyOnWriteArrayList<AuthenticatedRejection>()
+        val signOuts = AtomicInteger(0)
+        val adopted = CopyOnWriteArrayList<StoredAccount>()
+        override fun onRejection(rejection: AuthenticatedRejection) {
+            rejections += rejection
+        }
+        override fun signOut() {
+            signOuts.incrementAndGet()
+        }
+        override fun adopt(account: StoredAccount) {
+            adopted += account
+        }
+    }
+
+    private fun account(token: String, hosted: Boolean) = StoredAccount(
+        origin = origin,
+        pin = null,
+        authMode = AuthMode.SESSION,
+        userId = "u-1",
+        username = "alice",
+        displayName = "Alice",
+        role = "user",
+        orgId = "org-1",
+        sessionToken = token,
+        deviceName = "TestPhone",
+        hostedKeyring = hosted,
+    )
+
+    @Test
+    fun everyAuthenticatedCallerReportsRejectionsToTheLifecycleAndNeverTouchesAHostedSession() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        val hosted = account("tok-live", hosted = true)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { hosted },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = { writes.incrementAndGet() },
+            hosted = owner,
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+
+        roomsStatus = 401
+        roomsBody = """{"code":"session_revoked","error":"revoked"}"""
+        runCatching { HttpChatServerClient(api, origin, "tok-live").listRooms() }
+        masterStatus = 401
+        masterBody = """{"error":"unauthorized"}"""
+        runCatching { HttpKeyServerClient(api, origin, "tok-live").getMaster() }
+        callStateStatus = 401
+        callStateBody = """{"code":"session_expired","error":"expired"}"""
+        runCatching { HttpCallServerClient(api, origin, "tok-live").getCallState("r1") }
+        masterStatus = 403
+        masterBody = """{"code":"reauthentication_required","error":"step up"}"""
+        runCatching { HttpKeyServerClient(api, origin, "tok-live").getMaster() }
+        api.notifyAuthenticatedRejection(origin, "tok-live", 401, "session_revoked", "/api/v1/ws")
+
+        val seen = owner.rejections.map { Triple(it.statusCode, it.errorCode, it.path) }
+        assertEquals(
+            listOf(
+                Triple(401, "session_revoked", "/api/v1/rooms"),
+                Triple(401, null, "/api/v1/keys/master"),
+                Triple(401, "session_expired", "/api/v1/rooms/r1/calls/state"),
+                Triple(401, "session_revoked", "/api/v1/ws"),
+            ),
+            seen,
+        )
+        assertTrue(owner.rejections.all { it.bearerToken == "tok-live" })
+        assertEquals("the controller never writes a hosted session", 0, writes.get())
+        assertEquals("only the lifecycle clears a hosted session", hosted, controller.account.value)
+    }
+
+    @Test
+    fun hostedSignOutAndHostedPairingGoThroughTheLifecycle() {
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { account("tok-live", hosted = true) },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = { writes.incrementAndGet() },
+            hosted = owner,
+            isHostedKeyringOrigin = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        controller.signOut()
+        assertEquals(1, owner.signOuts.get())
+        assertEquals(0, writes.get())
+        controller.publishHostedAccount(null) // what the lifecycle does next
+        assertNull(controller.account.value)
+
+        controller.pairDevice(PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        assertEquals(1, owner.adopted.size)
+        assertTrue(owner.adopted.single().hostedKeyring)
+        assertTrue("unverified test build stays locked", owner.adopted.single().keyringUnverifiedBuild)
+        assertEquals(0, writes.get())
+    }
+
+    @Test
+    fun selfHostedSessionKeepsMainBehaviourOnAMidSession401() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val owner = RecordingOwner()
+        val clears = AtomicInteger(0)
+        val selfHosted = account("tok-self", hosted = false)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { selfHosted },
+            saveSession = {},
+            clearSession = { clears.incrementAndGet() },
+            hosted = owner,
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        roomsStatus = 401
+        roomsBody = """{"code":"session_revoked","error":"revoked"}"""
+        runCatching { HttpChatServerClient(api, origin, "tok-self").listRooms() }
+        assertEquals("tok-self", controller.account.value?.sessionToken)
+        assertEquals(0, clears.get())
     }
 }

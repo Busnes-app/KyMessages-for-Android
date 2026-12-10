@@ -633,18 +633,22 @@ class HttpKeyServerClient(
         }
         val msg = parsed?.optString("error", "")?.takeIf { it.isNotBlank() }
             ?: "Key server returned HTTP $code"
+        val errorCode = parsed?.optString("code", "")?.takeIf { it.isNotBlank() }
         when (code) {
             409 -> {
                 val retry = if (parsed != null && parsed.has("retry_in_ms")) parsed.optLong("retry_in_ms") else null
                 throw KeyServerConflictException(msg, retry)
             }
             403 -> {
-                if (parsed?.optBoolean("step_up_required", false) == true || msg.contains("sign in", ignoreCase = true)) {
+                if (errorCode == "reauthentication_required" ||
+                    parsed?.optBoolean("step_up_required", false) == true ||
+                    msg.contains("sign in", ignoreCase = true)
+                ) {
                     throw KeyServerStepUpException(msg)
                 }
-                throw AuthApiException(code, msg)
+                throw AuthApiException(code, msg, errorCode)
             }
-            else -> throw AuthApiException(code, msg)
+            else -> throw AuthApiException(code, msg, errorCode)
         }
     }
 

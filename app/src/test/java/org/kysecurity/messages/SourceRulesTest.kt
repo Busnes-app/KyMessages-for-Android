@@ -45,6 +45,7 @@ class SourceRulesTest {
     @Test
     fun activeFlavorBrandConfigMatchesProfile() {
         if (BuildConfig.BRAND_PROFILE == "krotri") {
+            assertTrue(BuildConfig.IS_PLAY_CHANNEL)
             assertEquals("Krotri Chat", BuildConfig.BRAND_NAME)
             assertEquals("Krotri Account", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("heather-pair", BuildConfig.DEFAULT_THEME_PAIR)
@@ -53,12 +54,37 @@ class SourceRulesTest {
                 BuildConfig.OPERATOR_LINE,
             )
         } else {
+            assertFalse(BuildConfig.IS_PLAY_CHANNEL)
             assertEquals("ky", BuildConfig.BRAND_PROFILE)
             assertEquals("KyMessages", BuildConfig.BRAND_NAME)
             assertEquals("KyIdentity", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("busnes-pair", BuildConfig.DEFAULT_THEME_PAIR)
             assertEquals("Built on Ky\u00a0Technologies.", BuildConfig.OPERATOR_LINE)
         }
+    }
+
+    @Test
+    fun keyringLifecycleIsAppNeutralAndTheOnlyVaultCaller() {
+        // The core that Notes, Mail and Drive copy: no Chat, Android or app-storage types.
+        val allowed = listOf("kotlin.", "kotlinx.coroutines.", "java.", "org.kysecurity.messages.core.keyring.")
+        val lifecycle = sources.filter { it.path.contains("core/keyring/lifecycle/") }
+        assertTrue(lifecycle.size >= 4)
+        val bad = lifecycle.flatMap { f ->
+            Regex("""^import ([\w.]+)""", RegexOption.MULTILINE).findAll(f.readText())
+                .map { it.groupValues[1] }
+                .filter { imp -> allowed.none { imp.startsWith(it) } }
+                .map { "${f.name}: $it" }
+                .toList()
+        }
+        assertEquals(emptyList<String>(), bad)
+
+        // Only the lifecycle touches the vault: the app builds it as a local and hands it over.
+        val builders = sources.filter { it.readText().contains("KeyringSubkeyStore(") }.map { it.name }.sorted()
+        assertEquals(listOf("KeyringSubkeyStore.kt", "KyMessagesApp.kt"), builders)
+        assertTrue(File("src/main/java/org/kysecurity/messages/KyMessagesApp.kt").readText().contains("val vault = KeyringSubkeyStore("))
+        // Tier 1 store wipes happen only in the lifecycle's app port.
+        val wipers = sources.filter { Regex("""Android(Crypto|Chat)Storage\.wipe\(""").containsMatchIn(it.readText()) }.map { it.name }
+        assertEquals(listOf("KyMessagesApp.kt"), wipers)
     }
 
     @Test
@@ -125,5 +151,48 @@ class SourceRulesTest {
             for (d in domains) assertTrue("$section misses $d", body.contains("""<exclude domain="$d" path="." />"""))
             assertTrue("$section must not include anything", !body.contains("<include"))
         }
+    }
+
+    @Test
+    fun minSdkIsPinnedAt31OrHigherAndKeyringAppLinkManifestGuardsHold() {
+        val gradle = File("build.gradle.kts").readText()
+        val minSdkMatch = Regex("""minSdk\s*=\s*(\d+)""").find(gradle)
+        assertTrue("minSdk must be declared in app/build.gradle.kts", minSdkMatch != null)
+        assertTrue("minSdk must be >= 31 for DomainVerificationManager", minSdkMatch!!.groupValues[1].toInt() >= 31)
+
+        // KeyringCallbackActivity must be exported HTTPS App Link ONLY (never a custom scheme).
+        val cbBlock = Regex(
+            """<activity[^>]*android:name="\.KeyringCallbackActivity"[^>]*>.*?</activity>""",
+            RegexOption.DOT_MATCHES_ALL,
+        ).find(manifest)?.value
+        assertTrue("KeyringCallbackActivity must be declared in AndroidManifest.xml", cbBlock != null)
+        for (required in listOf(
+            """android:exported="true"""",
+            """android:launchMode="singleTask"""",
+            """android:excludeFromRecents="true"""",
+            """android:noHistory="true"""",
+            """android:autoVerify="true"""",
+            """android:scheme="https"""",
+            """android:host="${'$'}{keyringCallbackHost}"""",
+            """android:path="/auth/android/callback"""",
+        )) {
+            assertTrue("KeyringCallbackActivity lacks $required", cbBlock!!.contains(required))
+        }
+        assertFalse(
+            "KeyringCallbackActivity must never accept a custom URL scheme",
+            Regex("""android:scheme="(?!https")""").containsMatchIn(cbBlock!!),
+        )
+        assertFalse(
+            "src/staging/AndroidManifest.xml must not exist (use keyringCallbackHost placeholder so staging never inherits prod host)",
+            File("src/staging/AndroidManifest.xml").exists(),
+        )
+        assertTrue(
+            "defaultConfig must bind keyringCallbackHost to chat.krotri.app",
+            gradle.contains("""manifestPlaceholders["keyringCallbackHost"] = "chat.krotri.app""""),
+        )
+        assertTrue(
+            "staging buildType must bind keyringCallbackHost to chat.staging.krotri.app",
+            gradle.contains("""manifestPlaceholders["keyringCallbackHost"] = "chat.staging.krotri.app""""),
+        )
     }
 }

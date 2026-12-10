@@ -117,4 +117,19 @@ class AndroidCryptoStorage(
             throw e
         }
     }
+
+    companion object {
+        fun wipe(context: Context, origin: String, userId: String) {
+            val hash = MessageDigest.getInstance("SHA-256")
+                .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val dir = File(context.applicationContext.filesDir, "e2ee")
+            listOf(
+                File(dir, "$hash.state.sealed"),
+                File(dir, "$hash.picklekey.sealed"),
+                File(dir, "$hash.seen.log"),
+            ).forEach { runCatching { if (it.exists()) it.delete() } }
+            runCatching { KeystoreCipher("org.kysecurity.messages.e2ee.v1.$hash").deleteKey() }
+        }
+    }
 }

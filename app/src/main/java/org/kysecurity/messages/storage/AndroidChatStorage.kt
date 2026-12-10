@@ -198,4 +198,16 @@ class AndroidChatStorage(
     private fun sha256Hex(value: String): String = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray(StandardCharsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
+
+    companion object {
+        fun wipe(context: Context, origin: String, userId: String) {
+            val hash = MessageDigest.getInstance("SHA-256")
+                .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val root = File(context.applicationContext.filesDir, "chat")
+            runCatching { File(root, hash).deleteRecursively() }
+            runCatching { File(root, "$hash.chat.sealed").delete() }
+            runCatching { KeystoreCipher("org.kysecurity.messages.chat.v1.$hash").deleteKey() }
+        }
+    }
 }

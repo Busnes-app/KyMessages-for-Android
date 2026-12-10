@@ -35,6 +35,12 @@ import org.kysecurity.messages.core.crypto.QrVerificationJoin
 import org.kysecurity.messages.core.crypto.QrVerificationOffer
 import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.Button
+import androidx.compose.material3.Switch
+import androidx.compose.ui.Alignment
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -64,6 +70,10 @@ fun SettingsScreen(
     onRequestScanQr: () -> Unit,
     onSelectTheme: (ThemeSelection) -> Unit,
     onSelectRailOnRight: (Boolean) -> Unit,
+    keyringState: KeyringUiState = KeyringUiState.Idle,
+    requireDeviceLockForKeyring: Boolean = false,
+    onToggleRequireDeviceLockForKeyring: (Boolean) -> Unit = {},
+    onUnlockKeyring: () -> Unit = {},
     onExitDemo: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
@@ -151,7 +161,66 @@ fun SettingsScreen(
                     onRequestScanQr = onRequestScanQr,
                     scannedQrText = scannedQrText,
                     onClearScannedQr = onClearScannedQr,
+                    account = account,
+                    keyringState = keyringState,
+                    requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                    onToggleRequireDeviceLockForKeyring = onToggleRequireDeviceLockForKeyring,
+                    onUnlockKeyring = onUnlockKeyring,
                 )
+            } else if (account.hostedKeyring) {
+                SettingsCard(title = stringResource(R.string.settings_encryption)) {
+                    val lockedReason = when {
+                        account.keyringUnverifiedBuild -> {
+                            val host = KeyringOriginPolicy.hostOf(account.origin).orEmpty()
+                                .ifBlank { KeyringOriginPolicy.hostOf(BuildConfig.HOSTED_ORIGIN).orEmpty() }
+                            stringResource(R.string.keyring_unverified_build_body, host, BuildConfig.BRAND_NAME)
+                        }
+                        keyringState is KeyringUiState.Locked -> keyringState.reason
+                        else -> stringResource(R.string.keyring_unlocking_body)
+                    }
+                    Text(
+                        text = lockedReason,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    val canRetryUnlock = !account.keyringUnverifiedBuild &&
+                        (keyringState !is KeyringUiState.Locked || keyringState.allowRetry || keyringState.requiresDeviceAuth)
+                    if (canRetryUnlock) {
+                        Button(
+                            onClick = onUnlockKeyring,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME))
+                        }
+                    }
+                    if (!account.keyringUnverifiedBuild) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f).padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.keyring_require_lock_title),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = stringResource(R.string.keyring_require_lock_summary),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = requireDeviceLockForKeyring,
+                                onCheckedChange = onToggleRequireDeviceLockForKeyring,
+                            )
+                        }
+                    }
+                }
             } else {
                 SettingsCard(title = stringResource(R.string.settings_encryption)) {
                     Text(

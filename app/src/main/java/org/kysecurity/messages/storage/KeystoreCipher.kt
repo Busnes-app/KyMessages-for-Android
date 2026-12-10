@@ -14,13 +14,31 @@ import javax.crypto.spec.GCMParameterSpec
  * Seals small secrets under a hardware-backed AES-256-GCM key in the Android Keystore.
  * Requests StrongBox when available and falls back to the platform TEE otherwise.
  */
-class KeystoreCipher(private val alias: String) {
+class KeystoreCipher(
+    private val alias: String,
+    private val unlockedDeviceRequired: Boolean = false,
+    private val userAuthenticationRequired: Boolean = false,
+) {
     fun seal(plaintext: ByteArray, aad: ByteArray): ByteArray {
+        val cipher = initEncryptCipher()
+        return finishSeal(cipher, plaintext, aad)
+    }
+
+    fun initEncryptCipher(): Cipher {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        return cipher
+    }
+
+    fun finishSeal(cipher: Cipher, plaintext: ByteArray, aad: ByteArray): ByteArray {
         cipher.updateAAD(aad)
         val iv = cipher.iv
         val ciphertext = cipher.doFinal(plaintext)
+        return packSealed(iv, ciphertext)
+    }
+
+    fun packSealed(iv: ByteArray, ciphertext: ByteArray): ByteArray {
+        require(iv.size == IV_BYTES) { "Invalid IV length" }
         return ByteBuffer.allocate(1 + iv.size + ciphertext.size)
             .put(iv.size.toByte())
             .put(iv)
@@ -29,6 +47,12 @@ class KeystoreCipher(private val alias: String) {
     }
 
     fun open(sealed: ByteArray, aad: ByteArray): ByteArray {
+        val (cipher, ciphertext) = initDecryptCipher(sealed)
+        cipher.updateAAD(aad)
+        return cipher.doFinal(ciphertext)
+    }
+
+    fun initDecryptCipher(sealed: ByteArray): Pair<Cipher, ByteArray> {
         require(sealed.size > 1 + IV_BYTES + TAG_BYTES) { "Sealed blob truncated" }
         val ivLen = sealed[0].toInt() and 0xFF
         require(ivLen == IV_BYTES && sealed.size > 1 + ivLen + TAG_BYTES) { "Invalid IV length" }
@@ -37,8 +61,12 @@ class KeystoreCipher(private val alias: String) {
         val key = existingKey() ?: error("Keystore key missing")
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, iv))
-        cipher.updateAAD(aad)
-        return cipher.doFinal(ciphertext)
+        return cipher to ciphertext
+    }
+
+    fun hasKey(): Boolean {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        return ks.containsAlias(alias)
     }
 
     fun deleteKey() {
@@ -61,7 +89,7 @@ class KeystoreCipher(private val alias: String) {
     }
 
     private fun generateKey(strongBox: Boolean): SecretKey {
-        val spec = KeyGenParameterSpec.Builder(
+        val builder = KeyGenParameterSpec.Builder(
             alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
@@ -70,9 +98,18 @@ class KeystoreCipher(private val alias: String) {
             .setKeySize(256)
             .setRandomizedEncryptionRequired(true)
             .setIsStrongBoxBacked(strongBox)
-            .build()
+        if (unlockedDeviceRequired) {
+            builder.setUnlockedDeviceRequired(true)
+        }
+        if (userAuthenticationRequired) {
+            builder.setUserAuthenticationRequired(true)
+            builder.setUserAuthenticationParameters(
+                0,
+                KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL,
+            )
+        }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER).run {
-            init(spec)
+            init(builder.build())
             generateKey()
         }
     }

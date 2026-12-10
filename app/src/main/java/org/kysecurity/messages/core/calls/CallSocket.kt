@@ -48,6 +48,7 @@ class CallSocket(
     private val onStatus: (CallSocketStatus) -> Unit = {},
     private val onEvent: (CallWireEvent) -> Unit,
     private val onReconnect: () -> Unit = {},
+    private val onAuthRejected: (statusCode: Int, errorCode: String?) -> Unit = { _, _ -> },
 ) : CallSignalTransport {
 
     private val lock = ReentrantLock()
@@ -114,11 +115,25 @@ class CallSocket(
                     revoked.set(true)
                     lock.withLock { liveReady.complete(false) }
                     onStatus(CallSocketStatus.REVOKED)
+                    onAuthRejected(401, "session_revoked")
                 }
                 onEvent(event)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val code = response?.code
+                if (code == 401 || code == 403) {
+                    val errCode = runCatching {
+                        val raw = response.peekBody(4096).string()
+                        JSONObject(raw).optString("code", "").trim().takeIf { it.isNotEmpty() && it.length <= 64 }
+                    }.getOrNull()
+                    if (!(code == 403 && errCode == "reauthentication_required")) {
+                        revoked.set(true)
+                        lock.withLock { liveReady.complete(false) }
+                        onStatus(CallSocketStatus.REVOKED)
+                        onAuthRejected(code, errCode)
+                    }
+                }
                 handleDisconnect(webSocket)
             }
 
