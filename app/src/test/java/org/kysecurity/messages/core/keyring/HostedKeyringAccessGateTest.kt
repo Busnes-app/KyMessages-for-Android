@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 
 class HostedKeyringAccessGateTest {
     @Test
@@ -12,6 +13,7 @@ class HostedKeyringAccessGateTest {
             KeyringUiState.Idle,
             KeyringUiState.Starting,
             KeyringUiState.Exchanging,
+            KeyringUiState.Unlocking,
             KeyringUiState.AwaitingBrowser("https://chat.krotri.app", "https://id.krotri.app/oauth/authorize", "com.android.chrome", false),
             KeyringUiState.StepUpRequired("https://chat.krotri.app"),
         )
@@ -30,7 +32,7 @@ class HostedKeyringAccessGateTest {
         val lockedStates = listOf(
             KeyringUiState.Locked(reason = "Encryption keys are locked on this device."),
             KeyringUiState.Locked(reason = "Confirm your device lock.", requiresDeviceAuth = true),
-            KeyringUiState.Locked(reason = "Legacy identity.", allowRetry = false, errorCode = KeyringHandoffCoordinator.LEGACY_KEY_ERROR_CODE),
+            KeyringUiState.Locked(reason = "Legacy identity.", allowRetry = false, errorCode = KeyringLifecycle.LEGACY_KEY_ERROR_CODE),
             KeyringUiState.NoCallback("https://chat.krotri.app", fresh = false),
             KeyringUiState.UnverifiedBuild("https://chat.krotri.app", "chat.krotri.app"),
             KeyringUiState.LinkHandlingDisabled("https://chat.krotri.app", "chat.krotri.app", "org.kysecurity.messages"),

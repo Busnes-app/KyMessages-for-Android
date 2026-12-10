@@ -2,6 +2,7 @@ package org.kysecurity.messages.core.keyring
 
 import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.SignInMode
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringAdvert
 import java.net.URI
 
 /**
@@ -82,33 +83,43 @@ object KeyringOriginPolicy {
         origin: String,
         settings: ServerSettings?,
         stagingEnabled: Boolean = false,
+    ): Boolean = shouldUseKeyringFor(origin, settings?.toAdvert(), stagingEnabled)
+
+    fun shouldUseKeyringFor(
+        origin: String,
+        advert: KeyringAdvert?,
+        stagingEnabled: Boolean = false,
     ): Boolean {
         if (isProductionOriginBlockedInStaging(origin, stagingEnabled)) return false
         if (isPinnedHostedOrigin(origin, stagingEnabled)) return true
-        if (settings == null) return false
-        val advertisedIssuer = settings.keyring?.issuer.orEmpty()
-        if (isProductionOriginBlockedInStaging(advertisedIssuer, stagingEnabled)) return false
-        return settings.signInMode == SignInMode.HOSTED &&
-            settings.keyring != null &&
-            advertisedIssuer.isNotBlank() &&
-            settings.keyring.clientId.isNotBlank()
+        if (advert == null) return false
+        if (isProductionOriginBlockedInStaging(advert.issuer, stagingEnabled)) return false
+        return advert.hostedMode && advert.issuer.isNotBlank() && advert.clientId.isNotBlank()
     }
 
     fun expectedIssuer(
         origin: String,
         settings: ServerSettings?,
         stagingEnabled: Boolean = false,
+    ): String? = expectedIssuerFor(origin, settings?.toAdvert(), stagingEnabled)
+
+    fun expectedIssuerFor(
+        origin: String,
+        advert: KeyringAdvert?,
+        stagingEnabled: Boolean = false,
     ): String? {
         if (isProductionOriginBlockedInStaging(origin, stagingEnabled)) return null
         val issuer = pinnedIssuerForOrigin(origin, stagingEnabled)
-            ?: settings?.keyring?.issuer?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+            ?: advert?.issuer?.trimEnd('/')?.takeIf { it.isNotEmpty() }
             ?: return null
         if (isProductionOriginBlockedInStaging(issuer, stagingEnabled)) return null
         return issuer
     }
 
-    fun expectedClientId(settings: ServerSettings?): String =
-        settings?.keyring?.clientId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLIENT_ID
+    fun expectedClientId(settings: ServerSettings?): String = expectedClientIdFor(settings?.toAdvert())
+
+    fun expectedClientIdFor(advert: KeyringAdvert?): String =
+        advert?.clientId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLIENT_ID
 
     fun hostOf(origin: String): String? = try {
         URI(origin).host?.lowercase()
@@ -135,3 +146,10 @@ object KeyringOriginPolicy {
         return AppLinkPreflightResult.Verified
     }
 }
+
+/** Maps this app's `/api/settings` to the lifecycle's server-neutral advert. */
+fun ServerSettings.toAdvert(): KeyringAdvert = KeyringAdvert(
+    hostedMode = signInMode == SignInMode.HOSTED && keyring != null,
+    issuer = keyring?.issuer.orEmpty(),
+    clientId = keyring?.clientId.orEmpty(),
+)

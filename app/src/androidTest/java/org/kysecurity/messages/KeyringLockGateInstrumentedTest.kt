@@ -31,22 +31,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.kysecurity.messages.core.AccountProfile
 import org.kysecurity.messages.core.AuthApi
-import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatSnapshot
 import org.kysecurity.messages.core.chat.RoomSummary
 import org.kysecurity.messages.core.crypto.E2eeId
 import org.kysecurity.messages.core.crypto.HybridSig
-import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
 import org.kysecurity.messages.core.crypto.XWing
-import org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
-import org.kysecurity.messages.core.keyring.KeyringVault
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
-import org.kysecurity.messages.core.keyring.SubkeyLoadResult
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringAccount
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.messages.core.keyring.lifecycle.SealedSubkey
+import org.kysecurity.messages.core.keyring.lifecycle.SubkeyLoadStart
+import org.kysecurity.messages.core.keyring.lifecycle.SubkeyOpenResult
+import org.kysecurity.messages.core.keyring.lifecycle.SubkeySealRequest
+import org.kysecurity.messages.core.keyring.lifecycle.SubkeyVault
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
@@ -67,8 +68,10 @@ import java.util.concurrent.atomic.AtomicReference
  *   plaintext, zero `ChatEngine` creation, zero E2EE or chat network traffic against a fail-on-call
  *   transport) across cancelled D1 auth, missing subkey, and `Locked`/unverified states.
  * - Proves the self-hosted (`hostedKeyring = false`) path remains unchanged and opens `AppShell`.
- * - Proves real `KeyringSubkeyStore` serializes `wipeSubkey` against suspended `loadSubkey` and
- *   `saveSubkey` with zero deadlock and zero stale cache artifacts.
+ * - Proves the real `KeyringSubkeyStore` leaves no file or Keystore alias behind when a wipe
+ *   races a pending device-lock prompt, and that a stale prompt never deletes a newer cache.
+ * - Proves the real verification context reaches Ready only through the lifecycle, with the
+ *   engine published at Ready and no chat traffic before it.
  */
 @RunWith(AndroidJUnit4::class)
 class KeyringLockGateInstrumentedTest {
@@ -249,45 +252,28 @@ class KeyringLockGateInstrumentedTest {
         keyringState = "ready",
     )
 
-    private fun installHarness(
-        account: StoredAccount,
-        vault: KeyringVault,
-    ) {
+    private fun installHarness(account: StoredAccount, vault: SubkeyVault) {
         val api = AuthApi(tls = httpsServer!!.tls)
-        val coord = KeyringHandoffCoordinator(
-            authApi = api,
-            vault = vault,
-            onCommitSession = {},
-            onUnlockCrypto = { _, _, _ -> error("onUnlockCrypto must not run when locked") },
-        )
-        val ctrl = SignInController(
-            authApi = api,
-            loadSession = { account },
-            saveSession = {},
-            clearSession = {},
-            ioDispatcher = Dispatchers.IO,
-        )
-        harnessBackup = app.installTestHarness(
-            testAuthApi = api,
-            testVault = vault,
-            testCoordinator = coord,
-            testSignInController = ctrl,
-        )
+        val backup = app.installTestHarness(testAuthApi = api, testVault = vault, restored = account)
+        if (harnessBackup == null) harnessBackup = backup
     }
 
-    private fun staticVault(loadResult: SubkeyLoadResult, hasCached: Boolean): KeyringVault = object : KeyringVault {
-        override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) = Unit
-        override suspend fun loadSubkey(
-            expectedIssuer: String,
-            expectedOrgId: String,
-            expectedUserId: String,
-            expectedClientId: String,
-        ): SubkeyLoadResult = loadResult
-        override fun hasCachedSubkey(): Boolean = hasCached
-        override fun wipeSubkey() = Unit
-        override fun savePendingFlow(flow: PendingNativeFlow) = Unit
-        override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = null
-        override fun clearPendingFlow() = Unit
+    /** A vault whose cached subkey always opens to [open]; nothing is ever saved. */
+    private open class StaticVault(
+        private val start: SubkeyLoadStart,
+        private val hasCached: Boolean,
+    ) : SubkeyVault {
+        val pending = AtomicReference<PendingNativeFlow?>(null)
+        override fun reconcile() = Unit
+        override fun hasCachedSubkey() = hasCached
+        override fun beginLoad(account: KeyringAccount) = start
+        override fun beginSeal(scope: KeyringSubkeyScope): SubkeySealRequest = error("no saves in this test")
+        override fun commit(sealed: SealedSubkey) = error("no saves in this test")
+        override fun discard(ownerId: String) = Unit
+        override fun wipe() = Unit
+        override fun savePendingFlow(flow: PendingNativeFlow) = pending.set(flow)
+        override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = pending.get()
+        override fun clearPendingFlow() = pending.set(null)
     }
 
     private fun assertLockScreenWithZeroPlaintextAndZeroTraffic(
@@ -327,7 +313,7 @@ class KeyringLockGateInstrumentedTest {
         val secretMsg = "SECRET_PLAINTEXT_CANCELLED_AUTH"
         seedLocalPlaintextCache(secretRoom, secretMsg)
         val account = hostedAccount()
-        installHarness(account, staticVault(SubkeyLoadResult.AuthenticationRequired, hasCached = true))
+        installHarness(account, StaticVault(SubkeyLoadStart.AuthenticationRequired, hasCached = true))
 
         assertLockScreenWithZeroPlaintextAndZeroTraffic(
             account = account,
@@ -343,7 +329,7 @@ class KeyringLockGateInstrumentedTest {
         val secretMsg = "SECRET_PLAINTEXT_MISSING_SUBKEY"
         seedLocalPlaintextCache(secretRoom, secretMsg)
         val account = hostedAccount()
-        installHarness(account, staticVault(SubkeyLoadResult.Missing, hasCached = false))
+        installHarness(account, StaticVault(SubkeyLoadStart.Missing, hasCached = false))
 
         assertLockScreenWithZeroPlaintextAndZeroTraffic(
             account = account,
@@ -359,7 +345,7 @@ class KeyringLockGateInstrumentedTest {
         val secretMsg = "SECRET_PLAINTEXT_UNVERIFIED_LOCKED"
         seedLocalPlaintextCache(secretRoom, secretMsg)
         val account = hostedAccount(unverifiedBuild = true)
-        installHarness(account, staticVault(SubkeyLoadResult.Missing, hasCached = false))
+        installHarness(account, StaticVault(SubkeyLoadStart.Missing, hasCached = false))
 
         assertLockScreenWithZeroPlaintextAndZeroTraffic(
             account = account,
@@ -387,7 +373,7 @@ class KeyringLockGateInstrumentedTest {
             deviceName = "TestDevice",
             hostedKeyring = false,
         )
-        installHarness(selfHosted, staticVault(SubkeyLoadResult.Missing, hasCached = false))
+        installHarness(selfHosted, StaticVault(SubkeyLoadStart.Missing, hasCached = false))
 
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val texts = awaitComposeTexts(scenario, requiredText = selfHostedRoom, timeoutMs = 20_000L)
@@ -417,7 +403,8 @@ class KeyringLockGateInstrumentedTest {
         )
         val subkey = ByteArray(32) { (0xA0 + it).toByte() }
 
-        // 1) Wipe during suspended saveSubkey (D1 CryptoObject prompt): no deadlock, zero cache artifacts.
+        // 1) Wipe while a save's D1 prompt is open: the save's own alias goes too, and discarding
+        //    the stale result (what the lifecycle does) leaves zero files and zero aliases.
         val savePromptEntered = CompletableDeferred<Unit>()
         val releaseSavePrompt = CompletableDeferred<Unit>()
         val saveStore = KeyringSubkeyStore(
@@ -426,22 +413,21 @@ class KeyringLockGateInstrumentedTest {
             authenticateCipher = { _, _, input ->
                 savePromptEntered.complete(Unit)
                 releaseSavePrompt.await()
-                // Return synthetic IV + ciphertext bytes to prove subkeyGeneration fence blocks disk write.
                 ByteArray(12) { 1 } to ByteArray(input.size + 16) { 2 }
             },
         )
-        saveStore.wipeSubkey()
-        val saveJob = launch(Dispatchers.IO) {
-            runCatching { saveStore.saveSubkey(scope, subkey) }
-        }
+        saveStore.wipe()
+        val request = saveStore.beginSeal(scope)
+        val saveJob = launch(Dispatchers.IO) { runCatching { request.seal(subkey) } }
         withTimeout(5_000) { savePromptEntered.await() }
-        // Concurrent wipe on another thread must NOT deadlock and must bump subkeyGeneration.
-        saveStore.wipeSubkey()
+        saveStore.wipe()
         releaseSavePrompt.complete(Unit)
         withTimeout(5_000) { saveJob.join() }
-        assertFalse("Stale saveSubkey resumed after wipe must leave zero cache files", saveStore.hasCachedSubkey())
+        saveStore.discard(request.ownerId)
+        assertFalse(saveStore.hasCachedSubkey())
+        assertEquals(emptyList<String>(), keyringArtifacts(app))
 
-        // 2) Wipe during suspended loadSubkey: no deadlock, returns Missing (never Loaded), zero artifacts.
+        // 2) Wipe while an unlock's D1 prompt is open: the cache is gone whatever the prompt returns.
         val loadPromptEntered = CompletableDeferred<Unit>()
         val releaseLoadPrompt = CompletableDeferred<Unit>()
         var requireLockNow = false
@@ -454,57 +440,23 @@ class KeyringLockGateInstrumentedTest {
                 null to subkey.copyOf()
             },
         )
-        loadStore.wipeSubkey()
-        // Save without D1 first so real encrypted files exist on disk, then switch provider to true for load prompt.
-        loadStore.saveSubkey(scope, subkey)
+        loadStore.saveForTest(scope, subkey)
         assertTrue(loadStore.hasCachedSubkey())
         requireLockNow = true
-
-        var loadResult: SubkeyLoadResult? = null
-        val loadJob = launch(Dispatchers.IO) {
-            loadResult = loadStore.loadSubkey(scope.issuer, scope.orgId, scope.userId, scope.clientId)
-        }
+        val start = loadStore.beginLoad(scope.account())
+        assertTrue("expected Ready, got $start", start is SubkeyLoadStart.Ready)
+        val loadJob = launch(Dispatchers.IO) { (start as SubkeyLoadStart.Ready).request.open() }
         withTimeout(5_000) { loadPromptEntered.await() }
-        loadStore.wipeSubkey()
+        loadStore.wipe()
         releaseLoadPrompt.complete(Unit)
         withTimeout(5_000) { loadJob.join() }
-        assertEquals(
-            "Suspended loadSubkey invalidated by concurrent wipe must return Missing (never Loaded)",
-            SubkeyLoadResult.Missing,
-            loadResult,
-        )
         assertFalse(loadStore.hasCachedSubkey())
+        assertEquals(emptyList<String>(), keyringArtifacts(app))
     }
 
     @Test
-    fun verifyOrProvisionHostedCryptoNeverBuildsChatEngineBeforeReady() {
+    fun hostedUnlockVerifiesInAFencedContextAndPublishesTheEngineOnlyAtReady() = runBlocking {
         val account = hostedAccount()
-        installHarness(account, staticVault(SubkeyLoadResult.Missing, hasCached = false))
-
-        // Hard structural gate: chatEngineFor MUST refuse before KeyringUiState.Ready.
-        val refused = runCatching { app.chatEngineFor(account) }.exceptionOrNull()
-        assertTrue(
-            "chatEngineFor must throw IllegalStateException before Ready; got $refused",
-            refused is IllegalStateException,
-        )
-        assertFalse("No ChatEngine may be cached before Ready", app.hasAnyCachedChatEngineForTest())
-        assertNull(app.peekChatEngine(account))
-
-        val session = SignedInSession(
-            origin = testOrigin,
-            pin = null,
-            sessionToken = account.sessionToken,
-            user = AccountProfile(
-                id = account.userId,
-                username = account.username,
-                displayName = account.displayName,
-                role = account.role,
-                orgId = account.orgId,
-                keyringState = "ready",
-            ),
-            deviceName = account.deviceName,
-            paired = false,
-        )
         val scope = KeyringSubkeyScope(
             issuer = testOrigin,
             orgId = "kyid-org-1",
@@ -514,6 +466,14 @@ class KeyringLockGateInstrumentedTest {
             keyVersion = 1,
         )
         val subkey = ByteArray(32) { (0x44 + it).toByte() }
+        val openGate = CompletableDeferred<Unit>()
+        val vault = StaticVault(
+            SubkeyLoadStart.Ready {
+                openGate.await()
+                SubkeyOpenResult.Loaded(scope, subkey.copyOf())
+            },
+            hasCached = true,
+        )
 
         // 1) Failure path: server holds a genuine pre-keyring legacy recovery-key identity.
         val legacyMasterSeed = E2eeId.masterSeed(HybridSig.generate())
@@ -560,29 +520,46 @@ class KeyringLockGateInstrumentedTest {
             )
             .toString()
 
-        val legacyErr = runCatching { app.verifyOrProvisionHostedCrypto(session, scope, subkey) }.exceptionOrNull()
-        assertTrue(
-            "Pre-keyring legacy envelope must fail closed with LegacyKeyIdentityException; got $legacyErr",
-            legacyErr is LegacyKeyIdentityException,
+        installHarness(account, vault)
+        // Hard structural gate: no engine exists before Ready, and chatEngineFor never builds one.
+        assertTrue(runCatching { app.chatEngineFor(account) }.exceptionOrNull() is IllegalStateException)
+        assertFalse(app.hasAnyCachedChatEngineForTest())
+
+        openGate.complete(Unit)
+        app.keyring.unlock()
+        val legacy = app.keyring.awaitState { it is KeyringUiState.Locked || it is KeyringUiState.Ready }
+        assertEquals(
+            "Pre-keyring legacy envelope must fail closed; got $legacy",
+            KeyringLifecycle.LEGACY_KEY_ERROR_CODE,
+            (legacy as? KeyringUiState.Locked)?.errorCode,
         )
-        assertFalse("Failed crypto verification must NOT cache ChatEngine", app.hasAnyCachedChatEngineForTest())
+        assertFalse("Failed verification must NOT publish ChatEngine", app.hasAnyCachedChatEngineForTest())
         assertNull(app.peekChatEngine(account))
 
-        // 2) Success path: fresh hosted keyring provisioning inside verifyOrProvisionHostedCrypto
-        //    must STILL leave cachedEngineEntry == null until coordinator reaches Ready.
+        // 2) Success path: provisioning runs in the fenced context; the engine appears only at Ready.
         keyMasterResponseJson = """{"tenant_id":"t-1","master":null}"""
-        val restored = app.verifyOrProvisionHostedCrypto(session, scope, subkey)
-        assertEquals(0, restored)
-        assertFalse(
-            "Temporary crypto unlock context must close without publishing ChatEngine before Ready",
-            app.hasAnyCachedChatEngineForTest(),
+        val gate2 = CompletableDeferred<Unit>()
+        val vault2 = StaticVault(
+            SubkeyLoadStart.Ready {
+                gate2.await()
+                SubkeyOpenResult.Loaded(scope, subkey.copyOf())
+            },
+            hasCached = true,
         )
-        assertNull(app.peekChatEngine(account))
+        installHarness(account, vault2)
+        app.keyring.unlock()
+        app.keyring.awaitState { it == KeyringUiState.Unlocking }
+        assertFalse("no engine while unlocking", app.hasAnyCachedChatEngineForTest())
+        gate2.complete(Unit)
+        val ready = app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
+        assertTrue("expected Ready; got $ready", ready is KeyringUiState.Ready)
+        assertNotNull("the lifecycle publishes the engine at Ready", app.peekChatEngine(account))
         assertEquals(
-            "verifyOrProvisionHostedCrypto must never issue chat/bootstrap/room/ws requests",
+            "unlock must never issue chat/bootstrap/room/ws requests",
             emptyList<String>(),
             forbiddenApiHits.toList(),
         )
+        app.clearChatEngine()
     }
 
     @Test
@@ -624,29 +601,29 @@ class KeyringLockGateInstrumentedTest {
                 ByteArray(12) { 7 } to ByteArray(input.size + 16) { 9 }
             },
         )
-        store.wipeSubkey()
+        store.wipe()
         try {
-            val staleSaveJob = launch(Dispatchers.IO) {
-                runCatching { store.saveSubkey(scope1, subkey1) }
-            }
+            val stale = store.beginSeal(scope1)
+            val staleSaveJob = launch(Dispatchers.IO) { runCatching { stale.seal(subkey1) } }
             withTimeout(5_000) { save1Entered.await() }
 
             // Newer Save #2 completes and commits its own owned files + Keystore alias.
             requireLockForNextCall = false
-            store.saveSubkey(scope2, subkey2)
+            store.saveForTest(scope2, subkey2)
             val activeFileAfterSave2 = store.activeSubkeyFileForTest()
             assertNotNull(activeFileAfterSave2)
             assertTrue(activeFileAfterSave2!!.exists())
 
-            // Now resume stale Save #1: cleanup MUST delete only Save #1's generation!
+            // The stale prompt finishes; the lifecycle discards its result, deleting only its own save.
             releaseSave1.complete(Unit)
             withTimeout(5_000) { staleSaveJob.join() }
+            store.discard(stale.ownerId)
 
             assertTrue("Newer cache must survive stale save completion", store.hasCachedSubkey())
             assertEquals(activeFileAfterSave2, store.activeSubkeyFileForTest())
-            val loadedAfterStaleCommit = store.loadSubkey(scope2.issuer, scope2.orgId, scope2.userId, scope2.clientId)
-            assertTrue("Expected newer cache to decrypt cleanly; got $loadedAfterStaleCommit", loadedAfterStaleCommit is SubkeyLoadResult.Loaded)
-            assertEquals(scope2, (loadedAfterStaleCommit as SubkeyLoadResult.Loaded).scope)
+            val loadedAfterStaleCommit = store.loadForTest(scope2.account())
+            assertTrue("Expected newer cache to decrypt cleanly; got $loadedAfterStaleCommit", loadedAfterStaleCommit is SubkeyOpenResult.Loaded)
+            assertEquals(scope2, (loadedAfterStaleCommit as SubkeyOpenResult.Loaded).scope)
             assertArrayEquals(subkey2, loadedAfterStaleCommit.subkey)
             loadedAfterStaleCommit.subkey.fill(0)
 
@@ -662,43 +639,25 @@ class KeyringLockGateInstrumentedTest {
                     null
                 },
             )
-            val failedSaveJob = launch(Dispatchers.IO) {
-                runCatching { failingStore.saveSubkey(scope1, subkey1) }
-            }
+            val declined = failingStore.beginSeal(scope1)
+            val failedSaveJob = launch(Dispatchers.IO) { runCatching { declined.seal(subkey1) } }
             withTimeout(5_000) { failEntered.await() }
             releaseFail.complete(Unit)
             withTimeout(5_000) { failedSaveJob.join() }
+            failingStore.discard(declined.ownerId)
 
-            val loadedAfterDeclined = store.loadSubkey(scope2.issuer, scope2.orgId, scope2.userId, scope2.clientId)
-            assertTrue("Declined stale prompt must NOT delete active cache; got $loadedAfterDeclined", loadedAfterDeclined is SubkeyLoadResult.Loaded)
-            assertArrayEquals(subkey2, (loadedAfterDeclined as SubkeyLoadResult.Loaded).subkey)
+            val loadedAfterDeclined = store.loadForTest(scope2.account())
+            assertTrue("Declined stale prompt must NOT delete active cache; got $loadedAfterDeclined", loadedAfterDeclined is SubkeyOpenResult.Loaded)
+            assertArrayEquals(subkey2, (loadedAfterDeclined as SubkeyOpenResult.Loaded).subkey)
             loadedAfterDeclined.subkey.fill(0)
         } finally {
-            store.wipeSubkey()
+            store.wipe()
         }
     }
 
     @Test
     fun callbackActivityClearsFragmentOnWrongStateAndIdleIntentsWithoutWipingPendingSeed() {
-        val storedPending = AtomicReference<PendingNativeFlow?>(null)
-        val pendingVault = object : KeyringVault {
-            override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) = Unit
-            override suspend fun loadSubkey(
-                expectedIssuer: String,
-                expectedOrgId: String,
-                expectedUserId: String,
-                expectedClientId: String,
-            ): SubkeyLoadResult = SubkeyLoadResult.Missing
-            override fun hasCachedSubkey(): Boolean = false
-            override fun wipeSubkey() = Unit
-            override fun savePendingFlow(flow: PendingNativeFlow) {
-                storedPending.set(flow)
-            }
-            override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = storedPending.get()
-            override fun clearPendingFlow() {
-                storedPending.set(null)
-            }
-        }
+        val pendingVault = StaticVault(SubkeyLoadStart.Missing, hasCached = false)
         installHarness(hostedAccount(), pendingVault)
 
         fun launchAndCaptureIntentData(uri: String): String? {
@@ -760,11 +719,14 @@ class KeyringLockGateInstrumentedTest {
             "https://chat.krotri.app/auth/android/callback?code=c2&state=forged-wrong-state#kh=secret_wrong_frag&kh_pk=xwing:1&kh_kv=1&kh_rv=rv1",
         )
         assertNull("Wrong-state KeyringCallbackActivity intent.data must be scrubbed before early return; saw $wrongStateData", wrongStateData)
+        // Let the lifecycle process the callback, then check the seed is still live.
+        Thread.sleep(500)
         assertEquals(
             "Wrong-state callback must NOT wipe the live pending seed",
             "live-expected-state-42",
             pendingVault.loadPendingFlow(System.currentTimeMillis())?.state,
         )
+        assertTrue(pendingVault.loadPendingFlow(System.currentTimeMillis())!!.seed.all { it == 0x5A.toByte() })
     }
 
     private fun awaitComposeTexts(

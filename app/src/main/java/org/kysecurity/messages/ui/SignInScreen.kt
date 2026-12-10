@@ -104,7 +104,9 @@ fun SignInScreen(
     var pairPayloadText by rememberSaveable { mutableStateOf("") }
     var localBusy by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
-    val keyringBusy = keyringState is KeyringUiState.Starting || keyringState is KeyringUiState.Exchanging
+    val keyringBusy = keyringState is KeyringUiState.Starting ||
+        keyringState is KeyringUiState.Exchanging ||
+        keyringState is KeyringUiState.Unlocking
     val busy = localBusy || signInBusy || keyringBusy
     val errorMessage = localError ?: signInError
     val noBrowserError = stringResource(R.string.signin_no_browser)

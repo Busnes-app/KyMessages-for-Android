@@ -36,6 +36,7 @@ object HostedKeyringAccessGate {
             KeyringUiState.Idle,
             KeyringUiState.Starting,
             KeyringUiState.Exchanging,
+            KeyringUiState.Unlocking,
             is KeyringUiState.AwaitingBrowser,
             is KeyringUiState.StepUpRequired,
             -> SessionShellGate.KEYRING_UNLOCKING

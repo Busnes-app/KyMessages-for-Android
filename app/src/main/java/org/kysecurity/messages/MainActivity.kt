@@ -66,6 +66,8 @@ import org.kysecurity.messages.core.keyring.HostedKeyringAccessGate
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SessionShellGate
+import org.kysecurity.messages.core.keyring.lifecycle.SignInRequest
+import org.kysecurity.messages.core.keyring.toAdvert
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
 import org.kysecurity.messages.notifications.UnreadPollScheduler
@@ -255,7 +257,8 @@ class MainActivity : ComponentActivity() {
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 val pendingMfa by app.signInController.pendingMfa.collectAsState()
-                val keyringState by app.keyringCoordinator.state.collectAsState()
+                val keyringState by app.keyring.state.collectAsState()
+                val hasCachedSubkey by app.keyring.hasCachedSubkey.collectAsState()
                 LaunchedEffect(keyringState) {
                     val stepUp = keyringState as? KeyringUiState.StepUpRequired ?: return@LaunchedEffect
                     startKeyringSignIn(
@@ -303,12 +306,12 @@ class MainActivity : ComponentActivity() {
                             startKeyringSignIn(origin, settings = null, fresh = fresh, isRetry = true)
                         },
                         onPickKeyringBrowser = { browser ->
-                            app.keyringCoordinator.launchPickedBrowser(browser) { _, url ->
+                            app.keyring.launchPickedBrowser(browser) { _, url ->
                                 CustomTabsBrowserResolver.launchCustomTab(this@MainActivity, url, browser)
                             }
                         },
                         onOpenAppLinkSettings = { pkg -> openAppLinkSettings(pkg) },
-                        onDismissKeyringState = { app.keyringCoordinator.resetToIdle() },
+                        onDismissKeyringState = { app.keyring.resetToIdle() },
                     )
 
                     active.authMode == AuthMode.DEMO -> {
@@ -455,12 +458,7 @@ class MainActivity : ComponentActivity() {
                                 active.sessionToken,
                                 active.keyringUnverifiedBuild,
                             ) {
-                                val currentKs = app.keyringCoordinator.state.value
-                                if (currentKs is KeyringUiState.Idle) {
-                                    withContext(Dispatchers.IO) {
-                                        app.unlockHostedKeyringFromCache(active)
-                                    }
-                                }
+                                if (app.keyring.state.value is KeyringUiState.Idle) app.keyring.unlock()
                             }
                         }
 
@@ -515,10 +513,8 @@ class MainActivity : ComponentActivity() {
                                     onUnlockKeyring = {
                                         showSettings = false
                                         val locked = keyringState as? KeyringUiState.Locked
-                                        if (locked?.requiresDeviceAuth == true && app.hasCachedKeyringSubkey()) {
-                                            lifecycleScope.launch(Dispatchers.IO) {
-                                                app.unlockHostedKeyringFromCache(active)
-                                            }
+                                        if (locked?.requiresDeviceAuth == true && hasCachedSubkey) {
+                                            app.keyring.unlock()
                                         } else {
                                             startKeyringSignIn(
                                                 origin = active.origin,
@@ -536,11 +532,9 @@ class MainActivity : ComponentActivity() {
                                     account = active,
                                     gate = shellGate,
                                     keyringState = keyringState,
-                                    hasCachedSubkey = app.hasCachedKeyringSubkey(),
+                                    hasCachedSubkey = hasCachedSubkey,
                                     onUnlockWithDeviceLock = {
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            app.unlockHostedKeyringFromCache(active)
-                                        }
+                                        app.keyring.unlock()
                                     },
                                     onReauthenticate = { fresh ->
                                         startKeyringSignIn(
@@ -552,7 +546,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                     },
                                     onPickBrowser = { browser ->
-                                        app.keyringCoordinator.launchPickedBrowser(browser) { _, url ->
+                                        app.keyring.launchPickedBrowser(browser) { _, url ->
                                             CustomTabsBrowserResolver.launchCustomTab(this@MainActivity, url, browser)
                                         }
                                     },
@@ -789,10 +783,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onUnlockKeyring = {
                                     val locked = keyringState as? KeyringUiState.Locked
-                                    if (locked?.requiresDeviceAuth == true && app.keyringSubkeyStore.hasCachedSubkey()) {
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            app.unlockHostedKeyringFromCache(active)
-                                        }
+                                    if (locked?.requiresDeviceAuth == true && hasCachedSubkey) {
+                                        app.keyring.unlock()
                                     } else {
                                         startKeyringSignIn(
                                             origin = active.origin,
@@ -901,7 +893,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        (application as? KyMessagesApp)?.keyringCoordinator?.onHostActivityResumed()
+        (application as? KyMessagesApp)?.keyring?.onHostActivityResumed()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -1063,19 +1055,21 @@ class MainActivity : ComponentActivity() {
         val host = KeyringOriginPolicy.hostOf(origin) ?: return false
         val preflight = AndroidAppLinkPreflight.check(this, host)
         val selection = CustomTabsBrowserResolver.resolve(this)
-        return app.keyringCoordinator.beginSignIn(
-            origin = origin,
-            settings = settings,
-            preflightResult = preflight,
-            browserSelection = selection,
-            deviceName = deviceLabel(),
-            pin = pin,
-            fresh = fresh,
-            isRetry = isRetry,
-            onLaunchBrowser = { pkg, url ->
-                val allowed = BrowserAllowList.findByPackage(pkg) ?: return@beginSignIn false
-                CustomTabsBrowserResolver.launchCustomTab(this, url, allowed)
-            },
+        return app.keyring.beginSignIn(
+            SignInRequest(
+                origin = origin,
+                advert = settings?.toAdvert(),
+                preflight = preflight,
+                browsers = selection,
+                deviceName = deviceLabel(),
+                pin = pin,
+                fresh = fresh,
+                isRetry = isRetry,
+                launcher = { pkg, url ->
+                    val allowed = BrowserAllowList.findByPackage(pkg)
+                    allowed != null && CustomTabsBrowserResolver.launchCustomTab(this, url, allowed)
+                },
+            ),
         )
     }
 

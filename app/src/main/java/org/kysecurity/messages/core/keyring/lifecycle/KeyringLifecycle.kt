@@ -1,0 +1,926 @@
+package org.kysecurity.messages.core.keyring.lifecycle
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import org.kysecurity.messages.core.keyring.AllowedBrowser
+import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
+import org.kysecurity.messages.core.keyring.BrowserSelection
+import org.kysecurity.messages.core.keyring.CallbackParseResult
+import org.kysecurity.messages.core.keyring.HandoffFragment
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringProtocol
+import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
+import org.kysecurity.messages.core.keyring.PendingNativeFlow
+import java.util.concurrent.ConcurrentHashMap
+
+/** Opens a Custom Tab; returns false if it could not. */
+typealias BrowserLauncher = (browserPackage: String, authorizeUrl: String) -> Boolean
+
+class SignInRequest(
+    val origin: String,
+    val advert: KeyringAdvert?,
+    val preflight: AppLinkPreflightResult,
+    val browsers: BrowserSelection,
+    val deviceName: String = "Android",
+    val pin: String? = null,
+    val fresh: Boolean = false,
+    val isRetry: Boolean = false,
+    val launcher: BrowserLauncher,
+)
+
+/**
+ * The single owner of the hosted-keyring lifecycle (spec #422 §2.3, §4, D1, D2).
+ *
+ * Every event runs in order on one serial dispatcher. Only this class reads or writes the
+ * hosted session, the subkey vault and the published engine, and only it decides when the
+ * app's local stores are wiped. Network calls, the device-lock prompt and E2EE verification
+ * run elsewhere and report back as events tagged with the [epoch] they started in. Every
+ * wipe, sign-out and new sign-in bumps the epoch and closes the verification [WriteFence], so
+ * a result from an older epoch is dropped and its secrets zeroed, and its writes cannot land.
+ *
+ * Contract, each pinned by a test in `KeyringLifecycleTest`:
+ * 1. Not [KeyringUiState.Ready] ⇒ nothing published: no engine, store, sync or background work.
+ * 2. A wipe is final: nothing started before it can persist a session, subkey or E2EE state.
+ * 3. Rejections for one session only ever escalate: revoked > unknown > expired > keep.
+ * 4. The vault commits a save only for the current epoch, and never deletes another save's files.
+ */
+class KeyringLifecycle(
+    private val server: KeyringServer,
+    private val vault: SubkeyVault,
+    private val app: HostedAppPort,
+    restored: HostedSession?,
+    private val scope: CoroutineScope,
+    actorDispatcher: CoroutineDispatcher,
+    private val workDispatcher: CoroutineDispatcher,
+    /** Routes whose 403 means the session itself was refused, not one resource. */
+    private val sessionPaths: Set<String> = emptySet(),
+    private val stagingEnabled: Boolean = false,
+    private val allowLoopbackHttp: Boolean = false,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val inbox = Channel<Event>(Channel.UNLIMITED)
+
+    private val _state = MutableStateFlow<KeyringUiState>(KeyringUiState.Idle)
+    val state: StateFlow<KeyringUiState> = _state.asStateFlow()
+
+    private val _hasCachedSubkey = MutableStateFlow(false)
+    val hasCachedSubkey: StateFlow<Boolean> = _hasCachedSubkey.asStateFlow()
+
+    /** Public server settings only; safe to read from any thread. */
+    private val adverts = ConcurrentHashMap<String, KeyringAdvert>()
+
+    // ---- Actor-confined state: touched only inside step(). ----
+    private var epoch = 0L
+    private var session: HostedSession? = restored
+    private var published = false
+    private var fence: WriteFence? = null
+    private var pendingFlow: PendingNativeFlow? = null
+    private var picker: Picker? = null
+    private var deviceName = "Android"
+
+    /** The most recent committed session, kept after it is cleared so later rejections still escalate. */
+    private var lastSession: HostedSession? = restored
+    private var applied = Severity.NONE
+    private val diagnosing = HashSet<SessionIdentity>()
+
+    init {
+        scope.launch(actorDispatcher) {
+            for (event in inbox) {
+                try {
+                    step(event)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    runCatching { dispose(event) }
+                    runCatching { fail(e.message ?: "Unexpected keyring error.", lastOrigin()) }
+                }
+            }
+        }
+        post(Event.Init)
+    }
+
+    // ---- Public commands. Each only enqueues. ----
+
+    fun rememberAdvert(origin: String, advert: KeyringAdvert) {
+        val norm = KeyringOriginPolicy.normalizeOrigin(origin)
+        if (norm.isNotBlank()) adverts[norm] = advert
+    }
+
+    /**
+     * Starts hosted keyring sign-in. Returns false when [SignInRequest.origin] is not a keyring
+     * server and the caller should use ordinary SSO; the decision uses only public settings.
+     */
+    fun beginSignIn(request: SignInRequest): Boolean {
+        val norm = KeyringOriginPolicy.normalizeOrigin(request.origin)
+        if (KeyringOriginPolicy.isProductionOriginBlockedInStaging(norm, stagingEnabled)) {
+            post(Event.Begin(request, norm, null, refetch = false))
+            return true
+        }
+        request.advert?.let { rememberAdvert(norm, it) }
+        val advert = request.advert ?: adverts[norm]
+        val refetch = advert == null && !KeyringOriginPolicy.isPinnedHostedOrigin(norm, stagingEnabled)
+        if (refetch && !request.isRetry) return false
+        if (!refetch && !KeyringOriginPolicy.shouldUseKeyringFor(norm, advert, stagingEnabled)) return false
+        post(Event.Begin(request, norm, advert, refetch))
+        return true
+    }
+
+    fun launchPickedBrowser(browser: AllowedBrowser, launcher: BrowserLauncher) = post(Event.Pick(browser, launcher))
+
+    /** The caller must already have scrubbed the Intent; a mismatched state never touches the seed. */
+    fun deliverCallback(rawUri: String?) {
+        if (!rawUri.isNullOrBlank()) post(Event.Callback(rawUri))
+    }
+
+    fun onHostActivityResumed() = post(Event.HostResumed)
+
+    /** Opens the cached subkey for the restored session. */
+    fun unlock() = post(Event.Unlock)
+
+    /** Every authenticated 401/403 the app sees, from any thread. */
+    fun onRejection(origin: String, token: String, statusCode: Int, errorCode: String?, path: String) {
+        if (token.isEmpty()) return
+        val identity = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
+        post(Event.Rejected(identity, statusCode, errorCode, path))
+    }
+
+    fun refreshProfile() = post(Event.Refresh)
+
+    /** Explicit sign-out: Tier 1 locally, then a best-effort server logout. */
+    fun signOut() = post(Event.SignOut)
+
+    /** A hosted session that arrived some other way (QR pairing): locked until re-auth. */
+    fun adoptSession(session: HostedSession) = post(Event.Adopt(session))
+
+    /** D1 toggle: [apply] stores the new policy, then the old cache is wiped. */
+    fun changeDeviceLockPolicy(apply: () -> Unit) = post(Event.Policy(apply))
+
+    fun resetToIdle() = post(Event.Reset)
+
+    private fun post(event: Event) {
+        inbox.trySend(event)
+    }
+
+    // ---- The state machine. ----
+
+    private fun step(event: Event) {
+        when (event) {
+            Event.Init -> {
+                vault.reconcile()
+                refreshCached()
+            }
+            is Event.Begin -> begin(event)
+            is Event.Started -> started(event)
+            is Event.Pick -> pick(event)
+            Event.HostResumed -> {
+                val awaiting = _state.value as? KeyringUiState.AwaitingBrowser ?: return
+                clearFlow()
+                setState(KeyringUiState.NoCallback(awaiting.origin, awaiting.fresh))
+            }
+            is Event.Callback -> callback(event.rawUri)
+            is Event.Handoff -> handoff(event)
+            is Event.SignInVerified -> signInVerified(event)
+            Event.Unlock -> unlock(session)
+            is Event.Opened -> opened(event)
+            is Event.UnlockVerified -> unlockVerified(event)
+            is Event.Failed -> {
+                event.cleanup()
+                if (event.epoch == epoch) setState(event.locked)
+            }
+            is Event.Dropped -> {
+                event.cleanup()
+                if (event.epoch == epoch && _state.value.inProgress()) {
+                    bump()
+                    setState(KeyringUiState.Locked(reason = "Unlock was interrupted. Try again."))
+                }
+            }
+            is Event.Rejected -> rejected(event)
+            is Event.Diagnosed -> {
+                diagnosing.remove(event.identity)
+                escalate(event.identity, event.severity)
+            }
+            Event.Refresh -> refresh()
+            is Event.Profile -> profileFetched(event)
+            Event.SignOut -> signOutNow()
+            is Event.Adopt -> {
+                bump()
+                setState(KeyringUiState.Idle)
+                commitSession(event.session)
+            }
+            is Event.Policy -> {
+                event.apply()
+                bump()
+                vault.wipe()
+                refreshCached()
+            }
+            Event.Reset -> {
+                bump()
+                setState(KeyringUiState.Idle)
+            }
+        }
+    }
+
+    // -- Sign-in --
+
+    private fun begin(e: Event.Begin) {
+        val req = e.request
+        val norm = e.origin
+        if (KeyringOriginPolicy.isProductionOriginBlockedInStaging(norm, stagingEnabled)) {
+            bump()
+            setState(locked("Staging builds cannot sign in to production Krotri servers.", norm, allowRetry = false))
+            return
+        }
+        val host = KeyringOriginPolicy.hostOf(norm)
+        if (host.isNullOrBlank()) {
+            setState(KeyringUiState.Locked(reason = "Invalid server origin.", origin = norm.ifBlank { null }))
+            return
+        }
+        when (val p = req.preflight) {
+            is AppLinkPreflightResult.LinkHandlingDisabled -> {
+                bump()
+                setState(KeyringUiState.LinkHandlingDisabled(norm, p.host, p.packageName))
+                return
+            }
+            is AppLinkPreflightResult.UnverifiedBuild -> {
+                bump()
+                setState(KeyringUiState.UnverifiedBuild(norm, p.host))
+                return
+            }
+            AppLinkPreflightResult.Verified -> Unit
+        }
+        if (req.browsers is BrowserSelection.InstallRequired) {
+            bump()
+            setState(KeyringUiState.BrowserInstallRequired(req.browsers.candidates))
+            return
+        }
+        if (!e.refetch && KeyringOriginPolicy.expectedIssuerFor(norm, e.advert, stagingEnabled).isNullOrBlank()) {
+            setState(locked("Server did not advertise a keyring issuer.", norm))
+            return
+        }
+        bump()
+        deviceName = req.deviceName.ifBlank { "Android" }
+        setState(KeyringUiState.Starting)
+        val ep = epoch
+        work(ep) {
+            val advert = if (e.refetch) {
+                val fetched = try {
+                    server.advert(norm, req.pin)
+                } catch (x: Exception) {
+                    return@work Event.Failed(ep, locked(x.message ?: "Could not fetch server keyring settings.", norm))
+                }
+                fetched?.let { rememberAdvert(norm, it) }
+                if (!KeyringOriginPolicy.shouldUseKeyringFor(norm, fetched, stagingEnabled)) {
+                    return@work Event.Failed(ep, locked("Server does not advertise hosted keyring sign-in.", norm))
+                }
+                fetched
+            } else {
+                e.advert
+            }
+            val issuer = KeyringOriginPolicy.expectedIssuerFor(norm, advert, stagingEnabled)
+                ?: return@work Event.Failed(ep, locked("Server did not advertise a keyring issuer.", norm))
+            val redirectUri = "$norm${KeyringProtocol.CALLBACK_PATH}"
+            val creds = KeyringProtocol.generateEphemeralCredentials()
+            try {
+                val start = server.start(norm, creds.keyringPk, creds.codeChallenge, req.fresh, req.pin)
+                val url = KeyringProtocol.assertNativeAuthorizeUrl(
+                    rawUrl = start.authorizeUrl,
+                    expectedIssuerOrigin = issuer,
+                    expectedRedirectUri = redirectUri,
+                    expectedKeyringPk = creds.keyringPk,
+                    expectedCodeChallenge = creds.codeChallenge,
+                    expectedState = start.state,
+                    allowLoopbackHttp = allowLoopbackHttp,
+                )
+                val flow = PendingNativeFlow(
+                    origin = norm,
+                    pin = req.pin,
+                    expectedIssuer = issuer,
+                    expectedClientId = KeyringOriginPolicy.expectedClientIdFor(advert),
+                    redirectUri = redirectUri,
+                    state = start.state,
+                    keyringPk = creds.keyringPk,
+                    seed = creds.seed,
+                    codeVerifier = creds.codeVerifier,
+                    codeChallenge = creds.codeChallenge,
+                    expiresAtMs = clockMs() + KeyringProtocol.SEED_TTL_MS,
+                    fresh = req.fresh,
+                )
+                Event.Started(ep, flow, url, req)
+            } catch (x: Exception) {
+                creds.wipe()
+                if (x is CancellationException) throw x
+                Event.Failed(ep, locked(x.message ?: "Could not start sign-in.", norm))
+            }
+        }
+    }
+
+    private fun started(e: Event.Started) {
+        if (e.epoch != epoch) return dispose(e)
+        clearFlow()
+        pendingFlow = e.flow
+        vault.savePendingFlow(e.flow)
+        when (val sel = e.request.browsers) {
+            is BrowserSelection.Direct -> launch(e.flow, e.url, sel.browser, e.request.launcher)
+            is BrowserSelection.Picker -> {
+                picker = Picker(e.url, e.request.launcher)
+                setState(KeyringUiState.BrowserPicker(e.flow.origin, e.url, sel.browsers))
+            }
+            is BrowserSelection.InstallRequired -> {
+                clearFlow()
+                setState(KeyringUiState.BrowserInstallRequired(sel.candidates))
+            }
+        }
+    }
+
+    private fun pick(e: Event.Pick) {
+        val current = _state.value as? KeyringUiState.BrowserPicker ?: return
+        val flow = activeFlow()
+        if (flow == null) {
+            setState(KeyringUiState.NoCallback(current.origin, fresh = false))
+            return
+        }
+        launch(flow, current.authorizeUrl, e.browser, e.launcher)
+    }
+
+    private fun launch(flow: PendingNativeFlow, url: String, browser: AllowedBrowser, launcher: BrowserLauncher) {
+        picker = null
+        setState(KeyringUiState.AwaitingBrowser(flow.origin, url, browser.packageName, flow.fresh))
+        if (!runCatching { launcher(browser.packageName, url) }.getOrDefault(false)) {
+            clearFlow()
+            setState(locked("Could not open ${browser.displayName}.", flow.origin))
+        }
+    }
+
+    private fun callback(rawUri: String) {
+        val flow = activeFlow() ?: return
+        val host = KeyringOriginPolicy.hostOf(flow.origin) ?: return
+        val parsed = KeyringProtocol.parseCallbackUri(
+            rawUri = rawUri,
+            expectedHost = host,
+            expectedState = flow.state,
+            allowLoopbackHttp = allowLoopbackHttp,
+        )
+        if (parsed is CallbackParseResult.Ignored) return
+        // The seed is single-use from here on, whatever the outcome.
+        pendingFlow = null
+        vault.clearPendingFlow()
+        picker = null
+        if (clockMs() > flow.expiresAtMs) {
+            flow.wipe()
+            (parsed as? CallbackParseResult.Success)?.fragment?.wipe()
+            setState(locked("Sign-in expired before completing. Please try again.", flow.origin))
+            return
+        }
+        when (parsed) {
+            CallbackParseResult.Ignored -> Unit
+            is CallbackParseResult.OAuthError -> {
+                flow.wipe()
+                setState(locked(parsed.errorDescription.ifBlank { "Sign-in cancelled (${parsed.error})." }, flow.origin))
+            }
+            is CallbackParseResult.FragmentRejected -> {
+                flow.wipe()
+                setState(locked(parsed.message, flow.origin))
+            }
+            is CallbackParseResult.Success -> {
+                setState(KeyringUiState.Exchanging)
+                val ep = epoch
+                val device = deviceName
+                work(ep) { exchange(ep, flow, parsed.code, parsed.fragment, device) }
+            }
+        }
+    }
+
+    /** Runs off the actor. Owns [flow] and [fragment] and wipes both before returning. */
+    private suspend fun exchange(
+        ep: Long,
+        flow: PendingNativeFlow,
+        code: String,
+        fragment: HandoffFragment?,
+        device: String,
+    ): Event {
+        val origin = flow.origin
+        try {
+            val ex = try {
+                server.exchange(origin, code, flow.state, flow.codeVerifier, flow.keyringPk, flow.pin)
+            } catch (x: KeyringServerException) {
+                val msg = if (x.errorCode == "code_expired") {
+                    "Sign-in code expired before completing. Tap Try again to restart."
+                } else {
+                    x.message ?: "Could not complete sign-in."
+                }
+                return Event.Failed(ep, locked(msg, origin))
+            }
+            // Spec §2.3, §8.1: a keyring sign-in always expects a handoff. Anything else fails closed.
+            if (!ex.handoffExpected) {
+                return Event.Failed(ep, locked("Server did not confirm keyring handoff for this sign-in. Sign in again.", origin))
+            }
+            val profile = try {
+                server.profile(origin, ex.token, flow.pin)
+            } catch (x: Exception) {
+                if (x is CancellationException) throw x
+                KeyringProfile(ex.userId, ex.userId, ex.userId, "user", ex.orgId)
+            }
+            val binding = server.claimBinding(origin, ex.token, flow.pin)
+                ?: return Event.Failed(ep, locked("Keyring handoff expired before binding could be claimed. Sign in again.", origin))
+            if (!binding.handoffExpected) {
+                return Event.Failed(ep, locked("Server declined keyring handoff for this sign-in. Sign in again.", origin))
+            }
+            if (listOf(binding.issuer, binding.orgId, binding.userId, binding.clientId).any { it.isBlank() }) {
+                return Event.Failed(ep, locked("Server returned an incomplete keyring scope. Sign in again.", origin))
+            }
+            if (fragment == null) {
+                return Event.Failed(ep, locked("Keyring handoff packet was missing from the callback. Sign in again.", origin))
+            }
+            val subkey = KeyringProtocol.openHandoffPacket(
+                seed = flow.seed,
+                binding = binding,
+                fragment = fragment,
+                expectedIssuer = flow.expectedIssuer,
+                expectedClientId = flow.expectedClientId,
+                expectedRedirectUri = flow.redirectUri,
+                expectedKeyringPk = flow.keyringPk,
+            )
+            val scope = KeyringSubkeyScope(
+                issuer = binding.issuer,
+                orgId = binding.orgId,
+                userId = binding.userId,
+                clientId = binding.clientId,
+                keyringVersion = fragment.keyringVersion,
+                keyVersion = fragment.keyVersion,
+            )
+            val session = HostedSession(
+                origin = origin,
+                pin = flow.pin,
+                token = ex.token,
+                profile = profile,
+                deviceName = device,
+                account = KeyringAccount(binding.issuer, binding.orgId, binding.userId, binding.clientId),
+                keyringState = profile.keyringState ?: "ready",
+            )
+            return Event.Handoff(ep, session, scope, subkey, flow.fresh)
+        } catch (x: Exception) {
+            if (x is CancellationException) throw x
+            return Event.Failed(ep, locked(x.message ?: "Could not complete sign-in.", origin))
+        } finally {
+            flow.wipe()
+            fragment?.wipe()
+        }
+    }
+
+    private fun handoff(e: Event.Handoff) {
+        if (e.epoch != epoch) return dispose(e)
+        val f = WriteFence().also { fence = it }
+        val seal = vault.beginSeal(e.scope)
+        val ep = epoch
+        setState(KeyringUiState.Unlocking)
+        work(ep, cleanup = { vault.discard(seal.ownerId) }) {
+            // Verify before caching or committing anything, so a legacy identity fails closed (D2).
+            val outcome: VerifyOutcome
+            var sealed: SealedSubkey? = null
+            var sealError: Exception? = null
+            try {
+                outcome = try {
+                    app.verify(e.session, e.scope, e.subkey, f)
+                } catch (x: Exception) {
+                    if (x is CancellationException) throw x
+                    VerifyOutcome.Failed(x.message)
+                }
+                if (outcome is VerifyOutcome.Verified && f.isOpen) {
+                    try {
+                        sealed = seal.seal(e.subkey)
+                    } catch (x: Exception) {
+                        if (x is CancellationException) throw x
+                        sealError = x
+                    }
+                }
+            } finally {
+                e.subkey.fill(0)
+            }
+            Event.SignInVerified(ep, e.session, outcome, seal.ownerId, sealed, sealError, e.fresh)
+        }
+    }
+
+    private fun signInVerified(e: Event.SignInVerified) {
+        closeFence()
+        if (e.epoch != epoch) return dispose(e)
+        val origin = e.session.origin
+        when (val o = e.outcome) {
+            is VerifyOutcome.Verified -> {
+                val sealed = e.sealed
+                if (sealed == null) {
+                    vault.discard(e.ownerId)
+                    val err = e.sealError
+                    setState(
+                        if (err is KeyringUserAuthRequiredException) {
+                            locked(err.message ?: "Confirm your device lock to protect encryption keys, then try again.", origin, requiresDeviceAuth = true)
+                        } else {
+                            locked(err?.message ?: "Could not save encryption key to device security hardware.", origin)
+                        },
+                    )
+                    return
+                }
+                vault.commit(sealed)
+                refreshCached()
+                commitSession(e.session)
+                goReady(o.restoredSessions)
+            }
+            else -> {
+                vault.discard(e.ownerId)
+                setState(verifyFailure(o, origin, e.fresh))
+            }
+        }
+    }
+
+    // -- Unlock from the cached subkey --
+
+    private fun unlock(s: HostedSession?) {
+        s ?: return
+        when (_state.value) {
+            is KeyringUiState.Ready, KeyringUiState.Unlocking, KeyringUiState.Starting, KeyringUiState.Exchanging,
+            is KeyringUiState.AwaitingBrowser, is KeyringUiState.BrowserPicker,
+            -> return
+            else -> Unit
+        }
+        val origin = KeyringOriginPolicy.normalizeOrigin(s.origin)
+        if (s.unverifiedBuild) {
+            setState(
+                KeyringUiState.Locked(
+                    reason = "Automatic encryption-key unlock is unavailable for this build signature.",
+                    origin = origin,
+                    host = KeyringOriginPolicy.hostOf(origin),
+                    isUnverifiedBuild = true,
+                    allowRetry = false,
+                ),
+            )
+            return
+        }
+        val account = s.account
+        val start = if (account == null) SubkeyLoadStart.Missing else vault.beginLoad(account)
+        when (start) {
+            SubkeyLoadStart.Missing ->
+                setState(locked("Encryption keys are locked on this device. Sign in again to unlock.", origin))
+            SubkeyLoadStart.ScopeMismatch -> {
+                vault.wipe()
+                refreshCached()
+                setState(locked("Cached encryption key does not match this account. Sign in again.", origin))
+            }
+            SubkeyLoadStart.Invalidated -> {
+                vault.wipe()
+                refreshCached()
+                setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
+            }
+            SubkeyLoadStart.AuthenticationRequired ->
+                setState(locked("Confirm your device lock to unlock encryption keys.", origin, requiresDeviceAuth = true))
+            is SubkeyLoadStart.Ready -> {
+                setState(KeyringUiState.Unlocking)
+                val ep = epoch
+                work(ep) { Event.Opened(ep, s, start.request.open()) }
+            }
+        }
+    }
+
+    private fun opened(e: Event.Opened) {
+        if (e.epoch != epoch) return dispose(e)
+        val origin = KeyringOriginPolicy.normalizeOrigin(e.session.origin)
+        when (val r = e.result) {
+            SubkeyOpenResult.AuthenticationRequired ->
+                // Never wipe here: the key is intact and waits for the device lock (D1).
+                setState(locked("Confirm your device lock to unlock encryption keys.", origin, requiresDeviceAuth = true))
+            SubkeyOpenResult.Invalidated -> {
+                vault.wipe()
+                refreshCached()
+                setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
+            }
+            is SubkeyOpenResult.Loaded -> {
+                val f = WriteFence().also { fence = it }
+                val ep = epoch
+                work(ep) {
+                    val outcome = try {
+                        app.verify(e.session, r.scope, r.subkey, f)
+                    } catch (x: Exception) {
+                        if (x is CancellationException) throw x
+                        VerifyOutcome.Failed(x.message)
+                    } finally {
+                        r.subkey.fill(0)
+                    }
+                    Event.UnlockVerified(ep, outcome)
+                }
+            }
+        }
+    }
+
+    private fun unlockVerified(e: Event.UnlockVerified) {
+        closeFence()
+        if (e.epoch != epoch) return
+        val origin = session?.origin ?: return
+        when (val o = e.outcome) {
+            is VerifyOutcome.Verified -> goReady(o.restoredSessions)
+            else -> setState(verifyFailure(o, KeyringOriginPolicy.normalizeOrigin(origin), fresh = false))
+        }
+    }
+
+    private fun verifyFailure(o: VerifyOutcome, origin: String, fresh: Boolean): KeyringUiState = when (o) {
+        VerifyOutcome.LegacyKey -> KeyringUiState.Locked(
+            reason = LEGACY_KEY_LOCKED_REASON,
+            origin = origin,
+            host = KeyringOriginPolicy.hostOf(origin),
+            allowRetry = false,
+            errorCode = LEGACY_KEY_ERROR_CODE,
+        )
+        VerifyOutcome.StepUp ->
+            if (fresh) {
+                locked("Fresh re-authentication is required to set up your encryption key.", origin)
+            } else {
+                KeyringUiState.StepUpRequired(origin)
+            }
+        is VerifyOutcome.Failed -> locked(o.message ?: "Could not unlock encryption keys.", origin)
+        is VerifyOutcome.Verified -> error("not a failure")
+    }
+
+    // -- Rejections (spec §4 three tiers) --
+
+    private fun rejected(e: Event.Rejected) {
+        if (e.identity != lastSession?.identity) return
+        val (now, diagnose) = classify(e.statusCode, e.errorCode, e.path) ?: return
+        escalate(e.identity, now)
+        if (!diagnose || applied == Severity.REVOKED || !diagnosing.add(e.identity)) return
+        val s = lastSession ?: return
+        val resourceOnly = now == Severity.NONE
+        launchDiagnostic(s, resourceOnly)
+    }
+
+    private fun launchDiagnostic(s: HostedSession, resourceOnly: Boolean) {
+        scope.launch(workDispatcher) {
+            val check = try {
+                server.checkSession(s.origin, s.token, s.pin)
+            } catch (x: Exception) {
+                if (x is CancellationException) throw x
+                SessionCheck.TRANSIENT_ERROR
+            }
+            val severity = when (check) {
+                SessionCheck.REVOKED -> Severity.REVOKED
+                SessionCheck.EXPIRED -> Severity.EXPIRED
+                SessionCheck.VALID -> if (resourceOnly) Severity.NONE else Severity.UNAUTHENTICATED
+                SessionCheck.UNAUTHENTICATED, SessionCheck.TRANSIENT_ERROR -> Severity.UNAUTHENTICATED
+            }
+            post(Event.Diagnosed(s.identity, severity))
+        }
+    }
+
+    /** Applies the part of [severity] not yet applied to [identity]. Never downgrades. */
+    private fun escalate(identity: SessionIdentity, severity: Severity) {
+        val last = lastSession ?: return
+        if (last.identity != identity || severity <= applied) return
+        applied = severity
+        bump()
+        if (session?.identity == identity) {
+            setState(KeyringUiState.Idle)
+            session = null
+            app.clearSession()
+        } else if (_state.value.inProgress()) {
+            setState(locked("Your previous session ended. Sign in again.", last.origin))
+        }
+        if (severity >= Severity.UNAUTHENTICATED) {
+            vault.wipe()
+            refreshCached()
+        }
+        if (severity == Severity.REVOKED) app.wipeLocalStores(last)
+    }
+
+    private fun signOutNow() {
+        val s = session
+        if (s == null) {
+            bump()
+            setState(KeyringUiState.Idle)
+            return
+        }
+        escalate(s.identity, Severity.REVOKED)
+        scope.launch(workDispatcher) { runCatching { server.logout(s.origin, s.token, s.pin) } }
+    }
+
+    // -- Profile refresh --
+
+    private fun refresh() {
+        val s = session ?: return
+        scope.launch(workDispatcher) {
+            val profile = try {
+                server.profile(s.origin, s.token, s.pin)
+            } catch (x: Exception) {
+                if (x is CancellationException) throw x
+                // A 401/403 arrives separately through onRejection; offline keeps the session.
+                return@launch
+            }
+            post(Event.Profile(s.identity, profile))
+        }
+    }
+
+    private fun profileFetched(e: Event.Profile) {
+        val s = session ?: return
+        if (s.identity != e.identity || applied != Severity.NONE) return
+        val updated = s.copy(profile = e.profile, keyringState = e.profile.keyringState ?: s.keyringState)
+        if (updated == s) return
+        session = updated
+        lastSession = updated
+        app.persistSession(updated)
+    }
+
+    // -- Helpers --
+
+    private fun commitSession(next: HostedSession) {
+        val previous = lastSession
+        app.persistSession(next)
+        session = next
+        lastSession = next
+        applied = Severity.NONE
+        diagnosing.clear()
+        // Spec §4: re-auth as a different account is a Tier 1 wipe of the old one's stores.
+        if (previous != null && !sameAccount(previous, next)) app.wipeLocalStores(previous)
+    }
+
+    private fun goReady(restored: Int) {
+        val s = session ?: return setState(KeyringUiState.Idle)
+        try {
+            app.publish(s)
+        } catch (x: Exception) {
+            runCatching { app.unpublish() }
+            setState(locked(x.message ?: "Could not open encrypted chat storage.", s.origin))
+            return
+        }
+        published = true
+        _state.value = KeyringUiState.Ready(restored)
+    }
+
+    /** Every state change goes through here, so leaving Ready always unpublishes first. */
+    private fun setState(next: KeyringUiState) {
+        if (next !is KeyringUiState.Ready && published) {
+            published = false
+            app.unpublish()
+        }
+        _state.value = next
+    }
+
+    /** Invalidates everything in flight: results from older epochs are dropped. */
+    private fun bump() {
+        epoch++
+        closeFence()
+        clearFlow()
+    }
+
+    private fun closeFence() {
+        fence?.close()
+        fence = null
+    }
+
+    private fun clearFlow() {
+        pendingFlow?.wipe()
+        pendingFlow = null
+        picker = null
+        vault.clearPendingFlow()
+    }
+
+    private fun activeFlow(): PendingNativeFlow? {
+        val now = clockMs()
+        pendingFlow?.let { mem ->
+            if (now <= mem.expiresAtMs) return mem
+            clearFlow()
+            return null
+        }
+        return vault.loadPendingFlow(now)?.also { pendingFlow = it }
+    }
+
+    private fun refreshCached() {
+        _hasCachedSubkey.value = runCatching { vault.hasCachedSubkey() }.getOrDefault(false)
+    }
+
+    private fun fail(reason: String, origin: String?) {
+        bump()
+        setState(KeyringUiState.Locked(reason = reason, origin = origin, host = origin?.let { KeyringOriginPolicy.hostOf(it) }))
+    }
+
+    private fun lastOrigin(): String? = session?.origin ?: pendingFlow?.origin
+
+    private fun locked(
+        reason: String,
+        origin: String,
+        allowRetry: Boolean = true,
+        requiresDeviceAuth: Boolean = false,
+    ) = KeyringUiState.Locked(
+        reason = reason,
+        origin = origin,
+        host = KeyringOriginPolicy.hostOf(origin),
+        allowRetry = allowRetry,
+        requiresDeviceAuth = requiresDeviceAuth,
+    )
+
+    /**
+     * Runs [block] off the actor and feeds its event back. [cleanup] runs on the actor if the
+     * block throws or is cancelled, releasing anything it reserved there.
+     */
+    private fun work(ep: Long, cleanup: () -> Unit = {}, block: suspend () -> Event) {
+        val job = scope.launch(workDispatcher) {
+            val event = try {
+                block()
+            } catch (x: Exception) {
+                if (x is CancellationException) throw x
+                Event.Failed(ep, KeyringUiState.Locked(reason = x.message ?: "Unexpected keyring error."), cleanup)
+            }
+            post(event)
+        }
+        job.invokeOnCompletion { cause -> if (cause != null) post(Event.Dropped(ep, cleanup)) }
+    }
+
+    /** Zeroes or releases whatever a dropped event owns. */
+    private fun dispose(e: Event) {
+        when (e) {
+            is Event.Started -> e.flow.wipe()
+            is Event.Handoff -> e.subkey.fill(0)
+            is Event.SignInVerified -> {
+                e.sealed?.record?.fill(0)
+                vault.discard(e.ownerId)
+            }
+            is Event.Opened -> (e.result as? SubkeyOpenResult.Loaded)?.subkey?.fill(0)
+            is Event.Failed -> e.cleanup()
+            is Event.Dropped -> e.cleanup()
+            else -> Unit
+        }
+    }
+
+    private fun classify(status: Int, code: String?, path: String): Pair<Severity, Boolean>? {
+        if (status != 401 && status != 403) return null
+        if (status == 403 && code == "reauthentication_required") return null
+        return when (code) {
+            "session_revoked", "device_revoked" -> Severity.REVOKED to false
+            "session_expired", "device_expired" -> Severity.EXPIRED to false
+            // Any other 401 is at least Tier 2 at once; the diagnostic can only raise it to Tier 1.
+            else -> if (status == 401 || path in sessionPaths) Severity.UNAUTHENTICATED to true else Severity.NONE to true
+        }
+    }
+
+    private fun sameAccount(a: HostedSession, b: HostedSession): Boolean =
+        KeyringOriginPolicy.normalizeOrigin(a.origin) == KeyringOriginPolicy.normalizeOrigin(b.origin) &&
+            a.profile.id == b.profile.id &&
+            a.account?.let { x -> b.account?.let { y -> x.issuer == y.issuer && x.orgId == y.orgId } } != false
+
+    private fun KeyringUiState.inProgress(): Boolean = this == KeyringUiState.Starting ||
+        this == KeyringUiState.Exchanging ||
+        this == KeyringUiState.Unlocking ||
+        this is KeyringUiState.AwaitingBrowser ||
+        this is KeyringUiState.BrowserPicker
+
+    private class Picker(val url: String, val launcher: BrowserLauncher)
+
+    private sealed class Event {
+        data object Init : Event()
+        class Begin(val request: SignInRequest, val origin: String, val advert: KeyringAdvert?, val refetch: Boolean) : Event()
+        class Started(val epoch: Long, val flow: PendingNativeFlow, val url: String, val request: SignInRequest) : Event()
+        class Pick(val browser: AllowedBrowser, val launcher: BrowserLauncher) : Event()
+        data object HostResumed : Event()
+        class Callback(val rawUri: String) : Event()
+        class Handoff(
+            val epoch: Long,
+            val session: HostedSession,
+            val scope: KeyringSubkeyScope,
+            val subkey: ByteArray,
+            val fresh: Boolean,
+        ) : Event()
+        class SignInVerified(
+            val epoch: Long,
+            val session: HostedSession,
+            val outcome: VerifyOutcome,
+            val ownerId: String,
+            val sealed: SealedSubkey?,
+            val sealError: Exception?,
+            val fresh: Boolean,
+        ) : Event()
+        data object Unlock : Event()
+        class Opened(val epoch: Long, val session: HostedSession, val result: SubkeyOpenResult) : Event()
+        class UnlockVerified(val epoch: Long, val outcome: VerifyOutcome) : Event()
+        class Failed(val epoch: Long, val locked: KeyringUiState, val cleanup: () -> Unit = {}) : Event()
+        class Rejected(val identity: SessionIdentity, val statusCode: Int, val errorCode: String?, val path: String) : Event()
+        class Diagnosed(val identity: SessionIdentity, val severity: Severity) : Event()
+        data object Refresh : Event()
+        class Profile(val identity: SessionIdentity, val profile: KeyringProfile) : Event()
+        data object SignOut : Event()
+        class Adopt(val session: HostedSession) : Event()
+        class Policy(val apply: () -> Unit) : Event()
+        data object Reset : Event()
+        class Dropped(val epoch: Long, val cleanup: () -> Unit) : Event()
+    }
+
+    companion object {
+        const val LEGACY_KEY_ERROR_CODE = "legacy_key"
+        const val LEGACY_KEY_LOCKED_REASON =
+            "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."
+    }
+}
+
+/** Spec §4 tiers, weakest first. Order matters: comparisons use it. */
+enum class Severity { NONE, EXPIRED, UNAUTHENTICATED, REVOKED }

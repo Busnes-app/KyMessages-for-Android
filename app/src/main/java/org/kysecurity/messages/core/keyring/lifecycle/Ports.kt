@@ -1,0 +1,173 @@
+package org.kysecurity.messages.core.keyring.lifecycle
+
+import org.kysecurity.messages.core.keyring.KeyringBinding
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.PendingNativeFlow
+
+/** What a server's public settings say about keyring sign-in. */
+data class KeyringAdvert(
+    val hostedMode: Boolean,
+    val issuer: String,
+    val clientId: String,
+)
+
+data class KeyringProfile(
+    val id: String,
+    val username: String,
+    val displayName: String,
+    val role: String,
+    val orgId: String,
+    val keyringState: String? = null,
+)
+
+/** The account a cached subkey belongs to. */
+data class KeyringAccount(
+    val issuer: String,
+    val orgId: String,
+    val subject: String,
+    val clientId: String,
+)
+
+data class SessionIdentity(val origin: String, val token: String)
+
+/** A hosted keyring session. Only [KeyringLifecycle] creates, persists or clears one. */
+data class HostedSession(
+    val origin: String,
+    val pin: String?,
+    val token: String,
+    val profile: KeyringProfile,
+    val deviceName: String,
+    val paired: Boolean = false,
+    val unverifiedBuild: Boolean = false,
+    val account: KeyringAccount? = null,
+    val keyringState: String = "",
+) {
+    val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
+}
+
+data class NativeStart(val authorizeUrl: String, val state: String)
+
+data class NativeExchange(
+    val token: String,
+    val userId: String,
+    val orgId: String,
+    val handoffExpected: Boolean,
+)
+
+enum class SessionCheck { VALID, REVOKED, EXPIRED, UNAUTHENTICATED, TRANSIENT_ERROR }
+
+class KeyringServerException(
+    val statusCode: Int,
+    message: String,
+    val errorCode: String? = null,
+) : Exception(message)
+
+/** The app server's keyring routes. Calls run off the lifecycle; failures throw. */
+interface KeyringServer {
+    /** `null` when the server publishes no settings the policy can use. */
+    suspend fun advert(origin: String, pin: String?): KeyringAdvert?
+    suspend fun start(origin: String, keyringPk: String, codeChallenge: String, fresh: Boolean, pin: String?): NativeStart
+    suspend fun exchange(origin: String, code: String, state: String, codeVerifier: String, keyringPk: String, pin: String?): NativeExchange
+    suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile
+
+    /** `null` when the binding expired or was already claimed. */
+    suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding?
+
+    /** Diagnostic call. Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
+    suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck
+
+    /** Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
+    suspend fun logout(origin: String, token: String, pin: String?)
+}
+
+sealed class VerifyOutcome {
+    data class Verified(val restoredSessions: Int) : VerifyOutcome()
+
+    /** Spec D2: the server holds a pre-keyring identity. Never overwrite it. */
+    data object LegacyKey : VerifyOutcome()
+
+    /** The key server wants a fresh sign-in before the first identity write. */
+    data object StepUp : VerifyOutcome()
+
+    data class Failed(val message: String?) : VerifyOutcome()
+}
+
+/**
+ * The app-specific half. [KeyringLifecycle] calls everything here from its own thread, except
+ * [verify], which runs off it and may write only through [WriteFence.write].
+ */
+interface HostedAppPort {
+    fun persistSession(session: HostedSession)
+    fun clearSession()
+
+    /**
+     * Verifies, restores or provisions the app's E2EE identity from [subkey] in an isolated
+     * context. Every local write goes through [fence]; the context is closed and its key
+     * material zeroed when this returns or when [fence] closes, whichever comes first.
+     */
+    suspend fun verify(session: HostedSession, scope: KeyringSubkeyScope, subkey: ByteArray, fence: WriteFence): VerifyOutcome
+
+    /** Opens the app's stores and engine, and starts sync and background work. Throws on failure. */
+    fun publish(session: HostedSession)
+
+    /** Closes the engine and stops all sync and background work; no write survives the return. */
+    fun unpublish()
+
+    /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
+    fun wipeLocalStores(session: HostedSession)
+}
+
+sealed class SubkeyLoadStart {
+    data object Missing : SubkeyLoadStart()
+    data object ScopeMismatch : SubkeyLoadStart()
+    data object Invalidated : SubkeyLoadStart()
+
+    /** The device is locked or the Keystore wants fresh authentication; the cache is intact. */
+    data object AuthenticationRequired : SubkeyLoadStart()
+    class Ready(val request: SubkeyOpenRequest) : SubkeyLoadStart()
+}
+
+sealed class SubkeyOpenResult {
+    class Loaded(val scope: KeyringSubkeyScope, val subkey: ByteArray) : SubkeyOpenResult()
+    data object AuthenticationRequired : SubkeyOpenResult()
+    data object Invalidated : SubkeyOpenResult()
+}
+
+/** Decrypts a cached subkey; may show the device-lock prompt. Touches no files. */
+fun interface SubkeyOpenRequest {
+    suspend fun open(): SubkeyOpenResult
+}
+
+/** One save's own Keystore key. Sealing may show the device-lock prompt and touches no files. */
+interface SubkeySealRequest {
+    val ownerId: String
+
+    /** Throws [org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException] if the prompt was declined. */
+    suspend fun seal(subkey: ByteArray): SealedSubkey
+}
+
+class SealedSubkey(val ownerId: String, val scope: KeyringSubkeyScope, val record: ByteArray)
+
+/**
+ * Keystore-backed subkey cache. Only [KeyringLifecycle] calls it, always from its own thread;
+ * the two request types do their slow part (the prompt) elsewhere without touching storage.
+ */
+interface SubkeyVault {
+    /** Startup crash recovery: keeps the active save, deletes every other artifact. */
+    fun reconcile()
+    fun hasCachedSubkey(): Boolean
+    fun beginLoad(account: KeyringAccount): SubkeyLoadStart
+    fun beginSeal(scope: KeyringSubkeyScope): SubkeySealRequest
+
+    /** Writes the save's own artifacts, then atomically points the cache at them. */
+    fun commit(sealed: SealedSubkey)
+
+    /** Deletes one uncommitted save's own artifacts; never the active cache. */
+    fun discard(ownerId: String)
+    fun wipe()
+
+    fun savePendingFlow(flow: PendingNativeFlow)
+    fun loadPendingFlow(nowMs: Long): PendingNativeFlow?
+    fun clearPendingFlow()
+}

@@ -34,11 +34,14 @@ import org.kysecurity.messages.core.keyring.BrowserAllowList
 import org.kysecurity.messages.core.keyring.BrowserSelection
 import org.kysecurity.messages.core.keyring.CanonicalTranscript
 import org.kysecurity.messages.core.keyring.KeyringBinding
-import org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator
 import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
-import org.kysecurity.messages.core.keyring.SubkeyLoadResult
+import org.kysecurity.messages.core.keyring.lifecycle.SignInRequest
+import org.kysecurity.messages.core.keyring.lifecycle.VerifyOutcome
+import org.kysecurity.messages.core.keyring.lifecycle.SubkeyLoadStart
+import org.kysecurity.messages.core.keyring.lifecycle.SubkeyOpenResult
+import org.kysecurity.messages.core.keyring.toAdvert
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
 import org.kysecurity.messages.storage.KeyringSubkeyStore
@@ -56,7 +59,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 2. Real installed Chrome & Firefox cert-pinned Custom Tabs discovery (`CustomTabsBrowserResolver`)
  *    plus spoofed-cert refusal.
  * 3. Real `DomainVerificationManager` pre-flight (`AndroidAppLinkPreflight`) on API 34.
- * 4. End-to-end native keyring coordinator flow against a loopback fake server on device
+ * 4. End-to-end native keyring lifecycle flow against a loopback fake server on device
  *    (state-mismatch DoS guard, X-Wing BouncyCastle 1.87 open, Keystore save, expired vs revoked).
  *    Note: this test injects the callback directly (replacing Custom Tabs launch with `{ true }`)
  *    and does NOT prove live Chrome/Firefox `#kh=` fragment preservation or OS App Link dispatch;
@@ -72,13 +75,13 @@ class KeyringDeviceProofTest {
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         store = KeyringSubkeyStore(context, requireDeviceLockProvider = { false })
-        store.wipeSubkey()
+        store.wipe()
         store.clearPendingFlow()
     }
 
     @After
     fun tearDown() {
-        store.wipeSubkey()
+        store.wipe()
         store.clearPendingFlow()
     }
 
@@ -93,7 +96,7 @@ class KeyringDeviceProofTest {
             keyVersion = 1,
         )
         val subkey = ByteArray(32) { (0x50 + it).toByte() }
-        store.saveSubkey(scope, subkey)
+        store.saveForTest(scope, subkey)
 
         val expectedFile = store.activeSubkeyFileForTest()
         assertNotNull("active owned subkey file must be recorded", expectedFile)
@@ -106,18 +109,24 @@ class KeyringDeviceProofTest {
         val leakedInFilesDir = context.filesDir.listFiles()?.filter { it.name.startsWith("keyring-subkey") }.orEmpty()
         assertTrue("subkey files must NOT live in filesDir; found $leakedInFilesDir", leakedInFilesDir.isEmpty())
 
-        val loaded = store.loadSubkey(scope.issuer, scope.orgId, scope.userId, scope.clientId)
-        assertTrue("expected Loaded, got $loaded", loaded is SubkeyLoadResult.Loaded)
-        val ok = loaded as SubkeyLoadResult.Loaded
+        val loaded = store.loadForTest(scope.account())
+        assertTrue("expected Loaded, got $loaded", loaded is SubkeyOpenResult.Loaded)
+        val ok = loaded as SubkeyOpenResult.Loaded
         assertArrayEquals(subkey, ok.subkey)
         assertEquals(scope, ok.scope)
         ok.subkey.fill(0)
 
-        // Scope mismatch MUST fail closed and delete the file!
-        val mismatch = store.loadSubkey(scope.issuer, scope.orgId, "different-sub", scope.clientId)
-        assertEquals(SubkeyLoadResult.ScopeMismatch, mismatch)
+        // A scope mismatch fails closed: the lifecycle wipes the real cache and never unlocks.
+        assertEquals(SubkeyLoadStart.ScopeMismatch, store.beginLoad(scope.account().copy(subject = "different-sub")))
+        val port = RecordingPort()
+        val lc = deviceLifecycle(AuthApi(tls = org.kysecurity.messages.core.Tls { _, _ -> }), store, port, hostedSession("https://chat.example.test", "tok", scope.copy(userId = "different-sub")))
+        lc.unlock()
+        val locked = lc.awaitState { it is KeyringUiState.Locked }
+        assertTrue(locked is KeyringUiState.Locked)
         assertFalse("scope mismatch must wipe cached subkey file", expectedFile.exists())
         assertFalse(store.hasCachedSubkey())
+        assertEquals(emptyList<String>(), keyringArtifacts(context))
+        assertNull(port.verifiedSubkey)
     }
 
     @Test
@@ -155,7 +164,7 @@ class KeyringDeviceProofTest {
     }
 
     @Test
-    fun endToEndCoordinatorFlowAgainstLoopbackFakeServerOnDevice() = runBlocking {
+    fun endToEndLifecycleFlowAgainstLoopbackFakeServerOnDevice() = runBlocking {
         val subkey = ByteArray(32) { (0x31 + it).toByte() }
         val keyringVersion = "9c4c2f90-7b1a-4d1e-8f5a-0b2c3d4e5f6a"
         val nonce = "device-nonce-77"
@@ -253,16 +262,8 @@ class KeyringDeviceProofTest {
 
         try {
             val api = AuthApi(tls = httpsServer.tls)
-            var unlockedBytes: ByteArray? = null
-            val coord = KeyringHandoffCoordinator(
-                authApi = api,
-                vault = store,
-                onCommitSession = {},
-                onUnlockCrypto = { _, _, key ->
-                    unlockedBytes = key.copyOf()
-                    2
-                },
-            )
+            val port = RecordingPort()
+            val lc = deviceLifecycle(api, store, port)
             val settings = ServerSettings(
                 origin = origin,
                 appName = "Device Test",
@@ -273,33 +274,29 @@ class KeyringDeviceProofTest {
             )
             val chrome = BrowserAllowList.findByPackage("com.android.chrome")!!
             assertTrue(
-                coord.beginSignIn(
-                    origin = origin,
-                    settings = settings,
-                    preflightResult = AppLinkPreflightResult.Verified,
-                    browserSelection = BrowserSelection.Direct(chrome),
-                    onLaunchBrowser = { _, _ -> true },
+                lc.beginSignIn(
+                    SignInRequest(
+                        origin = origin,
+                        advert = settings.toAdvert(),
+                        preflight = AppLinkPreflightResult.Verified,
+                        browsers = BrowserSelection.Direct(chrome),
+                        launcher = { _, _ -> true },
+                    ),
                 ),
             )
-            withTimeout(5_000) {
-                while (coord.state.value is KeyringUiState.Starting || coord.state.value is KeyringUiState.Idle) {
-                    kotlinx.coroutines.delay(15)
-                }
-            }
             val km = context.getSystemService(KeyguardManager::class.java)
             assertFalse(
                 "Test device/emulator must be unlocked (deviceLocked=0) for Android Keystore tests",
                 km?.isDeviceLocked == true,
             )
-            assertTrue(
-                "Expected AwaitingBrowser on unlocked device; got ${coord.state.value}",
-                coord.state.value is KeyringUiState.AwaitingBrowser,
-            )
+            val awaiting = lc.awaitState { it !is KeyringUiState.Starting && it !is KeyringUiState.Idle }
+            assertTrue("Expected AwaitingBrowser on unlocked device; got $awaiting", awaiting is KeyringUiState.AwaitingBrowser)
 
             // Forged intent with wrong state MUST be ignored without wiping live pending seed.
             val forged = "$origin/auth/android/callback?code=bad&state=wrong#kh=bad&kh_pk=xwing:1&kh_kv=1&kh_rv=$keyringVersion"
-            assertFalse(coord.matchesActiveState(forged))
-            coord.deliverCallback(forged)
+            lc.deliverCallback(forged)
+            kotlinx.coroutines.delay(200)
+            assertTrue(lc.state.value is KeyringUiState.AwaitingBrowser)
             assertNotNull(store.loadPendingFlow(System.currentTimeMillis()))
 
             // Seal real X-Wing packet to the device's ephemeral public key and deliver callback.
@@ -320,26 +317,24 @@ class KeyringDeviceProofTest {
 
             // Also verify fragment stripping semantics on an Intent before delivery.
             val incomingIntent = Intent(Intent.ACTION_VIEW, Uri.parse(realCallback))
-            assertTrue(coord.matchesActiveState(incomingIntent.dataString))
             val rawUri = incomingIntent.dataString
             incomingIntent.data = null
             assertNull("Intent.data must be stripped immediately", incomingIntent.data)
 
-            coord.deliverCallback(rawUri)
-            withTimeout(5_000) {
-                while (coord.state.value !is KeyringUiState.Ready) {
-                    kotlinx.coroutines.delay(15)
-                }
-            }
-            assertEquals(KeyringUiState.Ready(2), coord.state.value)
-            assertArrayEquals(subkey, unlockedBytes)
+            lc.deliverCallback(rawUri)
+            assertEquals(KeyringUiState.Ready(2), lc.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked })
+            assertArrayEquals(subkey, port.verifiedSubkey)
             assertTrue(store.hasCachedSubkey())
+            assertNull("the seed is single-use", store.loadPendingFlow(System.currentTimeMillis()))
 
-            // Expired keeps Keystore subkey; revoked wipes Keystore subkey.
-            coord.onSessionExpired()
+            // Expired keeps the Keystore subkey; a later revocation of the same session still wipes it.
+            lc.onRejection(origin, "device-bearer-tok", 401, "session_expired", "/api/v1/rooms")
+            awaitTrue { port.persisted == null }
             assertTrue(store.hasCachedSubkey())
-            coord.onSessionRevoked()
-            assertFalse(store.hasCachedSubkey())
+            lc.onRejection(origin, "device-bearer-tok", 401, "session_revoked", "/api/v1/rooms")
+            awaitTrue { !store.hasCachedSubkey() }
+            assertEquals(emptyList<String>(), keyringArtifacts(context))
+            assertEquals(1, port.wipedStores)
         } finally {
             running.set(false)
             runCatching { ss.close() }
@@ -361,7 +356,7 @@ class KeyringDeviceProofTest {
                 null
             },
         )
-        deviceLockStore.wipeSubkey()
+        deviceLockStore.wipe()
         deviceLockStore.clearPendingFlow()
 
         val subkey = ByteArray(32) { (0x61 + it).toByte() }
@@ -461,12 +456,7 @@ class KeyringDeviceProofTest {
 
         try {
             val api = AuthApi(tls = httpsServer.tls)
-            val coord = KeyringHandoffCoordinator(
-                authApi = api,
-                vault = deviceLockStore,
-                onCommitSession = {},
-                onUnlockCrypto = { _, _, _ -> 1 },
-            )
+            val lc = deviceLifecycle(api, deviceLockStore, RecordingPort(VerifyOutcome.Verified(1)))
             val settings = ServerSettings(
                 origin = origin,
                 appName = "Device Lock Test",
@@ -477,28 +467,23 @@ class KeyringDeviceProofTest {
             )
             val chrome = BrowserAllowList.findByPackage("com.android.chrome")!!
             assertTrue(
-                coord.beginSignIn(
-                    origin = origin,
-                    settings = settings,
-                    preflightResult = AppLinkPreflightResult.Verified,
-                    browserSelection = BrowserSelection.Direct(chrome),
-                    onLaunchBrowser = { _, _ -> true },
+                lc.beginSignIn(
+                    SignInRequest(
+                        origin = origin,
+                        advert = settings.toAdvert(),
+                        preflight = AppLinkPreflightResult.Verified,
+                        browsers = BrowserSelection.Direct(chrome),
+                        launcher = { _, _ -> true },
+                    ),
                 ),
             )
-            withTimeout(5_000) {
-                while (coord.state.value is KeyringUiState.Starting || coord.state.value is KeyringUiState.Idle) {
-                    kotlinx.coroutines.delay(15)
-                }
-            }
             val km = context.getSystemService(KeyguardManager::class.java)
             assertFalse(
                 "Test device/emulator must be unlocked (deviceLocked=0) for Android Keystore tests",
                 km?.isDeviceLocked == true,
             )
-            assertTrue(
-                "Expected AwaitingBrowser on unlocked device; got ${coord.state.value}",
-                coord.state.value is KeyringUiState.AwaitingBrowser,
-            )
+            val awaiting = lc.awaitState { it !is KeyringUiState.Starting && it !is KeyringUiState.Idle }
+            assertTrue("Expected AwaitingBrowser on unlocked device; got $awaiting", awaiting is KeyringUiState.AwaitingBrowser)
 
             val binding = KeyringBinding(
                 handoffExpected = true,
@@ -515,30 +500,24 @@ class KeyringDeviceProofTest {
             val sealed = XWing.seal(XWing.parsePublicKey(KeyringProtocol.decodeStrictBase64UrlNoPad(lastPk)!!), info, aad, subkey)
             val realCallback = "$origin/auth/android/callback?code=lock-code-1&state=$state#kh=${KeyringProtocol.encodeBase64UrlNoPad(sealed)}&kh_pk=xwing:1&kh_kv=1&kh_rv=$keyringVersion"
 
-            coord.deliverCallback(realCallback)
-            withTimeout(5_000) {
-                while (coord.state.value is KeyringUiState.Exchanging || coord.state.value is KeyringUiState.AwaitingBrowser) {
-                    kotlinx.coroutines.delay(15)
-                }
-            }
-            val terminal = coord.state.value
+            lc.deliverCallback(realCallback)
+            val terminal = lc.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
             assertTrue(
                 "Test device/emulator must have a screen lock configured (isDeviceSecure=true) to exercise D1 CryptoObject",
                 km?.isDeviceSecure == true,
             )
             assertTrue(
-                "D1 CryptoObject flow must end cleanly in Locked(requiresDeviceAuth=true) without crashing or sticking in Exchanging; got $terminal",
+                "D1 CryptoObject flow must end cleanly in Locked(requiresDeviceAuth=true) without crashing or sticking; got $terminal",
                 terminal is KeyringUiState.Locked && terminal.requiresDeviceAuth,
             )
             assertTrue(
-                "D1 saveSubkey must initialize a real timeout-0 Keystore cipher accepted by BiometricPrompt.CryptoObject",
+                "D1 seal must initialize a real timeout-0 Keystore cipher accepted by BiometricPrompt.CryptoObject",
                 sealCryptoObjectAccepted.get(),
             )
+            assertEquals("a declined save leaves nothing behind", emptyList<String>(), keyringArtifacts(context))
 
-            // Also prove that when a cached subkey exists on disk and D1 CryptoObject auth is
-            // declined on unlockFromCache, the coordinator returns Locked(requiresDeviceAuth=true)
-            // and NEVER wipes the cached subkey.
-            deviceLockStore.wipeSubkey()
+            // A cached subkey whose D1 prompt is declined on unlock stays cached.
+            deviceLockStore.wipe()
             val plainStore = KeyringSubkeyStore(context, requireDeviceLockProvider = { false })
             val testScope = KeyringSubkeyScope(
                 issuer = origin,
@@ -548,7 +527,7 @@ class KeyringDeviceProofTest {
                 keyringVersion = keyringVersion,
                 keyVersion = 1,
             )
-            plainStore.saveSubkey(testScope, subkey)
+            plainStore.saveForTest(testScope, subkey)
             assertTrue(plainStore.hasCachedSubkey())
 
             val loadCryptoObjectAccepted = AtomicBoolean(false)
@@ -561,39 +540,20 @@ class KeyringDeviceProofTest {
                     null
                 },
             )
-            val loadCoord = KeyringHandoffCoordinator(
-                authApi = api,
-                vault = lockedLoadStore,
-                onCommitSession = {},
-                onUnlockCrypto = { _, _, _ -> 1 },
-            )
-            val session = org.kysecurity.messages.core.SignedInSession(
-                origin = origin,
-                pin = null,
-                sessionToken = "device-lock-bearer-tok",
-                user = org.kysecurity.messages.core.AccountProfile("u-lock-1", "alice", "Alice", "user", "org-lock-1"),
-                deviceName = "Android",
-                paired = false,
-            )
-            val nextState = loadCoord.unlockFromCache(
-                session = session,
-                issuer = origin,
-                orgId = "kyid-org-lock",
-                subject = "kyid-sub-lock",
-                clientId = "kymessages",
-                unverifiedBuild = false,
-            )
+            val loadLc = deviceLifecycle(api, lockedLoadStore, RecordingPort(), hostedSession(origin, "device-lock-bearer-tok", testScope))
+            loadLc.unlock()
+            val nextState = loadLc.awaitState { it is KeyringUiState.Locked || it is KeyringUiState.Ready }
             assertTrue(
-                "unlockFromCache under declined D1 CryptoObject must return Locked(requiresDeviceAuth=true); got $nextState",
+                "unlock under declined D1 CryptoObject must end Locked(requiresDeviceAuth=true); got $nextState",
                 nextState is KeyringUiState.Locked && nextState.requiresDeviceAuth,
             )
             assertTrue(loadCryptoObjectAccepted.get())
-            assertTrue("unlockFromCache under D1 must NOT wipe cached subkey", lockedLoadStore.hasCachedSubkey())
+            assertTrue("unlock under D1 must NOT wipe cached subkey", lockedLoadStore.hasCachedSubkey())
         } finally {
             running.set(false)
             runCatching { ss.close() }
             serverThread.join(1_000)
-            deviceLockStore.wipeSubkey()
+            deviceLockStore.wipe()
             deviceLockStore.clearPendingFlow()
         }
     }
@@ -609,7 +569,7 @@ class KeyringDeviceProofTest {
             keyVersion = 1,
         )
         val subkey = ByteArray(32) { (0x70 + it).toByte() }
-        store.saveSubkey(scope, subkey)
+        store.saveForTest(scope, subkey)
         assertTrue(store.hasCachedSubkey())
 
         val entered = CompletableDeferred<Unit>()
@@ -623,9 +583,9 @@ class KeyringDeviceProofTest {
                 null
             },
         )
-        val job = launch(Dispatchers.Default) {
-            cancellingStore.loadSubkey(scope.issuer, scope.orgId, scope.userId, scope.clientId)
-        }
+        val start = cancellingStore.beginLoad(scope.account())
+        assertTrue("expected Ready, got $start", start is SubkeyLoadStart.Ready)
+        val job = launch(Dispatchers.Default) { (start as SubkeyLoadStart.Ready).request.open() }
         withTimeout(5_000) { entered.await() }
         job.cancel()
         job.join()
@@ -635,9 +595,9 @@ class KeyringDeviceProofTest {
             "Cancelling the coroutine while BiometricPrompt is pending must NOT wipe the cached subkey",
             cancellingStore.hasCachedSubkey(),
         )
-        val reloaded = store.loadSubkey(scope.issuer, scope.orgId, scope.userId, scope.clientId)
-        assertTrue("Cached subkey must still decrypt cleanly after prompt cancellation; got $reloaded", reloaded is SubkeyLoadResult.Loaded)
-        assertArrayEquals(subkey, (reloaded as SubkeyLoadResult.Loaded).subkey)
+        val reloaded = store.loadForTest(scope.account())
+        assertTrue("Cached subkey must still decrypt cleanly after prompt cancellation; got $reloaded", reloaded is SubkeyOpenResult.Loaded)
+        assertArrayEquals(subkey, (reloaded as SubkeyOpenResult.Loaded).subkey)
         reloaded.subkey.fill(0)
     }
 }

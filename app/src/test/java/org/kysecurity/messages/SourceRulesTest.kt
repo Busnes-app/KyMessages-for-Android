@@ -64,6 +64,30 @@ class SourceRulesTest {
     }
 
     @Test
+    fun keyringLifecycleIsAppNeutralAndTheOnlyVaultCaller() {
+        // The core that Notes, Mail and Drive copy: no Chat, Android or app-storage types.
+        val allowed = listOf("kotlin.", "kotlinx.coroutines.", "java.", "org.kysecurity.messages.core.keyring.")
+        val lifecycle = sources.filter { it.path.contains("core/keyring/lifecycle/") }
+        assertTrue(lifecycle.size >= 4)
+        val bad = lifecycle.flatMap { f ->
+            Regex("""^import ([\w.]+)""", RegexOption.MULTILINE).findAll(f.readText())
+                .map { it.groupValues[1] }
+                .filter { imp -> allowed.none { imp.startsWith(it) } }
+                .map { "${f.name}: $it" }
+                .toList()
+        }
+        assertEquals(emptyList<String>(), bad)
+
+        // Only the lifecycle touches the vault: the app builds it as a local and hands it over.
+        val builders = sources.filter { it.readText().contains("KeyringSubkeyStore(") }.map { it.name }.sorted()
+        assertEquals(listOf("KeyringSubkeyStore.kt", "KyMessagesApp.kt"), builders)
+        assertTrue(File("src/main/java/org/kysecurity/messages/KyMessagesApp.kt").readText().contains("val vault = KeyringSubkeyStore("))
+        // Tier 1 store wipes happen only in the lifecycle's app port.
+        val wipers = sources.filter { Regex("""Android(Crypto|Chat)Storage\.wipe\(""").containsMatchIn(it.readText()) }.map { it.name }
+        assertEquals(listOf("KyMessagesApp.kt"), wipers)
+    }
+
+    @Test
     fun coreHasNoAndroidImports() {
         val core = sources.filter { it.path.contains("/core/") }
         assertTrue(core.isNotEmpty())

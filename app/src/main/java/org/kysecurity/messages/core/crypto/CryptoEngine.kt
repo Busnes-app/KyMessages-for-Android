@@ -158,13 +158,17 @@ class CryptoEngine private constructor(
      * Marks this engine closed under [storageLock] so any delayed or in-flight operation on a
      * retired instance cannot overwrite newer persisted crypto state (ratchets, pins, or
      * device-list high-water marks) created by a replacement engine for the same account.
+     * Also zeroes the raw pickle key, so a closed engine holds no key material.
      */
     fun close() {
         storageLock.withLock {
             closed.set(true)
             cachedSnapshot = null
+            pickleKey.fill(0)
         }
     }
+
+    internal fun pickleKeyIsZeroedForTest(): Boolean = pickleKey.all { it == 0.toByte() }
 
     private fun readSnapshotLocked(): CryptoSnapshot = storageLock.withLock {
         if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
