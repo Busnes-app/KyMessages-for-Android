@@ -47,6 +47,7 @@ import org.kysecurity.messages.keyring.AuthApiKeyringServer
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
 import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.keyring.FencedCryptoStorage
+import org.kysecurity.messages.keyring.GatedEngineCache
 import org.kysecurity.messages.keyring.KeyringClassifier
 import org.kysecurity.messages.keyring.restorableFor
 import org.kysecurity.messages.keyring.toHostedSession
@@ -96,16 +97,11 @@ class KyMessagesApp : Application() {
         private set
 
     @Volatile
-    private var cachedEngineEntry: Pair<String, ChatEngine>? = null
-    @Volatile
-    private var cachedCallManagerEntry: Pair<String, CallManager>? = null
-    @Volatile
     private var demoChatSessionInstance: DemoChatSession? = null
     @Volatile
     private var activeActivityRef: WeakReference<ComponentActivity> = WeakReference(null)
     private val cachedChatEngine: ChatEngine?
-        get() = hosted.current()?.engine ?: cachedEngineEntry?.second
-    private val engineInitLock = ReentrantLock()
+        get() = hosted.current()?.engine ?: ordinary.current()?.engine
     private val accountCacheLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val accountCryptoLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -668,7 +664,18 @@ class KyMessagesApp : Application() {
         }
     }
 
-    internal fun hasAnyCachedChatEngineForTest(): Boolean = cachedEngineEntry != null || hosted.current() != null
+    internal fun hasAnyCachedChatEngineForTest(): Boolean = ordinary.current() != null || hosted.current() != null
+
+    /** An ordinary session's engine and the call manager built on it, closed together. */
+    private class OrdinaryEngine(val engine: ChatEngine) {
+        var callManager: CallManager? = null
+    }
+
+    private val ordinary = GatedEngineCache<OrdinaryEngine> { o ->
+        o.callManager?.close()
+        o.engine.close()
+        clearInFlightUiState()
+    }
 
     private fun accountEngineKey(account: StoredAccount): String =
         "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
@@ -706,14 +713,13 @@ class KyMessagesApp : Application() {
     fun peekChatEngine(account: StoredAccount): ChatEngine? {
         if (account.hostedKeyring) return liveHosted(account)?.engine
         if (!ordinaryEngineAllowed(account)) return null
-        val entry = cachedEngineEntry
-        return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
+        return ordinary.peek(accountEngineKey(account))?.engine
     }
 
     fun peekCallManager(account: StoredAccount): CallManager? {
         if (account.hostedKeyring) return liveHosted(account)?.callManager
-        val entry = cachedCallManagerEntry
-        return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
+        if (!ordinaryEngineAllowed(account)) return null
+        return ordinary.peek(accountEngineKey(account))?.callManager
     }
 
     fun callManagerFor(account: StoredAccount, engine: ChatEngine): CallManager {
@@ -725,15 +731,11 @@ class KyMessagesApp : Application() {
                 h.callManager ?: newCallManager(account, engine).also { h.callManager = it }
             } ?: error("Hosted keyring must reach Ready before constructing CallManager.")
         }
-        cachedCallManagerEntry?.let { entry ->
-            if (entry.first == key) return entry.second
-        }
-        return engineInitLock.withLock {
-            val current = cachedCallManagerEntry
-            if (current != null && current.first == key) return@withLock current.second
-            current?.second?.close()
-            newCallManager(account, engine).also { cachedCallManagerEntry = key to it }
-        }
+        // Gated under the cache lock, like the engine build: a flip to keyring stops it.
+        return ordinary.withLive(key, { ordinaryEngineAllowed(account) }) { o ->
+            check(o.engine === engine) { "CallManager requested for an engine that is no longer current." }
+            o.callManager ?: newCallManager(account, engine).also { o.callManager = it }
+        } ?: error("Checking whether this server needs keyring sign-in. Try again.")
     }
 
     private fun newCallManager(account: StoredAccount, engine: ChatEngine) = CallManager(
@@ -756,21 +758,11 @@ class KyMessagesApp : Application() {
             signInController.validateRestoredSession()
             error("Checking whether this server needs keyring sign-in. Try again.")
         }
-        val key = accountEngineKey(account)
-        cachedEngineEntry?.let { entry ->
-            if (entry.first == key) return entry.second
-        }
-        return engineInitLock.withLock {
-            val current = cachedEngineEntry
-            if (current != null && current.first == key) return@withLock current.second
-            if (current != null) {
-                cachedCallManagerEntry?.second?.close()
-                cachedCallManagerEntry = null
-                current.second.close()
-                clearInFlightUiState()
-            }
-            buildEngine(account).also { cachedEngineEntry = key to it }
-        }
+        // Re-checked under the cache lock: a build waiting there while the origin flips to
+        // keyring fails instead of producing a fresh ordinary engine.
+        return ordinary.getOrBuild(accountEngineKey(account), { ordinaryEngineAllowed(account) }) {
+            OrdinaryEngine(buildEngine(account))
+        }.engine
     }
 
     private fun buildEngine(account: StoredAccount): ChatEngine {
@@ -796,15 +788,7 @@ class KyMessagesApp : Application() {
 
     fun clearChatEngine() {
         hosted.unpublish()
-        engineInitLock.withLock {
-            val prevCall = cachedCallManagerEntry?.second
-            cachedCallManagerEntry = null
-            prevCall?.close()
-            val prev = cachedEngineEntry?.second
-            cachedEngineEntry = null
-            prev?.close()
-            clearInFlightUiState()
-        }
+        ordinary.clear()
     }
 
     @Synchronized

@@ -44,7 +44,28 @@ class KeyringSubkeyStore(
     private val requireDeviceLockProvider: () -> Boolean = { false },
     private val authenticateCipher: (suspend (cipher: Cipher, aad: ByteArray, input: ByteArray) -> Pair<ByteArray?, ByteArray>?)? = null,
     crashPoint: (String) -> Unit = {},
+    /** Keystore access for the pending-seed keys; replaceable only so tests can make deletes fail. */
+    private val pendingKeys: PendingKeys = KeystorePendingKeys,
 ) : SubkeyVault {
+    /** The Keystore keys sealing pending sign-in seeds, one per flow. */
+    interface PendingKeys {
+        fun delete(alias: String)
+        fun aliases(): List<String>
+    }
+
+    private object KeystorePendingKeys : PendingKeys {
+        private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        override fun delete(alias: String) {
+            val ks = keyStore()
+            if (ks.containsAlias(alias)) ks.deleteEntry(alias)
+        }
+        override fun aliases(): List<String> =
+            keyStore().aliases().toList().filter { it == PENDING_SEED_KEY_ALIAS || it.startsWith("$PENDING_SEED_KEY_ALIAS.") }
+    }
+
+    /** Flow ids whose cleanup failed: never loaded again, across restarts. Kept outside noBackupFilesDir. */
+    private val pendingTombstones = context.getSharedPreferences("keyring_pending_tombstones", Context.MODE_PRIVATE)
+
     private val dir: File = context.noBackupFilesDir
     private val layout = SubkeyFileLayout(dir, KeystoreAliases, crashPoint)
     private val pendingFile = File(dir, PENDING_SEED_FILENAME)
@@ -164,6 +185,10 @@ class KeyringSubkeyStore(
             .put("fresh", flow.fresh)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
+        // A fresh id and Keystore key per flow, so one flow's leftovers can never open another's.
+        runCatching { clearPendingFlowLocked() }
+        val flowId = UUID.randomUUID().toString()
+        val metaWithId = JSONObject(String(meta, StandardCharsets.UTF_8)).put("flow_id", flowId).toString().toByteArray(StandardCharsets.UTF_8)
         val secretJson = JSONObject()
             .put("seed", KeyringProtocol.encodeBase64UrlNoPad(flow.seed))
             .put("code_verifier", flow.codeVerifier)
@@ -172,8 +197,8 @@ class KeyringSubkeyStore(
             .toByteArray(StandardCharsets.UTF_8)
         try {
             val aad = pendingAad(flow.state, flow.keyringPk)
-            val sealed = pendingCipher().seal(secretJson, aad)
-            atomicWrite(pendingMetaFile, meta)
+            val sealed = pendingCipher(flowId).seal(secretJson, aad)
+            atomicWrite(pendingMetaFile, metaWithId)
             atomicWrite(pendingFile, sealed)
         } finally {
             secretJson.fill(0)
@@ -189,9 +214,11 @@ class KeyringSubkeyStore(
                 runCatching { clearPendingFlowLocked() }
                 return null
             }
+            val flowId = meta.getString("flow_id")
+            if (isTombstoned(flowId)) return null
             val state = meta.getString("state")
             val keyringPk = meta.getString("keyring_pk")
-            val raw = pendingCipher().open(pendingFile.readBytes(), pendingAad(state, keyringPk))
+            val raw = pendingCipher(flowId).open(pendingFile.readBytes(), pendingAad(state, keyringPk))
             try {
                 val sec = JSONObject(String(raw, StandardCharsets.UTF_8))
                 val seed = KeyringProtocol.decodeStrictBase64UrlNoPad(sec.getString("seed"))
@@ -230,14 +257,30 @@ class KeyringSubkeyStore(
      * Deletes the pending sign-in. If a file survives, the Keystore key that seals its seed is
      * destroyed so the leftover can never be opened, and the failure is reported.
      */
+    /**
+     * Deletes the pending sign-in: both files and every pending-seed key, then checks they are
+     * gone. If anything survives, the flow is tombstoned durably (it is never loaded again, even
+     * after a restart) and the failure is reported.
+     */
     private fun clearPendingFlowLocked() {
+        val flowId = runCatching {
+            JSONObject(String(pendingMetaFile.readBytes(), StandardCharsets.UTF_8)).optString("flow_id", "")
+        }.getOrNull()?.takeIf { it.isNotBlank() }
         pendingFile.delete()
         pendingMetaFile.delete()
-        if (pendingFile.exists() || pendingMetaFile.exists()) {
-            runCatching { pendingCipher().deleteKey() }
+        runCatching { pendingKeys.aliases().forEach { runCatching { pendingKeys.delete(it) } } }
+        val keysLeft = runCatching { pendingKeys.aliases().isNotEmpty() }.getOrDefault(true)
+        if (pendingFile.exists() || pendingMetaFile.exists() || keysLeft) {
+            flowId?.let { id ->
+                val now = pendingTombstones.getStringSet(TOMBSTONES, emptySet()).orEmpty()
+                pendingTombstones.edit().putStringSet(TOMBSTONES, now + id).commit()
+            }
             throw java.io.IOException("Could not delete the pending sign-in.")
         }
     }
+
+    private fun isTombstoned(flowId: String): Boolean =
+        flowId in pendingTombstones.getStringSet(TOMBSTONES, emptySet()).orEmpty()
 
     private fun cipherFor(owner: String, requireAuth: Boolean) = KeystoreCipher(
         alias = "$SUBKEY_KEY_ALIAS.$owner",
@@ -245,8 +288,8 @@ class KeyringSubkeyStore(
         userAuthenticationRequired = requireAuth,
     )
 
-    private fun pendingCipher(): KeystoreCipher = KeystoreCipher(
-        alias = PENDING_SEED_KEY_ALIAS,
+    private fun pendingCipher(flowId: String): KeystoreCipher = KeystoreCipher(
+        alias = "$PENDING_SEED_KEY_ALIAS.$flowId",
         unlockedDeviceRequired = true,
         userAuthenticationRequired = false,
     )
@@ -338,6 +381,7 @@ class KeyringSubkeyStore(
     companion object {
         const val SUBKEY_KEY_ALIAS = "org.kysecurity.messages.keyring_subkey.v1"
         const val PENDING_SEED_KEY_ALIAS = "org.kysecurity.messages.keyring_pending_seed.v1"
+        private const val TOMBSTONES = "tombstones"
         const val PENDING_SEED_FILENAME = "keyring-pending-seed.bin"
         const val PENDING_META_FILENAME = "keyring-pending-seed-meta.json"
         private const val AUTH_PROMPT_REASON = "Confirm your device lock to protect encryption keys, then try again."
