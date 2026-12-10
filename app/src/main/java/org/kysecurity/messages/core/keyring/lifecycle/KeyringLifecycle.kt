@@ -60,6 +60,8 @@ class KeyringLifecycle(
     private val scope: CoroutineScope,
     actorDispatcher: CoroutineDispatcher,
     private val workDispatcher: CoroutineDispatcher,
+    /** Hosts this build's manifest can receive the App Link callback on. Keyring works only there. */
+    private val callbackHosts: Set<String>,
     /** Routes whose 403 means the session itself was refused, not one resource. */
     private val sessionPaths: Set<String> = emptySet(),
     private val stagingEnabled: Boolean = false,
@@ -129,6 +131,12 @@ class KeyringLifecycle(
         }
         request.advert?.let { rememberAdvert(norm, it) }
         val advert = request.advert ?: adverts[norm]
+        if (KeyringOriginPolicy.hostOf(norm) !in callbackHosts) {
+            // The callback can only arrive on a declared host; say so instead of a dead-end flow.
+            if (!KeyringOriginPolicy.shouldUseKeyringFor(norm, advert, stagingEnabled)) return false
+            post(Event.Unsupported(norm))
+            return true
+        }
         val refetch = advert == null && !KeyringOriginPolicy.isPinnedHostedOrigin(norm, stagingEnabled)
         if (refetch && !request.isRetry) return false
         if (!refetch && !KeyringOriginPolicy.shouldUseKeyringFor(norm, advert, stagingEnabled)) return false
@@ -181,6 +189,10 @@ class KeyringLifecycle(
                 refreshCached()
             }
             is Event.Begin -> begin(event)
+            is Event.Unsupported -> {
+                bump()
+                setState(locked("This build can't use keyring sign-in with this server.", event.origin, allowRetry = false))
+            }
             is Event.Started -> started(event)
             is Event.Pick -> pick(event)
             Event.HostResumed -> {
@@ -218,6 +230,10 @@ class KeyringLifecycle(
             is Event.Policy -> {
                 event.apply()
                 bump("The device lock setting changed. Try again.")
+                if (_state.value is KeyringUiState.Ready) {
+                    // The cache is about to go: stop the app and ask for a sign-in under the new policy.
+                    setState(locked("The device lock setting changed. Sign in again to protect your encryption key with it.", session?.origin ?: ""))
+                }
                 vault.wipe()
                 refreshCached()
             }
@@ -259,7 +275,7 @@ class KeyringLifecycle(
         }
         if (req.browsers is BrowserSelection.InstallRequired) {
             bump()
-            setState(KeyringUiState.BrowserInstallRequired(req.browsers.candidates))
+            setState(KeyringUiState.BrowserInstallRequired(req.browsers.candidates, norm, req.fresh))
             return
         }
         if (!e.refetch && KeyringOriginPolicy.expectedIssuerFor(norm, e.advert, stagingEnabled).isNullOrBlank()) {
@@ -336,7 +352,7 @@ class KeyringLifecycle(
             }
             is BrowserSelection.InstallRequired -> {
                 clearFlow()
-                setState(KeyringUiState.BrowserInstallRequired(sel.candidates))
+                setState(KeyringUiState.BrowserInstallRequired(sel.candidates, e.flow.origin, e.flow.fresh))
             }
         }
     }
@@ -697,15 +713,13 @@ class KeyringLifecycle(
         if (severity == Severity.REVOKED) app.wipeLocalStores(last)
     }
 
+    /** Tier 1 for the latest session, even if a weaker tier already cleared it. */
     private fun signOutNow() {
-        val s = session
-        if (s == null) {
-            bump()
-            setState(KeyringUiState.Idle)
-            return
-        }
-        escalate(s.identity, Severity.REVOKED)
-        scope.launch(workDispatcher) { runCatching { server.logout(s.origin, s.token, s.pin) } }
+        val live = session
+        val s = live ?: lastSession
+        if (s != null) escalate(s.identity, Severity.REVOKED) else bump()
+        setState(KeyringUiState.Idle)
+        if (live != null) scope.launch(workDispatcher) { runCatching { server.logout(live.origin, live.token, live.pin) } }
     }
 
     // -- Profile refresh --
@@ -750,7 +764,7 @@ class KeyringLifecycle(
     private fun goReady(restored: Int) {
         val s = session ?: return setState(KeyringUiState.Idle)
         try {
-            app.publish(s)
+            app.prepare(s)
         } catch (x: Exception) {
             runCatching { app.unpublish() }
             setState(locked(x.message ?: "Could not open encrypted chat storage.", s.origin))
@@ -758,15 +772,18 @@ class KeyringLifecycle(
         }
         published = true
         _state.value = KeyringUiState.Ready(restored)
+        runCatching { app.publish() }
     }
 
-    /** Every state change goes through here, so leaving Ready always unpublishes first. */
+    /** Every state change goes through here, so leaving Ready always unpublishes. */
     private fun setState(next: KeyringUiState) {
-        if (next !is KeyringUiState.Ready && published) {
+        val leaving = next !is KeyringUiState.Ready && published
+        // State first: engine lookups check it, so the engine is unreachable before it closes.
+        _state.value = next
+        if (leaving) {
             published = false
             app.unpublish()
         }
-        _state.value = next
     }
 
     /**
@@ -895,6 +912,7 @@ class KeyringLifecycle(
     private sealed class Event {
         data object Init : Event()
         class Begin(val request: SignInRequest, val origin: String, val advert: KeyringAdvert?, val refetch: Boolean) : Event()
+        class Unsupported(val origin: String) : Event()
         class Started(val epoch: Long, val flow: PendingNativeFlow, val url: String, val request: SignInRequest) : Event()
         class Pick(val browser: AllowedBrowser, val launcher: BrowserLauncher) : Event()
         data object HostResumed : Event()

@@ -108,8 +108,14 @@ interface HostedAppPort {
      */
     suspend fun verify(session: HostedSession, scope: KeyringSubkeyScope, subkey: ByteArray, fence: WriteFence): VerifyOutcome
 
-    /** Opens the app's stores and engine, and starts sync and background work. Throws on failure. */
-    fun publish(session: HostedSession)
+    /**
+     * Opens the app's stores and builds its engine, invisible to the app until the lifecycle's
+     * state is Ready: every engine lookup checks that state. Throws on failure.
+     */
+    fun prepare(session: HostedSession)
+
+    /** Starts sync and background work. Called only after the state is Ready. */
+    fun publish()
 
     /** Closes the engine and stops all sync and background work; no write survives the return. */
     fun unpublish()

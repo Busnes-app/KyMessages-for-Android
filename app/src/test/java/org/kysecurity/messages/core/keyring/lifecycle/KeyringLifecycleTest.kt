@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -58,6 +59,7 @@ class KeyringLifecycleTest {
             scope = actorScope,
             actorDispatcher = d,
             workDispatcher = d,
+            callbackHosts = setOf("chat.example.test"),
             sessionPaths = setOf("/api/auth/me"),
             stagingEnabled = staging,
             clockMs = { nowMs },
@@ -361,6 +363,100 @@ class KeyringLifecycleTest {
         app.verifyGate = null
         signIn(lc)
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun engineIsInvisibleUntilReadyAndBackgroundWorkStartsOnlyAfter() = runTest {
+        val lc = lifecycle()
+        app.stateProbe = { lc.state.value }
+        // A concurrent observer: whenever the state reads Ready, the engine must already exist,
+        // and before Ready nothing may run in the background.
+        val seen = mutableListOf<Pair<KeyringUiState, Boolean>>()
+        val observer = launch { lc.state.collect { seen += it to app.backgroundRunning; assertTrue(it !is KeyringUiState.Ready || app.published != null) } }
+        signIn(lc)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals("the engine is prepared before Ready", listOf<KeyringUiState?>(KeyringUiState.Unlocking), app.prepareStates)
+        assertEquals("background work starts only after Ready", listOf<KeyringUiState?>(KeyringUiState.Ready(2)), app.publishStates)
+        assertTrue(seen.filter { it.first !is KeyringUiState.Ready }.none { it.second })
+        observer.cancel()
+    }
+
+    @Test
+    fun policyChangeFromReadyStopsTheAppAndLocks() = runTest {
+        val lc = lifecycle()
+        signIn(lc)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertTrue(app.backgroundRunning)
+
+        lc.changeDeviceLockPolicy {}
+        advanceUntilIdle()
+        val locked = lc.state.value as KeyringUiState.Locked
+        assertTrue(locked.allowRetry)
+        assertNull("engine closed", app.published)
+        assertFalse("sync and polling stopped", app.backgroundRunning)
+        assertNull("cache wiped", vault.active)
+        assertNotNull("the session stays; only the key needs a new sign-in", app.persisted)
+    }
+
+    @Test
+    fun signOutAfterExpiredOrUnknownStillWipesEverything() = runTest {
+        for (code in listOf("session_expired", null)) {
+            vault.seed()
+            app.store += "drafts"
+            app.wipedStores.clear()
+            val lc = lifecycle(restored = Fx.session("tok-$code"))
+            lc.reject("tok-$code", 401, code)
+            advanceUntilIdle()
+            assertNull(app.persisted)
+
+            lc.signOut()
+            advanceUntilIdle()
+            assertNull("sign-out after $code wipes the subkey", vault.active)
+            assertEquals("sign-out after $code wipes the stores", listOf("chat-u1"), app.wipedStores)
+            assertTrue(app.store.isEmpty())
+            assertEquals(KeyringUiState.Idle, lc.state.value)
+        }
+    }
+
+    @Test
+    fun customServerAdvertisingKeyringGetsAClearMessageNotADeadEnd() = runTest {
+        val lc = lifecycle()
+        assertTrue(lc.beginSignIn(request(origin = "https://chat.custom.example")))
+        advanceUntilIdle()
+        val locked = lc.state.value as KeyringUiState.Locked
+        assertTrue(locked.reason.contains("can't use keyring sign-in"))
+        assertFalse(locked.allowRetry)
+        assertEquals(0, server.startCount)
+
+        // A custom server that does not advertise keyring mode is simply not a keyring server.
+        assertFalse(lc.beginSignIn(request(origin = "https://plain.custom.example", advert = KeyringAdvert(false, "", ""))))
+    }
+
+    @Test
+    fun browserInstallRequiredKeepsWhatARetryNeeds() = runTest {
+        val lc = lifecycle()
+        val req = request(fresh = true)
+        assertTrue(
+            lc.beginSignIn(
+                SignInRequest(
+                    origin = req.origin,
+                    advert = req.advert,
+                    preflight = req.preflight,
+                    browsers = BrowserSelection.InstallRequired(emptyList()),
+                    fresh = true,
+                    launcher = req.launcher,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val waiting = lc.state.value as KeyringUiState.BrowserInstallRequired
+        assertEquals(Fx.ORIGIN, waiting.origin)
+        assertTrue(waiting.fresh)
+
+        // After installing one, the retry starts a fresh sign-in at the same server.
+        assertTrue(lc.beginSignIn(request(origin = waiting.origin, advert = null, fresh = waiting.fresh, isRetry = true)))
+        advanceUntilIdle()
+        assertTrue((lc.state.value as KeyringUiState.AwaitingBrowser).fresh)
     }
 
     // ---- Invariant 3: rejections are monotonic and never lost ----

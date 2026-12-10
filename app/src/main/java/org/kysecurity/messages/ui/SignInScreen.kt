@@ -386,6 +386,13 @@ fun SignInScreen(
                                         Text(stringResource(R.string.keyring_browser_install_action, candidate.displayName))
                                     }
                                 }
+                                Button(
+                                    onClick = { onRetryKeyringSignIn(ks.origin, ks.fresh) },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.keyring_try_again))
+                                }
                             }
                         }
                     }

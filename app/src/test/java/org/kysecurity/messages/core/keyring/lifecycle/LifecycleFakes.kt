@@ -7,6 +7,7 @@ import org.kysecurity.messages.core.keyring.CanonicalTranscript
 import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
 import java.net.URLEncoder
 
@@ -226,6 +227,11 @@ internal class FakeApp : HostedAppPort {
     val wipedStores = mutableListOf<String>()
     var published: HostedSession? = null
     var publishCount = 0
+    var backgroundRunning = false
+    /** Reads the lifecycle's state at each port call, to check the ordering around Ready. */
+    var stateProbe: () -> KeyringUiState? = { null }
+    val prepareStates = mutableListOf<KeyringUiState?>()
+    val publishStates = mutableListOf<KeyringUiState?>()
     var unpublishCount = 0
     var verifyCalls = 0
     var verifyGate: CompletableDeferred<Unit>? = null
@@ -265,14 +271,21 @@ internal class FakeApp : HostedAppPort {
         return outcome
     }
 
-    override fun publish(session: HostedSession) {
+    override fun prepare(session: HostedSession) {
         check(published == null) { "published twice" }
+        prepareStates += stateProbe()
         published = session
         publishCount++
     }
 
+    override fun publish() {
+        publishStates += stateProbe()
+        backgroundRunning = true
+    }
+
     override fun unpublish() {
         published = null
+        backgroundRunning = false
         unpublishCount++
     }
 

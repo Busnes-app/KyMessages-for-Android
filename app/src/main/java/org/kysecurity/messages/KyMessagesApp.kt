@@ -34,6 +34,7 @@ import org.kysecurity.messages.core.crypto.SetupIdentityResult
 import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.lifecycle.HostedAppPort
 import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
@@ -463,6 +464,7 @@ class KyMessagesApp : Application() {
             scope = appScope,
             actorDispatcher = Dispatchers.IO.limitedParallelism(1),
             workDispatcher = Dispatchers.IO,
+            callbackHosts = setOfNotNull(KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)),
             sessionPaths = SESSION_PATHS,
             stagingEnabled = BuildConfig.IS_STAGING,
         )
@@ -543,8 +545,11 @@ class KyMessagesApp : Application() {
             subkey = subkey,
         )
 
-        override fun publish(session: HostedSession) {
+        override fun prepare(session: HostedSession) {
             publishHostedEngine(session.toStoredAccount())
+        }
+
+        override fun publish() {
             UnreadPollScheduler.schedule(this@KyMessagesApp)
         }
 
@@ -640,6 +645,10 @@ class KyMessagesApp : Application() {
     private fun accountEngineKey(account: StoredAccount): String =
         "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
 
+    /** A hosted engine exists from just before Ready, but nothing may reach it until Ready. */
+    private fun hostedEngineVisible(account: StoredAccount): Boolean =
+        !account.hostedKeyring || keyring.state.value is KeyringUiState.Ready
+
     private fun cryptoLockFor(origin: String, userId: String): ReentrantLock =
         accountCryptoLocks.computeIfAbsent("$origin\n$userId") { ReentrantLock() }
 
@@ -648,12 +657,14 @@ class KyMessagesApp : Application() {
      * on a cache miss or whenever a hosted keyring account is not yet [KeyringUiState.Ready].
      */
     fun peekChatEngine(account: StoredAccount): ChatEngine? {
+        if (!hostedEngineVisible(account)) return null
         val key = accountEngineKey(account)
         val entry = cachedEngineEntry
         return if (entry != null && entry.first == key) entry.second else null
     }
 
     fun peekCallManager(account: StoredAccount): CallManager? {
+        if (!hostedEngineVisible(account)) return null
         val key = accountEngineKey(account)
         val entry = cachedCallManagerEntry
         return if (entry != null && entry.first == key) entry.second else null
@@ -666,7 +677,7 @@ class KyMessagesApp : Application() {
         }
         return engineInitLock.withLock {
             // Hosted: only for the engine the lifecycle published; unpublish closes both.
-            check(!account.hostedKeyring || cachedEngineEntry?.second === engine) {
+            check(!account.hostedKeyring || (hostedEngineVisible(account) && cachedEngineEntry?.second === engine)) {
                 "Hosted keyring must reach Ready before constructing CallManager."
             }
             val current = cachedCallManagerEntry
@@ -688,6 +699,7 @@ class KyMessagesApp : Application() {
      * lifecycle published at Ready; it never builds one.
      */
     fun chatEngineFor(account: StoredAccount): ChatEngine {
+        check(hostedEngineVisible(account)) { "Hosted keyring must reach Ready before using ChatEngine." }
         val key = accountEngineKey(account)
         cachedEngineEntry?.let { entry ->
             if (entry.first == key) return entry.second

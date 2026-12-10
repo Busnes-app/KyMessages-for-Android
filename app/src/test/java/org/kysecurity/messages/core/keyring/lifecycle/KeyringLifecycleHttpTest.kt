@@ -210,6 +210,7 @@ class KeyringLifecycleHttpTest {
         scope = scope,
         actorDispatcher = Dispatchers.IO.limitedParallelism(1),
         workDispatcher = Dispatchers.IO,
+        callbackHosts = setOf("127.0.0.1"),
         allowLoopbackHttp = true,
         clockMs = { nowMs },
     )

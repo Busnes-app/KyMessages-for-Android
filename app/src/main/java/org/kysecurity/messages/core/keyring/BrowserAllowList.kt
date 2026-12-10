@@ -83,6 +83,14 @@ object BrowserAllowList {
     }
 
     /**
+     * The signer digests to pin: the package's current signer set (`apkContentsSigners`).
+     * Rotation history lists the ORIGINAL certificate first and the current one last, so its
+     * first entry is never the signer to trust; it is used only if the signer set is empty.
+     */
+    fun currentSignerDigests(apkContentsSigners: List<String>, signingCertificateHistory: List<String>): List<String> =
+        apkContentsSigners.ifEmpty { listOfNotNull(signingCertificateHistory.lastOrNull()) }
+
+    /**
      * Pure browser selection policy (spec §2.2):
      * 1. If the user's default browser is in [installedAllowListed], return [BrowserSelection.Direct].
      * 2. Else if any allow-listed browser is installed, return [BrowserSelection.Picker].

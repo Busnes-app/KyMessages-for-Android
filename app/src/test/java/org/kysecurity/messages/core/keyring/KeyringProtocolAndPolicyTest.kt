@@ -282,6 +282,18 @@ class KeyringProtocolAndPolicyTest {
             ),
         )
 
+        // A rotated single signer: pin the CURRENT certificate, never the original.
+        val old = "AA".repeat(32)
+        val current = BrowserAllowList.CHROME_CERT_SHA256
+        val rotated = BrowserAllowList.currentSignerDigests(
+            apkContentsSigners = listOf(current),
+            signingCertificateHistory = listOf(old, current),
+        )
+        assertTrue(BrowserAllowList.verifySigners(rotated, false, chrome))
+        val pinsOnlyTheOriginal = chrome.copy(certSha256s = setOf(old))
+        assertFalse(BrowserAllowList.verifySigners(rotated, false, pinsOnlyTheOriginal))
+        assertEquals(listOf(current), BrowserAllowList.currentSignerDigests(emptyList(), listOf(old, current)))
+
         // Default browser listed -> Direct.
         val direct = BrowserAllowList.selectBrowser("org.mozilla.firefox", listOf(chrome, firefox), isPlayChannel = true)
         assertEquals(BrowserSelection.Direct(firefox), direct)

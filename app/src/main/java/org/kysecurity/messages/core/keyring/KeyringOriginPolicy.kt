@@ -60,6 +60,10 @@ object KeyringOriginPolicy {
         return if (stagingEnabled) norm == STAGING_CHAT_ORIGIN else norm == PROD_CHAT_ORIGIN
     }
 
+    /** The one host this build's manifest receives the keyring App Link callback on. */
+    fun callbackHost(stagingEnabled: Boolean): String? =
+        hostOf(if (stagingEnabled) STAGING_CHAT_ORIGIN else PROD_CHAT_ORIGIN)
+
     fun pinnedIssuerForOrigin(origin: String, stagingEnabled: Boolean = false): String? {
         val norm = normalizeOrigin(origin)
         return if (stagingEnabled) {

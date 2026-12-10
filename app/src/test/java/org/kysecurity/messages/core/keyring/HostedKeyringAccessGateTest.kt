@@ -37,7 +37,7 @@ class HostedKeyringAccessGateTest {
             KeyringUiState.UnverifiedBuild("https://chat.krotri.app", "chat.krotri.app"),
             KeyringUiState.LinkHandlingDisabled("https://chat.krotri.app", "chat.krotri.app", "org.kysecurity.messages"),
             KeyringUiState.BrowserPicker("https://chat.krotri.app", "https://id.krotri.app/oauth/authorize", emptyList()),
-            KeyringUiState.BrowserInstallRequired(emptyList()),
+            KeyringUiState.BrowserInstallRequired(emptyList(), "https://chat.krotri.app"),
         )
         for (state in lockedStates) {
             assertEquals(

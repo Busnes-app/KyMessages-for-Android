@@ -55,15 +55,10 @@ object CustomTabsBrowserResolver {
             return false
         }
         val signingInfo = pkgInfo.signingInfo ?: return false
-        val signers = if (signingInfo.hasMultipleSigners()) {
-            signingInfo.apkContentsSigners
-        } else {
-            signingInfo.signingCertificateHistory
-        }
-        if (signers.isNullOrEmpty()) return false
-        // When there is a single signer with rotation history, check the current (first) signer.
-        val toCheck = if (signingInfo.hasMultipleSigners()) signers.toList() else listOf(signers[0])
-        val digests = toCheck.map { sig -> sha256Hex(sig.toByteArray()) }
+        val digests = BrowserAllowList.currentSignerDigests(
+            apkContentsSigners = signingInfo.apkContentsSigners.orEmpty().map { sha256Hex(it.toByteArray()) },
+            signingCertificateHistory = signingInfo.signingCertificateHistory.orEmpty().map { sha256Hex(it.toByteArray()) },
+        )
         if (!BrowserAllowList.verifySigners(digests, signingInfo.hasMultipleSigners(), entry)) {
             return false
         }

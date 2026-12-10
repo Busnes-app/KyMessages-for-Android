@@ -81,9 +81,11 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         return outcome
     }
 
-    override fun publish(session: HostedSession) {
+    override fun prepare(session: HostedSession) {
         published = session
     }
+
+    override fun publish() = Unit
 
     override fun unpublish() {
         published = null
@@ -103,6 +105,8 @@ internal fun deviceLifecycle(api: AuthApi, vault: SubkeyVault, port: HostedAppPo
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         actorDispatcher = Dispatchers.IO.limitedParallelism(1),
         workDispatcher = Dispatchers.IO,
+        // Loopback test servers stand in for the declared callback host.
+        callbackHosts = setOf("127.0.0.1", "localhost"),
     )
 
 internal suspend fun KeyringLifecycle.awaitState(timeoutMs: Long = 10_000, pred: (KeyringUiState) -> Boolean): KeyringUiState =

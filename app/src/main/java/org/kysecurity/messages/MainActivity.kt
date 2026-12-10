@@ -893,7 +893,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        (application as? KyMessagesApp)?.keyring?.onHostActivityResumed()
+        val app = application as? KyMessagesApp ?: return
+        app.keyring.onHostActivityResumed()
+        // Back from installing a browser: try the same sign-in again.
+        (app.keyring.state.value as? KeyringUiState.BrowserInstallRequired)?.let { waiting ->
+            startKeyringSignIn(waiting.origin, settings = null, fresh = waiting.fresh, isRetry = true, pin = app.signInController.account.value?.pin)
+        }
     }
 
     override fun onPictureInPictureModeChanged(

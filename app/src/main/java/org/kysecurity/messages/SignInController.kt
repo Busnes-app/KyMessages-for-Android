@@ -312,6 +312,8 @@ class SignInController(
             hosted.signOut()
             return
         }
+        // No live session: a hosted one may still have left a subkey or stores after Tier 2/3.
+        if (previous == null) hosted?.signOut()
         _account.value = null
         if (previous?.authMode == AuthMode.DEMO) {
             clearDemoState()

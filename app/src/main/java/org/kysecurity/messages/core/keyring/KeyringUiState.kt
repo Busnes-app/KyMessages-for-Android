@@ -14,8 +14,11 @@ sealed class KeyringUiState {
         val browsers: List<AllowedBrowser>,
     ) : KeyringUiState()
 
+    /** No allow-listed browser is installed; [origin] and [fresh] let the user retry after installing one. */
     data class BrowserInstallRequired(
         val candidates: List<InstallCandidate>,
+        val origin: String,
+        val fresh: Boolean = false,
     ) : KeyringUiState()
 
     data class LinkHandlingDisabled(

@@ -241,6 +241,12 @@ fun KeyringLockScreen(
                                         Text(stringResource(R.string.keyring_browser_install_action, candidate.displayName))
                                     }
                                 }
+                                Button(
+                                    onClick = { onReauthenticate(keyringState.fresh) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.keyring_try_again))
+                                }
                             }
 
                             keyringState is KeyringUiState.Locked -> {
