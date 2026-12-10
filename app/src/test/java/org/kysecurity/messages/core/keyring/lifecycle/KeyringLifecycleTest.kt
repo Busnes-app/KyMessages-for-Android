@@ -410,6 +410,36 @@ class KeyringLifecycleTest {
         assertTrue("tok-new-4" in server.logouts)
     }
 
+    @Test
+    fun publishFailureLocksAndUnpublishesInsteadOfStayingReady() = runTest {
+        app.publishError = IllegalStateException("could not schedule background work")
+        val lc = lifecycle()
+        signIn(lc)
+        val locked = lc.state.value as KeyringUiState.Locked
+        assertTrue(locked.allowRetry)
+        assertTrue(locked.reason.contains("could not schedule"))
+        assertNull("the engine is closed again", app.published)
+
+        app.publishError = null
+        lc.unlock() // retry from the cache saved before the failure
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertTrue(app.backgroundRunning)
+    }
+
+    @Test
+    fun callbackThatFailsStillAnswersItsVerdict() = runTest {
+        val lc = lifecycle()
+        assertTrue(lc.beginSignIn(request()))
+        advanceUntilIdle()
+        vault.clearPendingError = java.io.IOException("disk gone")
+        val verdict = lc.deliverCallback(server.callback())
+        advanceUntilIdle()
+        assertTrue("the caller must never wait forever", verdict.isCompleted)
+        assertFalse(verdict.getCompleted())
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+    }
+
     // ---- Every epoch bump leaves a retryable state ----
 
     @Test

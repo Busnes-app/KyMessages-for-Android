@@ -141,6 +141,7 @@ internal class FakeVault : SubkeyVault {
     var loadStart: SubkeyLoadStart? = null
     var pending: PendingNativeFlow? = null
     var reconciled = 0
+    var clearPendingError: Exception? = null
 
     fun seed(scope: KeyringSubkeyScope = Fx.scope, subkey: ByteArray = Fx.subkey) {
         val owner = "seed-${++owners}"
@@ -210,6 +211,7 @@ internal class FakeVault : SubkeyVault {
         pending?.takeIf { nowMs <= it.expiresAtMs }?.let { it.copy(seed = it.seed.copyOf()) }
 
     override fun clearPendingFlow() {
+        clearPendingError?.let { throw it }
         pending = null
     }
 }
@@ -228,6 +230,7 @@ internal class FakeApp : HostedAppPort {
     var published: HostedSession? = null
     var publishCount = 0
     var backgroundRunning = false
+    var publishError: Exception? = null
     /** Reads the lifecycle's state at each port call, to check the ordering around Ready. */
     var stateProbe: () -> KeyringUiState? = { null }
     val prepareStates = mutableListOf<KeyringUiState?>()
@@ -279,6 +282,7 @@ internal class FakeApp : HostedAppPort {
     }
 
     override fun publish() {
+        publishError?.let { throw it }
         publishStates += stateProbe()
         backgroundRunning = true
     }

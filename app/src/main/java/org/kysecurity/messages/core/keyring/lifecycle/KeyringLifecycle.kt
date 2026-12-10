@@ -814,7 +814,12 @@ class KeyringLifecycle(
         }
         published = true
         _state.value = KeyringUiState.Ready(restored)
-        runCatching { app.publish() }
+        try {
+            app.publish()
+        } catch (x: Exception) {
+            // Ready without sync or background work is not Ready: close up and offer a retry.
+            setState(locked(x.message ?: "Could not start encrypted chat.", s.origin))
+        }
     }
 
     /** Every state change goes through here, so leaving Ready always unpublishes. */
@@ -864,7 +869,8 @@ class KeyringLifecycle(
         pendingFlow?.wipe()
         pendingFlow = null
         picker = null
-        vault.clearPendingFlow()
+        // Best effort: the seed in memory is already wiped, and an unreadable leftover expires.
+        runCatching { vault.clearPendingFlow() }
     }
 
     private fun activeFlow(): PendingNativeFlow? {
@@ -922,6 +928,7 @@ class KeyringLifecycle(
     private fun dispose(e: Event) {
         when (e) {
             is Event.Started -> e.flow.wipe()
+            is Event.Callback -> e.accepted.complete(false)
             is Event.Handoff -> {
                 e.subkey.fill(0)
                 logout(e.session)
