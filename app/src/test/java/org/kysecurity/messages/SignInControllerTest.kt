@@ -63,6 +63,12 @@ class SignInControllerTest {
     private var settingsKeyring = false
     @Volatile
     private var settingsAppUrl: String? = null
+    @Volatile
+    private var settingsDown = false
+    @Volatile
+    private var settingsEntered: CountDownLatch? = null
+    @Volatile
+    private var settingsRelease: CountDownLatch? = null
 
     /** The device's memory of keyring origins, shared across "restarts" within one test. */
     private val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
@@ -120,6 +126,14 @@ class SignInControllerTest {
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/settings") { ex ->
+            settingsEntered?.countDown()
+            settingsRelease?.await(5, TimeUnit.SECONDS)
+            if (settingsDown) {
+                val err = """{"error":"down"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(503, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
             val body = (
                 if (settingsKeyring) {
                     """{"app_name":"Custom","app_url":"${settingsAppUrl ?: origin}","sign_in_mode":"hosted","sso_enabled":true,"keyring":{"issuer":"https://id.custom.example","client_id":"kymessages","redirect_uri":"x"}}"""
@@ -499,6 +513,45 @@ class SignInControllerTest {
         settingsKeyring = true
         val (_, owner) = start(api, first.account.value!!)
         assertTrue("re-checked at start and handed to the lifecycle", owner.adopted.single().hostedKeyring)
+    }
+
+    @Test
+    fun aRestoredClassifiedSessionOpensNothingUntilThisStartsCheckSucceeds() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsKeyring = false
+        settingsEntered = CountDownLatch(1)
+        settingsRelease = CountDownLatch(1)
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { account("tok-a", hosted = false).copy(keyringClassified = true) },
+                saveSession = {},
+                clearSession = {},
+                hosted = RecordingOwner(),
+                advertisesKeyring = classifier(api),
+                ioDispatcher = Dispatchers.IO,
+                scope = ioScope,
+            )
+            assertFalse("the stored flag is not trusted before this start's check", controller.account.value!!.keyringClassified)
+            assertTrue(settingsEntered!!.await(5, TimeUnit.SECONDS))
+            assertFalse("still closed while the check is slow", controller.account.value!!.keyringClassified)
+            settingsRelease!!.countDown()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (controller.account.value?.keyringClassified != true && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            assertTrue("open once the check succeeds", controller.account.value!!.keyringClassified)
+        } finally {
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aRestoredClassifiedSessionStaysClosedWhenSettingsAreDown() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsDown = true
+        val (controller, owner) = start(api, account("tok-a", hosted = false).copy(keyringClassified = true))
+        assertFalse(controller.account.value!!.keyringClassified)
+        assertTrue(owner.adopted.isEmpty())
     }
 
     @Test

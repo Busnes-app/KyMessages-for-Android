@@ -645,7 +645,8 @@ class KyMessagesApp : Application() {
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
             val active = signInController.account.value
-                ?: sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING)?.takeIf { !it.hostedKeyring }
+                // Straight from disk: never trusted as classified, so it can't open an engine here.
+                ?: sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING)?.takeIf { !it.hostedKeyring }?.copy(keyringClassified = false)
             if (active == null || active.authMode == AuthMode.DEMO) {
                 if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
                 return@launch

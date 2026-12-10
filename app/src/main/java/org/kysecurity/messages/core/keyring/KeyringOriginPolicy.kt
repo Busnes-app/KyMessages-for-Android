@@ -47,7 +47,23 @@ object KeyringOriginPolicy {
     const val DOMAIN_STATE_SELECTED = 1
     const val DOMAIN_STATE_VERIFIED = 2
 
-    fun normalizeOrigin(origin: String): String = origin.trim().trimEnd('/').lowercase()
+    /**
+     * The one canonical origin form, used for every origin comparison and key: `scheme://host[:port]`
+     * with scheme and host lowercased, a default port (443 for https, 80 for http) dropped, and any
+     * path or trailing slash removed. Unparsable input falls back to a trimmed, lowercased string.
+     */
+    fun normalizeOrigin(origin: String): String {
+        val trimmed = origin.trim()
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase()
+        val host = uri?.host?.lowercase()
+        if (scheme == null || host == null) return trimmed.trimEnd('/').lowercase()
+        val port = when {
+            uri.port == -1 || (scheme == "https" && uri.port == 443) || (scheme == "http" && uri.port == 80) -> ""
+            else -> ":${uri.port}"
+        }
+        return "$scheme://$host$port"
+    }
 
     fun isProductionOriginBlockedInStaging(origin: String, stagingEnabled: Boolean): Boolean {
         if (!stagingEnabled) return false

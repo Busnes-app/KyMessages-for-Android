@@ -2,7 +2,6 @@ package org.kysecurity.messages.keyring
 
 import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
-import java.net.URI
 
 /** Every origin this device has ever seen in keyring mode. It only grows. */
 interface KeyringOriginMemory {
@@ -29,17 +28,9 @@ class KeyringClassifier(
     fun classify(origin: String, pin: String?): Boolean? {
         if (KeyringOriginPolicy.isPinnedHostedOrigin(origin, stagingEnabled) || memory.isKeyring(origin)) return true
         val settings = runCatching { fetchSettings(origin, pin) }.getOrNull() ?: return null
-        if (settings.appUrl.isNotBlank() && originOf(settings.appUrl) != originOf(origin)) return null
+        if (settings.appUrl.isNotBlank() && KeyringOriginPolicy.normalizeOrigin(settings.appUrl) != KeyringOriginPolicy.normalizeOrigin(origin)) return null
         val keyring = KeyringOriginPolicy.shouldUseKeyring(origin, settings, stagingEnabled)
         if (keyring) memory.remember(origin)
         return keyring
     }
-
-    private fun originOf(url: String): String? = runCatching {
-        val u = URI(url.trim())
-        val scheme = u.scheme?.lowercase() ?: return null
-        val host = u.host?.lowercase() ?: return null
-        val port = if (u.port == -1 || (scheme == "https" && u.port == 443) || (scheme == "http" && u.port == 80)) "" else ":${u.port}"
-        "$scheme://$host$port"
-    }.getOrNull()
 }

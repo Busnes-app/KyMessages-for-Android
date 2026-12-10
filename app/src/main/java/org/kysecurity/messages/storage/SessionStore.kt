@@ -157,8 +157,12 @@ class PreferencesStore(context: Context) {
 
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
-        override fun isKeyring(origin: String): Boolean =
-            org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin) in prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+        // Stored entries are canonicalized on read too, so an entry saved in an older form still matches.
+        override fun isKeyring(origin: String): Boolean {
+            val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
+            return prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+                .any { org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(it) == norm }
+        }
 
         override fun remember(origin: String) {
             val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)

@@ -434,6 +434,33 @@ class KeyringLockGateInstrumentedTest {
     }
 
     @Test
+    fun demoModeOpensOfflineAndNeverGetsARealEngine() {
+        // Store-reviewer path: the offline demo renders from its local session, with no settings
+        // check, and a DEMO account can't be used to get a real engine past the classification gate.
+        val demo = StoredAccount(
+            origin = org.kysecurity.messages.core.chat.DemoChat.DEMO_ORIGIN,
+            pin = null,
+            authMode = AuthMode.DEMO,
+            userId = org.kysecurity.messages.core.chat.DemoChat.DEMO_USER_ID,
+            username = "demo",
+            displayName = "Demo",
+            role = "user",
+            orgId = "",
+            sessionToken = "",
+            deviceName = "TestDevice",
+        )
+        installHarness(demo, StaticVault(SubkeyLoadStart.Missing, hasCached = false))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val texts = awaitComposeTexts(scenario, requiredText = "product-design", timeoutMs = 20_000L)
+            assertTrue("the demo must open offline; saw $texts", texts.any { it.contains("product-design") })
+            assertFalse(texts.any { it.contains("Checking whether this server needs keyring sign-in") })
+            assertNull("a demo account never gets a real engine", app.peekChatEngine(demo))
+            assertTrue(runCatching { app.chatEngineFor(demo) }.isFailure)
+            assertEquals("the demo makes no server calls", emptyList<String>(), forbiddenApiHits.toList())
+        }
+    }
+
+    @Test
     fun realKeyringSubkeyStoreWipeDuringSuspendedLoadAndSaveLeavesNoArtifacts() = runBlocking {
         val km = app.getSystemService(KeyguardManager::class.java)
         assertFalse(

@@ -67,7 +67,11 @@ class SignInController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) {
-    private val _account = MutableStateFlow(loadSession())
+    // A restored ordinary session is unclassified until this start's check succeeds: a stored
+    // "classified" flag is never trusted on its own, so no engine opens before the check.
+    private val _account = MutableStateFlow(
+        loadSession()?.let { if (!it.hostedKeyring && it.authMode != AuthMode.DEMO) it.copy(keyringClassified = false) else it },
+    )
     val account: StateFlow<StoredAccount?> = _account.asStateFlow()
 
     private val _busy = MutableStateFlow(false)
