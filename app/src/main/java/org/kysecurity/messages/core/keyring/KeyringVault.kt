@@ -48,8 +48,8 @@ sealed class SubkeyLoadResult {
  * hardware-backed on Android (`KeyringSubkeyStore`).
  */
 interface KeyringVault {
-    fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray)
-    fun loadSubkey(expectedIssuer: String, expectedOrgId: String, expectedUserId: String, expectedClientId: String): SubkeyLoadResult
+    suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray)
+    suspend fun loadSubkey(expectedIssuer: String, expectedOrgId: String, expectedUserId: String, expectedClientId: String): SubkeyLoadResult
     fun hasCachedSubkey(): Boolean
     fun wipeSubkey()
 

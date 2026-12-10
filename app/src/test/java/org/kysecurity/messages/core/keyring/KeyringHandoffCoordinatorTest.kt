@@ -41,7 +41,7 @@ class KeyringHandoffCoordinatorTest {
         var saveFailure: Throwable? = null
         var wipeCount = 0
 
-        override fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) {
+        override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) {
             saveFailure?.let { throw it }
             if (remainingSaveAuthFailures > 0) {
                 remainingSaveAuthFailures -= 1
@@ -51,7 +51,7 @@ class KeyringHandoffCoordinatorTest {
             savedSubkey = subkey.copyOf()
         }
 
-        override fun loadSubkey(
+        override suspend fun loadSubkey(
             expectedIssuer: String,
             expectedOrgId: String,
             expectedUserId: String,
@@ -485,19 +485,15 @@ class KeyringHandoffCoordinatorTest {
     }
 
     @Test
-    fun deviceLockAuthPromptRetriesSaveAndLoadWithoutWipingSubkey() = runBlocking {
-        // 1) saveSubkey throws KeyringUserAuthRequiredException, prompt succeeds -> retries once and reaches Ready.
+    fun deviceLockAuthPromptTransitionsToLockedWithoutCrashOrWipeAndRetriesCleanly() = runBlocking {
+        // 1) saveSubkey throws KeyringUserAuthRequiredException (CryptoObject prompt declined/unavailable)
+        //    -> transitions cleanly to Locked(requiresDeviceAuth=true), never crashes or sticks on Exchanging.
         vault.remainingSaveAuthFailures = 1
-        var promptCalls = 0
         val coord = KeyringHandoffCoordinator(
             authApi = api,
             vault = vault,
             allowLoopbackHttp = true,
             clockMs = { nowMs },
-            requestDeviceUnlock = {
-                promptCalls += 1
-                true
-            },
             onCommitSession = {},
             onUnlockCrypto = { _, _, _ -> 1 },
         )
@@ -512,11 +508,29 @@ class KeyringHandoffCoordinatorTest {
         )
         awaitState(coord) { it is KeyringUiState.AwaitingBrowser }
         coord.deliverCallback(sealPacketForCurrentStart())
+        val authLocked = awaitState(coord) { it is KeyringUiState.Locked } as KeyringUiState.Locked
+        assertTrue(authLocked.requiresDeviceAuth)
+        assertEquals(origin, authLocked.origin)
+        assertTrue(authLocked.allowRetry)
+
+        // 2) Retry sign-in when CryptoObject auth succeeds -> reaches Ready and caches subkey.
+        assertTrue(
+            coord.beginSignIn(
+                origin = authLocked.origin!!,
+                settings = null,
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                isRetry = true,
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        awaitState(coord) { it is KeyringUiState.AwaitingBrowser }
+        coord.deliverCallback(sealPacketForCurrentStart())
         assertEquals(KeyringUiState.Ready(1), awaitState(coord) { it is KeyringUiState.Ready })
-        assertEquals(1, promptCalls)
         assertTrue(vault.hasCachedSubkey())
 
-        // 2) loadSubkey returns AuthenticationRequired and user cancels prompt -> Locked(requiresDeviceAuth=true) WITHOUT wiping!
+        // 3) loadSubkey returns AuthenticationRequired (CryptoObject prompt declined/unavailable)
+        //    -> Locked(requiresDeviceAuth=true) WITHOUT wiping the cached subkey!
         val session = SignedInSession(
             origin = origin,
             pin = null,
@@ -527,15 +541,7 @@ class KeyringHandoffCoordinatorTest {
         )
         vault.simulateAuthRequiredOnLoad = true
         val wipeBefore = vault.wipeCount
-        val decliningCoord = KeyringHandoffCoordinator(
-            authApi = api,
-            vault = vault,
-            allowLoopbackHttp = true,
-            requestDeviceUnlock = { false },
-            onCommitSession = {},
-            onUnlockCrypto = { _, _, _ -> 2 },
-        )
-        val locked = decliningCoord.unlockFromCache(
+        val locked = coord.unlockFromCache(
             session,
             issuerOrigin,
             "kyid-org-9",
@@ -549,19 +555,9 @@ class KeyringHandoffCoordinatorTest {
         assertEquals("AuthenticationRequired must NOT wipe cached subkey", wipeBefore, vault.wipeCount)
         assertTrue(vault.hasCachedSubkey())
 
-        // 3) When user completes the prompt, unlockFromCache retries once and returns Ready.
-        val unlockingCoord = KeyringHandoffCoordinator(
-            authApi = api,
-            vault = vault,
-            allowLoopbackHttp = true,
-            requestDeviceUnlock = {
-                vault.simulateAuthRequiredOnLoad = false
-                true
-            },
-            onCommitSession = {},
-            onUnlockCrypto = { _, _, _ -> 2 },
-        )
-        val unlocked = unlockingCoord.unlockFromCache(
+        // 4) Subsequent unlockFromCache retry when CryptoObject prompt succeeds -> Ready.
+        vault.simulateAuthRequiredOnLoad = false
+        val unlocked = coord.unlockFromCache(
             session,
             issuerOrigin,
             "kyid-org-9",
@@ -569,7 +565,7 @@ class KeyringHandoffCoordinatorTest {
             "kymessages",
             unverifiedBuild = false,
         )
-        assertEquals(KeyringUiState.Ready(2), unlocked)
+        assertEquals(KeyringUiState.Ready(1), unlocked)
     }
 
     @Test

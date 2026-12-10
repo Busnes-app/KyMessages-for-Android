@@ -425,19 +425,22 @@ class KyMessagesApp : Application() {
         keyringSubkeyStore = KeyringSubkeyStore(
             context = this,
             requireDeviceLockProvider = { preferencesStore.requireDeviceLockForKeyring() },
+            authenticateCipher = { cipher, aad, input ->
+                val activity = activeActivityRef.get() ?: return@KeyringSubkeyStore null
+                DeviceLockAuthenticator.authenticateAndDoFinal(
+                    activity = activity,
+                    title = getString(R.string.keyring_device_lock_prompt_title),
+                    subtitle = getString(R.string.keyring_device_lock_prompt_subtitle),
+                    cipher = cipher,
+                    aad = aad,
+                    input = input,
+                )
+            },
         )
         keyringCoordinator = KeyringHandoffCoordinator(
             authApi = authApi,
             vault = keyringSubkeyStore,
             stagingEnabled = BuildConfig.IS_STAGING,
-            requestDeviceUnlock = {
-                val activity = activeActivityRef.get() ?: return@KeyringHandoffCoordinator false
-                DeviceLockAuthenticator.authenticate(
-                    activity = activity,
-                    title = getString(R.string.keyring_device_lock_prompt_title),
-                    subtitle = getString(R.string.keyring_device_lock_prompt_subtitle),
-                )
-            },
             onCommitSession = { commit ->
                 signInController.commitKeyringSession(commit)
             },

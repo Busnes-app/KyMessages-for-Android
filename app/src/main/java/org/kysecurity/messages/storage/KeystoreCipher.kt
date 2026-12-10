@@ -20,11 +20,25 @@ class KeystoreCipher(
     private val userAuthenticationRequired: Boolean = false,
 ) {
     fun seal(plaintext: ByteArray, aad: ByteArray): ByteArray {
+        val cipher = initEncryptCipher()
+        return finishSeal(cipher, plaintext, aad)
+    }
+
+    fun initEncryptCipher(): Cipher {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        return cipher
+    }
+
+    fun finishSeal(cipher: Cipher, plaintext: ByteArray, aad: ByteArray): ByteArray {
         cipher.updateAAD(aad)
         val iv = cipher.iv
         val ciphertext = cipher.doFinal(plaintext)
+        return packSealed(iv, ciphertext)
+    }
+
+    fun packSealed(iv: ByteArray, ciphertext: ByteArray): ByteArray {
+        require(iv.size == IV_BYTES) { "Invalid IV length" }
         return ByteBuffer.allocate(1 + iv.size + ciphertext.size)
             .put(iv.size.toByte())
             .put(iv)
@@ -33,6 +47,12 @@ class KeystoreCipher(
     }
 
     fun open(sealed: ByteArray, aad: ByteArray): ByteArray {
+        val (cipher, ciphertext) = initDecryptCipher(sealed)
+        cipher.updateAAD(aad)
+        return cipher.doFinal(ciphertext)
+    }
+
+    fun initDecryptCipher(sealed: ByteArray): Pair<Cipher, ByteArray> {
         require(sealed.size > 1 + IV_BYTES + TAG_BYTES) { "Sealed blob truncated" }
         val ivLen = sealed[0].toInt() and 0xFF
         require(ivLen == IV_BYTES && sealed.size > 1 + ivLen + TAG_BYTES) { "Invalid IV length" }
@@ -41,8 +61,7 @@ class KeystoreCipher(
         val key = existingKey() ?: error("Keystore key missing")
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, iv))
-        cipher.updateAAD(aad)
-        return cipher.doFinal(ciphertext)
+        return cipher to ciphertext
     }
 
     fun hasKey(): Boolean {
@@ -85,7 +104,7 @@ class KeystoreCipher(
         if (userAuthenticationRequired) {
             builder.setUserAuthenticationRequired(true)
             builder.setUserAuthenticationParameters(
-                USER_AUTH_VALIDITY_SECONDS,
+                0,
                 KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL,
             )
         }
@@ -100,6 +119,5 @@ class KeystoreCipher(
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val IV_BYTES = 12
         private const val TAG_BYTES = 16
-        const val USER_AUTH_VALIDITY_SECONDS = 30
     }
 }

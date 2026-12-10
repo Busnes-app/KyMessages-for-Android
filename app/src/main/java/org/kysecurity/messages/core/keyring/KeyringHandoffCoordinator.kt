@@ -121,7 +121,6 @@ class KeyringHandoffCoordinator(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope? = null,
-    private val requestDeviceUnlock: (suspend () -> Boolean)? = null,
     private val onCommitSession: (KeyringSessionCommit) -> Unit,
     private val onUnlockCrypto: suspend (SignedInSession, KeyringSubkeyScope, ByteArray) -> Int,
 ) {
@@ -535,9 +534,10 @@ class KeyringHandoffCoordinator(
      * relaunch. Zeroes the unwrapped subkey in `finally`. Never regenerates an existing account
      * identity and never falls back to a passphrase prompt on invalidation.
      *
-     * When D1 "Require device lock" is enabled and Keystore returns
-     * [SubkeyLoadResult.AuthenticationRequired], invokes [requestDeviceUnlock] (if provided) and
-     * retries once WITHOUT wiping the cached subkey.
+     * When D1 "Require device lock" is enabled and [KeyringVault.loadSubkey] returns
+     * [SubkeyLoadResult.AuthenticationRequired] (for example when the `BiometricPrompt.CryptoObject`
+     * prompt is dismissed or no Activity is active), transitions to
+     * `Locked(requiresDeviceAuth = true)` WITHOUT wiping the cached subkey.
      */
     suspend fun unlockFromCache(
         session: SignedInSession,
@@ -561,15 +561,7 @@ class KeyringHandoffCoordinator(
             _state.value = locked
             return locked
         }
-        var loaded = vault.loadSubkey(issuer, orgId, subject, clientId)
-        val unlockPrompt = requestDeviceUnlock
-        if (loaded is SubkeyLoadResult.AuthenticationRequired && unlockPrompt != null) {
-            val authed = runCatching { unlockPrompt() }.getOrDefault(false)
-            if (authed) {
-                loaded = vault.loadSubkey(issuer, orgId, subject, clientId)
-            }
-        }
-        return when (loaded) {
+        return when (val loaded = vault.loadSubkey(issuer, orgId, subject, clientId)) {
             is SubkeyLoadResult.Loaded -> {
                 try {
                     val restored = onUnlockCrypto(session, loaded.scope, loaded.subkey)
@@ -825,32 +817,15 @@ class KeyringHandoffCoordinator(
             )
             try {
                 vault.saveSubkey(keyScope, subkey)
-            } catch (_: KeyringUserAuthRequiredException) {
-                val authed = requestDeviceUnlock?.let {
-                    runCatching { it.invoke() }.getOrDefault(false)
-                } == true
-                if (!authed) {
-                    _state.value = KeyringUiState.Locked(
-                        reason = "Confirm your device lock to protect encryption keys, then try again.",
-                        origin = flow.origin,
-                        host = host,
-                        allowRetry = true,
-                        requiresDeviceAuth = true,
-                    )
-                    return
-                }
-                try {
-                    vault.saveSubkey(keyScope, subkey)
-                } catch (retryErr: Exception) {
-                    _state.value = KeyringUiState.Locked(
-                        reason = retryErr.message ?: "Could not save encryption key after device unlock.",
-                        origin = flow.origin,
-                        host = host,
-                        allowRetry = true,
-                        requiresDeviceAuth = retryErr is KeyringUserAuthRequiredException,
-                    )
-                    return
-                }
+            } catch (e: KeyringUserAuthRequiredException) {
+                _state.value = KeyringUiState.Locked(
+                    reason = e.message ?: "Confirm your device lock to protect encryption keys, then try again.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                    requiresDeviceAuth = true,
+                )
+                return
             } catch (e: Exception) {
                 _state.value = KeyringUiState.Locked(
                     reason = e.message ?: "Could not save encryption key to device security hardware.",

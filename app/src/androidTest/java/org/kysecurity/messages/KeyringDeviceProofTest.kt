@@ -3,6 +3,7 @@ package org.kysecurity.messages
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -78,7 +79,7 @@ class KeyringDeviceProofTest {
     }
 
     @Test
-    fun keystoreSubkeyStoreRoundTripsInNoBackupFilesDirAndWipesOnScopeMismatch() {
+    fun keystoreSubkeyStoreRoundTripsInNoBackupFilesDirAndWipesOnScopeMismatch() = runBlocking {
         val scope = KeyringSubkeyScope(
             issuer = "https://id.staging.krotri.app",
             orgId = "org-device-1",
@@ -338,7 +339,18 @@ class KeyringDeviceProofTest {
 
     @Test
     fun deviceLockKeyringEndToEndEndsInReadyOrLockedWithoutCrashOrWipe() = runBlocking {
-        val deviceLockStore = KeyringSubkeyStore(context, requireDeviceLockProvider = { true })
+        val sealCryptoObjectAccepted = AtomicBoolean(false)
+        val deviceLockStore = KeyringSubkeyStore(
+            context = context,
+            requireDeviceLockProvider = { true },
+            authenticateCipher = { cipher, _, _ ->
+                // Prove Android platform BiometricPrompt.CryptoObject accepts the timeout-0 Keystore cipher.
+                assertNotNull(BiometricPrompt.CryptoObject(cipher).cipher)
+                sealCryptoObjectAccepted.set(true)
+                // Simulate user cancelling or headless environment with no biometric tap.
+                null
+            },
+        )
         deviceLockStore.wipeSubkey()
         deviceLockStore.clearPendingFlow()
 
@@ -438,12 +450,11 @@ class KeyringDeviceProofTest {
 
         try {
             val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
-            var committedSession: org.kysecurity.messages.core.SignedInSession? = null
             val coord = KeyringHandoffCoordinator(
                 authApi = api,
                 vault = deviceLockStore,
                 allowLoopbackHttp = true,
-                onCommitSession = { commit -> committedSession = commit.session },
+                onCommitSession = {},
                 onUnlockCrypto = { _, _, _ -> 1 },
             )
             val settings = ServerSettings(
@@ -502,30 +513,77 @@ class KeyringDeviceProofTest {
                 }
             }
             val terminal = coord.state.value
-            assertTrue(
-                "D1 flow must end cleanly in Ready or Locked without crashing or sticking in Exchanging; got $terminal",
-                terminal is KeyringUiState.Ready || terminal is KeyringUiState.Locked,
-            )
-
-            // If sealed during the device-unlock validity window (Ready), verify unlockFromCache
-            // returns Ready or Locked and NEVER wipes the cached subkey.
-            if (terminal is KeyringUiState.Ready) {
-                assertTrue(deviceLockStore.hasCachedSubkey())
-                val session = committedSession!!
-                val nextState = coord.unlockFromCache(
-                    session = session,
-                    issuer = origin,
-                    orgId = "kyid-org-lock",
-                    subject = "kyid-sub-lock",
-                    clientId = "kymessages",
-                    unverifiedBuild = false,
+            if (km?.isDeviceSecure == true) {
+                assertTrue(
+                    "D1 CryptoObject flow must end cleanly in Locked(requiresDeviceAuth=true) without crashing or sticking in Exchanging; got $terminal",
+                    terminal is KeyringUiState.Locked && terminal.requiresDeviceAuth,
                 )
                 assertTrue(
-                    "unlockFromCache under D1 must end in Ready or Locked; got $nextState",
-                    nextState is KeyringUiState.Ready || nextState is KeyringUiState.Locked,
+                    "D1 saveSubkey must initialize a real timeout-0 Keystore cipher accepted by BiometricPrompt.CryptoObject",
+                    sealCryptoObjectAccepted.get(),
                 )
-                assertTrue("unlockFromCache under D1 must NOT wipe cached subkey", deviceLockStore.hasCachedSubkey())
+            } else {
+                assertTrue(
+                    "D1 flow on device without lock screen must fail closed cleanly to Locked; got $terminal",
+                    terminal is KeyringUiState.Locked,
+                )
             }
+
+            // Also prove that when a cached subkey exists on disk and D1 CryptoObject auth is
+            // declined on unlockFromCache, the coordinator returns Locked(requiresDeviceAuth=true)
+            // and NEVER wipes the cached subkey.
+            deviceLockStore.wipeSubkey()
+            val plainStore = KeyringSubkeyStore(context, requireDeviceLockProvider = { false })
+            val testScope = KeyringSubkeyScope(
+                issuer = origin,
+                orgId = "kyid-org-lock",
+                userId = "kyid-sub-lock",
+                clientId = "kymessages",
+                keyringVersion = keyringVersion,
+                keyVersion = 1,
+            )
+            plainStore.saveSubkey(testScope, subkey)
+            assertTrue(plainStore.hasCachedSubkey())
+
+            val loadCryptoObjectAccepted = AtomicBoolean(false)
+            val lockedLoadStore = KeyringSubkeyStore(
+                context = context,
+                requireDeviceLockProvider = { true },
+                authenticateCipher = { cipher, _, _ ->
+                    assertNotNull(BiometricPrompt.CryptoObject(cipher).cipher)
+                    loadCryptoObjectAccepted.set(true)
+                    null
+                },
+            )
+            val loadCoord = KeyringHandoffCoordinator(
+                authApi = api,
+                vault = lockedLoadStore,
+                allowLoopbackHttp = true,
+                onCommitSession = {},
+                onUnlockCrypto = { _, _, _ -> 1 },
+            )
+            val session = org.kysecurity.messages.core.SignedInSession(
+                origin = origin,
+                pin = null,
+                sessionToken = "device-lock-bearer-tok",
+                user = org.kysecurity.messages.core.AccountProfile("u-lock-1", "alice", "Alice", "user", "org-lock-1"),
+                deviceName = "Android",
+                paired = false,
+            )
+            val nextState = loadCoord.unlockFromCache(
+                session = session,
+                issuer = origin,
+                orgId = "kyid-org-lock",
+                subject = "kyid-sub-lock",
+                clientId = "kymessages",
+                unverifiedBuild = false,
+            )
+            assertTrue(
+                "unlockFromCache under declined D1 CryptoObject must return Locked(requiresDeviceAuth=true); got $nextState",
+                nextState is KeyringUiState.Locked && nextState.requiresDeviceAuth,
+            )
+            assertTrue(loadCryptoObjectAccepted.get())
+            assertTrue("unlockFromCache under D1 must NOT wipe cached subkey", lockedLoadStore.hasCachedSubkey())
         } finally {
             running.set(false)
             runCatching { ss.close() }
