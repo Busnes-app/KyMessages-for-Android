@@ -2,9 +2,11 @@ package org.kysecurity.messages.storage
 
 import android.content.Context
 import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.UserNotAuthenticatedException
 import org.json.JSONObject
 import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
 import org.kysecurity.messages.core.keyring.KeyringVault
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
 import org.kysecurity.messages.core.keyring.SubkeyLoadResult
@@ -12,6 +14,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import javax.crypto.AEADBadTagException
 
 /**
  * Hardware-backed Android Keystore storage for the 32-byte keyring subkey and transient
@@ -53,7 +56,22 @@ class KeyringSubkeyStore(
         require(subkey.size == KeyringProtocol.SUBKEY_BYTES) { "Subkey must be 32 bytes." }
         val cipher = subkeyCipher()
         val aad = scope.aad(context.packageName)
-        val inner = cipher.seal(subkey, aad)
+        val inner = try {
+            cipher.seal(subkey, aad)
+        } catch (e: UserNotAuthenticatedException) {
+            throw KeyringUserAuthRequiredException(
+                "Device unlock confirmation is required to protect your encryption key.",
+                e,
+            )
+        } catch (e: Exception) {
+            if (isDeviceAuthOrLockError(e)) {
+                throw KeyringUserAuthRequiredException(
+                    "Device unlock confirmation is required to protect your encryption key.",
+                    e,
+                )
+            }
+            throw e
+        }
         // Format: 0x01 || iv[12] || ct[32] || tag[16] (inner is ivLen[1](=12) || iv[12] || ct || tag)
         val wire = ByteBuffer.allocate(1 + (inner.size - 1))
             .put(RECORD_VERSION)
@@ -123,11 +141,18 @@ class KeyringSubkeyStore(
         } catch (_: KeyPermanentlyInvalidatedException) {
             wipeSubkey()
             SubkeyLoadResult.Invalidated
-        } catch (_: Exception) {
-            if (!subkeyCipher().hasKey()) {
-                wipeSubkey()
-                SubkeyLoadResult.Invalidated
+        } catch (_: AEADBadTagException) {
+            wipeSubkey()
+            SubkeyLoadResult.Invalidated
+        } catch (_: UserNotAuthenticatedException) {
+            // Do NOT wipe: the D1 auth window expired or device needs biometric/PIN confirmation.
+            SubkeyLoadResult.AuthenticationRequired
+        } catch (e: Exception) {
+            if (isDeviceAuthOrLockError(e) && runCatching { subkeyCipher().hasKey() }.getOrDefault(false)) {
+                // Device is locked or needs fresh user auth; preserve cached subkey for prompt/retry.
+                SubkeyLoadResult.AuthenticationRequired
             } else {
+                wipeSubkey()
                 SubkeyLoadResult.Invalidated
             }
         }
@@ -229,6 +254,22 @@ class KeyringSubkeyStore(
     override fun clearPendingFlow() {
         pendingFile.delete()
         pendingMetaFile.delete()
+    }
+
+    private fun isDeviceAuthOrLockError(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        while (cur != null) {
+            if (cur is UserNotAuthenticatedException) return true
+            val msg = cur.message.orEmpty()
+            if (msg.contains("User not authenticated", ignoreCase = true) ||
+                msg.contains("DEVICE_LOCKED", ignoreCase = true) ||
+                msg.contains("Key user not authenticated", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
     }
 
     private fun pendingAad(state: String, keyringPk: String): ByteArray =

@@ -295,9 +295,12 @@ class SignInControllerTest {
 
         // Tier 1: explicit session_revoked -> wipes subkey + local E2EE/chat caches.
         assertEquals(Triple(1, 0, 0), runValidation(401, """{"code":"session_revoked","error":"revoked"}"""))
+        assertEquals(Triple(1, 0, 0), runValidation(403, """{"code":"session_revoked","error":"revoked"}"""))
 
-        // Tier 2: generic 401 (e.g. offline past 100-day tombstone purge) -> wipes subkey + token, preserves local stores.
+        // Tier 2: generic 401 (e.g. offline past 100-day tombstone purge) AND bare 403 -> wipes
+        // subkey + dead token, preserves local E2EE/chat stores (NEVER triggers Tier 1 wipe).
         assertEquals(Triple(0, 1, 0), runValidation(401, """{"error":"unauthorized"}"""))
+        assertEquals(Triple(0, 1, 0), runValidation(403, """{"error":"forbidden"}"""))
 
         // Tier 3: ONLY explicit session_expired keeps the cached subkey intact.
         assertEquals(Triple(0, 0, 1), runValidation(401, """{"code":"session_expired","error":"expired"}"""))

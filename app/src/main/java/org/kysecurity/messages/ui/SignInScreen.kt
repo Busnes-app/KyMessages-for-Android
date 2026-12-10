@@ -88,6 +88,9 @@ fun SignInScreen(
     onEnterDemo: () -> Unit,
     keyringState: KeyringUiState = KeyringUiState.Idle,
     onStartKeyringSignIn: (origin: String, settings: ServerSettings?, fresh: Boolean) -> Boolean = { _, _, _ -> false },
+    onRetryKeyringSignIn: (origin: String, fresh: Boolean) -> Unit = { origin, fresh ->
+        onStartKeyringSignIn(origin, null, fresh)
+    },
     onPickKeyringBrowser: (AllowedBrowser) -> Unit = {},
     onOpenAppLinkSettings: (packageName: String) -> Unit = {},
     onDismissKeyringState: () -> Unit = {},
@@ -231,7 +234,7 @@ fun SignInScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Button(
-                                    onClick = { onStartKeyringSignIn(ks.origin, null, ks.fresh) },
+                                    onClick = { onRetryKeyringSignIn(ks.origin, ks.fresh) },
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
@@ -271,7 +274,7 @@ fun SignInScreen(
                                     Text(stringResource(R.string.keyring_open_link_settings))
                                 }
                                 OutlinedButton(
-                                    onClick = { onStartKeyringSignIn("https://${ks.host}", null, false) },
+                                    onClick = { onRetryKeyringSignIn(ks.origin, false) },
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
@@ -399,9 +402,10 @@ fun SignInScreen(
                                     color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
-                                if (ks.allowRetry && !ks.host.isNullOrBlank()) {
+                                val retryOrigin = ks.origin?.takeIf { it.isNotBlank() }
+                                if (ks.allowRetry && retryOrigin != null) {
                                     OutlinedButton(
-                                        onClick = { onStartKeyringSignIn("https://${ks.host}", null, false) },
+                                        onClick = { onRetryKeyringSignIn(retryOrigin, false) },
                                         enabled = !busy,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {

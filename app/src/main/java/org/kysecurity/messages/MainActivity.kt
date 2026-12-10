@@ -254,7 +254,13 @@ class MainActivity : ComponentActivity() {
                 val keyringState by app.keyringCoordinator.state.collectAsState()
                 LaunchedEffect(keyringState) {
                     val stepUp = keyringState as? KeyringUiState.StepUpRequired ?: return@LaunchedEffect
-                    startKeyringSignIn(stepUp.origin, settings = null, fresh = true)
+                    startKeyringSignIn(
+                        origin = stepUp.origin,
+                        settings = null,
+                        fresh = true,
+                        isRetry = true,
+                        pin = active?.pin,
+                    )
                 }
                 BackHandler(enabled = active != null && showSettings) {
                     showSettings = false
@@ -288,6 +294,9 @@ class MainActivity : ComponentActivity() {
                         keyringState = keyringState,
                         onStartKeyringSignIn = { origin, settings, fresh ->
                             startKeyringSignIn(origin, settings, fresh)
+                        },
+                        onRetryKeyringSignIn = { origin, fresh ->
+                            startKeyringSignIn(origin, settings = null, fresh = fresh, isRetry = true)
                         },
                         onPickKeyringBrowser = { browser ->
                             app.keyringCoordinator.launchPickedBrowser(browser) { _, url ->
@@ -653,11 +662,31 @@ class MainActivity : ComponentActivity() {
                                 keyringState = keyringState,
                                 requireDeviceLockForKeyring = requireDeviceLockForKeyring,
                                 onToggleRequireDeviceLockForKeyring = { required ->
-                                    requireDeviceLockForKeyring = required
-                                    app.setRequireDeviceLockForKeyring(required)
+                                    if (app.setRequireDeviceLockForKeyring(required)) {
+                                        requireDeviceLockForKeyring = required
+                                    } else {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            getString(R.string.keyring_device_lock_unavailable),
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    }
                                 },
                                 onUnlockKeyring = {
-                                    startKeyringSignIn(active.origin, settings = null, fresh = false)
+                                    val locked = keyringState as? KeyringUiState.Locked
+                                    if (locked?.requiresDeviceAuth == true && app.keyringSubkeyStore.hasCachedSubkey()) {
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            app.unlockHostedKeyringFromCache(active)
+                                        }
+                                    } else {
+                                        startKeyringSignIn(
+                                            origin = active.origin,
+                                            settings = null,
+                                            fresh = false,
+                                            isRetry = true,
+                                            pin = active.pin,
+                                        )
+                                    }
                                 },
                                 onBack = { showSettings = false },
                             )
@@ -742,6 +771,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        (application as? KyMessagesApp)?.setActiveActivity(this)
+    }
+
+    override fun onStop() {
+        (application as? KyMessagesApp)?.clearActiveActivity(this)
+        super.onStop()
     }
 
     override fun onResume() {
@@ -897,7 +936,13 @@ class MainActivity : ComponentActivity() {
         .joinToString(" ")
         .ifBlank { "Android" }
 
-    private fun startKeyringSignIn(origin: String, settings: ServerSettings?, fresh: Boolean): Boolean {
+    private fun startKeyringSignIn(
+        origin: String,
+        settings: ServerSettings?,
+        fresh: Boolean,
+        isRetry: Boolean = false,
+        pin: String? = null,
+    ): Boolean {
         val app = application as KyMessagesApp
         val host = KeyringOriginPolicy.hostOf(origin) ?: return false
         val preflight = AndroidAppLinkPreflight.check(this, host)
@@ -908,8 +953,9 @@ class MainActivity : ComponentActivity() {
             preflightResult = preflight,
             browserSelection = selection,
             deviceName = deviceLabel(),
-            pin = null,
+            pin = pin,
             fresh = fresh,
+            isRetry = isRetry,
             onLaunchBrowser = { pkg, url ->
                 val allowed = BrowserAllowList.findByPackage(pkg) ?: return@beginSignIn false
                 CustomTabsBrowserResolver.launchCustomTab(this, url, allowed)

@@ -85,7 +85,7 @@ class KeystoreCipher(
         if (userAuthenticationRequired) {
             builder.setUserAuthenticationRequired(true)
             builder.setUserAuthenticationParameters(
-                0,
+                USER_AUTH_VALIDITY_SECONDS,
                 KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL,
             )
         }
@@ -100,5 +100,6 @@ class KeystoreCipher(
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val IV_BYTES = 12
         private const val TAG_BYTES = 16
+        const val USER_AUTH_VALIDITY_SECONDS = 30
     }
 }

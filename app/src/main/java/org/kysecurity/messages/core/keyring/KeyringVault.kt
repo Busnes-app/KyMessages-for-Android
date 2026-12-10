@@ -25,9 +25,19 @@ data class KeyringSubkeyScope(
         this.issuer == issuer && this.orgId == orgId && this.userId == userId && this.clientId == clientId
 }
 
+/**
+ * Thrown by [KeyringVault.saveSubkey] when the hardware Keystore key requires a fresh device
+ * lock confirmation (`UserNotAuthenticatedException`) under the D1 policy.
+ */
+class KeyringUserAuthRequiredException(
+    message: String = "Device unlock confirmation is required.",
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
 sealed class SubkeyLoadResult {
     data class Loaded(val scope: KeyringSubkeyScope, val subkey: ByteArray) : SubkeyLoadResult()
     data object Missing : SubkeyLoadResult()
+    data object AuthenticationRequired : SubkeyLoadResult()
     data object Invalidated : SubkeyLoadResult()
     data object ScopeMismatch : SubkeyLoadResult()
 }

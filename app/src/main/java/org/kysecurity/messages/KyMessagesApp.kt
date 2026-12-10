@@ -3,6 +3,7 @@ package org.kysecurity.messages
 import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +37,7 @@ import org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
+import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.notifications.MessageNotifier
 import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AndroidChatStorage
@@ -46,6 +48,7 @@ import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
 import java.io.ByteArrayOutputStream
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -86,6 +89,8 @@ class KyMessagesApp : Application() {
     private var cachedCallManagerEntry: Pair<String, CallManager>? = null
     @Volatile
     private var demoChatSessionInstance: DemoChatSession? = null
+    @Volatile
+    private var activeActivityRef: WeakReference<ComponentActivity> = WeakReference(null)
     private val cachedChatEngine: ChatEngine?
         get() = cachedEngineEntry?.second
     private val engineInitLock = ReentrantLock()
@@ -425,6 +430,14 @@ class KyMessagesApp : Application() {
             authApi = authApi,
             vault = keyringSubkeyStore,
             stagingEnabled = BuildConfig.IS_STAGING,
+            requestDeviceUnlock = {
+                val activity = activeActivityRef.get() ?: return@KeyringHandoffCoordinator false
+                DeviceLockAuthenticator.authenticate(
+                    activity = activity,
+                    title = getString(R.string.keyring_device_lock_prompt_title),
+                    subtitle = getString(R.string.keyring_device_lock_prompt_subtitle),
+                )
+            },
             onCommitSession = { commit ->
                 signInController.commitKeyringSession(commit)
             },
@@ -536,15 +549,27 @@ class KyMessagesApp : Application() {
         )
     }
 
+    fun setActiveActivity(activity: ComponentActivity?) {
+        activeActivityRef = WeakReference(activity)
+    }
+
+    fun clearActiveActivity(activity: ComponentActivity) {
+        if (activeActivityRef.get() === activity) {
+            activeActivityRef = WeakReference(null)
+        }
+    }
+
     /**
      * Toggles D1 opt-in (`setUserAuthenticationRequired`) for the cached keyring subkey.
-     * Wipes the existing Keystore key + wrapped subkey so the next keyring unlock re-wraps it
-     * under the new Keystore auth policy.
+     * Refuses enabling when the device has no screen lock configured. Wipes the existing Keystore
+     * key + wrapped subkey so the next keyring unlock re-wraps it under the new Keystore auth policy.
      */
-    fun setRequireDeviceLockForKeyring(required: Boolean) {
-        if (preferencesStore.requireDeviceLockForKeyring() == required) return
+    fun setRequireDeviceLockForKeyring(required: Boolean): Boolean {
+        if (required && !DeviceLockAuthenticator.canAuthenticate(this)) return false
+        if (preferencesStore.requireDeviceLockForKeyring() == required) return true
         preferencesStore.setRequireDeviceLockForKeyring(required)
         keyringSubkeyStore.wipeSubkey()
+        return true
     }
 
     fun demoChatSession(): DemoChatSession {

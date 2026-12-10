@@ -86,7 +86,11 @@ object BrowserAllowList {
      * Pure browser selection policy (spec §2.2):
      * 1. If the user's default browser is in [installedAllowListed], return [BrowserSelection.Direct].
      * 2. Else if any allow-listed browser is installed, return [BrowserSelection.Picker].
-     * 3. Else return [BrowserSelection.InstallRequired] with channel-appropriate install links.
+     * 3. Else return [BrowserSelection.InstallRequired] with channel-appropriate install links:
+     *    - Play Store (`play` channel only, `BuildConfig.IS_PLAY_CHANNEL = true`) -> [AllowedBrowser.playStoreUrl].
+     *    - Non-Play channels (GitHub Releases and F-Droid builds, whether Krotri or Ky branded,
+     *      `BuildConfig.IS_PLAY_CHANNEL = false`) -> [AllowedBrowser.fdroidOrWebUrl] (official
+     *      vendor web download pages, never the Play Store; F-Droid entries slot in with `0c`).
      *    NEVER falls back to an unlisted browser.
      */
     fun selectBrowser(

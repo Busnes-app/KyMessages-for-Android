@@ -36,8 +36,17 @@ class KeyringHandoffCoordinatorTest {
         var savedSubkey: ByteArray? = null
         var pending: PendingNativeFlow? = null
         var simulateInvalidated = false
+        var simulateAuthRequiredOnLoad = false
+        var remainingSaveAuthFailures = 0
+        var saveFailure: Throwable? = null
+        var wipeCount = 0
 
         override fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) {
+            saveFailure?.let { throw it }
+            if (remainingSaveAuthFailures > 0) {
+                remainingSaveAuthFailures -= 1
+                throw KeyringUserAuthRequiredException("Device unlock required")
+            }
             savedScope = scope
             savedSubkey = subkey.copyOf()
         }
@@ -49,6 +58,7 @@ class KeyringHandoffCoordinatorTest {
             expectedClientId: String,
         ): SubkeyLoadResult {
             if (simulateInvalidated) return SubkeyLoadResult.Invalidated
+            if (simulateAuthRequiredOnLoad) return SubkeyLoadResult.AuthenticationRequired
             val scope = savedScope ?: return SubkeyLoadResult.Missing
             val bytes = savedSubkey ?: return SubkeyLoadResult.Missing
             if (!scope.matchesAccount(expectedIssuer, expectedOrgId, expectedUserId, expectedClientId)) {
@@ -60,6 +70,7 @@ class KeyringHandoffCoordinatorTest {
         override fun hasCachedSubkey(): Boolean = savedScope != null && savedSubkey != null
 
         override fun wipeSubkey() {
+            wipeCount += 1
             savedSubkey?.fill(0)
             savedSubkey = null
             savedScope = null
@@ -123,6 +134,23 @@ class KeyringHandoffCoordinatorTest {
         origin = "http://127.0.0.1:${server.address.port}"
         issuerOrigin = origin
         api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+
+        server.createContext("/api/settings") { ex ->
+            val body = JSONObject()
+                .put("app_name", "Chat Test")
+                .put("sso_enabled", true)
+                .put("captcha_provider", "none")
+                .put("sign_in_mode", "hosted")
+                .put(
+                    "keyring",
+                    JSONObject()
+                        .put("issuer", issuerOrigin)
+                        .put("client_id", "kymessages")
+                        .put("redirect_uri", "$origin/auth/android/callback"),
+                )
+                .toString()
+            respond(ex, 200, body)
+        }
 
         server.createContext("/api/sso/kyidentity/native/start") { ex ->
             val req = JSONObject(ex.requestBody.readBytes().toString(StandardCharsets.UTF_8))
@@ -454,5 +482,206 @@ class KeyringHandoffCoordinatorTest {
         assertTrue(unvState is KeyringUiState.Locked)
         assertTrue((unvState as KeyringUiState.Locked).isUnverifiedBuild)
         assertFalse(unvState.allowRetry)
+    }
+
+    @Test
+    fun deviceLockAuthPromptRetriesSaveAndLoadWithoutWipingSubkey() = runBlocking {
+        // 1) saveSubkey throws KeyringUserAuthRequiredException, prompt succeeds -> retries once and reaches Ready.
+        vault.remainingSaveAuthFailures = 1
+        var promptCalls = 0
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            requestDeviceUnlock = {
+                promptCalls += 1
+                true
+            },
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ -> 1 },
+        )
+        assertTrue(
+            coord.beginSignIn(
+                origin = origin,
+                settings = hostedSettings(),
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        awaitState(coord) { it is KeyringUiState.AwaitingBrowser }
+        coord.deliverCallback(sealPacketForCurrentStart())
+        assertEquals(KeyringUiState.Ready(1), awaitState(coord) { it is KeyringUiState.Ready })
+        assertEquals(1, promptCalls)
+        assertTrue(vault.hasCachedSubkey())
+
+        // 2) loadSubkey returns AuthenticationRequired and user cancels prompt -> Locked(requiresDeviceAuth=true) WITHOUT wiping!
+        val session = SignedInSession(
+            origin = origin,
+            pin = null,
+            sessionToken = "tok",
+            user = AccountProfile("u1", "alice", "Alice", "user", "org1"),
+            deviceName = "Android",
+            paired = false,
+        )
+        vault.simulateAuthRequiredOnLoad = true
+        val wipeBefore = vault.wipeCount
+        val decliningCoord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            requestDeviceUnlock = { false },
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ -> 2 },
+        )
+        val locked = decliningCoord.unlockFromCache(
+            session,
+            issuerOrigin,
+            "kyid-org-9",
+            "kyid-sub-42",
+            "kymessages",
+            unverifiedBuild = false,
+        )
+        assertTrue(locked is KeyringUiState.Locked)
+        assertTrue((locked as KeyringUiState.Locked).requiresDeviceAuth)
+        assertEquals(origin, locked.origin)
+        assertEquals("AuthenticationRequired must NOT wipe cached subkey", wipeBefore, vault.wipeCount)
+        assertTrue(vault.hasCachedSubkey())
+
+        // 3) When user completes the prompt, unlockFromCache retries once and returns Ready.
+        val unlockingCoord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            requestDeviceUnlock = {
+                vault.simulateAuthRequiredOnLoad = false
+                true
+            },
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ -> 2 },
+        )
+        val unlocked = unlockingCoord.unlockFromCache(
+            session,
+            issuerOrigin,
+            "kyid-org-9",
+            "kyid-sub-42",
+            "kymessages",
+            unverifiedBuild = false,
+        )
+        assertEquals(KeyringUiState.Ready(2), unlocked)
+    }
+
+    @Test
+    fun storageAndCommitFailuresTransitionToLockedInsteadOfCrashingOrStickingInExchanging() = runBlocking {
+        // saveSubkey throws generic exception -> Locked (never crashes, never stuck on Exchanging).
+        vault.saveFailure = IllegalStateException("Keystore unavailable")
+        val coord1 = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ -> 0 },
+        )
+        coord1.beginSignIn(
+            origin = origin,
+            settings = hostedSettings(),
+            preflightResult = AppLinkPreflightResult.Verified,
+            browserSelection = BrowserSelection.Direct(chrome),
+            onLaunchBrowser = { _, _ -> true },
+        )
+        awaitState(coord1) { it is KeyringUiState.AwaitingBrowser }
+        coord1.deliverCallback(sealPacketForCurrentStart())
+        val locked1 = awaitState(coord1) { it is KeyringUiState.Locked } as KeyringUiState.Locked
+        assertTrue(locked1.reason.contains("Keystore unavailable"))
+        assertEquals(origin, locked1.origin)
+
+        // onCommitSession throws -> Locked.
+        vault.saveFailure = null
+        val coord2 = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = { throw IllegalStateException("SessionStore write failed") },
+            onUnlockCrypto = { _, _, _ -> 0 },
+        )
+        coord2.beginSignIn(
+            origin = origin,
+            settings = hostedSettings(),
+            preflightResult = AppLinkPreflightResult.Verified,
+            browserSelection = BrowserSelection.Direct(chrome),
+            onLaunchBrowser = { _, _ -> true },
+        )
+        awaitState(coord2) { it is KeyringUiState.AwaitingBrowser }
+        coord2.deliverCallback(sealPacketForCurrentStart())
+        val locked2 = awaitState(coord2) { it is KeyringUiState.Locked } as KeyringUiState.Locked
+        assertTrue(locked2.reason.contains("SessionStore write failed"))
+        assertEquals(origin, locked2.origin)
+    }
+
+    @Test
+    fun retryPathsPreservePortAndRefetchSettingsOnNonPinnedOrigins() = runBlocking {
+        // 1) LinkHandlingDisabled preserves full origin (including non-default port) and retry with
+        //    settings=null reuses cached ServerSettings.
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ -> 0 },
+        )
+        assertTrue(
+            coord.beginSignIn(
+                origin = origin,
+                settings = hostedSettings(),
+                preflightResult = AppLinkPreflightResult.LinkHandlingDisabled("127.0.0.1", "org.kysecurity.messages"),
+                browserSelection = BrowserSelection.Direct(chrome),
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        val disabled = coord.state.value as KeyringUiState.LinkHandlingDisabled
+        assertEquals(origin, disabled.origin)
+
+        assertTrue(
+            coord.beginSignIn(
+                origin = disabled.origin,
+                settings = null,
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                isRetry = true,
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        val awaiting = awaitState(coord) { it is KeyringUiState.AwaitingBrowser } as KeyringUiState.AwaitingBrowser
+        assertEquals(origin, awaiting.origin)
+
+        // 2) Cold retry on a fresh coordinator (no rememberedSettings, settings=null, isRetry=true)
+        //    against a non-compiled-in origin with port re-fetches /api/settings and starts /native/start!
+        val coldCoord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ -> 0 },
+        )
+        assertTrue(
+            coldCoord.beginSignIn(
+                origin = origin,
+                settings = null,
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                fresh = true,
+                isRetry = true,
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        val coldAwaiting = awaitState(coldCoord) { it is KeyringUiState.AwaitingBrowser } as KeyringUiState.AwaitingBrowser
+        assertEquals(origin, coldAwaiting.origin)
+        assertTrue(coldAwaiting.fresh)
+        assertTrue(lastStartFresh.get())
     }
 }

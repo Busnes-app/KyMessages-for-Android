@@ -173,6 +173,9 @@
     <string name="keyring_unlock_button">Unlock encryption keys with %1$s</string>
     <string name="keyring_require_lock_title">Require device lock for encryption key</string>
     <string name="keyring_require_lock_summary">Prompt for device screen lock or biometrics when unlocking cached encryption keys.</string>
+    <string name="keyring_device_lock_prompt_title">Unlock encryption keys</string>
+    <string name="keyring_device_lock_prompt_subtitle">Confirm your screen lock or biometrics to access your encryption key.</string>
+    <string name="keyring_device_lock_unavailable">Set a device PIN, pattern, password, or biometric lock in Android settings first.</string>
     <string name="keyring_locked_title">Encryption keys locked</string>
     <plurals name="notification_new_messages">
         <item quantity="one">%1$d new encrypted message</item>

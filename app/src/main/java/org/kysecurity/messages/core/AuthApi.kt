@@ -387,12 +387,11 @@ class AuthApi(
             )
             when {
                 resp.code in 200..299 -> SessionCheckStatus.VALID
-                resp.code == 401 -> when (extractErrorCode(resp.body)) {
+                resp.code == 401 || resp.code == 403 -> when (extractErrorCode(resp.body)) {
                     "session_revoked" -> SessionCheckStatus.REVOKED
                     "session_expired" -> SessionCheckStatus.EXPIRED
                     else -> SessionCheckStatus.UNAUTHENTICATED
                 }
-                resp.code == 403 -> SessionCheckStatus.REVOKED
                 else -> SessionCheckStatus.TRANSIENT_ERROR
             }
         } catch (_: Exception) {
