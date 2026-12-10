@@ -38,10 +38,18 @@ import org.kysecurity.messages.core.chat.RoomSummary
 import org.kysecurity.messages.core.crypto.E2eeId
 import org.kysecurity.messages.core.crypto.HybridSig
 import org.kysecurity.messages.core.crypto.XWing
+import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
+import org.kysecurity.messages.core.keyring.BrowserAllowList
+import org.kysecurity.messages.core.keyring.BrowserSelection
+import org.kysecurity.messages.core.keyring.CanonicalTranscript
+import org.kysecurity.messages.core.keyring.KeyringBinding
+import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringAccount
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringAdvert
+import org.kysecurity.messages.core.keyring.lifecycle.SignInRequest
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.keyring.lifecycle.SealedSubkey
 import org.kysecurity.messages.core.keyring.lifecycle.SubkeyLoadStart
@@ -86,6 +94,9 @@ class KeyringLockGateInstrumentedTest {
     @Volatile
     private var keyMasterResponseJson: String? = null
     private lateinit var testOrigin: String
+    @Volatile
+    private var nativeKeyringPk: String = ""
+    private val nativeState = "native-state-forged-test"
 
     @Before
     fun setUp() {
@@ -127,6 +138,35 @@ class KeyringLockGateInstrumentedTest {
                             reqBody = String(buf, 0, off)
                         }
                         val (status, respJson) = when {
+                            path == "/api/sso/kyidentity/native/start" -> {
+                                val req = JSONObject(reqBody)
+                                nativeKeyringPk = req.getString("keyring_pk")
+                                val authUrl = "$testOrigin/oauth/authorize?response_type=code&client_id=kymessages" +
+                                    "&keyring_pk=$nativeKeyringPk&code_challenge=${req.getString("code_challenge")}" +
+                                    "&code_challenge_method=S256" +
+                                    "&redirect_uri=${java.net.URLEncoder.encode("$testOrigin/auth/android/callback", "UTF-8")}" +
+                                    "&state=$nativeState"
+                                200 to JSONObject().put("authorize_url", authUrl).put("state", nativeState).toString()
+                            }
+                            path == "/api/sso/kyidentity/native/exchange" -> 200 to JSONObject()
+                                .put("token", "tok-native-gate")
+                                .put("user_id", "u-gate")
+                                .put("org_id", "org-1")
+                                .put("handoff_expected", true)
+                                .toString()
+                            path == "/api/auth/sso/keyring-binding" -> 200 to nativeBinding().let { b ->
+                                JSONObject()
+                                    .put("handoff_expected", true)
+                                    .put("issuer", b.issuer)
+                                    .put("org_id", b.orgId)
+                                    .put("user_id", b.userId)
+                                    .put("client_id", b.clientId)
+                                    .put("redirect_uri", b.redirectUri)
+                                    .put("code", b.code)
+                                    .put("nonce", b.nonce)
+                                    .put("keyring_pk", b.keyringPk)
+                                    .toString()
+                            }
                             path.startsWith("/api/auth/me") -> 200 to JSONObject()
                                 .put("authenticated", true)
                                 .put(
@@ -653,6 +693,91 @@ class KeyringLockGateInstrumentedTest {
         } finally {
             store.wipe()
         }
+    }
+
+    private fun nativeBinding() = KeyringBinding(
+        handoffExpected = true,
+        issuer = testOrigin,
+        orgId = "kyid-org-1",
+        userId = "kyid-sub-1",
+        clientId = "kymessages",
+        redirectUri = "$testOrigin/auth/android/callback",
+        code = "gate-code-1",
+        nonce = "gate-nonce-1",
+        keyringPk = nativeKeyringPk,
+    )
+
+    @Test
+    fun forgedCallbackIntentNeitherForegroundsTheAppNorKillsARealSignIn() = runBlocking {
+        val port = RecordingPort()
+        val vault = KeyringSubkeyStore(app, requireDeviceLockProvider = { false })
+        vault.wipe()
+        harnessBackup = app.installTestHarness(
+            testAuthApi = AuthApi(tls = httpsServer!!.tls),
+            testVault = vault,
+            restored = null,
+            testPort = port,
+            testCallbackHosts = setOf("127.0.0.1"),
+        )
+        val chrome = BrowserAllowList.findByPackage("com.android.chrome")!!
+        assertTrue(
+            app.keyring.beginSignIn(
+                SignInRequest(
+                    origin = testOrigin,
+                    advert = KeyringAdvert(hostedMode = true, issuer = testOrigin, clientId = "kymessages"),
+                    preflight = AppLinkPreflightResult.Verified,
+                    browsers = BrowserSelection.Direct(chrome),
+                    launcher = { _, _ -> true },
+                ),
+            ),
+        )
+        app.keyring.awaitState { it is KeyringUiState.AwaitingBrowser }
+
+        // A local app fires a forged, wrong-state callback at the exported activity.
+        val mainResumes = java.util.concurrent.atomic.AtomicInteger(0)
+        val callbackDestroyed = CountDownLatch(1)
+        val watcher = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityResumed(activity: Activity) {
+                if (activity is MainActivity) mainResumes.incrementAndGet()
+            }
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) {
+                if (activity is KeyringCallbackActivity) callbackDestroyed.countDown()
+            }
+        }
+        app.registerActivityLifecycleCallbacks(watcher)
+        try {
+            app.startActivity(
+                Intent(app, KeyringCallbackActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    data = Uri.parse("$testOrigin/auth/android/callback?code=evil&state=forged#kh=x&kh_pk=xwing:1&kh_kv=1&kh_rv=rv1")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+            )
+            assertTrue("callback activity must finish", callbackDestroyed.await(10, TimeUnit.SECONDS))
+            Thread.sleep(500)
+        } finally {
+            app.unregisterActivityLifecycleCallbacks(watcher)
+        }
+        assertEquals("a forged callback must not bring MainActivity forward", 0, mainResumes.get())
+        assertTrue("the real sign-in is still waiting", app.keyring.state.value is KeyringUiState.AwaitingBrowser)
+        assertNotNull("its seed is intact", vault.loadPendingFlow(System.currentTimeMillis()))
+
+        // The legitimate callback still completes.
+        val subkey = ByteArray(32) { (0x5C + it).toByte() }
+        val (info, aad) = CanonicalTranscript.handoffTranscript(nativeBinding(), 1, "26142ca4-a93c-4dc3-b314-dad35b7fb82f")
+        val sealed = XWing.seal(XWing.parsePublicKey(KeyringProtocol.decodeStrictBase64UrlNoPad(nativeKeyringPk)!!), info, aad, subkey)
+        val real = "$testOrigin/auth/android/callback?code=gate-code-1&state=$nativeState" +
+            "#kh=${KeyringProtocol.encodeBase64UrlNoPad(sealed)}&kh_pk=xwing:1&kh_kv=1&kh_rv=26142ca4-a93c-4dc3-b314-dad35b7fb82f"
+        assertTrue(app.keyring.deliverCallback(real).await())
+        val done = app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
+        assertEquals(KeyringUiState.Ready(2), done)
+        assertEquals("tok-native-gate", port.persisted?.token)
+        vault.wipe()
     }
 
     @Test

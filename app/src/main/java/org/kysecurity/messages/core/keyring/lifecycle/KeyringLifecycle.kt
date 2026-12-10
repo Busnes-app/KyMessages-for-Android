@@ -1,6 +1,8 @@
 package org.kysecurity.messages.core.keyring.lifecycle
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
@@ -91,6 +93,9 @@ class KeyringLifecycle(
     /** Origin of the latest sign-in, so an interrupted one can offer Try again. */
     private var signInOrigin: String? = null
 
+    /** The session whose E2EE state the live verification may be writing, for sign-out to wipe. */
+    private var verifying: HostedSession? = null
+
     /** The most recent committed session, kept after it is cleared so later rejections still escalate. */
     private var lastSession: HostedSession? = restored
     private var applied = Severity.NONE
@@ -146,9 +151,15 @@ class KeyringLifecycle(
 
     fun launchPickedBrowser(browser: AllowedBrowser, launcher: BrowserLauncher) = post(Event.Pick(browser, launcher))
 
-    /** The caller must already have scrubbed the Intent; a mismatched state never touches the seed. */
-    fun deliverCallback(rawUri: String?) {
-        if (!rawUri.isNullOrBlank()) post(Event.Callback(rawUri))
+    /**
+     * The caller must already have scrubbed the Intent. Completes true only if the callback
+     * matched the pending sign-in; a mismatched one never touches the seed and completes false,
+     * so the caller must not bring the app forward for it.
+     */
+    fun deliverCallback(rawUri: String?): Deferred<Boolean> {
+        val accepted = CompletableDeferred<Boolean>()
+        if (rawUri.isNullOrBlank()) accepted.complete(false) else post(Event.Callback(rawUri, accepted))
+        return accepted
     }
 
     fun onHostActivityResumed() = post(Event.HostResumed)
@@ -190,7 +201,7 @@ class KeyringLifecycle(
             }
             is Event.Begin -> begin(event)
             is Event.Unsupported -> {
-                bump()
+                bump(settle = null)
                 setState(locked("This build can't use keyring sign-in with this server.", event.origin, allowRetry = false))
             }
             is Event.Started -> started(event)
@@ -200,7 +211,7 @@ class KeyringLifecycle(
                 clearFlow()
                 setState(KeyringUiState.NoCallback(awaiting.origin, awaiting.fresh))
             }
-            is Event.Callback -> callback(event.rawUri)
+            is Event.Callback -> event.accepted.complete(callback(event.rawUri))
             is Event.Handoff -> handoff(event)
             is Event.SignInVerified -> signInVerified(event)
             Event.Unlock -> unlock(session)
@@ -223,7 +234,7 @@ class KeyringLifecycle(
             is Event.Profile -> profileFetched(event)
             Event.SignOut -> signOutNow()
             is Event.Adopt -> {
-                bump()
+                bump(settle = null)
                 setState(KeyringUiState.Idle)
                 commitSession(event.session)
             }
@@ -238,7 +249,7 @@ class KeyringLifecycle(
                 refreshCached()
             }
             Event.Reset -> {
-                bump()
+                bump(settle = null)
                 setState(KeyringUiState.Idle)
             }
         }
@@ -251,7 +262,7 @@ class KeyringLifecycle(
         val norm = e.origin
         signInOrigin = norm
         if (KeyringOriginPolicy.isProductionOriginBlockedInStaging(norm, stagingEnabled)) {
-            bump()
+            bump(settle = null)
             setState(locked("Staging builds cannot sign in to production Krotri servers.", norm, allowRetry = false))
             return
         }
@@ -262,19 +273,19 @@ class KeyringLifecycle(
         }
         when (val p = req.preflight) {
             is AppLinkPreflightResult.LinkHandlingDisabled -> {
-                bump()
+                bump(settle = null)
                 setState(KeyringUiState.LinkHandlingDisabled(norm, p.host, p.packageName))
                 return
             }
             is AppLinkPreflightResult.UnverifiedBuild -> {
-                bump()
+                bump(settle = null)
                 setState(KeyringUiState.UnverifiedBuild(norm, p.host))
                 return
             }
             AppLinkPreflightResult.Verified -> Unit
         }
         if (req.browsers is BrowserSelection.InstallRequired) {
-            bump()
+            bump(settle = null)
             setState(KeyringUiState.BrowserInstallRequired(req.browsers.candidates, norm, req.fresh))
             return
         }
@@ -282,7 +293,7 @@ class KeyringLifecycle(
             setState(locked("Server did not advertise a keyring issuer.", norm))
             return
         }
-        bump()
+        bump(settle = null)
         deviceName = req.deviceName.ifBlank { "Android" }
         setState(KeyringUiState.Starting)
         val ep = epoch
@@ -376,27 +387,28 @@ class KeyringLifecycle(
         }
     }
 
-    private fun callback(rawUri: String) {
-        val flow = activeFlow() ?: return
-        val host = KeyringOriginPolicy.hostOf(flow.origin) ?: return
+    /** True if [rawUri] matched the pending sign-in and consumed it. */
+    private fun callback(rawUri: String): Boolean {
+        val flow = activeFlow() ?: return false
+        val host = KeyringOriginPolicy.hostOf(flow.origin) ?: return false
         val parsed = KeyringProtocol.parseCallbackUri(
             rawUri = rawUri,
             expectedHost = host,
             expectedState = flow.state,
             allowLoopbackHttp = allowLoopbackHttp,
         )
-        if (parsed is CallbackParseResult.Ignored) return
+        if (parsed is CallbackParseResult.Ignored) return false
         // The seed is single-use from here on, whatever the outcome.
         pendingFlow = null
         vault.clearPendingFlow()
         picker = null
         // A flow can outlive the process, so an unlock may be running: the callback supersedes it.
-        bump()
+        bump(settle = null)
         if (clockMs() > flow.expiresAtMs) {
             flow.wipe()
             (parsed as? CallbackParseResult.Success)?.fragment?.wipe()
             setState(locked("Sign-in expired before completing. Please try again.", flow.origin))
-            return
+            return true
         }
         when (parsed) {
             CallbackParseResult.Ignored -> Unit
@@ -415,6 +427,7 @@ class KeyringLifecycle(
                 work(ep) { exchange(ep, flow, parsed.code, parsed.fragment, device) }
             }
         }
+        return true
     }
 
     /** Runs off the actor. Owns [flow] and [fragment] and wipes both before returning. */
@@ -426,6 +439,8 @@ class KeyringLifecycle(
         device: String,
     ): Event {
         val origin = flow.origin
+        var minted: NativeExchange? = null
+        var handedOff = false
         try {
             val ex = try {
                 server.exchange(origin, code, flow.state, flow.codeVerifier, flow.keyringPk, flow.pin)
@@ -437,6 +452,7 @@ class KeyringLifecycle(
                 }
                 return Event.Failed(ep, locked(msg, origin))
             }
+            minted = ex
             // Spec §2.3, §8.1: a keyring sign-in always expects a handoff. Anything else fails closed.
             if (!ex.handoffExpected) {
                 return Event.Failed(ep, locked("Server did not confirm keyring handoff for this sign-in. Sign in again.", origin))
@@ -484,6 +500,7 @@ class KeyringLifecycle(
                 account = KeyringAccount(binding.issuer, binding.orgId, binding.userId, binding.clientId),
                 keyringState = profile.keyringState ?: "ready",
             )
+            handedOff = true
             return Event.Handoff(ep, session, scope, subkey, flow.fresh)
         } catch (x: Exception) {
             if (x is CancellationException) throw x
@@ -491,12 +508,15 @@ class KeyringLifecycle(
         } finally {
             flow.wipe()
             fragment?.wipe()
+            // A session the server minted for a sign-in that goes no further must not stay live.
+            if (!handedOff) minted?.let { runCatching { server.logout(origin, it.token, flow.pin) } }
         }
     }
 
     private fun handoff(e: Event.Handoff) {
         if (e.epoch != epoch) return dispose(e)
         val f = newFence()
+        verifying = e.session
         val seal = vault.beginSeal(e.scope)
         val ep = epoch
         setState(KeyringUiState.Unlocking)
@@ -536,6 +556,7 @@ class KeyringLifecycle(
                 val sealed = e.sealed
                 if (sealed == null) {
                     vault.discard(e.ownerId)
+                    logout(e.session)
                     val err = e.sealError
                     setState(
                         if (err is KeyringUserAuthRequiredException) {
@@ -553,6 +574,7 @@ class KeyringLifecycle(
             }
             else -> {
                 vault.discard(e.ownerId)
+                logout(e.session)
                 setState(verifyFailure(o, origin, e.fresh))
             }
         }
@@ -620,6 +642,7 @@ class KeyringLifecycle(
             }
             is SubkeyOpenResult.Loaded -> {
                 val f = newFence()
+                verifying = e.session
                 val ep = epoch
                 work(ep, cleanup = { f.close() }) {
                     val outcome = try {
@@ -702,7 +725,7 @@ class KeyringLifecycle(
         val last = lastSession ?: return
         if (last.identity != identity || severity <= applied) return
         applied = severity
-        bump("Your previous session ended. Sign in again.")
+        bump(settle = if (session?.identity == identity) null else "Your previous session ended. Sign in again.")
         if (session?.identity == identity) {
             setState(KeyringUiState.Idle)
             session = null
@@ -715,13 +738,30 @@ class KeyringLifecycle(
         if (severity == Severity.REVOKED) app.wipeLocalStores(last)
     }
 
-    /** Tier 1 for the latest session, even if a weaker tier already cleared it. */
+    /**
+     * Explicit sign-out: always cancels everything in flight (a replacement sign-in included),
+     * then applies Tier 1 to the latest session and to any account a verification was writing for,
+     * whatever tier was applied before.
+     */
     private fun signOutNow() {
         val live = session
-        val s = live ?: lastSession
-        if (s != null) escalate(s.identity, Severity.REVOKED) else bump()
+        val accounts = listOfNotNull(live ?: lastSession, verifying).distinctBy { KeyringOriginPolicy.normalizeOrigin(it.origin) to it.profile.id }
+        bump(settle = null)
         setState(KeyringUiState.Idle)
-        if (live != null) scope.launch(workDispatcher) { runCatching { server.logout(live.origin, live.token, live.pin) } }
+        if (live != null) {
+            session = null
+            app.clearSession()
+        }
+        applied = Severity.REVOKED
+        vault.wipe()
+        refreshCached()
+        accounts.forEach(app::wipeLocalStores)
+        if (live != null) logout(live)
+    }
+
+    /** Best-effort server logout, off the actor; never blocks a wipe. */
+    private fun logout(s: HostedSession) {
+        scope.launch(workDispatcher) { runCatching { server.logout(s.origin, s.token, s.pin) } }
     }
 
     // -- Profile refresh --
@@ -790,13 +830,14 @@ class KeyringLifecycle(
 
     /**
      * Invalidates everything in flight: results from older epochs are dropped. A state that
-     * was waiting on that work becomes a retryable Locked, so the user is never stuck; callers
-     * that move on (a new sign-in, sign-out) set their own state right after.
+     * was waiting on that work becomes a retryable Locked with [settle] as the reason, so the
+     * user is never stuck. Callers that set the next state themselves pass null.
      */
-    private fun bump(reason: String = "This was interrupted. Try again.") {
+    private fun bump(settle: String? = "This was interrupted. Try again.") {
         epoch++
         closeFence()
         clearFlow()
+        val reason = settle ?: return
         if (!_state.value.inProgress()) return
         val origin = lastOrigin()?.let { KeyringOriginPolicy.normalizeOrigin(it) }
         setState(KeyringUiState.Locked(reason = reason, origin = origin, host = origin?.let { KeyringOriginPolicy.hostOf(it) }))
@@ -841,7 +882,7 @@ class KeyringLifecycle(
     }
 
     private fun fail(reason: String, origin: String?) {
-        bump()
+        bump(settle = null)
         setState(KeyringUiState.Locked(reason = reason, origin = origin, host = origin?.let { KeyringOriginPolicy.hostOf(it) }))
     }
 
@@ -881,10 +922,14 @@ class KeyringLifecycle(
     private fun dispose(e: Event) {
         when (e) {
             is Event.Started -> e.flow.wipe()
-            is Event.Handoff -> e.subkey.fill(0)
+            is Event.Handoff -> {
+                e.subkey.fill(0)
+                logout(e.session)
+            }
             is Event.SignInVerified -> {
                 e.sealed?.record?.fill(0)
                 vault.discard(e.ownerId)
+                logout(e.session)
             }
             is Event.Opened -> (e.result as? SubkeyOpenResult.Loaded)?.subkey?.fill(0)
             is Event.Failed -> e.cleanup()
@@ -924,7 +969,7 @@ class KeyringLifecycle(
         class Started(val epoch: Long, val flow: PendingNativeFlow, val url: String, val request: SignInRequest) : Event()
         class Pick(val browser: AllowedBrowser, val launcher: BrowserLauncher) : Event()
         data object HostResumed : Event()
-        class Callback(val rawUri: String) : Event()
+        class Callback(val rawUri: String, val accepted: CompletableDeferred<Boolean>) : Event()
         class Handoff(
             val epoch: Long,
             val session: HostedSession,

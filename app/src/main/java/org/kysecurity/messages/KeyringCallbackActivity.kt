@@ -4,7 +4,8 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
-import org.kysecurity.messages.core.keyring.KeyringUiState
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 
 /**
  * Verified HTTPS App Link receiver for `https://<host>/auth/android/callback` (spec §2.3 step 6).
@@ -17,8 +18,9 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
  *   `setIntent(Intent())` BEFORE any early return (blank URI, null application, or wrong/idle
  *   `state`) so `#kh=` never lingers on the Activity's Intent.
  * - Hands the URI in memory to the keyring lifecycle, which checks `state` in constant time
- *   before touching the live seed (export-DoS guard). Never copies `#kh=` into Intent extras,
- *   Bundle, SavedStateHandle, logs, or disk.
+ *   before touching the live seed, and brings `MainActivity` forward only for an accepted
+ *   callback (export-DoS guard). Never copies `#kh=` into Intent extras, Bundle,
+ *   SavedStateHandle, logs, or disk.
  */
 class KeyringCallbackActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,20 +49,18 @@ class KeyringCallbackActivity : ComponentActivity() {
             finish()
             return
         }
-        // Only bring the app forward while a sign-in waits; the lifecycle ignores a
-        // mismatched state without touching the live seed (export-DoS guard).
-        val waiting = app.keyring.state.value.let {
-            it is KeyringUiState.AwaitingBrowser || it is KeyringUiState.BrowserPicker || it is KeyringUiState.NoCallback
-        }
-        app.keyring.deliverCallback(rawUri)
-        if (!waiting) {
+        // Bring the app forward only once the lifecycle has accepted the callback. A forged or
+        // stale one is ignored without touching the live seed, and the app stays where it was,
+        // so MainActivity's resume can't consume the real pending sign-in (export-DoS guard).
+        val verdict = app.keyring.deliverCallback(rawUri)
+        lifecycleScope.launch {
+            if (verdict.await()) {
+                startActivity(
+                    Intent(this@KeyringCallbackActivity, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                )
+            }
             finish()
-            return
         }
-        val bringToFront = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
-        startActivity(bringToFront)
-        finish()
     }
 }

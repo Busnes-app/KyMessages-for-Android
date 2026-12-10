@@ -38,6 +38,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.lifecycle.HostedAppPort
 import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.messages.core.keyring.lifecycle.PublishedEngine
 import org.kysecurity.messages.core.keyring.lifecycle.SubkeyVault
 import org.kysecurity.messages.core.keyring.lifecycle.VerifyOutcome
 import org.kysecurity.messages.core.keyring.lifecycle.WriteFence
@@ -101,7 +102,7 @@ class KyMessagesApp : Application() {
     @Volatile
     private var activeActivityRef: WeakReference<ComponentActivity> = WeakReference(null)
     private val cachedChatEngine: ChatEngine?
-        get() = cachedEngineEntry?.second
+        get() = hosted.current()?.engine ?: cachedEngineEntry?.second
     private val engineInitLock = ReentrantLock()
     private val accountCacheLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val accountCryptoLocks = ConcurrentHashMap<String, ReentrantLock>()
@@ -455,16 +456,21 @@ class KyMessagesApp : Application() {
     }
 
     /** Builds the lifecycle and sign-in controller around one restored session, read once. */
-    private fun install(vault: SubkeyVault, restored: StoredAccount?) {
+    private fun install(
+        vault: SubkeyVault,
+        restored: StoredAccount?,
+        port: HostedAppPort = hostedPort,
+        callbackHosts: Set<String> = setOfNotNull(KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)),
+    ) {
         keyring = KeyringLifecycle(
             server = AuthApiKeyringServer { authApi },
             vault = vault,
-            app = hostedPort,
+            app = port,
             restored = restored?.takeIf { it.hostedKeyring }?.toHostedSession(),
             scope = appScope,
             actorDispatcher = Dispatchers.IO.limitedParallelism(1),
             workDispatcher = Dispatchers.IO,
-            callbackHosts = setOfNotNull(KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)),
+            callbackHosts = callbackHosts,
             sessionPaths = SESSION_PATHS,
             stagingEnabled = BuildConfig.IS_STAGING,
         )
@@ -546,16 +552,18 @@ class KyMessagesApp : Application() {
         )
 
         override fun prepare(session: HostedSession) {
-            publishHostedEngine(session.toStoredAccount())
+            val account = session.toStoredAccount()
+            hosted.prepare(HostedEngine(accountEngineKey(account), buildEngine(account)))
         }
 
         override fun publish() {
+            hosted.publish()
             UnreadPollScheduler.schedule(this@KyMessagesApp)
         }
 
         override fun unpublish() {
             UnreadPollScheduler.cancel(this@KyMessagesApp)
-            clearChatEngine()
+            hosted.unpublish()
         }
 
         override fun wipeLocalStores(session: HostedSession) {
@@ -567,11 +575,17 @@ class KyMessagesApp : Application() {
     internal data class TestHarnessBackup(val authApi: AuthApi, val keyring: KeyringLifecycle, val signInController: SignInController)
 
     /** Swaps in a test server and vault, rebuilding the lifecycle around [restored]. */
-    internal fun installTestHarness(testAuthApi: AuthApi, testVault: SubkeyVault, restored: StoredAccount?): TestHarnessBackup {
+    internal fun installTestHarness(
+        testAuthApi: AuthApi,
+        testVault: SubkeyVault,
+        restored: StoredAccount?,
+        testPort: HostedAppPort = hostedPort,
+        testCallbackHosts: Set<String>? = null,
+    ): TestHarnessBackup {
         val backup = TestHarnessBackup(authApi, keyring, signInController)
         clearChatEngine()
         authApi = testAuthApi
-        install(testVault, restored)
+        if (testCallbackHosts == null) install(testVault, restored, testPort) else install(testVault, restored, testPort, testCallbackHosts)
         return backup
     }
 
@@ -640,115 +654,124 @@ class KyMessagesApp : Application() {
         }
     }
 
-    internal fun hasAnyCachedChatEngineForTest(): Boolean = cachedEngineEntry != null
+    internal fun hasAnyCachedChatEngineForTest(): Boolean = cachedEngineEntry != null || hosted.current() != null
 
     private fun accountEngineKey(account: StoredAccount): String =
         "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
 
-    /** A hosted engine exists from just before Ready, but nothing may reach it until Ready. */
-    private fun hostedEngineVisible(account: StoredAccount): Boolean =
-        !account.hostedKeyring || keyring.state.value is KeyringUiState.Ready
-
     private fun cryptoLockFor(origin: String, userId: String): ReentrantLock =
         accountCryptoLocks.computeIfAbsent("$origin\n$userId") { ReentrantLock() }
 
+    /** The hosted session's engine and the call manager built on it, published together. */
+    private class HostedEngine(val key: String, val engine: ChatEngine) {
+        var callManager: CallManager? = null
+    }
+
+    /**
+     * Hosted engines live only here. The lifecycle prepares one before Ready, publishes it after,
+     * and unpublishes it on leaving Ready; lookups read only the published reference, so they can
+     * never see an engine that is not Ready or that unpublish has started to close.
+     */
+    private val hosted = PublishedEngine<HostedEngine> { h ->
+        h.callManager?.close()
+        h.engine.close()
+        clearInFlightUiState()
+    }
+
+    private fun liveHosted(account: StoredAccount): HostedEngine? =
+        hosted.current()?.takeIf { it.key == accountEngineKey(account) }
+
     /**
      * Lock-free lookup of an already initialized [ChatEngine] for [account]; returns `null`
-     * on a cache miss or whenever a hosted keyring account is not yet [KeyringUiState.Ready].
+     * on a cache miss or whenever a hosted keyring account is not [KeyringUiState.Ready].
      */
     fun peekChatEngine(account: StoredAccount): ChatEngine? {
-        if (!hostedEngineVisible(account)) return null
-        val key = accountEngineKey(account)
+        if (account.hostedKeyring) return liveHosted(account)?.engine
         val entry = cachedEngineEntry
-        return if (entry != null && entry.first == key) entry.second else null
+        return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
     }
 
     fun peekCallManager(account: StoredAccount): CallManager? {
-        if (!hostedEngineVisible(account)) return null
-        val key = accountEngineKey(account)
+        if (account.hostedKeyring) return liveHosted(account)?.callManager
         val entry = cachedCallManagerEntry
-        return if (entry != null && entry.first == key) entry.second else null
+        return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
     }
 
     fun callManagerFor(account: StoredAccount, engine: ChatEngine): CallManager {
         val key = accountEngineKey(account)
+        if (account.hostedKeyring) {
+            // Same lock as unpublish: a manager attached here is closed with its engine.
+            return hosted.withLive { h ->
+                check(h.key == key && h.engine === engine) { "Hosted keyring must reach Ready before constructing CallManager." }
+                h.callManager ?: newCallManager(account, engine).also { h.callManager = it }
+            } ?: error("Hosted keyring must reach Ready before constructing CallManager.")
+        }
         cachedCallManagerEntry?.let { entry ->
             if (entry.first == key) return entry.second
         }
         return engineInitLock.withLock {
-            // Hosted: only for the engine the lifecycle published; unpublish closes both.
-            check(!account.hostedKeyring || (hostedEngineVisible(account) && cachedEngineEntry?.second === engine)) {
-                "Hosted keyring must reach Ready before constructing CallManager."
-            }
             val current = cachedCallManagerEntry
             if (current != null && current.first == key) return@withLock current.second
             current?.second?.close()
-            val mgr = CallManager(
-                appContext = applicationContext,
-                account = account,
-                authApi = authApi,
-                crypto = engine.crypto,
-            )
-            cachedCallManagerEntry = key to mgr
-            mgr
+            newCallManager(account, engine).also { cachedCallManagerEntry = key to it }
         }
     }
+
+    private fun newCallManager(account: StoredAccount, engine: ChatEngine) = CallManager(
+        appContext = applicationContext,
+        account = account,
+        authApi = authApi,
+        crypto = engine.crypto,
+    )
 
     /**
      * The account's engine. For a hosted keyring account this only returns the engine the
      * lifecycle published at Ready; it never builds one.
      */
     fun chatEngineFor(account: StoredAccount): ChatEngine {
-        check(hostedEngineVisible(account)) { "Hosted keyring must reach Ready before using ChatEngine." }
+        if (account.hostedKeyring) {
+            return liveHosted(account)?.engine ?: error("Hosted keyring must reach Ready before using ChatEngine.")
+        }
         val key = accountEngineKey(account)
         cachedEngineEntry?.let { entry ->
             if (entry.first == key) return entry.second
         }
-        check(!account.hostedKeyring) { "Hosted keyring must reach Ready before constructing ChatEngine." }
-        return engineInitLock.withLock { buildEngineLocked(account, key) }
-    }
-
-    /** Called only by the lifecycle, on its thread, as the last step before Ready. */
-    private fun publishHostedEngine(account: StoredAccount) {
-        engineInitLock.withLock { buildEngineLocked(account, accountEngineKey(account)) }
-    }
-
-    private fun buildEngineLocked(account: StoredAccount, key: String): ChatEngine {
-        return run {
+        return engineInitLock.withLock {
             val current = cachedEngineEntry
-            if (current != null && current.first == key) return current.second
+            if (current != null && current.first == key) return@withLock current.second
             if (current != null) {
                 cachedCallManagerEntry?.second?.close()
                 cachedCallManagerEntry = null
                 current.second.close()
                 clearInFlightUiState()
             }
-
-            val accountLockKey = "${account.origin}\n${account.userId}"
-            val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
-            val sharedCryptoLock = accountCryptoLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
-            val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
-            val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
-            val crypto = CryptoEngine.open(
-                userId = account.userId,
-                server = keyServer,
-                storage = AndroidCryptoStorage(this, account.origin, account.userId),
-                publish = false,
-                storageLock = sharedCryptoLock,
-            )
-            val engine = ChatEngine(
-                userId = account.userId,
-                chatApi = chatApi,
-                crypto = crypto,
-                storage = AndroidChatStorage(this, account.origin, account.userId),
-                cacheLock = sharedCacheLock,
-            )
-            cachedEngineEntry = key to engine
-            engine
+            buildEngine(account).also { cachedEngineEntry = key to it }
         }
     }
 
+    private fun buildEngine(account: StoredAccount): ChatEngine {
+        val accountLockKey = "${account.origin}\n${account.userId}"
+        val sharedCacheLock = accountCacheLocks.computeIfAbsent(accountLockKey) { ReentrantLock() }
+        val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)
+        val chatApi = HttpChatServerClient(authApi, account.origin, account.sessionToken, account.pin)
+        val crypto = CryptoEngine.open(
+            userId = account.userId,
+            server = keyServer,
+            storage = AndroidCryptoStorage(this, account.origin, account.userId),
+            publish = false,
+            storageLock = cryptoLockFor(account.origin, account.userId),
+        )
+        return ChatEngine(
+            userId = account.userId,
+            chatApi = chatApi,
+            crypto = crypto,
+            storage = AndroidChatStorage(this, account.origin, account.userId),
+            cacheLock = sharedCacheLock,
+        )
+    }
+
     fun clearChatEngine() {
+        hosted.unpublish()
         engineInitLock.withLock {
             val prevCall = cachedCallManagerEntry?.second
             cachedCallManagerEntry = null

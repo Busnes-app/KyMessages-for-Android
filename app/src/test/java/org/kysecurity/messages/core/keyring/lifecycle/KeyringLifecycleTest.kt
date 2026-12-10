@@ -343,6 +343,73 @@ class KeyringLifecycleTest {
         assertEquals(0, app.publishCount)
     }
 
+    @Test
+    fun signOutCancelsAReplacementSignInEvenAfterARevocation() = runTest {
+        // Revoked, then a new sign-in starts, then sign-out, then the old sign-in completes.
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, "session_revoked")
+        advanceUntilIdle()
+        app.wipedStores.clear()
+
+        app.verifyGate = CompletableDeferred()
+        signIn(lc)
+        assertEquals(KeyringUiState.Unlocking, lc.state.value)
+
+        lc.signOut()
+        advanceUntilIdle()
+        app.verifyGate!!.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+        assertNull("nothing persisted", app.persisted)
+        assertNull("no subkey", vault.active)
+        assertTrue("no commit", vault.commits.isEmpty())
+        assertEquals(0, app.publishCount)
+        assertTrue("stores wiped", app.store.isEmpty())
+        assertTrue(app.wipedStores.isNotEmpty())
+        assertTrue("the replacement's server session is logged out", "tok-new-1" in server.logouts)
+    }
+
+    @Test
+    fun callbackVerdictIsFalseForAForgedCallbackAndTrueForTheRealOne() = runTest {
+        val lc = lifecycle()
+        assertTrue(lc.beginSignIn(request()))
+        advanceUntilIdle()
+        val forged = lc.deliverCallback("${Fx.ORIGIN}/auth/android/callback?code=evil&state=wrong#kh=bad&kh_pk=xwing:1&kh_kv=1&kh_rv=${Fx.KEYRING_VERSION}")
+        advanceUntilIdle()
+        assertFalse("a forged callback must not bring the app forward", forged.await())
+        assertNotNull("and must leave the pending sign-in alone", vault.pending)
+        assertTrue(lc.state.value is KeyringUiState.AwaitingBrowser)
+
+        val real = lc.deliverCallback(server.callback())
+        advanceUntilIdle()
+        assertTrue(real.await())
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun supersededOrFailedSignInsLogOutTheirServerSession() = runTest {
+        val first = CompletableDeferred<Unit>().also { app.verifyGates += it }
+        val lc = lifecycle()
+        signIn(lc)
+        signIn(lc) // supersedes the first, which already minted tok-new-1
+        first.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals("only the superseded session is logged out", listOf("tok-new-1"), server.logouts)
+
+        // A verification that fails also ends its server session.
+        app.outcome = VerifyOutcome.LegacyKey
+        signIn(lc)
+        assertTrue("tok-new-3" in server.logouts)
+
+        // So does an exchange that fails after the server minted a session.
+        server.bindingHandoffExpected = false
+        signIn(lc)
+        assertTrue("tok-new-4" in server.logouts)
+    }
+
     // ---- Every epoch bump leaves a retryable state ----
 
     @Test
