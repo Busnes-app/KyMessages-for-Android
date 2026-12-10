@@ -1,5 +1,6 @@
 package org.kysecurity.messages.core.keyring
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -505,6 +506,8 @@ class KeyringHandoffCoordinator(
                         completeExchange(flow, host, parsed.code, fragment)
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.value = KeyringUiState.Locked(
                     reason = e.message ?: "Could not complete sign-in.",
@@ -572,6 +575,8 @@ class KeyringHandoffCoordinator(
                     val stepUp = KeyringUiState.StepUpRequired(normOrigin)
                     _state.value = stepUp
                     stepUp
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     val locked = KeyringUiState.Locked(
                         reason = e.message ?: "Could not unlock encryption keys.",
@@ -817,6 +822,8 @@ class KeyringHandoffCoordinator(
             )
             try {
                 vault.saveSubkey(keyScope, subkey)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: KeyringUserAuthRequiredException) {
                 _state.value = KeyringUiState.Locked(
                     reason = e.message ?: "Confirm your device lock to protect encryption keys, then try again.",

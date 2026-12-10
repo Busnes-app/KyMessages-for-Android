@@ -267,4 +267,32 @@ class KeyringProtocolAndPolicyTest {
         assertTrue(nonPlayInstall is BrowserSelection.InstallRequired)
         assertTrue((nonPlayInstall as BrowserSelection.InstallRequired).candidates.none { it.installUrl.startsWith("https://play.google.com/") })
     }
+
+    @Test
+    fun parseCallbackUriHandlesMalformedPercentEncodingWithoutCrashing() {
+        // Malformed percent escape in query -> Ignored (never crashes).
+        val badQuery = KeyringProtocol.parseCallbackUri(
+            rawUri = "https://chat.krotri.app/auth/android/callback?code=c1&state=good&bad=%zz#kh=abc",
+            expectedHost = "chat.krotri.app",
+            expectedState = "good",
+        )
+        assertEquals(CallbackParseResult.Ignored, badQuery)
+
+        // Malformed percent escape in fragment with wrong state -> Ignored (state checked first).
+        val badFragWrongState = KeyringProtocol.parseCallbackUri(
+            rawUri = "https://chat.krotri.app/auth/android/callback?code=c1&state=wrong#kh=%zz&kh_pk=xwing:1&kh_kv=1&kh_rv=26142ca4-a93c-4dc3-b314-dad35b7fb82f",
+            expectedHost = "chat.krotri.app",
+            expectedState = "good",
+        )
+        assertEquals(CallbackParseResult.Ignored, badFragWrongState)
+
+        // Malformed percent escape in fragment with matching state -> FragmentRejected (never crashes).
+        val badFrag = KeyringProtocol.parseCallbackUri(
+            rawUri = "https://chat.krotri.app/auth/android/callback?code=c1&state=good#kh=%zz&kh_pk=xwing:1&kh_kv=1&kh_rv=26142ca4-a93c-4dc3-b314-dad35b7fb82f",
+            expectedHost = "chat.krotri.app",
+            expectedState = "good",
+        )
+        assertTrue("Expected FragmentRejected, got $badFrag", badFrag is CallbackParseResult.FragmentRejected)
+        assertEquals(KeyringErrorCode.INVALID_FRAGMENT, (badFrag as CallbackParseResult.FragmentRejected).code)
+    }
 }

@@ -3,6 +3,7 @@ package org.kysecurity.messages.storage
 import android.content.Context
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.UserNotAuthenticatedException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -84,6 +85,8 @@ class KeyringSubkeyStore(
             } else {
                 ksCipher.seal(subkey, aad)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: KeyringUserAuthRequiredException) {
             throw e
         } catch (e: UserNotAuthenticatedException) {
@@ -188,6 +191,9 @@ class KeyringSubkeyStore(
             } else {
                 SubkeyLoadResult.Loaded(scope, plain)
             }
+        } catch (e: CancellationException) {
+            // Never wipe on coroutine cancellation (e.g. LaunchedEffect restart or activity recreation).
+            throw e
         } catch (_: KeyPermanentlyInvalidatedException) {
             wipeSubkey()
             SubkeyLoadResult.Invalidated

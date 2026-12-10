@@ -178,7 +178,11 @@ object KeyringProtocol {
         if (!originEquals(uri, issuer)) {
             throw KeyringException(KeyringErrorCode.INVALID_AUTHORIZE_URL, "Authorize URL origin does not match issuer.")
         }
-        val params = parseQueryMulti(uri.rawQuery)
+        val params = try {
+            parseQueryMulti(uri.rawQuery)
+        } catch (e: IllegalArgumentException) {
+            throw KeyringException(KeyringErrorCode.INVALID_AUTHORIZE_URL, "Malformed query encoding in authorize URL.", e)
+        }
         fun single(name: String): String {
             val values = params[name]
             if (values == null || values.size != 1 || values[0].isEmpty()) {
@@ -223,8 +227,14 @@ object KeyringProtocol {
         allowLoopbackHttp: Boolean = false,
     ): CallbackParseResult {
         if (rawUri.isNullOrBlank() || expectedState.isNullOrBlank()) return CallbackParseResult.Ignored
+        // Split fragment before URI parsing so a malformed percent-escape inside `#...` still
+        // validates scheme/host/path/state first and maps to FragmentRejected (never crashing
+        // and never touching a live seed when state does not match).
+        val hashIdx = rawUri.indexOf('#')
+        val basePart = if (hashIdx >= 0) rawUri.substring(0, hashIdx) else rawUri
+        val rawFragment = if (hashIdx >= 0) rawUri.substring(hashIdx + 1) else null
         val uri = try {
-            URI(rawUri)
+            URI(basePart)
         } catch (_: Exception) {
             return CallbackParseResult.Ignored
         }
@@ -234,7 +244,11 @@ object KeyringProtocol {
         if (!uri.host.equals(expectedHost, ignoreCase = true)) return CallbackParseResult.Ignored
         if (uri.rawPath != expectedPath) return CallbackParseResult.Ignored
 
-        val query = parseQueryMulti(uri.rawQuery)
+        val query = try {
+            parseQueryMulti(uri.rawQuery)
+        } catch (_: IllegalArgumentException) {
+            return CallbackParseResult.Ignored
+        }
         val states = query["state"]
         if (states == null || states.size != 1) return CallbackParseResult.Ignored
         val gotState = states[0]
@@ -262,12 +276,19 @@ object KeyringProtocol {
             )
         }
         val code = codes[0]
-        val rawFragment = uri.rawFragment
         if (rawFragment.isNullOrEmpty()) {
             return CallbackParseResult.Success(gotState, code, fragment = null)
         }
 
-        val fragParams = parseQueryMulti(rawFragment)
+        val fragParams = try {
+            parseQueryMulti(rawFragment)
+        } catch (_: IllegalArgumentException) {
+            return CallbackParseResult.FragmentRejected(
+                gotState,
+                KeyringErrorCode.INVALID_FRAGMENT,
+                "Malformed percent-encoding in keyring fragment.",
+            )
+        }
         val khValues = fragParams["kh"]
         val pkValues = fragParams["kh_pk"]
         val kvValues = fragParams["kh_kv"]

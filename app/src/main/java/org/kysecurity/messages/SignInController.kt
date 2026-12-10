@@ -115,18 +115,31 @@ class SignInController(
                         }
                         // Three-tier fail-closed 401 wipe rule (spec §4):
                         // - Tier 1 (explicit `session_revoked`): wipe subkey, Keystore alias, AND local E2EE/chat caches.
-                        // - Tier 2 (any other 401, e.g. generic 401 / purged 100-day tombstone): wipe subkey,
+                        // - Tier 2 (confirmed bare `401` / `403`, e.g. purged 100-day tombstone): wipe subkey,
                         //   Keystore alias, and dead session token while preserving unsynced local stores.
-                        // - Tier 3 (explicit `session_expired` ONLY): preserve cached subkey & local stores.
+                        // - Tier 3 (explicit `session_expired`): preserve cached subkey & local stores, clear session.
+                        // - Transient / inconclusive (`TRANSIENT_ERROR` or `VALID`): leave subkey and session untouched.
                         when (status) {
-                            SessionCheckStatus.REVOKED -> runCatching { onSessionRevoked(restored) }
-                            SessionCheckStatus.EXPIRED -> runCatching { onSessionExpired(restored) }
-                            else -> runCatching { onSessionUnauthenticated(restored) }
+                            SessionCheckStatus.REVOKED -> {
+                                runCatching { onSessionRevoked(restored) }
+                                _account.value = null
+                            }
+                            SessionCheckStatus.EXPIRED -> {
+                                runCatching { onSessionExpired(restored) }
+                                _account.value = null
+                            }
+                            SessionCheckStatus.UNAUTHENTICATED -> {
+                                runCatching { onSessionUnauthenticated(restored) }
+                                _account.value = null
+                            }
+                            SessionCheckStatus.TRANSIENT_ERROR, SessionCheckStatus.VALID -> {
+                                // Leave cached subkey and restored session untouched (spec §4 tier 3).
+                            }
                         }
                     } else {
                         runCatching { clearSession() }
+                        _account.value = null
                     }
-                    _account.value = null
                 }
             } catch (_: Exception) {
                 // Preserve restored session on offline or transient server errors.

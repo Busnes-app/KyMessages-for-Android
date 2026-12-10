@@ -1,7 +1,9 @@
 package org.kysecurity.messages.core.keyring
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -679,5 +681,98 @@ class KeyringHandoffCoordinatorTest {
         assertEquals(origin, coldAwaiting.origin)
         assertTrue(coldAwaiting.fresh)
         assertTrue(lastStartFresh.get())
+    }
+
+    @Test
+    fun malformedPercentEncodedCallbackDoesNotCrashAndLeavesSeedUntouched() = runBlocking {
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ -> 0 },
+        )
+        assertTrue(
+            coord.beginSignIn(
+                origin = origin,
+                settings = hostedSettings(),
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        awaitState(coord) { it is KeyringUiState.AwaitingBrowser }
+        val originalSeed = vault.pending!!.seed.copyOf()
+
+        // 1) Malformed %zz in query -> Ignored, no crash, live seed untouched.
+        val badQuery = "$origin/auth/android/callback?code=c&state=$lastState&bad=%zz#kh=abc"
+        assertFalse(coord.matchesActiveState(badQuery))
+        coord.deliverCallback(badQuery)
+        assertTrue(coord.state.value is KeyringUiState.AwaitingBrowser)
+        assertArrayEquals(originalSeed, vault.pending!!.seed)
+
+        // 2) Malformed %zz in fragment with wrong state -> Ignored, no crash, live seed untouched.
+        val badFragWrongState = "$origin/auth/android/callback?code=c&state=wrong#kh=%zz&kh_pk=xwing:1&kh_kv=1&kh_rv=$keyringVersion"
+        assertFalse(coord.matchesActiveState(badFragWrongState))
+        coord.deliverCallback(badFragWrongState)
+        assertTrue(coord.state.value is KeyringUiState.AwaitingBrowser)
+        assertArrayEquals(originalSeed, vault.pending!!.seed)
+
+        // 3) Malformed %zz in fragment with matching state -> FragmentRejected -> Locked, no crash.
+        val badFragMatching = "$origin/auth/android/callback?code=c&state=$lastState#kh=%zz&kh_pk=xwing:1&kh_kv=1&kh_rv=$keyringVersion"
+        assertTrue(coord.matchesActiveState(badFragMatching))
+        coord.deliverCallback(badFragMatching)
+        val locked = awaitState(coord) { it is KeyringUiState.Locked } as KeyringUiState.Locked
+        assertTrue(locked.reason.contains("Malformed", ignoreCase = true))
+    }
+
+    @Test
+    fun cancelledUnlockFromCacheRethrowsWithoutWipingSubkey() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val blockingVault = object : KeyringVault {
+            var wiped = false
+            override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) {}
+            override suspend fun loadSubkey(
+                expectedIssuer: String,
+                expectedOrgId: String,
+                expectedUserId: String,
+                expectedClientId: String,
+            ): SubkeyLoadResult {
+                entered.complete(Unit)
+                gate.await()
+                return SubkeyLoadResult.Missing
+            }
+            override fun hasCachedSubkey(): Boolean = !wiped
+            override fun wipeSubkey() { wiped = true }
+            override fun savePendingFlow(flow: PendingNativeFlow) {}
+            override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = null
+            override fun clearPendingFlow() {}
+        }
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = blockingVault,
+            allowLoopbackHttp = true,
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ -> 0 },
+        )
+        val session = SignedInSession(
+            origin = origin,
+            pin = null,
+            sessionToken = "tok",
+            user = AccountProfile("u1", "alice", "Alice", "user", "org1"),
+            deviceName = "Android",
+            paired = false,
+        )
+        val job = launch(Dispatchers.Default) {
+            coord.unlockFromCache(session, issuerOrigin, "org1", "u1", "kymessages", unverifiedBuild = false)
+        }
+        entered.await()
+        job.cancel()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertFalse("Cancellation must NOT wipe cached subkey", blockingVault.wiped)
+        assertTrue(blockingVault.hasCachedSubkey())
     }
 }

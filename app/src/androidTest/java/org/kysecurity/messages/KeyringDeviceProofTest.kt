@@ -7,6 +7,9 @@ import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -591,5 +594,48 @@ class KeyringDeviceProofTest {
             deviceLockStore.wipeSubkey()
             deviceLockStore.clearPendingFlow()
         }
+    }
+
+    @Test
+    fun cancelledBiometricPromptDoesNotWipeCachedSubkey() = runBlocking {
+        val scope = KeyringSubkeyScope(
+            issuer = "https://id.staging.krotri.app",
+            orgId = "org-cancel-1",
+            userId = "sub-cancel-1",
+            clientId = "kymessages",
+            keyringVersion = "26142ca4-a93c-4dc3-b314-dad35b7fb82f",
+            keyVersion = 1,
+        )
+        val subkey = ByteArray(32) { (0x70 + it).toByte() }
+        store.saveSubkey(scope, subkey)
+        assertTrue(store.hasCachedSubkey())
+
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val cancellingStore = KeyringSubkeyStore(
+            context = context,
+            requireDeviceLockProvider = { true },
+            authenticateCipher = { _, _, _ ->
+                entered.complete(Unit)
+                gate.await()
+                null
+            },
+        )
+        val job = launch(Dispatchers.Default) {
+            cancellingStore.loadSubkey(scope.issuer, scope.orgId, scope.userId, scope.clientId)
+        }
+        withTimeout(5_000) { entered.await() }
+        job.cancel()
+        job.join()
+
+        assertTrue(job.isCancelled)
+        assertTrue(
+            "Cancelling the coroutine while BiometricPrompt is pending must NOT wipe the cached subkey",
+            cancellingStore.hasCachedSubkey(),
+        )
+        val reloaded = store.loadSubkey(scope.issuer, scope.orgId, scope.userId, scope.clientId)
+        assertTrue("Cached subkey must still decrypt cleanly after prompt cancellation; got $reloaded", reloaded is SubkeyLoadResult.Loaded)
+        assertArrayEquals(subkey, (reloaded as SubkeyLoadResult.Loaded).subkey)
+        reloaded.subkey.fill(0)
     }
 }

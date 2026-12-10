@@ -258,7 +258,7 @@ class SignInControllerTest {
 
     @Test
     fun hostedKeyringFailClosedWipesOnRevokedAndGeneric401ButKeepsSubkeyOnSessionExpired() {
-        fun runValidation(status: Int, body: String): Triple<Int, Int, Int> {
+        fun runValidation(status: Int, body: String, expectCleared: Boolean = true): Triple<Int, Int, Int> {
             unauthMeCallsRemaining.set(1)
             suiteAppsStatus = status
             suiteAppsBody = body
@@ -289,7 +289,11 @@ class SignInControllerTest {
                 ioDispatcher = Dispatchers.Unconfined,
                 scope = scope,
             )
-            assertNull(controller.account.value)
+            if (expectCleared) {
+                assertNull(controller.account.value)
+            } else {
+                assertEquals(stored, controller.account.value)
+            }
             return Triple(revoked, unauthSubkeyWipe, expired)
         }
 
@@ -302,7 +306,11 @@ class SignInControllerTest {
         assertEquals(Triple(0, 1, 0), runValidation(401, """{"error":"unauthorized"}"""))
         assertEquals(Triple(0, 1, 0), runValidation(403, """{"error":"forbidden"}"""))
 
-        // Tier 3: ONLY explicit session_expired keeps the cached subkey intact.
+        // Tier 3: ONLY explicit session_expired keeps the cached subkey intact while clearing session.
         assertEquals(Triple(0, 0, 1), runValidation(401, """{"code":"session_expired","error":"expired"}"""))
+
+        // Transient / non-401 follow-up (5xx or 200 VALID): keep BOTH subkey AND restored session untouched!
+        assertEquals(Triple(0, 0, 0), runValidation(503, """{"error":"upstream"}""", expectCleared = false))
+        assertEquals(Triple(0, 0, 0), runValidation(200, """{"apps":[]}""", expectCleared = false))
     }
 }
