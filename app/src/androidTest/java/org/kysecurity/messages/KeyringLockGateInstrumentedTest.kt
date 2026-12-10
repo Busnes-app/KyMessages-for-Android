@@ -785,8 +785,16 @@ class KeyringLockGateInstrumentedTest {
         val pendingVault = StaticVault(SubkeyLoadStart.Missing, hasCached = false)
         installHarness(hostedAccount(), pendingVault)
 
+        val mainResumes = java.util.concurrent.atomic.AtomicInteger(0)
+
+        /**
+         * Launches the callback activity and returns its Intent data as seen right after onCreate.
+         * Waits until that instance is destroyed: it finishes only after the lifecycle's verdict,
+         * and a second launch into a live singleTask instance would arrive as onNewIntent instead.
+         */
         fun launchAndCaptureIntentData(uri: String): String? {
             val postCreatedLatch = CountDownLatch(1)
+            val destroyedLatch = CountDownLatch(1)
             val observedData = AtomicReference<String?>("UNSET")
             val callbacks = object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -797,11 +805,15 @@ class KeyringLockGateInstrumentedTest {
                     }
                 }
                 override fun onActivityStarted(activity: Activity) = Unit
-                override fun onActivityResumed(activity: Activity) = Unit
+                override fun onActivityResumed(activity: Activity) {
+                    if (activity is MainActivity) mainResumes.incrementAndGet()
+                }
                 override fun onActivityPaused(activity: Activity) = Unit
                 override fun onActivityStopped(activity: Activity) = Unit
                 override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-                override fun onActivityDestroyed(activity: Activity) = Unit
+                override fun onActivityDestroyed(activity: Activity) {
+                    if (activity is KeyringCallbackActivity) destroyedLatch.countDown()
+                }
             }
             app.registerActivityLifecycleCallbacks(callbacks)
             try {
@@ -812,6 +824,7 @@ class KeyringLockGateInstrumentedTest {
                 }
                 app.startActivity(intent)
                 assertTrue("KeyringCallbackActivity did not finish onCreate", postCreatedLatch.await(10, TimeUnit.SECONDS))
+                assertTrue("a rejected callback must finish the activity", destroyedLatch.await(10, TimeUnit.SECONDS))
                 return observedData.get()
             } finally {
                 app.unregisterActivityLifecycleCallbacks(callbacks)
@@ -852,6 +865,7 @@ class KeyringLockGateInstrumentedTest {
             pendingVault.loadPendingFlow(System.currentTimeMillis())?.state,
         )
         assertTrue(pendingVault.loadPendingFlow(System.currentTimeMillis())!!.seed.all { it == 0x5A.toByte() })
+        assertEquals("a rejected callback must not bring MainActivity forward", 0, mainResumes.get())
     }
 
     private fun awaitComposeTexts(
