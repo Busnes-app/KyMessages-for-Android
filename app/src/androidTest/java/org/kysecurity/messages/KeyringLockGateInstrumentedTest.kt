@@ -167,6 +167,7 @@ class KeyringLockGateInstrumentedTest {
                                     .put("keyring_pk", b.keyringPk)
                                     .toString()
                             }
+                            path == "/api/settings" -> 200 to """{"app_name":"Self-hosted","sign_in_mode":"password","sso_enabled":false}"""
                             path.startsWith("/api/auth/me") -> 200 to JSONObject()
                                 .put("authenticated", true)
                                 .put(
@@ -415,14 +416,20 @@ class KeyringLockGateInstrumentedTest {
         )
         installHarness(selfHosted, StaticVault(SubkeyLoadStart.Missing, hasCached = false))
 
+        // Owner decision (10 Dec): an unclassified session gets no engine until /api/settings is read once.
+        assertNull("no engine before classification", app.peekChatEngine(selfHosted))
+
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val texts = awaitComposeTexts(scenario, requiredText = selfHostedRoom, timeoutMs = 20_000L)
+            val classified = app.signInController.account.value
             assertTrue(
-                "Self-hosted account must open AppShell and show cached room; saw $texts (engine=${app.peekChatEngine(selfHosted) != null})",
+                "Self-hosted account must open AppShell and show cached room; saw $texts (account=$classified)",
                 texts.any { it.contains(selfHostedRoom) },
             )
             assertFalse("Self-hosted account must not show keyring lock screen", texts.any { it.contains("Encryption keys locked") })
-            assertNotNull("Self-hosted account must construct ChatEngine as before", app.peekChatEngine(selfHosted))
+            assertTrue("the session is classified as self-hosted", classified?.keyringClassified == true && !classified.hostedKeyring)
+            assertNull("the stale unclassified account still gets nothing", app.peekChatEngine(selfHosted))
+            assertNotNull("once classified, the self-hosted engine opens as before", app.peekChatEngine(classified!!))
         }
     }
 

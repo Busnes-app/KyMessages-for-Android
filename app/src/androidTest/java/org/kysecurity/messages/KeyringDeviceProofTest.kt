@@ -119,7 +119,8 @@ class KeyringDeviceProofTest {
         // A scope mismatch fails closed: the lifecycle wipes the real cache and never unlocks.
         assertEquals(SubkeyLoadStart.ScopeMismatch, store.beginLoad(scope.account().copy(subject = "different-sub")))
         val port = RecordingPort()
-        val lc = deviceLifecycle(AuthApi(tls = org.kysecurity.messages.core.Tls { _, _ -> }), store, port, hostedSession("https://chat.example.test", "tok", scope.copy(userId = "different-sub")))
+        // A declared callback host: an undeclared one is locked as unsupported before the vault is read.
+        val lc = deviceLifecycle(AuthApi(tls = org.kysecurity.messages.core.Tls { _, _ -> }), store, port, hostedSession("https://127.0.0.1", "tok", scope.copy(userId = "different-sub")))
         lc.unlock()
         val locked = lc.awaitState { it is KeyringUiState.Locked }
         assertTrue(locked is KeyringUiState.Locked)
