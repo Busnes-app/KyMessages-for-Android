@@ -125,14 +125,17 @@ android {
             dimension = "channel"
             isDefault = true
             applyBrand("krotri", krotriBrand)
+            buildConfigField("boolean", "IS_PLAY_CHANNEL", "true")
         }
         create("github") {
             dimension = "channel"
             applyBrand("ky", kyBrand)
+            buildConfigField("boolean", "IS_PLAY_CHANNEL", "false")
         }
         create("fdroid") {
             dimension = "channel"
             applyBrand("ky", kyBrand)
+            buildConfigField("boolean", "IS_PLAY_CHANNEL", "false")
         }
     }
 

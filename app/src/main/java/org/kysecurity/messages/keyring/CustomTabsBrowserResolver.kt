@@ -33,11 +33,10 @@ object CustomTabsBrowserResolver {
         val pm = context.packageManager
         val installedVerified = installedVerifiedBrowsers(context)
         val defaultPkg = resolveDefaultHttpsBrowser(pm)
-        val isPlayChannel = BuildConfig.BRAND_PROFILE == "krotri"
         return BrowserAllowList.selectBrowser(
             defaultBrowserPackage = defaultPkg,
             installedAllowListed = installedVerified,
-            isPlayChannel = isPlayChannel,
+            isPlayChannel = BuildConfig.IS_PLAY_CHANNEL,
         )
     }
 

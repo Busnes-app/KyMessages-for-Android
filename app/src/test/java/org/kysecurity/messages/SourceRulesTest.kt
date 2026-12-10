@@ -45,6 +45,7 @@ class SourceRulesTest {
     @Test
     fun activeFlavorBrandConfigMatchesProfile() {
         if (BuildConfig.BRAND_PROFILE == "krotri") {
+            assertTrue(BuildConfig.IS_PLAY_CHANNEL)
             assertEquals("Krotri Chat", BuildConfig.BRAND_NAME)
             assertEquals("Krotri Account", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("heather-pair", BuildConfig.DEFAULT_THEME_PAIR)
@@ -53,6 +54,7 @@ class SourceRulesTest {
                 BuildConfig.OPERATOR_LINE,
             )
         } else {
+            assertFalse(BuildConfig.IS_PLAY_CHANNEL)
             assertEquals("ky", BuildConfig.BRAND_PROFILE)
             assertEquals("KyMessages", BuildConfig.BRAND_NAME)
             assertEquals("KyIdentity", BuildConfig.ACCOUNT_BRAND_NAME)
