@@ -229,6 +229,9 @@ internal class FakeApp : HostedAppPort {
     var unpublishCount = 0
     var verifyCalls = 0
     var verifyGate: CompletableDeferred<Unit>? = null
+    /** Per-call gates, used before [verifyGate]. */
+    val verifyGates = ArrayDeque<CompletableDeferred<Unit>>()
+    val fences = mutableListOf<WriteFence>()
     var outcome: VerifyOutcome = VerifyOutcome.Verified(2)
     var lastFence: WriteFence? = null
     var verifiedSubkeys = mutableListOf<ByteArray>()
@@ -248,9 +251,11 @@ internal class FakeApp : HostedAppPort {
     override suspend fun verify(session: HostedSession, scope: KeyringSubkeyScope, subkey: ByteArray, fence: WriteFence): VerifyOutcome {
         verifyCalls++
         lastFence = fence
+        fences += fence
         verifiedSubkeys += subkey.copyOf()
+        val gate = verifyGates.removeFirstOrNull() ?: verifyGate
         fence.write { store += "opened:${session.profile.id}" }
-        verifyGate?.await()
+        gate?.await()
         try {
             fence.write { store += "identity:${session.profile.id}" }
         } catch (e: FencedException) {

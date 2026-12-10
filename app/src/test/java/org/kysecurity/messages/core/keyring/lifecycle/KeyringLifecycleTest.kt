@@ -261,6 +261,108 @@ class KeyringLifecycleTest {
         assertEquals(KeyringUiState.Idle, lc.state.value)
     }
 
+    @Test
+    fun staleSignInCompletionLeavesTheNewerVerificationRunning() = runTest {
+        val first = CompletableDeferred<Unit>().also { app.verifyGates += it }
+        val second = CompletableDeferred<Unit>().also { app.verifyGates += it }
+        val lc = lifecycle()
+        signIn(lc)
+        signIn(lc) // retry while the first verification still runs
+        assertEquals(KeyringUiState.Unlocking, lc.state.value)
+
+        first.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("the stale completion must not touch the newer attempt", KeyringUiState.Unlocking, lc.state.value)
+        assertTrue("the newer fence stays open", app.fences[1].isOpen)
+        assertFalse("the stale fence is closed", app.fences[0].isOpen)
+
+        second.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertFalse(app.fences[1].isOpen)
+    }
+
+    @Test
+    fun staleUnlockCompletionLeavesTheNewerSignInRunning() = runTest {
+        vault.seed()
+        val unlockGate = CompletableDeferred<Unit>().also { app.verifyGates += it }
+        val signInGate = CompletableDeferred<Unit>().also { app.verifyGates += it }
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        signIn(lc) // user re-authenticates while the cache unlock still verifies
+
+        unlockGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Unlocking, lc.state.value)
+        assertTrue(app.fences[1].isOpen)
+
+        signInGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    // ---- Every epoch bump leaves a retryable state ----
+
+    @Test
+    fun policyChangeDuringUnlockEndsRetryable() = runTest {
+        vault.seed()
+        app.verifyGate = CompletableDeferred()
+        var applied = false
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Unlocking, lc.state.value)
+
+        lc.changeDeviceLockPolicy { applied = true }
+        advanceUntilIdle()
+        assertTrue(applied)
+        assertNull(vault.active)
+        val locked = lc.state.value as KeyringUiState.Locked
+        assertTrue(locked.allowRetry)
+
+        app.verifyGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertTrue("the dropped unlock changes nothing", lc.state.value is KeyringUiState.Locked)
+        assertEquals(0, app.publishCount)
+
+        lc.unlock() // retry runs: the cache is gone, so it asks for sign-in
+        advanceUntilIdle()
+        assertTrue((lc.state.value as KeyringUiState.Locked).reason.contains("Sign in again"))
+    }
+
+    @Test
+    fun policyChangeDuringAPromptOrSignInEndsRetryable() = runTest {
+        // While the cache unlock's device-lock prompt is open.
+        vault.seed()
+        vault.openGate = CompletableDeferred()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        lc.changeDeviceLockPolicy {}
+        advanceUntilIdle()
+        assertTrue((lc.state.value as KeyringUiState.Locked).allowRetry)
+        vault.openGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(0, app.verifyCalls)
+
+        // During sign-in verification, then a retry succeeds.
+        app.verifyGate = CompletableDeferred()
+        signIn(lc)
+        assertEquals(KeyringUiState.Unlocking, lc.state.value)
+        lc.changeDeviceLockPolicy {}
+        advanceUntilIdle()
+        assertTrue((lc.state.value as KeyringUiState.Locked).allowRetry)
+        app.verifyGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertNull(app.persisted)
+
+        app.verifyGate = null
+        signIn(lc)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
     // ---- Invariant 3: rejections are monotonic and never lost ----
 
     @Test

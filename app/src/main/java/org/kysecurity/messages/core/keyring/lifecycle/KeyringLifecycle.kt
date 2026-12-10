@@ -86,6 +86,9 @@ class KeyringLifecycle(
     private var picker: Picker? = null
     private var deviceName = "Android"
 
+    /** Origin of the latest sign-in, so an interrupted one can offer Try again. */
+    private var signInOrigin: String? = null
+
     /** The most recent committed session, kept after it is cleared so later rejections still escalate. */
     private var lastSession: HostedSession? = restored
     private var applied = Severity.NONE
@@ -197,10 +200,7 @@ class KeyringLifecycle(
             }
             is Event.Dropped -> {
                 event.cleanup()
-                if (event.epoch == epoch && _state.value.inProgress()) {
-                    bump()
-                    setState(KeyringUiState.Locked(reason = "Unlock was interrupted. Try again."))
-                }
+                if (event.epoch == epoch && _state.value.inProgress()) bump("Unlock was interrupted. Try again.")
             }
             is Event.Rejected -> rejected(event)
             is Event.Diagnosed -> {
@@ -217,7 +217,7 @@ class KeyringLifecycle(
             }
             is Event.Policy -> {
                 event.apply()
-                bump()
+                bump("The device lock setting changed. Try again.")
                 vault.wipe()
                 refreshCached()
             }
@@ -233,6 +233,7 @@ class KeyringLifecycle(
     private fun begin(e: Event.Begin) {
         val req = e.request
         val norm = e.origin
+        signInOrigin = norm
         if (KeyringOriginPolicy.isProductionOriginBlockedInStaging(norm, stagingEnabled)) {
             bump()
             setState(locked("Staging builds cannot sign in to production Krotri servers.", norm, allowRetry = false))
@@ -481,7 +482,7 @@ class KeyringLifecycle(
         val seal = vault.beginSeal(e.scope)
         val ep = epoch
         setState(KeyringUiState.Unlocking)
-        work(ep, cleanup = { vault.discard(seal.ownerId) }) {
+        work(ep, cleanup = { f.close(); vault.discard(seal.ownerId) }) {
             // Verify before caching or committing anything, so a legacy identity fails closed (D2).
             val outcome: VerifyOutcome
             var sealed: SealedSubkey? = null
@@ -504,12 +505,12 @@ class KeyringLifecycle(
             } finally {
                 e.subkey.fill(0)
             }
-            Event.SignInVerified(ep, e.session, outcome, seal.ownerId, sealed, sealError, e.fresh)
+            Event.SignInVerified(ep, e.session, outcome, seal.ownerId, sealed, sealError, e.fresh, f)
         }
     }
 
     private fun signInVerified(e: Event.SignInVerified) {
-        closeFence()
+        closeOwnFence(e.fence)
         if (e.epoch != epoch) return dispose(e)
         val origin = e.session.origin
         when (val o = e.outcome) {
@@ -602,7 +603,7 @@ class KeyringLifecycle(
             is SubkeyOpenResult.Loaded -> {
                 val f = WriteFence().also { fence = it }
                 val ep = epoch
-                work(ep) {
+                work(ep, cleanup = { f.close() }) {
                     val outcome = try {
                         app.verify(e.session, r.scope, r.subkey, f)
                     } catch (x: Exception) {
@@ -611,14 +612,14 @@ class KeyringLifecycle(
                     } finally {
                         r.subkey.fill(0)
                     }
-                    Event.UnlockVerified(ep, outcome)
+                    Event.UnlockVerified(ep, outcome, f)
                 }
             }
         }
     }
 
     private fun unlockVerified(e: Event.UnlockVerified) {
-        closeFence()
+        closeOwnFence(e.fence)
         if (e.epoch != epoch) return
         val origin = session?.origin ?: return
         when (val o = e.outcome) {
@@ -683,13 +684,11 @@ class KeyringLifecycle(
         val last = lastSession ?: return
         if (last.identity != identity || severity <= applied) return
         applied = severity
-        bump()
+        bump("Your previous session ended. Sign in again.")
         if (session?.identity == identity) {
             setState(KeyringUiState.Idle)
             session = null
             app.clearSession()
-        } else if (_state.value.inProgress()) {
-            setState(locked("Your previous session ended. Sign in again.", last.origin))
         }
         if (severity >= Severity.UNAUTHENTICATED) {
             vault.wipe()
@@ -770,11 +769,24 @@ class KeyringLifecycle(
         _state.value = next
     }
 
-    /** Invalidates everything in flight: results from older epochs are dropped. */
-    private fun bump() {
+    /**
+     * Invalidates everything in flight: results from older epochs are dropped. A state that
+     * was waiting on that work becomes a retryable Locked, so the user is never stuck; callers
+     * that move on (a new sign-in, sign-out) set their own state right after.
+     */
+    private fun bump(reason: String = "This was interrupted. Try again.") {
         epoch++
         closeFence()
         clearFlow()
+        if (!_state.value.inProgress()) return
+        val origin = lastOrigin()?.let { KeyringOriginPolicy.normalizeOrigin(it) }
+        setState(KeyringUiState.Locked(reason = reason, origin = origin, host = origin?.let { KeyringOriginPolicy.hostOf(it) }))
+    }
+
+    /** A completion closes only the fence its own verification used, never a newer one. */
+    private fun closeOwnFence(own: WriteFence) {
+        own.close()
+        if (fence === own) fence = null
     }
 
     private fun closeFence() {
@@ -808,7 +820,7 @@ class KeyringLifecycle(
         setState(KeyringUiState.Locked(reason = reason, origin = origin, host = origin?.let { KeyringOriginPolicy.hostOf(it) }))
     }
 
-    private fun lastOrigin(): String? = session?.origin ?: pendingFlow?.origin
+    private fun lastOrigin(): String? = session?.origin ?: signInOrigin
 
     private fun locked(
         reason: String,
@@ -902,10 +914,11 @@ class KeyringLifecycle(
             val sealed: SealedSubkey?,
             val sealError: Exception?,
             val fresh: Boolean,
+            val fence: WriteFence,
         ) : Event()
         data object Unlock : Event()
         class Opened(val epoch: Long, val session: HostedSession, val result: SubkeyOpenResult) : Event()
-        class UnlockVerified(val epoch: Long, val outcome: VerifyOutcome) : Event()
+        class UnlockVerified(val epoch: Long, val outcome: VerifyOutcome, val fence: WriteFence) : Event()
         class Failed(val epoch: Long, val locked: KeyringUiState, val cleanup: () -> Unit = {}) : Event()
         class Rejected(val identity: SessionIdentity, val statusCode: Int, val errorCode: String?, val path: String) : Event()
         class Diagnosed(val identity: SessionIdentity, val severity: Severity) : Event()
