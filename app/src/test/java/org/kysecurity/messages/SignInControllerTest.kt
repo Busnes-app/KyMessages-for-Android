@@ -304,6 +304,7 @@ class SignInControllerTest {
             orgId = "",
             sessionToken = "valid-tok",
             deviceName = "TestPhone",
+            keyringClassified = true,
         )
         var persisted: StoredAccount? = stored
         val controller = SignInController(
@@ -507,5 +508,27 @@ class SignInControllerTest {
         )
         assertTrue(selfHosted.account.value!!.keyringClassified)
         assertTrue(saved!!.keyringClassified)
+    }
+
+    @Test
+    fun classificationSurvivesAProfileOutage() {
+        // Settings say self-hosted, but /api/auth/me answers 503: keep the classification anyway.
+        settingsKeyring = false
+        failMeCallsRemaining.set(1)
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        var saved: StoredAccount? = null
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { account("tok-self", hosted = false) },
+            saveSession = { saved = it },
+            clearSession = {},
+            hosted = RecordingOwner(),
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertTrue("classified despite the profile outage", controller.account.value!!.keyringClassified)
+        assertTrue(saved!!.keyringClassified)
+        assertEquals("tok-self", controller.account.value!!.sessionToken)
     }
 }

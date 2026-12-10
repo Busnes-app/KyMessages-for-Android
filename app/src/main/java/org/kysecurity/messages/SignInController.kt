@@ -146,14 +146,21 @@ class SignInController(
                 if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
                     runCatching { clearSession() }
                     _account.value = null
+                } else {
+                    keepClassification(restored, current)
                 }
             } catch (_: Exception) {
                 // Preserve restored session on offline or transient server errors.
-                if (current != restored && _account.value == restored) {
-                    runCatching { saveSession(current) }
-                    _account.value = current
-                }
+                keepClassification(restored, current)
             }
+        }
+    }
+
+    /** A profile outage must not undo a classification that succeeded. */
+    private fun keepClassification(restored: StoredAccount, classified: StoredAccount) {
+        if (classified != restored && _account.value == restored) {
+            runCatching { saveSession(classified) }
+            _account.value = classified
         }
     }
 
