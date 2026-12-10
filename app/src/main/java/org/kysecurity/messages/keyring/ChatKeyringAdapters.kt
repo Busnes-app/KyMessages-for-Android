@@ -11,6 +11,7 @@ import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
 import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
 import org.kysecurity.messages.core.keyring.KeyringBinding
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
@@ -74,6 +75,18 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
 fun AccountProfile.toKeyringProfile() = KeyringProfile(id, username, displayName, role, orgId, keyringState)
 
 fun KeyringProfile.toAccountProfile() = AccountProfile(id, username, displayName, role, orgId, keyringState)
+
+/**
+ * A session saved before keyring support has no `hostedKeyring` flag. If it is for a compiled-in
+ * hosted origin, it is a hosted account all the same: hand it to the keyring lifecycle, which
+ * keeps it locked until a keyring sign-in (it has no cached subkey or scope).
+ */
+fun StoredAccount.migratedToKeyring(stagingEnabled: Boolean): StoredAccount =
+    if (!hostedKeyring && authMode != AuthMode.DEMO && KeyringOriginPolicy.isPinnedHostedOrigin(origin, stagingEnabled)) {
+        copy(hostedKeyring = true)
+    } else {
+        this
+    }
 
 fun StoredAccount.toHostedSession() = HostedSession(
     origin = origin,

@@ -47,6 +47,7 @@ import org.kysecurity.messages.keyring.AuthApiKeyringServer
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
 import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.keyring.FencedCryptoStorage
+import org.kysecurity.messages.keyring.migratedToKeyring
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
 import org.kysecurity.messages.notifications.MessageNotifier
@@ -448,7 +449,7 @@ class KyMessagesApp : Application() {
                 )
             },
         )
-        install(vault, sessionStore.load())
+        install(vault, sessionStore.load()?.migratedToKeyring(BuildConfig.IS_STAGING))
         val restored = signInController.account.value
         if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring) {
             UnreadPollScheduler.schedule(this)
