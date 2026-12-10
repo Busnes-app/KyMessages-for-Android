@@ -24,10 +24,14 @@ import org.kysecurity.messages.storage.StoredAccount
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class SignInControllerTest {
     private lateinit var server: HttpServer
+    private lateinit var httpExecutor: java.util.concurrent.ExecutorService
     private lateinit var origin: String
     private lateinit var scope: CoroutineScope
     private val verifyCalls = AtomicInteger(0)
@@ -37,6 +41,12 @@ class SignInControllerTest {
     private var suiteAppsStatus = 200
     @Volatile
     private var suiteAppsBody = """{"apps":[]}"""
+    @Volatile
+    private var suiteAppsEntered: CountDownLatch? = null
+    @Volatile
+    private var suiteAppsRelease: CountDownLatch? = null
+    @Volatile
+    private var meDisplayName = "Alice"
     @Volatile
     private var roomsStatus = 200
     @Volatile
@@ -55,8 +65,13 @@ class SignInControllerTest {
         verifyCalls.set(0)
         failMeCallsRemaining.set(0)
         unauthMeCallsRemaining.set(0)
+        suiteAppsEntered = null
+        suiteAppsRelease = null
+        meDisplayName = "Alice"
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        httpExecutor = java.util.concurrent.Executors.newCachedThreadPool()
+        server.executor = httpExecutor
         server.createContext("/api/devices/pair/verify") { ex ->
             val call = verifyCalls.incrementAndGet()
             val (code, text) = if (call == 1) {
@@ -83,7 +98,7 @@ class SignInControllerTest {
             }
             val body = JSONObject()
                 .put("authenticated", true)
-                .put("user", JSONObject().put("id", "u-1").put("username", "alice").put("display_name", "Alice").put("role", "user"))
+                .put("user", JSONObject().put("id", "u-1").put("username", "alice").put("display_name", meDisplayName).put("role", "user"))
                 .toString()
                 .toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(200, body.size.toLong())
@@ -95,6 +110,8 @@ class SignInControllerTest {
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/v1/suite/apps") { ex ->
+            suiteAppsEntered?.countDown()
+            suiteAppsRelease?.await(5, TimeUnit.SECONDS)
             val body = suiteAppsBody.toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(suiteAppsStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
@@ -123,6 +140,7 @@ class SignInControllerTest {
     fun tearDown() {
         scope.cancel()
         server.stop(0)
+        httpExecutor.shutdownNow()
     }
 
     @Test
@@ -556,5 +574,164 @@ class SignInControllerTest {
         assertEquals("u-1", saved!!.keyringSubject)
         assertEquals("kymessages", saved!!.keyringClientId)
         assertEquals("ready", saved!!.keyringState)
+    }
+
+    @Test
+    fun concurrentSessionRevokedDuringSlowDiagnosticDominatesAndNeverDowngrades() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        suiteAppsEntered = entered
+        suiteAppsRelease = release
+        suiteAppsStatus = 401
+        suiteAppsBody = """{"code":"session_expired","error":"expired"}"""
+        roomsStatus = 401
+        roomsBody = """{"error":"unauthorized"}"""
+
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val revoked = AtomicInteger(0)
+        val unauth = AtomicInteger(0)
+        val expired = AtomicInteger(0)
+        val persisted = AtomicReference<StoredAccount?>(
+            StoredAccount(
+                origin = origin,
+                pin = null,
+                authMode = AuthMode.SESSION,
+                userId = "u-1",
+                username = "alice",
+                displayName = "Alice",
+                role = "user",
+                orgId = "org-1",
+                sessionToken = "tok-race-revoked",
+                deviceName = "TestPhone",
+                hostedKeyring = true,
+            ),
+        )
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted.get() },
+            saveSession = { persisted.set(it) },
+            clearSession = { persisted.set(null) },
+            onSessionRevoked = {
+                revoked.incrementAndGet()
+                persisted.set(null)
+            },
+            onSessionUnauthenticated = {
+                unauth.incrementAndGet()
+                persisted.set(null)
+            },
+            onSessionExpired = {
+                expired.incrementAndGet()
+                persisted.set(null)
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertNotNull(controller.account.value)
+
+        // Thread 1 triggers an unknown 401 whose diagnostic blocks in /api/v1/suite/apps.
+        val slowDiagThread = Thread {
+            val chatClient = HttpChatServerClient(api, origin, "tok-race-revoked")
+            runCatching { chatClient.listRooms() }
+        }.apply { start() }
+
+        assertTrue("Expected slow diagnostic to enter /api/v1/suite/apps", entered.await(5, TimeUnit.SECONDS))
+
+        // While diagnostic is in flight, a concurrent explicit session_revoked MUST cut through immediately.
+        masterStatus = 401
+        masterBody = """{"code":"session_revoked","error":"revoked"}"""
+        val keyClient = HttpKeyServerClient(api, origin, "tok-race-revoked")
+        runCatching { keyClient.getMaster() }
+
+        assertEquals(1, revoked.get())
+        assertEquals(0, unauth.get())
+        assertEquals(0, expired.get())
+        assertNull(controller.account.value)
+
+        // Release slow diagnostic returning a weaker session_expired: MUST NOT downgrade or double-fire.
+        release.countDown()
+        slowDiagThread.join(5_000)
+
+        assertEquals(Triple(1, 0, 0), Triple(revoked.get(), unauth.get(), expired.get()))
+        assertNull(controller.account.value)
+        assertNull(persisted.get())
+    }
+
+    @Test
+    fun profileRefreshDuringSlowDiagnosticDoesNotDiscardClassification() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        suiteAppsEntered = entered
+        suiteAppsRelease = release
+        suiteAppsStatus = 401
+        suiteAppsBody = """{"error":"unauthorized"}"""
+        roomsStatus = 401
+        roomsBody = """{"error":"unauthorized"}"""
+
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val revoked = AtomicInteger(0)
+        val unauth = AtomicInteger(0)
+        val expired = AtomicInteger(0)
+        val persisted = AtomicReference<StoredAccount?>(
+            StoredAccount(
+                origin = origin,
+                pin = null,
+                authMode = AuthMode.SESSION,
+                userId = "u-1",
+                username = "alice",
+                displayName = "Alice",
+                role = "user",
+                orgId = "org-1",
+                sessionToken = "tok-race-refresh",
+                deviceName = "TestPhone",
+                hostedKeyring = true,
+            ),
+        )
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted.get() },
+            saveSession = { persisted.set(it) },
+            clearSession = { persisted.set(null) },
+            onSessionRevoked = {
+                revoked.incrementAndGet()
+                persisted.set(null)
+            },
+            onSessionUnauthenticated = {
+                unauth.incrementAndGet()
+                persisted.set(null)
+            },
+            onSessionExpired = {
+                expired.incrementAndGet()
+                persisted.set(null)
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertEquals("Alice", controller.account.value?.displayName)
+
+        // Start a slow unknown-401 diagnostic on a background thread.
+        val slowDiagThread = Thread {
+            val chatClient = HttpChatServerClient(api, origin, "tok-race-refresh")
+            runCatching { chatClient.listRooms() }
+        }.apply { start() }
+
+        assertTrue("Expected slow diagnostic to enter /api/v1/suite/apps", entered.await(5, TimeUnit.SECONDS))
+
+        // While the diagnostic is in flight, refresh the profile so StoredAccount changes
+        // (same origin + sessionToken, different displayName).
+        meDisplayName = "Alice Refreshed"
+        controller.validateRestoredSession()
+        assertEquals(
+            "Profile refresh should update displayName on the active account",
+            "Alice Refreshed",
+            controller.account.value?.displayName,
+        )
+
+        // Release the diagnostic returning generic 401: classification MUST still apply Tier 2 wipe!
+        release.countDown()
+        slowDiagThread.join(5_000)
+
+        assertEquals(Triple(0, 1, 0), Triple(revoked.get(), unauth.get(), expired.get()))
+        assertNull("Account must be cleared even after in-flight profile refresh", controller.account.value)
+        assertNull("Persisted session must be cleared and not resurrected by refresh", persisted.get())
     }
 }

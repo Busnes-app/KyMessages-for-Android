@@ -72,8 +72,37 @@ class SignInController(
     @Volatile
     private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null
 
+    private data class SessionIdentity(
+        val normalizedOrigin: String,
+        val sessionToken: String,
+    )
+
+    /**
+     * Strictly ordered rejection severity for hosted keyring sessions (spec #422 §4):
+     * `REVOKED (Tier 1) > UNAUTHENTICATED (Tier 2) > EXPIRED (Tier 3) > NONE (keep)`.
+     * Severity is monotonically non-decreasing per [SessionIdentity] so a slower diagnostic for an
+     * unknown 401/403 can never suppress or downgrade a concurrent `session_revoked`.
+     */
+    private enum class RejectionSeverity(val rank: Int) {
+        NONE(0),
+        EXPIRED(1),
+        UNAUTHENTICATED(2),
+        REVOKED(3),
+    }
+
+    private data class RejectionState(
+        var account: StoredAccount,
+        var maxSeverity: RejectionSeverity = RejectionSeverity.NONE,
+        var appliedSeverity: RejectionSeverity = RejectionSeverity.NONE,
+        var diagnosticInFlight: Boolean = false,
+    )
+
+    private fun StoredAccount.sessionIdentity(): SessionIdentity =
+        SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), sessionToken)
+
     private val rejectionLock = Any()
-    private val inFlightRejections = HashSet<String>()
+    private val sessionPersistLock = Any()
+    private val activeRejections = HashMap<SessionIdentity, RejectionState>()
 
     init {
         // Centralize 401/403 enforcement across every authenticated caller (startup validation,
@@ -85,112 +114,167 @@ class SignInController(
     }
 
     /**
-     * Centralised authenticated `401`/`403` rejection handler invoked by [AuthApi] (and
-     * `CallSocket`) on every authenticated caller, including startup validation, chat, key
-     * server, calls, and background unread polling (spec #422 §4).
+     * Centralised, severity-ordered authenticated `401`/`403` rejection pipeline invoked by
+     * [AuthApi] (and `CallSocket`) across every authenticated caller, keyed on stable
+     * [SessionIdentity] (`normalizedOrigin + sessionToken`) rather than whole-account equality
+     * so concurrent profile refreshes never discard an in-flight classification.
      *
-     * Three-tier fail-closed policy for hosted keyring accounts:
-     * - Tier 1 (`session_revoked` / `device_revoked`): wipe subkey, Keystore alias, session token,
-     *   AND local E2EE/chat stores (`onSessionRevoked`).
-     * - Tier 3 (explicit `session_expired` / `device_expired`): preserve cached subkey & local
-     *   stores, clear session (`onSessionExpired`).
-     * - Tier 2 (any other `401`, or `403` on session routes / unconfirmed): wipe subkey, Keystore
-     *   alias, and dead token while preserving local stores (`onSessionUnauthenticated`).
-     *   A diagnostic follow-up returning `5xx` (`TRANSIENT_ERROR`) or `200` (`VALID`) NEVER rescues
-     *   a dead session. Only a transient failure on the *original* request leaves session & subkey intact.
+     * Severity dominance:
+     * - Tier 1 (`REVOKED`: `session_revoked` / `device_revoked`): wipe subkey, Keystore alias,
+     *   session token, AND local E2EE/chat stores (`onSessionRevoked`). Always dominates Tier 2/3
+     *   and cuts through immediately even while a slow diagnostic is in flight.
+     * - Tier 2 (`UNAUTHENTICATED`: any other `401`, or session-route / unconfirmed `403`, even if
+     *   the diagnostic returns `5xx` or `200`): wipe subkey, Keystore alias, and dead token while
+     *   preserving local stores (`onSessionUnauthenticated`). Dominates Tier 3 / keep.
+     * - Tier 3 (`EXPIRED`: explicit `session_expired` / `device_expired`): preserve cached subkey
+     *   and local stores, clear session (`onSessionExpired`).
      */
     internal fun handleAuthenticatedRejection(rejection: AuthenticatedRejection) {
         if (rejection.statusCode != 401 && rejection.statusCode != 403) return
         if (rejection.statusCode == 403 && rejection.errorCode == "reauthentication_required") return
-        val active = synchronized(rejectionLock) {
-            val current = _account.value ?: return
-            if (current.authMode == AuthMode.DEMO) return
-            if (KeyringOriginPolicy.normalizeOrigin(current.origin) != KeyringOriginPolicy.normalizeOrigin(rejection.origin)) {
-                return
-            }
-            if (current.sessionToken != rejection.bearerToken) return
-            val key = "${current.origin}\n${current.sessionToken}"
-            if (!inFlightRejections.add(key)) return
-            current
+        val identity = SessionIdentity(
+            normalizedOrigin = KeyringOriginPolicy.normalizeOrigin(rejection.origin),
+            sessionToken = rejection.bearerToken,
+        )
+        val directSeverity: RejectionSeverity? = when (rejection.errorCode) {
+            "session_revoked", "device_revoked" -> RejectionSeverity.REVOKED
+            "session_expired", "device_expired" -> RejectionSeverity.EXPIRED
+            else -> null
         }
-        val key = "${active.origin}\n${active.sessionToken}"
-        try {
-            if (!active.hostedKeyring) {
-                val sessionDead = rejection.statusCode == 401 ||
-                    isSessionAuthPath(rejection.path) ||
-                    rejection.errorCode == "session_revoked" ||
-                    rejection.errorCode == "device_revoked" ||
-                    rejection.errorCode == "session_expired" ||
-                    rejection.errorCode == "device_expired"
-                if (sessionDead && _account.value == active) {
-                    runCatching { clearSession() }
-                    _account.value = null
+        val isResourceOnly403 = rejection.statusCode == 403 &&
+            directSeverity == null &&
+            !isSessionAuthPath(rejection.path)
+
+        var immediateToApply: Pair<RejectionSeverity, StoredAccount>? = null
+        var nonHostedClear = false
+        var diagnosticTarget: Pair<RejectionState, StoredAccount>? = null
+
+        synchronized(rejectionLock) {
+            val current = _account.value
+            val currentMatches = current != null &&
+                current.authMode != AuthMode.DEMO &&
+                current.sessionIdentity() == identity
+            val state = if (currentMatches) {
+                activeRejections.getOrPut(identity) { RejectionState(account = current) }.also {
+                    it.account = current
                 }
-                return
+            } else {
+                // Allow a stronger direct rejection (e.g. session_revoked arriving right after
+                // Tier 2 cleared _account) to upgrade the already-tracked dead session.
+                val existing = activeRejections[identity]
+                if (existing != null && directSeverity != null && directSeverity.rank > existing.appliedSeverity.rank) {
+                    existing
+                } else {
+                    return
+                }
             }
 
-            val tier = when (rejection.errorCode) {
-                "session_revoked", "device_revoked" -> SessionCheckStatus.REVOKED
-                "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
-                else -> {
-                    if (rejection.statusCode == 403 && !isSessionAuthPath(rejection.path)) {
-                        // A bare 403 on a resource route (e.g. PUT /api/v1/to-device for an
-                        // unverified device or non-member room) may be resource-scoped authz:
-                        // keep the session only if /api/v1/suite/apps explicitly confirms VALID;
-                        // otherwise apply the fail-closed tier.
-                        val check = authApi.checkSessionStatus(active.origin, active.sessionToken, active.pin)
-                        if (check == SessionCheckStatus.VALID) {
-                            return
-                        }
-                        when (check) {
-                            SessionCheckStatus.REVOKED -> SessionCheckStatus.REVOKED
-                            SessionCheckStatus.EXPIRED -> SessionCheckStatus.EXPIRED
-                            SessionCheckStatus.UNAUTHENTICATED,
-                            SessionCheckStatus.TRANSIENT_ERROR,
-                            SessionCheckStatus.VALID,
-                            -> SessionCheckStatus.UNAUTHENTICATED
-                        }
-                    } else {
-                        // Original response was 401 (any route) or 403 on a session/bootstrap route:
-                        // the session is already rejected. Diagnostic check may ONLY upgrade to
-                        // Tier 1 (REVOKED) or classify explicit EXPIRED (e.g. when /api/auth/me
-                        // returned bare 401 / authenticated=false). TRANSIENT_ERROR or VALID on
-                        // the diagnostic NEVER rescues the dead session -> Tier 2 (UNAUTHENTICATED).
-                        val check = authApi.checkSessionStatus(active.origin, active.sessionToken, active.pin)
-                        when (check) {
-                            SessionCheckStatus.REVOKED -> SessionCheckStatus.REVOKED
-                            SessionCheckStatus.EXPIRED -> SessionCheckStatus.EXPIRED
-                            SessionCheckStatus.UNAUTHENTICATED,
-                            SessionCheckStatus.TRANSIENT_ERROR,
-                            SessionCheckStatus.VALID,
-                            -> SessionCheckStatus.UNAUTHENTICATED
-                        }
+            if (!state.account.hostedKeyring) {
+                val sessionDead = directSeverity != null ||
+                    rejection.statusCode == 401 ||
+                    isSessionAuthPath(rejection.path)
+                if (sessionDead && state.appliedSeverity == RejectionSeverity.NONE) {
+                    state.maxSeverity = RejectionSeverity.REVOKED
+                    state.appliedSeverity = RejectionSeverity.REVOKED
+                    if (_account.value?.sessionIdentity() == identity) {
+                        _account.value = null
                     }
+                    nonHostedClear = true
                 }
+                return@synchronized
             }
 
-            if (_account.value != active) return
-            when (tier) {
-                SessionCheckStatus.REVOKED -> {
-                    runCatching { onSessionRevoked(active) }
-                    _account.value = null
+            if (directSeverity != null) {
+                if (directSeverity.rank > state.maxSeverity.rank) {
+                    state.maxSeverity = directSeverity
                 }
-                SessionCheckStatus.EXPIRED -> {
-                    runCatching { onSessionExpired(active) }
-                    _account.value = null
+                // REVOKED cuts through immediately even if a diagnostic is in flight; EXPIRED
+                // applies immediately only when no diagnostic is currently classifying a potentially
+                // stronger rejection.
+                val canApplyNow = state.maxSeverity == RejectionSeverity.REVOKED || !state.diagnosticInFlight
+                if (canApplyNow && state.maxSeverity.rank > state.appliedSeverity.rank) {
+                    val severity = state.maxSeverity
+                    state.appliedSeverity = severity
+                    if (_account.value?.sessionIdentity() == identity) {
+                        _account.value = null
+                    }
+                    immediateToApply = severity to state.account
                 }
-                SessionCheckStatus.UNAUTHENTICATED,
-                SessionCheckStatus.TRANSIENT_ERROR,
-                SessionCheckStatus.VALID,
-                -> {
-                    runCatching { onSessionUnauthenticated(active) }
-                    _account.value = null
-                }
+                return@synchronized
             }
-        } finally {
-            synchronized(rejectionLock) {
-                inFlightRejections.remove(key)
+
+            // Unknown 401 or bare 403: if already applied at Tier 2/1 or diagnostic is already
+            // running for this session identity, coalesce without starting a duplicate probe.
+            if (state.appliedSeverity.rank >= RejectionSeverity.UNAUTHENTICATED.rank || state.diagnosticInFlight) {
+                return@synchronized
             }
+            state.diagnosticInFlight = true
+            diagnosticTarget = state to state.account
+        }
+
+        if (nonHostedClear) {
+            synchronized(sessionPersistLock) {
+                runCatching { clearSession() }
+            }
+            return
+        }
+        immediateToApply?.let { (severity, targetAccount) ->
+            synchronized(sessionPersistLock) {
+                applyHostedRejectionSeverity(severity, targetAccount)
+            }
+            return
+        }
+
+        val (state, diagAccount) = diagnosticTarget ?: return
+        val check = authApi.checkSessionStatus(diagAccount.origin, diagAccount.sessionToken, diagAccount.pin)
+        val diagSeverity = when (check) {
+            SessionCheckStatus.REVOKED -> RejectionSeverity.REVOKED
+            SessionCheckStatus.EXPIRED -> RejectionSeverity.EXPIRED
+            SessionCheckStatus.VALID -> if (isResourceOnly403) RejectionSeverity.NONE else RejectionSeverity.UNAUTHENTICATED
+            SessionCheckStatus.UNAUTHENTICATED,
+            SessionCheckStatus.TRANSIENT_ERROR,
+            -> RejectionSeverity.UNAUTHENTICATED
+        }
+
+        var postDiagToApply: Pair<RejectionSeverity, StoredAccount>? = null
+        synchronized(rejectionLock) {
+            state.diagnosticInFlight = false
+            val latest = _account.value
+            val latestMatches = latest != null &&
+                latest.authMode != AuthMode.DEMO &&
+                latest.sessionIdentity() == identity
+            if (latestMatches) {
+                state.account = latest
+            }
+            if (diagSeverity.rank > state.maxSeverity.rank) {
+                state.maxSeverity = diagSeverity
+            }
+            // Apply if this session identity is still active (even after a profile refresh) OR
+            // if a weaker tier was already applied and this diagnostic upgraded its severity.
+            val stillRelevant = latestMatches || state.appliedSeverity != RejectionSeverity.NONE
+            if (stillRelevant && state.maxSeverity.rank > state.appliedSeverity.rank) {
+                val severity = state.maxSeverity
+                state.appliedSeverity = severity
+                if (severity != RejectionSeverity.NONE && latestMatches) {
+                    _account.value = null
+                }
+                postDiagToApply = severity to state.account
+            }
+        }
+
+        postDiagToApply?.let { (severity, targetAccount) ->
+            synchronized(sessionPersistLock) {
+                applyHostedRejectionSeverity(severity, targetAccount)
+            }
+        }
+    }
+
+    private fun applyHostedRejectionSeverity(severity: RejectionSeverity, account: StoredAccount) {
+        when (severity) {
+            RejectionSeverity.REVOKED -> runCatching { onSessionRevoked(account) }
+            RejectionSeverity.UNAUTHENTICATED -> runCatching { onSessionUnauthenticated(account) }
+            RejectionSeverity.EXPIRED -> runCatching { onSessionExpired(account) }
+            RejectionSeverity.NONE -> Unit
         }
     }
 
@@ -214,20 +298,35 @@ class SignInController(
             _account.value = null
             return
         }
+        val restoredId = restored.sessionIdentity()
         scope.launch(ioDispatcher) {
             try {
                 val profile = authApi.fetchMe(restored.origin, restored.sessionToken, restored.pin)
-                val refreshed = restored.copy(
-                    userId = profile.id,
-                    username = profile.username,
-                    displayName = profile.displayName,
-                    role = profile.role,
-                    orgId = profile.orgId,
-                    keyringState = profile.keyringState ?: restored.keyringState,
-                )
-                if (_account.value == restored && refreshed != restored) {
-                    runCatching { saveSession(refreshed) }
-                    _account.value = refreshed
+                synchronized(sessionPersistLock) {
+                    val updated = synchronized(rejectionLock) {
+                        val current = _account.value ?: return@synchronized null
+                        if (current.sessionIdentity() != restoredId) return@synchronized null
+                        val rej = activeRejections[restoredId]
+                        if (rej != null && rej.appliedSeverity != RejectionSeverity.NONE) return@synchronized null
+                        val refreshed = current.copy(
+                            userId = profile.id,
+                            username = profile.username,
+                            displayName = profile.displayName,
+                            role = profile.role,
+                            orgId = profile.orgId,
+                            keyringState = profile.keyringState ?: current.keyringState,
+                        )
+                        if (refreshed != current) {
+                            _account.value = refreshed
+                            rej?.account = refreshed
+                            if (rej?.diagnosticInFlight == true) null else refreshed
+                        } else {
+                            null
+                        }
+                    }
+                    if (updated != null) {
+                        runCatching { saveSession(updated) }
+                    }
                 }
             } catch (_: Exception) {
                 // Authenticated 401/403 rejections were already processed centrally by
@@ -404,20 +503,27 @@ class SignInController(
     }
 
     fun signOut() {
-        val previous = _account.value
-        _account.value = null
-        _awaitingSsoPair.value = false
-        _pendingMfa.value = null
-        pendingPairing = null
-        _error.value = null
-        if (previous?.authMode == AuthMode.DEMO) {
-            clearDemoState()
-            return
-        }
-        if (previous != null) {
-            onSessionRevoked(previous)
-        } else {
-            clearSession()
+        val previous = synchronized(sessionPersistLock) {
+            val prev = synchronized(rejectionLock) {
+                activeRejections.clear()
+                val cur = _account.value
+                _account.value = null
+                cur
+            }
+            _awaitingSsoPair.value = false
+            _pendingMfa.value = null
+            pendingPairing = null
+            _error.value = null
+            if (prev?.authMode == AuthMode.DEMO) {
+                clearDemoState()
+                return
+            }
+            if (prev != null) {
+                onSessionRevoked(prev)
+            } else {
+                clearSession()
+            }
+            prev
         }
         if (previous != null && previous.sessionToken.isNotEmpty()) {
             scope.launch(ioDispatcher) {
@@ -458,11 +564,16 @@ class SignInController(
             keyringClientId = scope.clientId,
             keyringState = commit.keyringState.ifBlank { "ready" },
         )
-        saveSession(stored)
-        _pendingMfa.value = null
-        _awaitingSsoPair.value = false
-        _error.value = null
-        _account.value = stored
+        synchronized(sessionPersistLock) {
+            saveSession(stored)
+            _pendingMfa.value = null
+            _awaitingSsoPair.value = false
+            _error.value = null
+            synchronized(rejectionLock) {
+                activeRejections.clear()
+                _account.value = stored
+            }
+        }
     }
 
     private fun commitSession(session: SignedInSession) {
@@ -484,9 +595,14 @@ class SignInController(
             keyringState = if (unverifiedBuild) "locked" else session.user.keyringState.orEmpty(),
         )
         // Persist before publishing to the UI so activity recreation never drops the session.
-        saveSession(stored)
-        _pendingMfa.value = null
-        _awaitingSsoPair.value = false
-        _account.value = stored
+        synchronized(sessionPersistLock) {
+            saveSession(stored)
+            _pendingMfa.value = null
+            _awaitingSsoPair.value = false
+            synchronized(rejectionLock) {
+                activeRejections.clear()
+                _account.value = stored
+            }
+        }
     }
 }

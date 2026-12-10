@@ -1,7 +1,11 @@
 package org.kysecurity.messages
 
 import android.app.Activity
+import android.app.Application
 import android.app.KeyguardManager
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.ui.platform.ViewRootForTest
@@ -18,6 +22,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -26,11 +31,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.kysecurity.messages.core.AccountProfile
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatSnapshot
 import org.kysecurity.messages.core.chat.RoomSummary
+import org.kysecurity.messages.core.crypto.E2eeId
+import org.kysecurity.messages.core.crypto.HybridSig
+import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
+import org.kysecurity.messages.core.crypto.XWing
 import org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
@@ -48,7 +59,10 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Instrumented UI + network-isolation + Keystore concurrency proof on Android (spec #422 §4):
@@ -69,6 +83,8 @@ class KeyringLockGateInstrumentedTest {
     private val forbiddenApiHits = CopyOnWriteArrayList<String>()
     @Volatile
     private var bootstrapResponseJson: String = """{"rooms":[]}"""
+    @Volatile
+    private var keyMasterResponseJson: String? = null
     private lateinit var testOrigin: String
 
     @Before
@@ -76,6 +92,7 @@ class KeyringLockGateInstrumentedTest {
         app = ApplicationProvider.getApplicationContext()
         forbiddenApiHits.clear()
         bootstrapResponseJson = """{"rooms":[]}"""
+        keyMasterResponseJson = null
         val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         serverSocket = ss
         testOrigin = "http://127.0.0.1:${ss.localPort}"
@@ -87,10 +104,26 @@ class KeyringLockGateInstrumentedTest {
                     sock.use { s ->
                         val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
                         val reqLine = reader.readLine() ?: return@use
+                        val method = reqLine.split(' ').getOrElse(0) { "GET" }
                         val path = reqLine.split(' ').getOrElse(1) { "" }
+                        var contentLength = 0
                         while (true) {
                             val line = reader.readLine() ?: break
                             if (line.isEmpty()) break
+                            if (line.lowercase().startsWith("content-length:")) {
+                                contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        var reqBody = ""
+                        if (contentLength > 0) {
+                            val buf = CharArray(contentLength)
+                            var off = 0
+                            while (off < contentLength) {
+                                val n = reader.read(buf, off, contentLength - off)
+                                if (n <= 0) break
+                                off += n
+                            }
+                            reqBody = String(buf, 0, off)
                         }
                         val (status, respJson) = when {
                             path.startsWith("/api/auth/me") -> 200 to JSONObject()
@@ -108,6 +141,35 @@ class KeyringLockGateInstrumentedTest {
                             path.startsWith("/api/v1/bootstrap") -> {
                                 forbiddenApiHits.add(reqLine)
                                 200 to bootstrapResponseJson
+                            }
+                            path == "/api/v1/keys/master" && method == "GET" && keyMasterResponseJson != null -> {
+                                200 to keyMasterResponseJson!!
+                            }
+                            path.startsWith("/api/v1/keys/") && keyMasterResponseJson != null -> {
+                                when {
+                                    path == "/api/v1/keys/master" && method == "PUT" -> {
+                                        val putObj = JSONObject(reqBody)
+                                        val nextVer = putObj.optLong("expected_version", 0L) + 1L
+                                        val storedMaster = JSONObject()
+                                            .put("version", nextVer)
+                                            .put("master_key", putObj.getString("master_key"))
+                                            .put("self_signature", putObj.getString("self_signature"))
+                                            .put("backup_generation", nextVer)
+                                            .put("backup_key", putObj.getJSONObject("backup_key"))
+                                            .put("recovery", putObj.getJSONObject("recovery"))
+                                        keyMasterResponseJson = JSONObject()
+                                            .put("tenant_id", "t-1")
+                                            .put("master", storedMaster)
+                                            .toString()
+                                        200 to """{"version":$nextVer}"""
+                                    }
+                                    path == "/api/v1/keys/devices/list/reserve" -> 200 to """{"epoch":1,"expires_in_ms":60000}"""
+                                    path == "/api/v1/keys/devices/list" -> 200 to """{"epoch":1}"""
+                                    path == "/api/v1/keys/pins" -> 200 to """{"counter":1}"""
+                                    path == "/api/v1/keys/upload" -> 200 to """{"one_time_key_count":50,"has_fallback_key":true}"""
+                                    path.startsWith("/api/v1/keys/backup") -> 200 to """{"entries":[],"has_more":false}"""
+                                    else -> 200 to """{}"""
+                                }
                             }
                             path.startsWith("/api/v1/keys/") ||
                                 path.startsWith("/api/v1/rooms") ||
@@ -410,6 +472,296 @@ class KeyringLockGateInstrumentedTest {
             loadResult,
         )
         assertFalse(loadStore.hasCachedSubkey())
+    }
+
+    @Test
+    fun verifyOrProvisionHostedCryptoNeverBuildsChatEngineBeforeReady() {
+        val account = hostedAccount()
+        installHarness(account, staticVault(SubkeyLoadResult.Missing, hasCached = false))
+
+        // Hard structural gate: chatEngineFor MUST refuse before KeyringUiState.Ready.
+        val refused = runCatching { app.chatEngineFor(account) }.exceptionOrNull()
+        assertTrue(
+            "chatEngineFor must throw IllegalStateException before Ready; got $refused",
+            refused is IllegalStateException,
+        )
+        assertFalse("No ChatEngine may be cached before Ready", app.hasAnyCachedChatEngineForTest())
+        assertNull(app.peekChatEngine(account))
+
+        val session = SignedInSession(
+            origin = testOrigin,
+            pin = null,
+            sessionToken = account.sessionToken,
+            user = AccountProfile(
+                id = account.userId,
+                username = account.username,
+                displayName = account.displayName,
+                role = account.role,
+                orgId = account.orgId,
+                keyringState = "ready",
+            ),
+            deviceName = account.deviceName,
+            paired = false,
+        )
+        val scope = KeyringSubkeyScope(
+            issuer = testOrigin,
+            orgId = "kyid-org-1",
+            userId = "kyid-sub-1",
+            clientId = "kymessages",
+            keyringVersion = "26142ca4-a93c-4dc3-b314-dad35b7fb82f",
+            keyVersion = 1,
+        )
+        val subkey = ByteArray(32) { (0x44 + it).toByte() }
+
+        // 1) Failure path: server holds a genuine pre-keyring legacy recovery-key identity.
+        val legacyMasterSeed = E2eeId.masterSeed(HybridSig.generate())
+        val legacyBackupSeed = XWing.generate().seed
+        val legacyMasterPriv = E2eeId.masterFromSeed(legacyMasterSeed)
+        val legacyMasterPub = legacyMasterPriv.publicKey
+        val legacyBackupPub = XWing.fromSeed(legacyBackupSeed).publicKey.bytes
+        val legacySelfSig = legacyMasterPriv.sign(
+            E2eeId.DOMAIN_MASTER,
+            E2eeId.masterSelfMessage("t-1", account.userId, legacyMasterPub),
+        )
+        val legacyBackupSig = legacyMasterPriv.sign(
+            E2eeId.DOMAIN_BACKUP_KEY,
+            E2eeId.backupKeyMessage("t-1", account.userId, 1L, legacyBackupPub),
+        )
+        val legacyRecoverySecret = ByteArray(32) { (0x99 + it).toByte() }
+        val legacyWrappedMaster = E2eeId.encodeBase64(
+            E2eeId.wrapRecovery(legacyRecoverySecret, "master-key", "t-1", account.userId, legacyMasterSeed),
+        )
+        val legacyWrappedBackup = E2eeId.encodeBase64(
+            E2eeId.wrapRecovery(legacyRecoverySecret, "backup-key", "t-1", account.userId, legacyBackupSeed),
+        )
+        keyMasterResponseJson = JSONObject()
+            .put("tenant_id", "t-1")
+            .put(
+                "master",
+                JSONObject()
+                    .put("version", 1)
+                    .put("master_key", E2eeId.encodeBase64(legacyMasterPub.bytes))
+                    .put("self_signature", E2eeId.encodeBase64(legacySelfSig))
+                    .put("backup_generation", 1)
+                    .put(
+                        "backup_key",
+                        JSONObject()
+                            .put("public_key", E2eeId.encodeBase64(legacyBackupPub))
+                            .put("signature", E2eeId.encodeBase64(legacyBackupSig)),
+                    )
+                    .put(
+                        "recovery",
+                        JSONObject()
+                            .put("wrapped_master_key", legacyWrappedMaster)
+                            .put("wrapped_backup_key", legacyWrappedBackup),
+                    ),
+            )
+            .toString()
+
+        val legacyErr = runCatching { app.verifyOrProvisionHostedCrypto(session, scope, subkey) }.exceptionOrNull()
+        assertTrue(
+            "Pre-keyring legacy envelope must fail closed with LegacyKeyIdentityException; got $legacyErr",
+            legacyErr is LegacyKeyIdentityException,
+        )
+        assertFalse("Failed crypto verification must NOT cache ChatEngine", app.hasAnyCachedChatEngineForTest())
+        assertNull(app.peekChatEngine(account))
+
+        // 2) Success path: fresh hosted keyring provisioning inside verifyOrProvisionHostedCrypto
+        //    must STILL leave cachedEngineEntry == null until coordinator reaches Ready.
+        keyMasterResponseJson = """{"tenant_id":"t-1","master":null}"""
+        val restored = app.verifyOrProvisionHostedCrypto(session, scope, subkey)
+        assertEquals(0, restored)
+        assertFalse(
+            "Temporary crypto unlock context must close without publishing ChatEngine before Ready",
+            app.hasAnyCachedChatEngineForTest(),
+        )
+        assertNull(app.peekChatEngine(account))
+        assertEquals(
+            "verifyOrProvisionHostedCrypto must never issue chat/bootstrap/room/ws requests",
+            emptyList<String>(),
+            forbiddenApiHits.toList(),
+        )
+    }
+
+    @Test
+    fun staleSavePromptCompletingAfterNewerSavePreservesNewerCache() = runBlocking {
+        val km = app.getSystemService(KeyguardManager::class.java)
+        if (km?.isDeviceLocked == true) {
+            return@runBlocking
+        }
+        val scope1 = KeyringSubkeyScope(
+            issuer = "https://id.staging.krotri.app",
+            orgId = "org-gen-1",
+            userId = "sub-gen-1",
+            clientId = "kymessages",
+            keyringVersion = "11111111-1111-4111-8111-111111111111",
+            keyVersion = 1,
+        )
+        val subkey1 = ByteArray(32) { (0x10 + it).toByte() }
+        val scope2 = KeyringSubkeyScope(
+            issuer = "https://id.staging.krotri.app",
+            orgId = "org-gen-2",
+            userId = "sub-gen-2",
+            clientId = "kymessages",
+            keyringVersion = "22222222-2222-4222-8222-222222222222",
+            keyVersion = 2,
+        )
+        val subkey2 = ByteArray(32) { (0x80 + it).toByte() }
+
+        // Part A: stale Save #1 finishes its suspended D1 prompt AFTER Save #2 committed.
+        val save1Entered = CompletableDeferred<Unit>()
+        val releaseSave1 = CompletableDeferred<Unit>()
+        var requireLockForNextCall = true
+        val store = KeyringSubkeyStore(
+            context = app,
+            requireDeviceLockProvider = { requireLockForNextCall },
+            authenticateCipher = { _, _, input ->
+                save1Entered.complete(Unit)
+                releaseSave1.await()
+                ByteArray(12) { 7 } to ByteArray(input.size + 16) { 9 }
+            },
+        )
+        store.wipeSubkey()
+        try {
+            val staleSaveJob = launch(Dispatchers.IO) {
+                runCatching { store.saveSubkey(scope1, subkey1) }
+            }
+            withTimeout(5_000) { save1Entered.await() }
+
+            // Newer Save #2 completes and commits its own owned files + Keystore alias.
+            requireLockForNextCall = false
+            store.saveSubkey(scope2, subkey2)
+            val activeFileAfterSave2 = store.activeSubkeyFileForTest()
+            assertNotNull(activeFileAfterSave2)
+            assertTrue(activeFileAfterSave2!!.exists())
+
+            // Now resume stale Save #1: cleanup MUST delete only Save #1's generation!
+            releaseSave1.complete(Unit)
+            withTimeout(5_000) { staleSaveJob.join() }
+
+            assertTrue("Newer cache must survive stale save completion", store.hasCachedSubkey())
+            assertEquals(activeFileAfterSave2, store.activeSubkeyFileForTest())
+            val loadedAfterStaleCommit = store.loadSubkey(scope2.issuer, scope2.orgId, scope2.userId, scope2.clientId)
+            assertTrue("Expected newer cache to decrypt cleanly; got $loadedAfterStaleCommit", loadedAfterStaleCommit is SubkeyLoadResult.Loaded)
+            assertEquals(scope2, (loadedAfterStaleCommit as SubkeyLoadResult.Loaded).scope)
+            assertArrayEquals(subkey2, loadedAfterStaleCommit.subkey)
+            loadedAfterStaleCommit.subkey.fill(0)
+
+            // Part B: stale Save #3's D1 prompt is declined/fails AFTER Save #2 is already active.
+            val failEntered = CompletableDeferred<Unit>()
+            val releaseFail = CompletableDeferred<Unit>()
+            val failingStore = KeyringSubkeyStore(
+                context = app,
+                requireDeviceLockProvider = { true },
+                authenticateCipher = { _, _, _ ->
+                    failEntered.complete(Unit)
+                    releaseFail.await()
+                    null
+                },
+            )
+            val failedSaveJob = launch(Dispatchers.IO) {
+                runCatching { failingStore.saveSubkey(scope1, subkey1) }
+            }
+            withTimeout(5_000) { failEntered.await() }
+            releaseFail.complete(Unit)
+            withTimeout(5_000) { failedSaveJob.join() }
+
+            val loadedAfterDeclined = store.loadSubkey(scope2.issuer, scope2.orgId, scope2.userId, scope2.clientId)
+            assertTrue("Declined stale prompt must NOT delete active cache; got $loadedAfterDeclined", loadedAfterDeclined is SubkeyLoadResult.Loaded)
+            assertArrayEquals(subkey2, (loadedAfterDeclined as SubkeyLoadResult.Loaded).subkey)
+            loadedAfterDeclined.subkey.fill(0)
+        } finally {
+            store.wipeSubkey()
+        }
+    }
+
+    @Test
+    fun callbackActivityClearsFragmentOnWrongStateAndIdleIntentsWithoutWipingPendingSeed() {
+        val storedPending = AtomicReference<PendingNativeFlow?>(null)
+        val pendingVault = object : KeyringVault {
+            override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) = Unit
+            override suspend fun loadSubkey(
+                expectedIssuer: String,
+                expectedOrgId: String,
+                expectedUserId: String,
+                expectedClientId: String,
+            ): SubkeyLoadResult = SubkeyLoadResult.Missing
+            override fun hasCachedSubkey(): Boolean = false
+            override fun wipeSubkey() = Unit
+            override fun savePendingFlow(flow: PendingNativeFlow) {
+                storedPending.set(flow)
+            }
+            override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = storedPending.get()
+            override fun clearPendingFlow() {
+                storedPending.set(null)
+            }
+        }
+        installHarness(hostedAccount(), pendingVault)
+
+        fun launchAndCaptureIntentData(uri: String): String? {
+            val postCreatedLatch = CountDownLatch(1)
+            val observedData = AtomicReference<String?>("UNSET")
+            val callbacks = object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                override fun onActivityPostCreated(activity: Activity, savedInstanceState: Bundle?) {
+                    if (activity is KeyringCallbackActivity) {
+                        observedData.set(activity.intent?.dataString)
+                        postCreatedLatch.countDown()
+                    }
+                }
+                override fun onActivityStarted(activity: Activity) = Unit
+                override fun onActivityResumed(activity: Activity) = Unit
+                override fun onActivityPaused(activity: Activity) = Unit
+                override fun onActivityStopped(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            }
+            app.registerActivityLifecycleCallbacks(callbacks)
+            try {
+                val intent = Intent(app, KeyringCallbackActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    data = Uri.parse(uri)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                app.startActivity(intent)
+                assertTrue("KeyringCallbackActivity did not finish onCreate", postCreatedLatch.await(10, TimeUnit.SECONDS))
+                return observedData.get()
+            } finally {
+                app.unregisterActivityLifecycleCallbacks(callbacks)
+            }
+        }
+
+        // 1) Idle state (no pending flow): #kh= MUST be scrubbed before early return.
+        val idleData = launchAndCaptureIntentData(
+            "https://chat.krotri.app/auth/android/callback?code=c1&state=idle-state#kh=secret_idle_frag&kh_pk=xwing:1&kh_kv=1&kh_rv=rv1",
+        )
+        assertNull("Idle KeyringCallbackActivity intent.data must be scrubbed before early return; saw $idleData", idleData)
+
+        // 2) Live pending flow + wrong state: #kh= MUST be scrubbed AND live pending seed MUST stay intact.
+        val liveFlow = PendingNativeFlow(
+            origin = testOrigin,
+            pin = null,
+            expectedIssuer = testOrigin,
+            expectedClientId = "kymessages",
+            redirectUri = "$testOrigin/auth/android/callback",
+            state = "live-expected-state-42",
+            keyringPk = "pk-placeholder",
+            seed = ByteArray(32) { 0x5A },
+            codeVerifier = "verifier-42",
+            codeChallenge = "challenge-42",
+            expiresAtMs = System.currentTimeMillis() + 600_000L,
+            fresh = false,
+        )
+        pendingVault.savePendingFlow(liveFlow)
+        val wrongStateData = launchAndCaptureIntentData(
+            "https://chat.krotri.app/auth/android/callback?code=c2&state=forged-wrong-state#kh=secret_wrong_frag&kh_pk=xwing:1&kh_kv=1&kh_rv=rv1",
+        )
+        assertNull("Wrong-state KeyringCallbackActivity intent.data must be scrubbed before early return; saw $wrongStateData", wrongStateData)
+        assertEquals(
+            "Wrong-state callback must NOT wipe the live pending seed",
+            "live-expected-state-42",
+            pendingVault.loadPendingFlow(System.currentTimeMillis())?.state,
+        )
     }
 
     private fun awaitComposeTexts(

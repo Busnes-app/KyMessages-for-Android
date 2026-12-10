@@ -15,6 +15,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.security.KeyStore
+import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -41,26 +43,30 @@ class KeyringSubkeyStore(
     private val authenticateCipher: (suspend (cipher: Cipher, aad: ByteArray, input: ByteArray) -> Pair<ByteArray?, ByteArray>?)? = null,
 ) : KeyringVault {
     private val dir: File = context.noBackupFilesDir
-    private val subkeyFile = File(dir, SUBKEY_FILENAME)
-    private val metaFile = File(dir, META_FILENAME)
+    private val activePointerFile = File(dir, ACTIVE_POINTER_FILENAME)
+    private val legacySubkeyFile = File(dir, SUBKEY_FILENAME)
+    private val legacyMetaFile = File(dir, META_FILENAME)
     private val pendingFile = File(dir, PENDING_SEED_FILENAME)
     private val pendingMetaFile = File(dir, PENDING_META_FILENAME)
 
     // Single lock serializing save, load, policy rotation, hasCachedSubkey, and wipe.
-    // Never held across the suspendable BiometricPrompt callback; subkeyGeneration fences
-    // any in-flight D1 CryptoObject prompt against concurrent wipe or policy change.
+    // Never held across the suspendable BiometricPrompt callback; each save owns its own
+    // unique ownerId (dedicated files + Keystore alias) and subkeyGeneration fences any
+    // in-flight prompt so stale cleanup can NEVER delete a newer valid cache or alias.
     private val subkeyLock = ReentrantLock()
     private var subkeyGeneration: Long = 0L
     private val pendingLock = ReentrantLock()
 
     private data class PreparedEncrypt(
         val startGen: Long,
+        val ownerId: String,
         val ksCipher: KeystoreCipher,
         val encCipher: Cipher,
     )
 
     private data class PreparedDecrypt(
         val startGen: Long,
+        val ownerId: String,
         val scope: KeyringSubkeyScope,
         val ksCipher: KeystoreCipher,
         val decCipher: Cipher,
@@ -68,11 +74,57 @@ class KeyringSubkeyStore(
         val aad: ByteArray,
     )
 
-    private fun subkeyCipher(): KeystoreCipher = KeystoreCipher(
-        alias = SUBKEY_KEY_ALIAS,
-        unlockedDeviceRequired = true,
-        userAuthenticationRequired = requireDeviceLockProvider(),
-    )
+    private fun aliasFor(ownerId: String): String = "$SUBKEY_KEY_ALIAS.$ownerId"
+
+    private fun subkeyFileFor(ownerId: String): File = File(dir, "$OWNED_SUBKEY_PREFIX$ownerId.bin")
+
+    private fun metaFileFor(ownerId: String): File = File(dir, "$OWNED_SUBKEY_PREFIX$ownerId.json")
+
+    private fun newOwnerId(): String = UUID.randomUUID().toString()
+
+    private fun activeOwnerIdLocked(): String? {
+        if (!activePointerFile.exists()) return null
+        return try {
+            val id = JSONObject(String(activePointerFile.readBytes(), StandardCharsets.UTF_8))
+                .optString("owner_id", "")
+                .trim()
+            id.takeIf { it.isNotEmpty() && OWNER_ID_REGEX.matches(it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeActiveOwnerLocked(ownerId: String) {
+        val bytes = JSONObject()
+            .put("owner_id", ownerId)
+            .toString()
+            .toByteArray(StandardCharsets.UTF_8)
+        atomicWrite(activePointerFile, bytes)
+    }
+
+    private fun deleteOwnerArtifactsLocked(ownerId: String) {
+        subkeyFileFor(ownerId).delete()
+        metaFileFor(ownerId).delete()
+        runCatching {
+            KeystoreCipher(
+                alias = aliasFor(ownerId),
+                unlockedDeviceRequired = true,
+                userAuthenticationRequired = false,
+            ).deleteKey()
+        }
+    }
+
+    private fun deleteLegacyArtifactsLocked() {
+        legacySubkeyFile.delete()
+        legacyMetaFile.delete()
+        runCatching {
+            KeystoreCipher(
+                alias = SUBKEY_KEY_ALIAS,
+                unlockedDeviceRequired = true,
+                userAuthenticationRequired = false,
+            ).deleteKey()
+        }
+    }
 
     private fun pendingCipher(): KeystoreCipher = KeystoreCipher(
         alias = PENDING_SEED_KEY_ALIAS,
@@ -100,7 +152,7 @@ class KeyringSubkeyStore(
         throw e
     }
 
-    private fun writeSealedSubkeyLocked(scope: KeyringSubkeyScope, inner: ByteArray) {
+    private fun commitOwnedSubkeyLocked(ownerId: String, scope: KeyringSubkeyScope, inner: ByteArray) {
         // Format: 0x01 || iv[12] || ct[32] || tag[16] (inner is ivLen[1](=12) || iv[12] || ct || tag)
         val wire = ByteBuffer.allocate(1 + (inner.size - 1))
             .put(RECORD_VERSION)
@@ -115,8 +167,15 @@ class KeyringSubkeyStore(
             .put("key_version", scope.keyVersion)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        atomicWrite(metaFile, metaJson)
-        atomicWrite(subkeyFile, wire)
+        atomicWrite(metaFileFor(ownerId), metaJson)
+        atomicWrite(subkeyFileFor(ownerId), wire)
+        val previousOwner = activeOwnerIdLocked()
+        writeActiveOwnerLocked(ownerId)
+        subkeyGeneration++
+        if (previousOwner != null && previousOwner != ownerId) {
+            deleteOwnerArtifactsLocked(previousOwner)
+        }
+        deleteLegacyArtifactsLocked()
     }
 
     override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) {
@@ -125,27 +184,29 @@ class KeyringSubkeyStore(
 
         val prepared: PreparedEncrypt? = subkeyLock.withLock {
             val startGen = subkeyGeneration
+            val ownerId = newOwnerId()
             val requireAuth = requireDeviceLockProvider()
             val ksCipher = KeystoreCipher(
-                alias = SUBKEY_KEY_ALIAS,
+                alias = aliasFor(ownerId),
                 unlockedDeviceRequired = true,
                 userAuthenticationRequired = requireAuth,
             )
             try {
                 if (!requireAuth) {
                     val inner = ksCipher.seal(subkey, aad)
-                    writeSealedSubkeyLocked(scope, inner)
+                    commitOwnedSubkeyLocked(ownerId, scope, inner)
                     return@withLock null
                 }
                 val encCipher = ksCipher.initEncryptCipher()
-                PreparedEncrypt(startGen, ksCipher, encCipher)
+                PreparedEncrypt(startGen, ownerId, ksCipher, encCipher)
             } catch (e: Exception) {
+                deleteOwnerArtifactsLocked(ownerId)
                 mapSaveError(e)
             }
         }
         if (prepared == null) return
 
-        // D1 CryptoObject prompt runs outside subkeyLock so concurrent wipeSubkey() never deadlocks.
+        // D1 CryptoObject prompt runs outside subkeyLock so concurrent wipe/save never deadlocks.
         val inner = try {
             val auth = authenticateCipher
                 ?: throw KeyringUserAuthRequiredException(
@@ -159,19 +220,21 @@ class KeyringSubkeyStore(
                 ?: throw KeyringUserAuthRequiredException("Authenticated cipher returned no IV.")
             prepared.ksCipher.packSealed(iv, pair.second)
         } catch (e: Exception) {
+            subkeyLock.withLock {
+                deleteOwnerArtifactsLocked(prepared.ownerId)
+            }
             mapSaveError(e)
         }
 
         subkeyLock.withLock {
             if (subkeyGeneration != prepared.startGen) {
-                // Concurrent wipe or D1 policy rotation occurred while awaiting device lock prompt:
-                // refuse to write stale cache artifacts and clean up any recreated alias.
-                subkeyFile.delete()
-                metaFile.delete()
-                runCatching { prepared.ksCipher.deleteKey() }
+                // Concurrent wipe, policy rotation, or newer save occurred while awaiting device
+                // lock prompt: delete ONLY this stale save's own artifacts and alias so any newer
+                // active cache and its Keystore alias survive untouched.
+                deleteOwnerArtifactsLocked(prepared.ownerId)
                 return@withLock
             }
-            writeSealedSubkeyLocked(scope, inner)
+            commitOwnedSubkeyLocked(prepared.ownerId, scope, inner)
         }
     }
 
@@ -184,6 +247,13 @@ class KeyringSubkeyStore(
         var immediateResult: SubkeyLoadResult? = null
         val prepared: PreparedDecrypt? = subkeyLock.withLock {
             val startGen = subkeyGeneration
+            val ownerId = activeOwnerIdLocked()
+            if (ownerId == null) {
+                immediateResult = SubkeyLoadResult.Missing
+                return@withLock null
+            }
+            val subkeyFile = subkeyFileFor(ownerId)
+            val metaFile = metaFileFor(ownerId)
             if (!subkeyFile.exists() || !metaFile.exists()) {
                 immediateResult = SubkeyLoadResult.Missing
                 return@withLock null
@@ -225,7 +295,7 @@ class KeyringSubkeyStore(
                 .array()
             val requireAuth = requireDeviceLockProvider()
             val ksCipher = KeystoreCipher(
-                alias = SUBKEY_KEY_ALIAS,
+                alias = aliasFor(ownerId),
                 unlockedDeviceRequired = true,
                 userAuthenticationRequired = requireAuth,
             )
@@ -243,7 +313,7 @@ class KeyringSubkeyStore(
                     return@withLock null
                 }
                 val (decCipher, ciphertext) = ksCipher.initDecryptCipher(inner)
-                PreparedDecrypt(startGen, scope, ksCipher, decCipher, ciphertext, aad)
+                PreparedDecrypt(startGen, ownerId, scope, ksCipher, decCipher, ciphertext, aad)
             } catch (_: KeyPermanentlyInvalidatedException) {
                 wipeSubkeyLocked()
                 immediateResult = SubkeyLoadResult.Invalidated
@@ -279,12 +349,16 @@ class KeyringSubkeyStore(
             throw e
         } catch (_: KeyPermanentlyInvalidatedException) {
             subkeyLock.withLock {
-                if (subkeyGeneration == ready.startGen) wipeSubkeyLocked()
+                if (subkeyGeneration == ready.startGen && activeOwnerIdLocked() == ready.ownerId) {
+                    wipeSubkeyLocked()
+                }
             }
             return SubkeyLoadResult.Invalidated
         } catch (_: AEADBadTagException) {
             subkeyLock.withLock {
-                if (subkeyGeneration == ready.startGen) wipeSubkeyLocked()
+                if (subkeyGeneration == ready.startGen && activeOwnerIdLocked() == ready.ownerId) {
+                    wipeSubkeyLocked()
+                }
             }
             return SubkeyLoadResult.Invalidated
         } catch (_: UserNotAuthenticatedException) {
@@ -294,14 +368,16 @@ class KeyringSubkeyStore(
                 return SubkeyLoadResult.AuthenticationRequired
             }
             subkeyLock.withLock {
-                if (subkeyGeneration == ready.startGen) wipeSubkeyLocked()
+                if (subkeyGeneration == ready.startGen && activeOwnerIdLocked() == ready.ownerId) {
+                    wipeSubkeyLocked()
+                }
             }
             return SubkeyLoadResult.Invalidated
         }
 
         return subkeyLock.withLock {
-            if (subkeyGeneration != ready.startGen) {
-                // Concurrent wipe or policy rotation invalidated this load while prompt was open.
+            if (subkeyGeneration != ready.startGen || activeOwnerIdLocked() != ready.ownerId) {
+                // Concurrent wipe, policy rotation, or newer save invalidated this load while prompt was open.
                 plain.fill(0)
                 return@withLock SubkeyLoadResult.Missing
             }
@@ -316,7 +392,13 @@ class KeyringSubkeyStore(
     }
 
     override fun hasCachedSubkey(): Boolean = subkeyLock.withLock {
-        subkeyFile.exists() && metaFile.exists()
+        val ownerId = activeOwnerIdLocked() ?: return@withLock false
+        subkeyFileFor(ownerId).exists() && metaFileFor(ownerId).exists()
+    }
+
+    internal fun activeSubkeyFileForTest(): File? = subkeyLock.withLock {
+        val ownerId = activeOwnerIdLocked() ?: return@withLock null
+        subkeyFileFor(ownerId)
     }
 
     override fun wipeSubkey() {
@@ -327,9 +409,37 @@ class KeyringSubkeyStore(
 
     private fun wipeSubkeyLocked() {
         subkeyGeneration++
-        subkeyFile.delete()
-        metaFile.delete()
-        runCatching { subkeyCipher().deleteKey() }
+        val activeOwner = activeOwnerIdLocked()
+        activePointerFile.delete()
+        if (activeOwner != null) {
+            deleteOwnerArtifactsLocked(activeOwner)
+        }
+        // Sweep any orphaned owned subkey files on disk along with their Keystore aliases.
+        dir.listFiles()?.forEach { file ->
+            val name = file.name
+            if (name.startsWith(OWNED_SUBKEY_PREFIX) && (name.endsWith(".bin") || name.endsWith(".json"))) {
+                val candidateId = name.removePrefix(OWNED_SUBKEY_PREFIX)
+                    .removeSuffix(".bin")
+                    .removeSuffix(".json")
+                if (OWNER_ID_REGEX.matches(candidateId)) {
+                    deleteOwnerArtifactsLocked(candidateId)
+                } else {
+                    file.delete()
+                }
+            }
+        }
+        // Also sweep any orphaned Keystore aliases left behind if the process died mid-prompt.
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val prefix = "$SUBKEY_KEY_ALIAS."
+            val aliases = ks.aliases().toList()
+            for (alias in aliases) {
+                if (alias.startsWith(prefix)) {
+                    runCatching { ks.deleteEntry(alias) }
+                }
+            }
+        }
+        deleteLegacyArtifactsLocked()
     }
 
     /**
@@ -462,10 +572,13 @@ class KeyringSubkeyStore(
     companion object {
         const val SUBKEY_KEY_ALIAS = "org.kysecurity.messages.keyring_subkey.v1"
         const val PENDING_SEED_KEY_ALIAS = "org.kysecurity.messages.keyring_pending_seed.v1"
+        const val ACTIVE_POINTER_FILENAME = "keyring-subkey-active.json"
+        const val OWNED_SUBKEY_PREFIX = "keyring-subkey-gen-"
         const val SUBKEY_FILENAME = "keyring-subkey.bin"
         const val META_FILENAME = "keyring-subkey-meta.json"
         const val PENDING_SEED_FILENAME = "keyring-pending-seed.bin"
         const val PENDING_META_FILENAME = "keyring-pending-seed-meta.json"
+        private val OWNER_ID_REGEX = Regex("""^[0-9a-fA-F-]{8,64}$""")
         private const val RECORD_VERSION: Byte = 0x01
     }
 }

@@ -12,11 +12,13 @@ import androidx.activity.ComponentActivity
  * - Declared `exported="true"`, `launchMode="singleTask"`, `excludeFromRecents="true"`,
  *   `noHistory="true"` with `autoVerify="true"` HTTPS App Link intent filter ONLY (never a custom
  *   URL scheme for `#kh=`).
+ * - Always copies `incoming?.dataString` and immediately scrubs `incoming?.data = null` and
+ *   `setIntent(Intent())` BEFORE any early return (blank URI, null application, or wrong/idle
+ *   `state`) so `#kh=` never lingers on the Activity's Intent.
  * - Checks constant-time `state` against the active pending flow BEFORE touching or wiping any
- *   live seed (export-DoS guard).
- * - Immediately strips `intent.data = null` and `setIntent(Intent())` before handing the parsed
- *   callback to the in-memory [org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator] — never
- *   copies `#kh=` into Intent extras, Bundle, SavedStateHandle, logs, or disk.
+ *   live seed (export-DoS guard), and hands the parsed callback in memory to
+ *   [org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator] — never copies `#kh=` into
+ *   Intent extras, Bundle, SavedStateHandle, logs, or disk.
  */
 class KeyringCallbackActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -34,8 +36,13 @@ class KeyringCallbackActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(incoming: Intent?) {
-        val app = application as? KyMessagesApp
         val rawUri = incoming?.dataString
+        // Scrub URI & fragment unconditionally BEFORE any early return so `#kh=` never remains
+        // on the incoming Intent or Activity Intent on wrong-state or idle callbacks.
+        incoming?.data = null
+        setIntent(Intent())
+
+        val app = application as? KyMessagesApp
         if (app == null || rawUri.isNullOrBlank()) {
             finish()
             return
@@ -45,9 +52,6 @@ class KeyringCallbackActivity : ComponentActivity() {
             finish()
             return
         }
-        // Strip URI & fragment immediately from Activity process memory before any work.
-        incoming.data = null
-        setIntent(Intent())
 
         app.keyringCoordinator.deliverCallback(rawUri)
         val bringToFront = Intent(this, MainActivity::class.java).apply {

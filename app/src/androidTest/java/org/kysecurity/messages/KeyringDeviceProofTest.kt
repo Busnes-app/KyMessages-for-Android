@@ -98,9 +98,16 @@ class KeyringDeviceProofTest {
         val subkey = ByteArray(32) { (0x50 + it).toByte() }
         store.saveSubkey(scope, subkey)
 
-        val expectedFile = File(context.noBackupFilesDir, "keyring-subkey.bin")
+        val expectedFile = store.activeSubkeyFileForTest()
+        assertNotNull("active owned subkey file must be recorded", expectedFile)
+        assertEquals(
+            "subkey file must live in noBackupFilesDir",
+            context.noBackupFilesDir.canonicalPath,
+            expectedFile!!.parentFile?.canonicalPath,
+        )
         assertTrue("subkey file must live in noBackupFilesDir", expectedFile.exists())
-        assertFalse("subkey file must NOT live in filesDir", File(context.filesDir, "keyring-subkey.bin").exists())
+        val leakedInFilesDir = context.filesDir.listFiles()?.filter { it.name.startsWith("keyring-subkey") }.orEmpty()
+        assertTrue("subkey files must NOT live in filesDir; found $leakedInFilesDir", leakedInFilesDir.isEmpty())
 
         val loaded = store.loadSubkey(scope.issuer, scope.orgId, scope.userId, scope.clientId)
         assertTrue("expected Loaded, got $loaded", loaded is SubkeyLoadResult.Loaded)
