@@ -4,7 +4,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator
 import org.kysecurity.messages.core.keyring.KeyringProtocol
+import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 
 /**
  * Verifies Chat Wave 3 option (b) web parity: HKDF-SHA-256 `app="messages"`, `purpose="master"`
@@ -109,7 +111,7 @@ class CryptoEngineKeyringParityTest {
                 publish = true,
             )
             try {
-                assertThrows(Exception::class.java) {
+                assertThrows(LegacyKeyIdentityException::class.java) {
                     deviceC.restoreWithKeyring(wrongSecrets.master, wrongSecrets.backup)
                 }
                 assertEquals(uploaded.version, server.masterFor("chat-user-alice")!!.version)
@@ -120,6 +122,81 @@ class CryptoEngineKeyringParityTest {
         } finally {
             secrets.wipe()
             deviceA.close()
+        }
+    }
+
+    @Test
+    fun legacyRecoveryIdentityFailsClosedEvenWhenLocallyVerifiedAndNeverResets() {
+        val server = CryptoEngineInteropTest.FakeKeyServer(tenantId = "chat-tenant-legacy")
+        val subkey = ByteArray(32) { (0x55 + it).toByte() }
+        val scope = KeyringSubkeyScope(
+            issuer = "https://id.krotri.app",
+            orgId = "kyid-org-krotri",
+            userId = "kyid-sub-legacy",
+            clientId = "kymessages",
+            keyringVersion = "26142ca4-a93c-4dc3-b314-dad35b7fb82f",
+            keyVersion = 1,
+        )
+
+        val legacyDevice = CryptoEngine.open(
+            userId = "chat-user-legacy",
+            server = server.clientFor("chat-user-legacy"),
+            storage = InMemoryCryptoStorage(),
+            publish = true,
+        )
+        try {
+            // Pre-keyring legacy recovery-key setup: locally VERIFIED on this device.
+            val legacySetup = legacyDevice.setupIdentity(reset = false)
+            assertEquals(IdentityState.VERIFIED, legacyDevice.identityStatus().state)
+            val originalMaster = server.masterFor("chat-user-legacy")!!
+            assertEquals(1L, originalMaster.version)
+
+            // Spec #422 D2: locally VERIFIED legacy identity MUST NOT bypass keyring-envelope
+            // verification — fails closed with LegacyKeyIdentityException and never overwrites.
+            assertThrows(LegacyKeyIdentityException::class.java) {
+                KeyringHandoffCoordinator.unlockOrProvisionChatCrypto(legacyDevice, scope, subkey)
+            }
+            assertEquals(IdentityState.VERIFIED, legacyDevice.identityStatus().state)
+            assertEquals(legacySetup.fingerprintHex, legacyDevice.identityStatus().fingerprintHex)
+            assertEquals(1L, server.masterFor("chat-user-legacy")!!.version)
+            assertEquals(originalMaster.masterKey, server.masterFor("chat-user-legacy")!!.masterKey)
+
+            // Fresh second device on the same legacy account (UNVERIFIED) also fails closed with
+            // LegacyKeyIdentityException without overwriting server master key.
+            val secondDevice = CryptoEngine.open(
+                userId = "chat-user-legacy",
+                server = server.clientFor("chat-user-legacy"),
+                storage = InMemoryCryptoStorage(),
+                publish = true,
+            )
+            try {
+                assertEquals(IdentityState.UNVERIFIED, secondDevice.identityStatus().state)
+                assertThrows(LegacyKeyIdentityException::class.java) {
+                    KeyringHandoffCoordinator.unlockOrProvisionChatCrypto(secondDevice, scope, subkey)
+                }
+                assertEquals(1L, server.masterFor("chat-user-legacy")!!.version)
+                assertEquals(originalMaster.masterKey, server.masterFor("chat-user-legacy")!!.masterKey)
+            } finally {
+                secondDevice.close()
+            }
+        } finally {
+            legacyDevice.close()
+        }
+
+        // Control: a genuine keyring-wrapped identity passes verifyKeyringEnvelope when locally VERIFIED.
+        val keyringDevice = CryptoEngine.open(
+            userId = "chat-user-keyring",
+            server = server.clientFor("chat-user-keyring"),
+            storage = InMemoryCryptoStorage(),
+            publish = true,
+        )
+        try {
+            assertEquals(0, KeyringHandoffCoordinator.unlockOrProvisionChatCrypto(keyringDevice, scope, subkey))
+            assertEquals(IdentityState.VERIFIED, keyringDevice.identityStatus().state)
+            // Re-running on VERIFIED verifies the remote keyring envelope and succeeds.
+            assertEquals(0, KeyringHandoffCoordinator.unlockOrProvisionChatCrypto(keyringDevice, scope, subkey))
+        } finally {
+            keyringDevice.close()
         }
     }
 }

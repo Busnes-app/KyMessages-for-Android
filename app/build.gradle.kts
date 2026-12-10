@@ -108,6 +108,7 @@ android {
         buildConfigField("boolean", "IS_STAGING", "false")
         buildConfigField("String", "HOSTED_ORIGIN", "\"https://chat.krotri.app\"")
         buildConfigField("String", "HOSTED_ISSUER", "\"https://id.krotri.app\"")
+        manifestPlaceholders["keyringCallbackHost"] = "chat.krotri.app"
     }
 
     buildFeatures {
@@ -151,6 +152,7 @@ android {
             buildConfigField("boolean", "IS_STAGING", "true")
             buildConfigField("String", "HOSTED_ORIGIN", "\"https://chat.staging.krotri.app\"")
             buildConfigField("String", "HOSTED_ISSUER", "\"https://id.staging.krotri.app\"")
+            manifestPlaceholders["keyringCallbackHost"] = "chat.staging.krotri.app"
         }
         release {
             isMinifyEnabled = true
@@ -242,9 +244,15 @@ tasks.withType<Test>().configureEach {
 androidComponents.onVariants { variant ->
     val mergedManifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
     val allowed = allowedExportedComponents
-    val gate = tasks.register("checkExportedComponents${variant.name.replaceFirstChar { it.uppercase() }}") {
+    val variantName = variant.name
+    val expectedCallbackHost = if (variant.buildType == "staging") {
+        "chat.staging.krotri.app"
+    } else {
+        "chat.krotri.app"
+    }
+    val gate = tasks.register("checkExportedComponents${variantName.replaceFirstChar { it.uppercase() }}") {
         group = "verification"
-        description = "Fails if the merged manifest exports a component outside the allowlist."
+        description = "Fails if the merged manifest exports a component outside the allowlist or leaks a wrong-environment App Link host."
         inputs.file(mergedManifest).withPropertyName("mergedManifest")
         doLast {
             val ns = "http://schemas.android.com/apk/res/android"
@@ -266,6 +274,23 @@ androidComponents.onVariants { variant ->
                     "Exported components must be exactly allowedExportedComponents in " +
                         "app/build.gradle.kts. Unexpected: ${exported - allowed}. " +
                         "Listed but not exported: ${allowed - exported}.",
+                )
+            }
+            val activities = root.getElementsByTagName("activity")
+            val callbackHosts = (0 until activities.length)
+                .map { activities.item(it) as org.w3c.dom.Element }
+                .filter { it.getAttributeNS(ns, "name") == "org.kysecurity.messages.KeyringCallbackActivity" }
+                .flatMap { act ->
+                    val dataNodes = act.getElementsByTagName("data")
+                    (0 until dataNodes.length)
+                        .map { (dataNodes.item(it) as org.w3c.dom.Element).getAttributeNS(ns, "host") }
+                        .filter { it.isNotEmpty() }
+                }
+                .toSortedSet()
+            if (callbackHosts != sortedSetOf(expectedCallbackHost)) {
+                throw GradleException(
+                    "KeyringCallbackActivity App Link hosts for $variantName must be exactly " +
+                        "[$expectedCallbackHost], got $callbackHosts.",
                 )
             }
         }

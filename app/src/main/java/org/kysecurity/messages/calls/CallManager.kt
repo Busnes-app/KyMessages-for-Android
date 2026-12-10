@@ -52,6 +52,7 @@ class CallManager internal constructor(
     private val mediaBackendFactory: (() -> CallMediaBackend)? = null,
     private val onForegroundService: ((active: Boolean, cameraActive: Boolean) -> Unit)? = null,
     private val sharedSocketOverride: CallSignalTransport? = null,
+    private val onAuthRejected: (statusCode: Int, errorCode: String?, path: String) -> Unit = { _, _, _ -> },
 ) {
     constructor(
         appContext: Context,
@@ -72,6 +73,15 @@ class CallManager internal constructor(
         callCrypto = CryptoEngineCallCrypto(crypto),
         allowLoopbackForTest = allowLoopbackForTest,
         customOkHttpFactory = customOkHttpFactory,
+        onAuthRejected = { statusCode, errorCode, path ->
+            authApi.notifyAuthenticatedRejection(
+                origin = account.origin,
+                bearerToken = account.sessionToken,
+                statusCode = statusCode,
+                errorCode = errorCode,
+                path = path,
+            )
+        },
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -157,6 +167,7 @@ class CallManager internal constructor(
                         scope.launch { activeCoord.handleSharedSocketReconnect() }
                     }
                 },
+                onAuthRejected = { code, errCode -> onAuthRejected(code, errCode, "/api/v1/ws") },
             ).also { sharedSocket = it }
         }
         sock.connect()
@@ -297,6 +308,7 @@ class CallManager internal constructor(
                             },
                             onEvent = onEvent,
                             onReconnect = onReconnect,
+                            onAuthRejected = { code, errCode -> onAuthRejected(code, errCode, path) },
                         )
                         roomSock.connect()
                         roomSock

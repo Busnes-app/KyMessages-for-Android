@@ -18,6 +18,7 @@ import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
+import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -90,6 +91,7 @@ sealed class KeyringUiState {
         val isUnverifiedBuild: Boolean = false,
         val allowRetry: Boolean = true,
         val requiresDeviceAuth: Boolean = false,
+        val errorCode: String? = null,
     ) : KeyringUiState()
 }
 
@@ -186,6 +188,16 @@ class KeyringHandoffCoordinator(
         onLaunchBrowser: (browserPackage: String, authorizeUrl: String) -> Boolean,
     ): Boolean {
         val normOrigin = KeyringOriginPolicy.normalizeOrigin(origin)
+        if (KeyringOriginPolicy.isProductionOriginBlockedInStaging(normOrigin, stagingEnabled)) {
+            clearPendingFlowLocked()
+            _state.value = KeyringUiState.Locked(
+                reason = "Staging builds cannot sign in to production Krotri servers.",
+                origin = normOrigin,
+                host = KeyringOriginPolicy.hostOf(normOrigin),
+                allowRetry = false,
+            )
+            return true
+        }
         if (settings != null && normOrigin.isNotBlank()) {
             rememberedSettings[normOrigin] = settings
         }
@@ -567,6 +579,16 @@ class KeyringHandoffCoordinator(
                     val ready = KeyringUiState.Ready(restored)
                     _state.value = ready
                     ready
+                } catch (e: LegacyKeyIdentityException) {
+                    val locked = KeyringUiState.Locked(
+                        reason = e.message ?: LEGACY_KEY_LOCKED_REASON,
+                        origin = normOrigin,
+                        host = host,
+                        allowRetry = false,
+                        errorCode = LEGACY_KEY_ERROR_CODE,
+                    )
+                    _state.value = locked
+                    locked
                 } catch (_: KeyServerStepUpException) {
                     val stepUp = KeyringUiState.StepUpRequired(normOrigin)
                     _state.value = stepUp
@@ -798,6 +820,44 @@ class KeyringHandoffCoordinator(
                 keyringVersion = fragment.keyringVersion,
                 keyVersion = fragment.keyVersion,
             )
+            // Verify / restore / provision the Chat E2EE identity BEFORE caching the subkey or
+            // committing the session so a legacy recovery-key identity (`legacy_key`, spec D2)
+            // fails closed cleanly without entering the chat shell or overwriting local state.
+            val restored = try {
+                onUnlockCrypto(session, keyScope, subkey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: LegacyKeyIdentityException) {
+                _state.value = KeyringUiState.Locked(
+                    reason = e.message ?: LEGACY_KEY_LOCKED_REASON,
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = false,
+                    errorCode = LEGACY_KEY_ERROR_CODE,
+                )
+                return
+            } catch (_: KeyServerStepUpException) {
+                if (!flow.fresh) {
+                    _state.value = KeyringUiState.StepUpRequired(flow.origin)
+                } else {
+                    _state.value = KeyringUiState.Locked(
+                        reason = "Fresh re-authentication is required to set up your encryption key.",
+                        origin = flow.origin,
+                        host = host,
+                        allowRetry = true,
+                    )
+                }
+                return
+            } catch (e: Exception) {
+                _state.value = KeyringUiState.Locked(
+                    reason = e.message ?: "Could not unlock encryption keys.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                )
+                return
+            }
+
             try {
                 vault.saveSubkey(keyScope, subkey)
             } catch (e: CancellationException) {
@@ -839,28 +899,7 @@ class KeyringHandoffCoordinator(
                 return
             }
 
-            try {
-                val restored = onUnlockCrypto(session, keyScope, subkey)
-                _state.value = KeyringUiState.Ready(restored)
-            } catch (_: KeyServerStepUpException) {
-                if (!flow.fresh) {
-                    _state.value = KeyringUiState.StepUpRequired(flow.origin)
-                } else {
-                    _state.value = KeyringUiState.Locked(
-                        reason = "Fresh re-authentication is required to set up your encryption key.",
-                        origin = flow.origin,
-                        host = host,
-                        allowRetry = true,
-                    )
-                }
-            } catch (e: Exception) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Could not unlock encryption keys.",
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = true,
-                )
-            }
+            _state.value = KeyringUiState.Ready(restored)
         } finally {
             subkey.fill(0)
         }
@@ -890,10 +929,19 @@ class KeyringHandoffCoordinator(
     }
 
     companion object {
+        const val LEGACY_KEY_ERROR_CODE = "legacy_key"
+        private const val LEGACY_KEY_LOCKED_REASON =
+            "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."
+
         /**
          * Shared helper that derives Chat's `master` and `backup` wrap secrets from [subkey] and
-         * either restores an existing server-backed identity or provisions a new one, zeroing both
-         * derived wrap secrets in `finally`.
+         * either verifies/restores an existing server-backed identity or provisions a new one,
+         * zeroing both derived wrap secrets in `finally`.
+         *
+         * Spec #422 D2: even when [IdentityState.VERIFIED], verifies that the server's remote
+         * master/backup wrappers open with the keyring-derived secrets and match the local
+         * identity. A pre-keyring legacy recovery-key identity throws [LegacyKeyIdentityException]
+         * (`legacy_key`) and is NEVER overwritten or reset.
          */
         fun unlockOrProvisionChatCrypto(
             crypto: CryptoEngine,
@@ -909,7 +957,13 @@ class KeyringHandoffCoordinator(
             try {
                 val status = crypto.identityStatus()
                 return when (status.state) {
-                    IdentityState.VERIFIED -> 0
+                    IdentityState.VERIFIED -> {
+                        crypto.verifyKeyringEnvelope(
+                            masterSecret = secrets.master,
+                            backupSecret = secrets.backup,
+                        )
+                        0
+                    }
                     IdentityState.NO_IDENTITY -> {
                         crypto.setupIdentityWithKeyring(
                             masterSecret = secrets.master,

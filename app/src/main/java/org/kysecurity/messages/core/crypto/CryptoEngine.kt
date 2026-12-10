@@ -13,6 +13,16 @@ class NotVerifiedException(
 
 class IdentityMismatchException(message: String) : Exception(message)
 
+/**
+ * Spec #422 D2: thrown when a hosted keyring-mode server holds a pre-keyring legacy
+ * recovery-key identity (or remote master/backup wrappers that do not open with the
+ * keyring-derived secrets or do not match the local identity). Callers MUST fail closed
+ * (`Locked` with `errorCode = "legacy_key"`) and NEVER overwrite or reset the identity.
+ */
+class LegacyKeyIdentityException(
+    message: String = "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring.",
+) : Exception(message)
+
 class MissingRecipientKeysException(
     val missingDevices: List<Pair<String, String>>,
 ) : Exception("Could not claim one-time or fallback keys for ${missingDevices.size} recipient device(s).")
@@ -505,9 +515,81 @@ class CryptoEngine private constructor(
     }
 
     /**
+     * Spec #422 D2: verifies that the server's wrapped master and backup keys open with the
+     * keyring-derived [masterSecret] and [backupSecret] and match the locally stored identity.
+     * Strictly read-only: never overwrites, resets, or wipes the local identity.
+     *
+     * Throws [LegacyKeyIdentityException] when the server holds a pre-keyring recovery-key
+     * identity or any envelope mismatch.
+     */
+    fun verifyKeyringEnvelope(masterSecret: ByteArray, backupSecret: ByteArray) = lock.withLock {
+        require(masterSecret.size == E2eeId.SECRET_BYTES && backupSecret.size == E2eeId.SECRET_BYTES) {
+            "Keyring wrap secrets must be ${E2eeId.SECRET_BYTES} bytes."
+        }
+        val snap = readSnapshotLocked()
+        val local = snap.localIdentity ?: throw LegacyKeyIdentityException()
+        val remote = server.getMaster()
+        val m = remote.master ?: throw LegacyKeyIdentityException()
+        val tenantId = remote.tenantId
+        if (local.tenantId != tenantId || local.version != m.version) {
+            throw LegacyKeyIdentityException()
+        }
+        val unwrappedMaster = try {
+            E2eeId.unwrapRecovery(
+                masterSecret,
+                "master-key",
+                tenantId,
+                userId,
+                E2eeId.decodeBase64(m.wrappedMasterKey),
+            )
+        } catch (_: IllegalArgumentException) {
+            throw LegacyKeyIdentityException()
+        }
+        val unwrappedBackup = try {
+            E2eeId.unwrapRecovery(
+                backupSecret,
+                "backup-key",
+                tenantId,
+                userId,
+                E2eeId.decodeBase64(m.wrappedBackupKey),
+            )
+        } catch (_: IllegalArgumentException) {
+            unwrappedMaster.fill(0)
+            throw LegacyKeyIdentityException()
+        } catch (e: Exception) {
+            unwrappedMaster.fill(0)
+            throw e
+        }
+        val localMasterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        val localBackupSeed = E2eeId.decodeBase64(local.backupSeedBase64)
+        try {
+            val masterSeedMatches = java.security.MessageDigest.isEqual(unwrappedMaster, localMasterSeed)
+            val backupSeedMatches = java.security.MessageDigest.isEqual(unwrappedBackup, localBackupSeed)
+            if (!masterSeedMatches || !backupSeedMatches) {
+                throw LegacyKeyIdentityException()
+            }
+            val remoteMasterPubMatches =
+                E2eeId.encodeBase64(E2eeId.masterFromSeed(unwrappedMaster).publicKey.bytes) == m.masterKey &&
+                    m.masterKey == local.masterKeyBase64
+            val remoteBackupPubMatches =
+                E2eeId.encodeBase64(XWing.fromSeed(unwrappedBackup).publicKey.bytes) == m.backupPublicKey &&
+                    m.backupPublicKey == local.backupPublicKeyBase64
+            if (!remoteMasterPubMatches || !remoteBackupPubMatches) {
+                throw LegacyKeyIdentityException()
+            }
+        } finally {
+            unwrappedMaster.fill(0)
+            unwrappedBackup.fill(0)
+            localMasterSeed.fill(0)
+            localBackupSeed.fill(0)
+        }
+    }
+
+    /**
      * Hosted keyring restore (spec §6, owner option b): unwraps the server's master and backup
-     * seeds using the two HKDF-derived keyring secrets (`master`, `backup`). Fails closed if
-     * the server holds a pre-keyring recovery-key-wrapped identity (never silently resets).
+     * seeds using the two HKDF-derived keyring secrets (`master`, `backup`). Fails closed with
+     * [LegacyKeyIdentityException] if the server holds a pre-keyring recovery-key-wrapped
+     * identity (never silently resets).
      */
     fun restoreWithKeyring(masterSecret: ByteArray, backupSecret: ByteArray): RestoreResult = lock.withLock {
         require(masterSecret.size == E2eeId.SECRET_BYTES && backupSecret.size == E2eeId.SECRET_BYTES) {
@@ -516,13 +598,17 @@ class CryptoEngine private constructor(
         val remote = server.getMaster()
         val m = remote.master ?: throw IllegalStateException("No encryption identity exists on the server yet.")
         val tenantId = remote.tenantId
-        val masterSeed = E2eeId.unwrapRecovery(
-            masterSecret,
-            "master-key",
-            tenantId,
-            userId,
-            E2eeId.decodeBase64(m.wrappedMasterKey),
-        )
+        val masterSeed = try {
+            E2eeId.unwrapRecovery(
+                masterSecret,
+                "master-key",
+                tenantId,
+                userId,
+                E2eeId.decodeBase64(m.wrappedMasterKey),
+            )
+        } catch (_: IllegalArgumentException) {
+            throw LegacyKeyIdentityException()
+        }
         val backupSeed = try {
             E2eeId.unwrapRecovery(
                 backupSecret,
@@ -531,6 +617,9 @@ class CryptoEngine private constructor(
                 userId,
                 E2eeId.decodeBase64(m.wrappedBackupKey),
             )
+        } catch (_: IllegalArgumentException) {
+            masterSeed.fill(0)
+            throw LegacyKeyIdentityException()
         } catch (e: Exception) {
             masterSeed.fill(0)
             throw e

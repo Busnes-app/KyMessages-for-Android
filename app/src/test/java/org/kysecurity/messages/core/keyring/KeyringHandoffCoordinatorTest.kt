@@ -24,6 +24,7 @@ import org.kysecurity.messages.core.SignInMode
 import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
+import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
 import org.kysecurity.messages.core.crypto.XWing
 import java.net.InetSocketAddress
 import java.net.URLEncoder
@@ -864,6 +865,98 @@ class KeyringHandoffCoordinatorTest {
         )
         assertFalse("Self-hosted server must not be handled by keyring coordinator", handled)
         assertEquals(KeyringUiState.Idle, coord.state.value)
+        assertEquals(0, startCount.get())
+        assertEquals(0, commits.size)
+        assertNull(vault.pending)
+    }
+
+    @Test
+    fun legacyIdentityFailsClosedWithLegacyKeyErrorOnSignInAndCacheUnlock() = runBlocking {
+        val commits = CopyOnWriteArrayList<KeyringSessionCommit>()
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = { commits.add(it) },
+            onUnlockCrypto = { _, _, _ -> throw LegacyKeyIdentityException() },
+        )
+        assertTrue(
+            coord.beginSignIn(
+                origin = origin,
+                settings = hostedSettings(),
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        awaitState(coord) { it is KeyringUiState.AwaitingBrowser }
+        coord.deliverCallback(sealPacketForCurrentStart())
+        val signInLocked = awaitState(coord) { it is KeyringUiState.Locked } as KeyringUiState.Locked
+        assertEquals(KeyringHandoffCoordinator.LEGACY_KEY_ERROR_CODE, signInLocked.errorCode)
+        assertFalse(signInLocked.allowRetry)
+        assertEquals("Legacy identity must never commit a hosted keyring session", 0, commits.size)
+        assertFalse("Legacy identity must not cache a subkey on failed sign-in", vault.hasCachedSubkey())
+
+        // Cached relaunch path (e.g. upgraded device with locally verified legacy identity) also
+        // fails closed to Locked(errorCode="legacy_key", allowRetry=false).
+        val scope = KeyringSubkeyScope(issuerOrigin, "kyid-org-9", "kyid-sub-42", "kymessages", keyringVersion, 1)
+        vault.saveSubkey(scope, subkey)
+        val session = SignedInSession(
+            origin = origin,
+            pin = null,
+            sessionToken = "tok-legacy",
+            user = AccountProfile("u1", "alice", "Alice", "user", "org1"),
+            deviceName = "Android",
+            paired = false,
+        )
+        val cacheLocked = coord.unlockFromCache(
+            session = session,
+            issuer = issuerOrigin,
+            orgId = "kyid-org-9",
+            subject = "kyid-sub-42",
+            clientId = "kymessages",
+            unverifiedBuild = false,
+        ) as KeyringUiState.Locked
+        assertEquals(KeyringHandoffCoordinator.LEGACY_KEY_ERROR_CODE, cacheLocked.errorCode)
+        assertFalse(cacheLocked.allowRetry)
+    }
+
+    @Test
+    fun stagingCoordinatorRejectsProductionOriginAndNeverCallsStart() = runBlocking {
+        val commits = CopyOnWriteArrayList<KeyringSessionCommit>()
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = vault,
+            stagingEnabled = true,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = { commits.add(it) },
+            onUnlockCrypto = { _, _, _ -> 0 },
+        )
+        val prodSettings = ServerSettings(
+            origin = KeyringOriginPolicy.PROD_CHAT_ORIGIN,
+            appName = "Krotri Chat",
+            ssoEnabled = true,
+            captchaProvider = "none",
+            signInMode = SignInMode.HOSTED,
+            keyring = KeyringServerConfig(
+                issuer = KeyringOriginPolicy.PROD_ISSUER_ORIGIN,
+                clientId = "kymessages",
+                redirectUri = "${KeyringOriginPolicy.PROD_CHAT_ORIGIN}/auth/android/callback",
+            ),
+        )
+        val handled = coord.beginSignIn(
+            origin = KeyringOriginPolicy.PROD_CHAT_ORIGIN,
+            settings = prodSettings,
+            preflightResult = AppLinkPreflightResult.Verified,
+            browserSelection = BrowserSelection.Direct(chrome),
+            onLaunchBrowser = { _, _ -> error("staging build must never open production sign-in") },
+        )
+        assertTrue(handled)
+        val locked = coord.state.value as KeyringUiState.Locked
+        assertFalse(locked.allowRetry)
+        assertTrue(locked.reason.contains("Staging", ignoreCase = true))
         assertEquals(0, startCount.get())
         assertEquals(0, commits.size)
         assertNull(vault.pending)

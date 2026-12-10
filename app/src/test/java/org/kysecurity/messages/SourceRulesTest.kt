@@ -149,7 +149,7 @@ class SourceRulesTest {
             """android:noHistory="true"""",
             """android:autoVerify="true"""",
             """android:scheme="https"""",
-            """android:host="chat.krotri.app"""",
+            """android:host="${'$'}{keyringCallbackHost}"""",
             """android:path="/auth/android/callback"""",
         )) {
             assertTrue("KeyringCallbackActivity lacks $required", cbBlock!!.contains(required))
@@ -158,9 +158,17 @@ class SourceRulesTest {
             "KeyringCallbackActivity must never accept a custom URL scheme",
             Regex("""android:scheme="(?!https")""").containsMatchIn(cbBlock!!),
         )
-
-        val stagingManifest = File("src/staging/AndroidManifest.xml").readText()
-        assertTrue("staging manifest must autoVerify chat.staging.krotri.app", stagingManifest.contains("""android:host="chat.staging.krotri.app""""))
-        assertTrue("staging manifest must set autoVerify=true", stagingManifest.contains("""android:autoVerify="true""""))
+        assertFalse(
+            "src/staging/AndroidManifest.xml must not exist (use keyringCallbackHost placeholder so staging never inherits prod host)",
+            File("src/staging/AndroidManifest.xml").exists(),
+        )
+        assertTrue(
+            "defaultConfig must bind keyringCallbackHost to chat.krotri.app",
+            gradle.contains("""manifestPlaceholders["keyringCallbackHost"] = "chat.krotri.app""""),
+        )
+        assertTrue(
+            "staging buildType must bind keyringCallbackHost to chat.staging.krotri.app",
+            gradle.contains("""manifestPlaceholders["keyringCallbackHost"] = "chat.staging.krotri.app""""),
+        )
     }
 }

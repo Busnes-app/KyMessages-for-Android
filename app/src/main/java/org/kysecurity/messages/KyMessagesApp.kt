@@ -445,10 +445,10 @@ class KyMessagesApp : Application() {
                 signInController.commitKeyringSession(commit)
             },
             onUnlockCrypto = { session, scope, subkey ->
-                val account = signInController.account.value ?: StoredAccount(
+                val account = StoredAccount(
                     origin = session.origin,
                     pin = session.pin,
-                    authMode = AuthMode.SESSION,
+                    authMode = if (session.paired) AuthMode.PAIRED_DEVICE else AuthMode.SESSION,
                     userId = session.user.id,
                     username = session.user.username,
                     displayName = session.user.displayName,
@@ -462,7 +462,7 @@ class KyMessagesApp : Application() {
                     keyringOrgId = scope.orgId,
                     keyringSubject = scope.userId,
                     keyringClientId = scope.clientId,
-                    keyringState = "ready",
+                    keyringState = session.user.keyringState ?: "ready",
                 )
                 val engine = chatEngineFor(account)
                 KeyringHandoffCoordinator.unlockOrProvisionChatCrypto(engine.crypto, scope, subkey)

@@ -48,40 +48,49 @@ object KeyringOriginPolicy {
 
     fun normalizeOrigin(origin: String): String = origin.trim().trimEnd('/').lowercase()
 
+    fun isProductionOriginBlockedInStaging(origin: String, stagingEnabled: Boolean): Boolean {
+        if (!stagingEnabled) return false
+        val norm = normalizeOrigin(origin)
+        return norm == PROD_CHAT_ORIGIN || norm == PROD_ISSUER_ORIGIN
+    }
+
     fun isPinnedHostedOrigin(origin: String, stagingEnabled: Boolean = false): Boolean {
         val norm = normalizeOrigin(origin)
-        if (norm == PROD_CHAT_ORIGIN) return true
-        if (stagingEnabled && norm == STAGING_CHAT_ORIGIN) return true
-        return false
+        return if (stagingEnabled) norm == STAGING_CHAT_ORIGIN else norm == PROD_CHAT_ORIGIN
     }
 
     fun pinnedIssuerForOrigin(origin: String, stagingEnabled: Boolean = false): String? {
         val norm = normalizeOrigin(origin)
-        return when {
-            norm == PROD_CHAT_ORIGIN -> PROD_ISSUER_ORIGIN
-            stagingEnabled && norm == STAGING_CHAT_ORIGIN -> STAGING_ISSUER_ORIGIN
-            else -> null
+        return if (stagingEnabled) {
+            if (norm == STAGING_CHAT_ORIGIN) STAGING_ISSUER_ORIGIN else null
+        } else {
+            if (norm == PROD_CHAT_ORIGIN) PROD_ISSUER_ORIGIN else null
         }
     }
 
     /**
      * Returns whether keyring mode is active for [origin] given public [settings].
-     * - Compiled-in hosted origins ALWAYS return `true` (immune to unauthenticated config downgrade).
+     * - Staging builds (`stagingEnabled = true`) pin ONLY [STAGING_CHAT_ORIGIN] and reject
+     *   production Krotri origins/issuers.
+     * - Non-staging builds pin [PROD_CHAT_ORIGIN] ON locally (immune to unauthenticated config downgrade).
      * - `https://chat.demo.krotri.app` (`KR-` store-reviewer path) is NOT pinned and returns `false`
      *   when the demo server does not advertise hosted keyring mode.
      * - Any other origin returns `true` iff the server advertises `sign_in_mode == "hosted"` and a
-     *   valid `keyring` config block.
+     *   valid `keyring` config block (whose issuer is not blocked in staging).
      */
     fun shouldUseKeyring(
         origin: String,
         settings: ServerSettings?,
         stagingEnabled: Boolean = false,
     ): Boolean {
+        if (isProductionOriginBlockedInStaging(origin, stagingEnabled)) return false
         if (isPinnedHostedOrigin(origin, stagingEnabled)) return true
         if (settings == null) return false
+        val advertisedIssuer = settings.keyring?.issuer.orEmpty()
+        if (isProductionOriginBlockedInStaging(advertisedIssuer, stagingEnabled)) return false
         return settings.signInMode == SignInMode.HOSTED &&
             settings.keyring != null &&
-            settings.keyring.issuer.isNotBlank() &&
+            advertisedIssuer.isNotBlank() &&
             settings.keyring.clientId.isNotBlank()
     }
 
@@ -89,8 +98,14 @@ object KeyringOriginPolicy {
         origin: String,
         settings: ServerSettings?,
         stagingEnabled: Boolean = false,
-    ): String? = pinnedIssuerForOrigin(origin, stagingEnabled)
-        ?: settings?.keyring?.issuer?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+    ): String? {
+        if (isProductionOriginBlockedInStaging(origin, stagingEnabled)) return null
+        val issuer = pinnedIssuerForOrigin(origin, stagingEnabled)
+            ?: settings?.keyring?.issuer?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+            ?: return null
+        if (isProductionOriginBlockedInStaging(issuer, stagingEnabled)) return null
+        return issuer
+    }
 
     fun expectedClientId(settings: ServerSettings?): String =
         settings?.keyring?.clientId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLIENT_ID

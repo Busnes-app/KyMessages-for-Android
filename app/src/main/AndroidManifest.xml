@@ -71,7 +71,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="chat.krotri.app"
+                    android:host="${keyringCallbackHost}"
                     android:path="/auth/android/callback" />
             </intent-filter>
         </activity>

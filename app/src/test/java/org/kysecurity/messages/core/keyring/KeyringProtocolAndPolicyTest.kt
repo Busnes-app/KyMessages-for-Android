@@ -161,13 +161,45 @@ class KeyringProtocolAndPolicyTest {
             KeyringOriginPolicy.expectedIssuer(KeyringOriginPolicy.PROD_CHAT_ORIGIN, downgradedSettings),
         )
 
-        // Staging origin is pinned ONLY when stagingEnabled=true.
+        // Staging origin is pinned ONLY when stagingEnabled=true, and staging builds strictly
+        // reject production Krotri origins and issuers (never cross environments).
         assertFalse(KeyringOriginPolicy.shouldUseKeyring(KeyringOriginPolicy.STAGING_CHAT_ORIGIN, null, stagingEnabled = false))
         assertTrue(KeyringOriginPolicy.shouldUseKeyring(KeyringOriginPolicy.STAGING_CHAT_ORIGIN, null, stagingEnabled = true))
         assertEquals(
             KeyringOriginPolicy.STAGING_ISSUER_ORIGIN,
             KeyringOriginPolicy.expectedIssuer(KeyringOriginPolicy.STAGING_CHAT_ORIGIN, null, stagingEnabled = true),
         )
+        val prodHostedSettings = ServerSettings(
+            origin = KeyringOriginPolicy.PROD_CHAT_ORIGIN,
+            appName = "Krotri Chat",
+            ssoEnabled = true,
+            captchaProvider = "none",
+            signInMode = SignInMode.HOSTED,
+            keyring = KeyringServerConfig(
+                issuer = KeyringOriginPolicy.PROD_ISSUER_ORIGIN,
+                clientId = "kymessages",
+                redirectUri = "${KeyringOriginPolicy.PROD_CHAT_ORIGIN}/auth/android/callback",
+            ),
+        )
+        assertTrue(KeyringOriginPolicy.isProductionOriginBlockedInStaging(KeyringOriginPolicy.PROD_CHAT_ORIGIN, stagingEnabled = true))
+        assertFalse(KeyringOriginPolicy.isPinnedHostedOrigin(KeyringOriginPolicy.PROD_CHAT_ORIGIN, stagingEnabled = true))
+        assertNull(KeyringOriginPolicy.pinnedIssuerForOrigin(KeyringOriginPolicy.PROD_CHAT_ORIGIN, stagingEnabled = true))
+        assertFalse(KeyringOriginPolicy.shouldUseKeyring(KeyringOriginPolicy.PROD_CHAT_ORIGIN, prodHostedSettings, stagingEnabled = true))
+        assertNull(KeyringOriginPolicy.expectedIssuer(KeyringOriginPolicy.PROD_CHAT_ORIGIN, prodHostedSettings, stagingEnabled = true))
+        val customWithProdIssuer = ServerSettings(
+            origin = "https://chat.custom.example",
+            appName = "Chat",
+            ssoEnabled = true,
+            captchaProvider = "none",
+            signInMode = SignInMode.HOSTED,
+            keyring = KeyringServerConfig(
+                issuer = KeyringOriginPolicy.PROD_ISSUER_ORIGIN,
+                clientId = "kymessages",
+                redirectUri = "https://chat.custom.example/auth/android/callback",
+            ),
+        )
+        assertFalse(KeyringOriginPolicy.shouldUseKeyring("https://chat.custom.example", customWithProdIssuer, stagingEnabled = true))
+        assertNull(KeyringOriginPolicy.expectedIssuer("https://chat.custom.example", customWithProdIssuer, stagingEnabled = true))
 
         // Store-reviewer demo origin is NEVER pinned to keyring.
         assertFalse(KeyringOriginPolicy.shouldUseKeyring(KeyringOriginPolicy.DEMO_CHAT_ORIGIN, null, stagingEnabled = false))

@@ -60,6 +60,20 @@ enum class SessionCheckStatus {
     TRANSIENT_ERROR,
 }
 
+/**
+ * Event emitted by [AuthApi] whenever an authenticated HTTP or WebSocket call (carrying a
+ * non-empty Bearer token) receives a `401` or `403` response (excluding `403 reauthentication_required`).
+ * Observed centrally by `SignInController` so every caller — startup, chat, E2EE keys, calls, and
+ * background unread polling — enforces the spec #422 §4 three-tier fail-closed policy.
+ */
+data class AuthenticatedRejection(
+    val origin: String,
+    val bearerToken: String,
+    val statusCode: Int,
+    val errorCode: String?,
+    val path: String,
+)
+
 data class SignedInSession(
     val origin: String,
     val pin: String?,
@@ -99,6 +113,39 @@ class AuthApi(
     private val connectTimeoutMs: Int = 15_000,
     private val readTimeoutMs: Int = 15_000,
 ) {
+    /**
+     * Centralized observer invoked on authenticated `401`/`403` responses across all callers.
+     * Wired by `SignInController` so startup validation, chat, key-server, call, and background
+     * unread-poll traffic all enforce the spec #422 §4 fail-closed policy.
+     */
+    @Volatile
+    var onAuthenticatedRejection: ((AuthenticatedRejection) -> Unit)? = null
+
+    /**
+     * Reports an authenticated `401`/`403` rejection (used internally by [requestBytes]/[fetchMe]
+     * and externally by authenticated WebSocket clients such as `CallSocket`).
+     */
+    fun notifyAuthenticatedRejection(
+        origin: String,
+        bearerToken: String,
+        statusCode: Int,
+        errorCode: String?,
+        path: String = "",
+    ) {
+        if (bearerToken.isEmpty()) return
+        if (statusCode != 401 && statusCode != 403) return
+        if (statusCode == 403 && errorCode == "reauthentication_required") return
+        val normalizedOrigin = PairPayload.parseOrigin(origin, allowLoopbackHttp) ?: origin.trim().trimEnd('/')
+        onAuthenticatedRejection?.invoke(
+            AuthenticatedRejection(
+                origin = normalizedOrigin,
+                bearerToken = bearerToken,
+                statusCode = statusCode,
+                errorCode = errorCode,
+                path = path,
+            ),
+        )
+    }
     fun hostedSsoUrl(origin: String): String {
         val valid = requireOrigin(origin)
         return "$valid/api/sso/kyidentity/login?web=1"
@@ -362,6 +409,13 @@ class AuthApi(
         }
         val json = parseObject(resp.body, "Invalid /api/auth/me response")
         if (!json.optBoolean("authenticated", false)) {
+            notifyAuthenticatedRejection(
+                origin = validOrigin,
+                bearerToken = sessionToken,
+                statusCode = 401,
+                errorCode = extractErrorCode(resp.body),
+                path = "/api/auth/me",
+            )
             throw AuthApiException(401, "Session is not authenticated")
         }
         val user = json.optJSONObject("user")
@@ -374,7 +428,8 @@ class AuthApi(
      * Checks an authenticated route (`GET /api/v1/suite/apps`) so `KyMessages-Native`'s
      * `writeAuthError` distinguishes `401 session_revoked` (must wipe Keystore subkey & local E2EE
      * caches) from `401 session_expired` (keep Keystore subkey intact for re-authentication) and
-     * generic `401`.
+     * generic `401`. Passes `notifyRejection = false` so the diagnostic call never recurses into
+     * [onAuthenticatedRejection].
      */
     fun checkSessionStatus(origin: String, sessionToken: String, pin: String? = null): SessionCheckStatus {
         val validOrigin = requireOrigin(origin)
@@ -384,12 +439,13 @@ class AuthApi(
                 url = "$validOrigin/api/v1/suite/apps",
                 bearerToken = sessionToken,
                 pin = pin,
+                notifyRejection = false,
             )
             when {
                 resp.code in 200..299 -> SessionCheckStatus.VALID
                 resp.code == 401 || resp.code == 403 -> when (extractErrorCode(resp.body)) {
-                    "session_revoked" -> SessionCheckStatus.REVOKED
-                    "session_expired" -> SessionCheckStatus.EXPIRED
+                    "session_revoked", "device_revoked" -> SessionCheckStatus.REVOKED
+                    "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
                     else -> SessionCheckStatus.UNAUTHENTICATED
                 }
                 else -> SessionCheckStatus.TRANSIENT_ERROR
@@ -546,6 +602,7 @@ class AuthApi(
             body = "{}",
             bearerToken = sessionToken,
             pin = pin,
+            notifyRejection = false,
         )
     }
 
@@ -733,6 +790,7 @@ class AuthApi(
         bearerToken: String? = null,
         pin: String? = null,
         maxResponseBytes: Int = MAX_RESPONSE_BYTES,
+        notifyRejection: Boolean = true,
     ): HttpResponse {
         val raw = requestBytes(
             method = method,
@@ -744,6 +802,7 @@ class AuthApi(
             pin = pin,
             maxResponseBytes = maxResponseBytes,
             readTimeoutOverrideMs = null,
+            notifyRejection = notifyRejection,
         )
         return HttpResponse(
             code = raw.code,
@@ -763,9 +822,11 @@ class AuthApi(
         pin: String?,
         maxResponseBytes: Int,
         readTimeoutOverrideMs: Int?,
+        notifyRejection: Boolean = true,
     ): HttpBytesResponse {
-        val conn = URI(url).toURL().openConnection() as HttpURLConnection
-        try {
+        val parsedUri = URI(url)
+        val conn = parsedUri.toURL().openConnection() as HttpURLConnection
+        val response = try {
             if (conn is HttpsURLConnection) {
                 tls.secure(conn, pin)
             } else if (!allowLoopbackHttp) {
@@ -795,10 +856,30 @@ class AuthApi(
                 .values
                 .flatten()
             val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
-            return HttpBytesResponse(code = code, body = bytes, setCookies = cookies, retryAfterSec = retryAfter)
+            HttpBytesResponse(code = code, body = bytes, setCookies = cookies, retryAfterSec = retryAfter)
         } finally {
             conn.disconnect()
         }
+        if (notifyRejection && !bearerToken.isNullOrEmpty() && (response.code == 401 || response.code == 403)) {
+            val reqOrigin = buildString {
+                append(parsedUri.scheme?.lowercase().orEmpty())
+                append("://")
+                append(parsedUri.host?.lowercase().orEmpty())
+                if (parsedUri.port != -1) {
+                    append(':')
+                    append(parsedUri.port)
+                }
+            }
+            val errCode = extractErrorCode(String(response.body, StandardCharsets.UTF_8))
+            notifyAuthenticatedRejection(
+                origin = reqOrigin,
+                bearerToken = bearerToken,
+                statusCode = response.code,
+                errorCode = errCode,
+                path = parsedUri.rawPath.orEmpty(),
+            )
+        }
+        return response
     }
 
     private fun parseObject(body: String, fallbackError: String): JSONObject = try {

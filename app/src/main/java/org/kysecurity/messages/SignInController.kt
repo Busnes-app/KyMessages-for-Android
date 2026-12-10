@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.AuthApi
-import org.kysecurity.messages.core.AuthApiException
+import org.kysecurity.messages.core.AuthenticatedRejection
 import org.kysecurity.messages.core.LoginOutcome
 import org.kysecurity.messages.core.ManualPairRejection
 import org.kysecurity.messages.core.ManualPairRoute
@@ -22,6 +22,7 @@ import org.kysecurity.messages.core.SessionCheckStatus
 import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.VerifiedPairing
 import org.kysecurity.messages.core.chat.DemoChat
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringSessionCommit
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
@@ -71,16 +72,139 @@ class SignInController(
     @Volatile
     private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null
 
+    private val rejectionLock = Any()
+    private val inFlightRejections = HashSet<String>()
+
     init {
+        // Centralize 401/403 enforcement across every authenticated caller (startup validation,
+        // chat, E2EE key server, calls REST/WebSocket, and background unread polling).
+        authApi.onAuthenticatedRejection = ::handleAuthenticatedRejection
         if (_account.value != null) {
             validateRestoredSession()
         }
     }
 
     /**
+     * Centralised authenticated `401`/`403` rejection handler invoked by [AuthApi] (and
+     * `CallSocket`) on every authenticated caller, including startup validation, chat, key
+     * server, calls, and background unread polling (spec #422 §4).
+     *
+     * Three-tier fail-closed policy for hosted keyring accounts:
+     * - Tier 1 (`session_revoked` / `device_revoked`): wipe subkey, Keystore alias, session token,
+     *   AND local E2EE/chat stores (`onSessionRevoked`).
+     * - Tier 3 (explicit `session_expired` / `device_expired`): preserve cached subkey & local
+     *   stores, clear session (`onSessionExpired`).
+     * - Tier 2 (any other `401`, or `403` on session routes / unconfirmed): wipe subkey, Keystore
+     *   alias, and dead token while preserving local stores (`onSessionUnauthenticated`).
+     *   A diagnostic follow-up returning `5xx` (`TRANSIENT_ERROR`) or `200` (`VALID`) NEVER rescues
+     *   a dead session. Only a transient failure on the *original* request leaves session & subkey intact.
+     */
+    internal fun handleAuthenticatedRejection(rejection: AuthenticatedRejection) {
+        if (rejection.statusCode != 401 && rejection.statusCode != 403) return
+        if (rejection.statusCode == 403 && rejection.errorCode == "reauthentication_required") return
+        val active = synchronized(rejectionLock) {
+            val current = _account.value ?: return
+            if (current.authMode == AuthMode.DEMO) return
+            if (KeyringOriginPolicy.normalizeOrigin(current.origin) != KeyringOriginPolicy.normalizeOrigin(rejection.origin)) {
+                return
+            }
+            if (current.sessionToken != rejection.bearerToken) return
+            val key = "${current.origin}\n${current.sessionToken}"
+            if (!inFlightRejections.add(key)) return
+            current
+        }
+        val key = "${active.origin}\n${active.sessionToken}"
+        try {
+            if (!active.hostedKeyring) {
+                val sessionDead = rejection.statusCode == 401 ||
+                    isSessionAuthPath(rejection.path) ||
+                    rejection.errorCode == "session_revoked" ||
+                    rejection.errorCode == "device_revoked" ||
+                    rejection.errorCode == "session_expired" ||
+                    rejection.errorCode == "device_expired"
+                if (sessionDead && _account.value == active) {
+                    runCatching { clearSession() }
+                    _account.value = null
+                }
+                return
+            }
+
+            val tier = when (rejection.errorCode) {
+                "session_revoked", "device_revoked" -> SessionCheckStatus.REVOKED
+                "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
+                else -> {
+                    if (rejection.statusCode == 403 && !isSessionAuthPath(rejection.path)) {
+                        // A bare 403 on a resource route (e.g. PUT /api/v1/to-device for an
+                        // unverified device or non-member room) may be resource-scoped authz:
+                        // keep the session only if /api/v1/suite/apps explicitly confirms VALID;
+                        // otherwise apply the fail-closed tier.
+                        val check = authApi.checkSessionStatus(active.origin, active.sessionToken, active.pin)
+                        if (check == SessionCheckStatus.VALID) {
+                            return
+                        }
+                        when (check) {
+                            SessionCheckStatus.REVOKED -> SessionCheckStatus.REVOKED
+                            SessionCheckStatus.EXPIRED -> SessionCheckStatus.EXPIRED
+                            SessionCheckStatus.UNAUTHENTICATED,
+                            SessionCheckStatus.TRANSIENT_ERROR,
+                            SessionCheckStatus.VALID,
+                            -> SessionCheckStatus.UNAUTHENTICATED
+                        }
+                    } else {
+                        // Original response was 401 (any route) or 403 on a session/bootstrap route:
+                        // the session is already rejected. Diagnostic check may ONLY upgrade to
+                        // Tier 1 (REVOKED) or classify explicit EXPIRED (e.g. when /api/auth/me
+                        // returned bare 401 / authenticated=false). TRANSIENT_ERROR or VALID on
+                        // the diagnostic NEVER rescues the dead session -> Tier 2 (UNAUTHENTICATED).
+                        val check = authApi.checkSessionStatus(active.origin, active.sessionToken, active.pin)
+                        when (check) {
+                            SessionCheckStatus.REVOKED -> SessionCheckStatus.REVOKED
+                            SessionCheckStatus.EXPIRED -> SessionCheckStatus.EXPIRED
+                            SessionCheckStatus.UNAUTHENTICATED,
+                            SessionCheckStatus.TRANSIENT_ERROR,
+                            SessionCheckStatus.VALID,
+                            -> SessionCheckStatus.UNAUTHENTICATED
+                        }
+                    }
+                }
+            }
+
+            if (_account.value != active) return
+            when (tier) {
+                SessionCheckStatus.REVOKED -> {
+                    runCatching { onSessionRevoked(active) }
+                    _account.value = null
+                }
+                SessionCheckStatus.EXPIRED -> {
+                    runCatching { onSessionExpired(active) }
+                    _account.value = null
+                }
+                SessionCheckStatus.UNAUTHENTICATED,
+                SessionCheckStatus.TRANSIENT_ERROR,
+                SessionCheckStatus.VALID,
+                -> {
+                    runCatching { onSessionUnauthenticated(active) }
+                    _account.value = null
+                }
+            }
+        } finally {
+            synchronized(rejectionLock) {
+                inFlightRejections.remove(key)
+            }
+        }
+    }
+
+    private fun isSessionAuthPath(path: String): Boolean =
+        path == "/api/auth/me" ||
+            path == "/api/v1/suite/apps" ||
+            path == "/api/v1/bootstrap" ||
+            path == "/api/v1/ws"
+
+    /**
      * Validates a restored session asynchronously against `/api/auth/me`.
-     * Explicitly unauthenticated responses (401/403 or `authenticated=false`) clear the stale
-     * session and return the UI to sign-in; transient network or 5xx failures preserve it.
+     * Authenticated 401/403 rejections (including `authenticated=false`) are classified centrally
+     * via [AuthApi.onAuthenticatedRejection] -> [handleAuthenticatedRejection]; transient network
+     * or 5xx failures on `/api/auth/me` preserve both the restored session and cached subkey.
      */
     fun validateRestoredSession() {
         val restored = _account.value ?: return
@@ -105,44 +229,10 @@ class SignInController(
                     runCatching { saveSession(refreshed) }
                     _account.value = refreshed
                 }
-            } catch (e: AuthApiException) {
-                if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
-                    if (restored.hostedKeyring) {
-                        val status = when (e.errorCode) {
-                            "session_revoked" -> SessionCheckStatus.REVOKED
-                            "session_expired" -> SessionCheckStatus.EXPIRED
-                            else -> authApi.checkSessionStatus(restored.origin, restored.sessionToken, restored.pin)
-                        }
-                        // Three-tier fail-closed 401 wipe rule (spec §4):
-                        // - Tier 1 (explicit `session_revoked`): wipe subkey, Keystore alias, AND local E2EE/chat caches.
-                        // - Tier 2 (confirmed bare `401` / `403`, e.g. purged 100-day tombstone): wipe subkey,
-                        //   Keystore alias, and dead session token while preserving unsynced local stores.
-                        // - Tier 3 (explicit `session_expired`): preserve cached subkey & local stores, clear session.
-                        // - Transient / inconclusive (`TRANSIENT_ERROR` or `VALID`): leave subkey and session untouched.
-                        when (status) {
-                            SessionCheckStatus.REVOKED -> {
-                                runCatching { onSessionRevoked(restored) }
-                                _account.value = null
-                            }
-                            SessionCheckStatus.EXPIRED -> {
-                                runCatching { onSessionExpired(restored) }
-                                _account.value = null
-                            }
-                            SessionCheckStatus.UNAUTHENTICATED -> {
-                                runCatching { onSessionUnauthenticated(restored) }
-                                _account.value = null
-                            }
-                            SessionCheckStatus.TRANSIENT_ERROR, SessionCheckStatus.VALID -> {
-                                // Leave cached subkey and restored session untouched (spec §4 tier 3).
-                            }
-                        }
-                    } else {
-                        runCatching { clearSession() }
-                        _account.value = null
-                    }
-                }
             } catch (_: Exception) {
-                // Preserve restored session on offline or transient server errors.
+                // Authenticated 401/403 rejections were already processed centrally by
+                // AuthApi.onAuthenticatedRejection -> handleAuthenticatedRejection.
+                // Preserve restored session and cached subkey on offline or transient 5xx errors.
             }
         }
     }

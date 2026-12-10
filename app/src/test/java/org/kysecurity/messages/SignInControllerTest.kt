@@ -16,6 +16,9 @@ import org.junit.Test
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.Tls
+import org.kysecurity.messages.core.calls.HttpCallServerClient
+import org.kysecurity.messages.core.chat.HttpChatServerClient
+import org.kysecurity.messages.core.crypto.HttpKeyServerClient
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 import java.net.InetSocketAddress
@@ -34,6 +37,18 @@ class SignInControllerTest {
     private var suiteAppsStatus = 200
     @Volatile
     private var suiteAppsBody = """{"apps":[]}"""
+    @Volatile
+    private var roomsStatus = 200
+    @Volatile
+    private var roomsBody = """{"rooms":[]}"""
+    @Volatile
+    private var masterStatus = 200
+    @Volatile
+    private var masterBody = """{"tenant_id":"t-1","master":null}"""
+    @Volatile
+    private var callStateStatus = 200
+    @Volatile
+    private var callStateBody = """{"call":null,"sfu_available":false,"ice_servers":[]}"""
 
     @Before
     fun setUp() {
@@ -82,6 +97,22 @@ class SignInControllerTest {
         server.createContext("/api/v1/suite/apps") { ex ->
             val body = suiteAppsBody.toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(suiteAppsStatus, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/rooms") { ex ->
+            val path = ex.requestURI.path
+            val (code, text) = if (path.contains("/calls/")) {
+                callStateStatus to callStateBody
+            } else {
+                roomsStatus to roomsBody
+            }
+            val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(code, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/keys/master") { ex ->
+            val body = masterBody.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(masterStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.start()
@@ -306,12 +337,152 @@ class SignInControllerTest {
         assertEquals(Triple(0, 1, 0), runValidation(401, """{"error":"unauthorized"}"""))
         assertEquals(Triple(0, 1, 0), runValidation(403, """{"error":"forbidden"}"""))
 
+        // High 3: after an original 401, a diagnostic follow-up returning 503 (TRANSIENT_ERROR)
+        // or 200 (VALID) MUST NOT rescue the dead session — still executes Tier 2 subkey wipe!
+        assertEquals(Triple(0, 1, 0), runValidation(503, """{"error":"upstream"}""", expectCleared = true))
+        assertEquals(Triple(0, 1, 0), runValidation(200, """{"apps":[]}""", expectCleared = true))
+
         // Tier 3: ONLY explicit session_expired keeps the cached subkey intact while clearing session.
         assertEquals(Triple(0, 0, 1), runValidation(401, """{"code":"session_expired","error":"expired"}"""))
 
-        // Transient / non-401 follow-up (5xx or 200 VALID): keep BOTH subkey AND restored session untouched!
-        assertEquals(Triple(0, 0, 0), runValidation(503, """{"error":"upstream"}""", expectCleared = false))
-        assertEquals(Triple(0, 0, 0), runValidation(200, """{"apps":[]}""", expectCleared = false))
+        // Transient failure (503) on the ORIGINAL /api/auth/me request keeps BOTH subkey AND session untouched.
+        failMeCallsRemaining.set(1)
+        var origTransientRevoked = 0
+        var origTransientUnauth = 0
+        var origTransientExpired = 0
+        val hostedStored = StoredAccount(
+            origin = origin,
+            pin = null,
+            authMode = AuthMode.SESSION,
+            userId = "u-1",
+            username = "alice",
+            displayName = "Alice",
+            role = "user",
+            orgId = "org-1",
+            sessionToken = "tok-hosted",
+            deviceName = "TestPhone",
+            hostedKeyring = true,
+        )
+        val transientController = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { hostedStored },
+            saveSession = {},
+            clearSession = {},
+            onSessionRevoked = { origTransientRevoked++ },
+            onSessionUnauthenticated = { origTransientUnauth++ },
+            onSessionExpired = { origTransientExpired++ },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertEquals(hostedStored, transientController.account.value)
+        assertEquals(Triple(0, 0, 0), Triple(origTransientRevoked, origTransientUnauth, origTransientExpired))
+    }
+
+    @Test
+    fun midSessionChatKeyCallAndWebSocketRequestsEnforceThreeTierPolicyCentrally() {
+        fun startHostedSession(): Pair<AuthApi, Pair<SignInController, () -> Triple<Int, Int, Int>>> {
+            roomsStatus = 200
+            roomsBody = """{"rooms":[]}"""
+            masterStatus = 200
+            masterBody = """{"tenant_id":"t-1","master":null}"""
+            callStateStatus = 200
+            callStateBody = """{"call":null,"sfu_available":false,"ice_servers":[]}"""
+            suiteAppsStatus = 200
+            suiteAppsBody = """{"apps":[]}"""
+
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            var revoked = 0
+            var unauth = 0
+            var expired = 0
+            val stored = StoredAccount(
+                origin = origin,
+                pin = null,
+                authMode = AuthMode.SESSION,
+                userId = "u-1",
+                username = "alice",
+                displayName = "Alice",
+                role = "user",
+                orgId = "org-1",
+                sessionToken = "tok-live",
+                deviceName = "TestPhone",
+                hostedKeyring = true,
+            )
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { stored },
+                saveSession = {},
+                clearSession = {},
+                onSessionRevoked = { revoked++ },
+                onSessionUnauthenticated = { unauth++ },
+                onSessionExpired = { expired++ },
+                ioDispatcher = Dispatchers.Unconfined,
+                scope = scope,
+            )
+            // Startup /api/auth/me succeeded -> active hosted session is live.
+            assertNotNull(controller.account.value)
+            return api to (controller to { Triple(revoked, unauth, expired) })
+        }
+
+        // 1) Mid-session chat / background unread poll (`GET /api/v1/rooms`) gets 401 session_revoked -> Tier 1!
+        run {
+            val (api, pair) = startHostedSession()
+            val (controller, counts) = pair
+            roomsStatus = 401
+            roomsBody = """{"code":"session_revoked","error":"revoked"}"""
+            val chatClient = HttpChatServerClient(api, origin, "tok-live")
+            runCatching { chatClient.listRooms() }
+            assertNull(controller.account.value)
+            assertEquals(Triple(1, 0, 0), counts())
+        }
+
+        // 2) Mid-session E2EE key-server request (`GET /api/v1/keys/master`) gets generic 401 while
+        //    diagnostic returns 503 -> Tier 2 (wipes subkey, never rescued)!
+        run {
+            val (api, pair) = startHostedSession()
+            val (controller, counts) = pair
+            masterStatus = 401
+            masterBody = """{"error":"unauthorized"}"""
+            suiteAppsStatus = 503
+            suiteAppsBody = """{"error":"upstream"}"""
+            val keyClient = HttpKeyServerClient(api, origin, "tok-live")
+            runCatching { keyClient.getMaster() }
+            assertNull(controller.account.value)
+            assertEquals(Triple(0, 1, 0), counts())
+        }
+
+        // 3) Mid-session call API (`GET /api/v1/rooms/r1/calls/state`) gets 401 session_expired -> Tier 3!
+        run {
+            val (api, pair) = startHostedSession()
+            val (controller, counts) = pair
+            callStateStatus = 401
+            callStateBody = """{"code":"session_expired","error":"expired"}"""
+            val callClient = HttpCallServerClient(api, origin, "tok-live")
+            runCatching { callClient.getCallState("r1") }
+            assertNull(controller.account.value)
+            assertEquals(Triple(0, 0, 1), counts())
+        }
+
+        // 4) Mid-session `PUT /api/v1/keys/master` returning `403 reauthentication_required` (e2eeFresh
+        //    step-up) MUST NOT wipe subkey or clear session!
+        run {
+            val (api, pair) = startHostedSession()
+            val (controller, counts) = pair
+            masterStatus = 403
+            masterBody = """{"code":"reauthentication_required","error":"step up"}"""
+            val keyClient = HttpKeyServerClient(api, origin, "tok-live")
+            runCatching { keyClient.getMaster() }
+            assertNotNull(controller.account.value)
+            assertEquals(Triple(0, 0, 0), counts())
+        }
+
+        // 5) Mid-session `CallSocket` rejection (`/api/v1/ws` `auth.revoked` / 401 session_revoked) -> Tier 1!
+        run {
+            val (api, pair) = startHostedSession()
+            val (controller, counts) = pair
+            api.notifyAuthenticatedRejection(origin, "tok-live", 401, "session_revoked", "/api/v1/ws")
+            assertNull(controller.account.value)
+            assertEquals(Triple(1, 0, 0), counts())
+        }
     }
 
     @Test

@@ -61,6 +61,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 3. Real `DomainVerificationManager` pre-flight (`AndroidAppLinkPreflight`) on API 34.
  * 4. End-to-end native keyring coordinator flow against a loopback fake server on device
  *    (state-mismatch DoS guard, X-Wing BouncyCastle 1.87 open, Keystore save, expired vs revoked).
+ *    Note: this test injects the callback directly (replacing Custom Tabs launch with `{ true }`)
+ *    and does NOT prove live Chrome/Firefox `#kh=` fragment preservation or OS App Link dispatch;
+ *    those real-browser staging tests remain blocked until `https://chat.staging.krotri.app/.well-known/assetlinks.json`
+ *    is served by staging.
  */
 @RunWith(AndroidJUnit4::class)
 class KeyringDeviceProofTest {
