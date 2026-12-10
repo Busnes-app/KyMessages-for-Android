@@ -117,9 +117,10 @@ class SignInController(
             return
         }
         scope.launch(ioDispatcher) {
-            // Sessions saved without a classification: a keyring server's belongs to the lifecycle.
+            // Re-checked at every start: a server that now requires keyring takes the session to the
+            // lifecycle, and once keyring, an origin never goes back (KeyringClassifier).
             var current = restored
-            if (!current.keyringClassified) {
+            run {
                 when (advertisesKeyring(current.origin, current.pin)) {
                     true -> {
                         if (_account.value == restored) hosted?.adopt(current.copy(hostedKeyring = true))

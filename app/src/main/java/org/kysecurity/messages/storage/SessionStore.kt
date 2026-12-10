@@ -155,7 +155,22 @@ class PreferencesStore(context: Context) {
         prefs.edit().putBoolean(KEY_KEYRING_REQUIRE_LOCK, required).apply()
     }
 
+    /** Origins seen in keyring mode; only ever added to. */
+    val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
+        override fun isKeyring(origin: String): Boolean =
+            org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin) in prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+
+        override fun remember(origin: String) {
+            val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
+            synchronized(this) {
+                val now = prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+                if (norm !in now) prefs.edit().putStringSet(KEY_KEYRING_ORIGINS, now + norm).commit()
+            }
+        }
+    }
+
     companion object {
+        private const val KEY_KEYRING_ORIGINS = "keyring_origins"
         private const val KEY_THEME_PAIR = "theme_pair"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_RAIL_RIGHT = "rail_on_right"

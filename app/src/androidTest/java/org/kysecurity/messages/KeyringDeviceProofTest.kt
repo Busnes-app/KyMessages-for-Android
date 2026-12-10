@@ -131,6 +131,46 @@ class KeyringDeviceProofTest {
     }
 
     @Test
+    fun pendingSignInCleanupLeavesNothingLoadableEvenWhenADeleteFails() {
+        fun flow() = org.kysecurity.messages.core.keyring.PendingNativeFlow(
+            origin = "https://chat.example.test",
+            pin = null,
+            expectedIssuer = "https://id.example.test",
+            expectedClientId = "kymessages",
+            redirectUri = "https://chat.example.test/auth/android/callback",
+            state = "cleanup-state",
+            keyringPk = "pk",
+            seed = ByteArray(32) { 0x6B },
+            codeVerifier = "verifier",
+            codeChallenge = "challenge",
+            expiresAtMs = System.currentTimeMillis() + 600_000L,
+        )
+        val now = { System.currentTimeMillis() }
+
+        // A clear that works leaves nothing to load.
+        store.savePendingFlow(flow())
+        assertNotNull(store.loadPendingFlow(now()))
+        store.clearPendingFlow()
+        assertNull(store.loadPendingFlow(now()))
+
+        // A clear whose delete fails says so, and the leftover can't be opened.
+        store.savePendingFlow(flow())
+        val dir = context.noBackupFilesDir
+        assertTrue(dir.setWritable(false))
+        try {
+            assertTrue(
+                "a failed delete must be reported",
+                runCatching { store.clearPendingFlow() }.exceptionOrNull() is java.io.IOException,
+            )
+            assertNull("the leftover must not load", store.loadPendingFlow(now()))
+        } finally {
+            dir.setWritable(true)
+            store.clearPendingFlow()
+        }
+        assertNull(store.loadPendingFlow(now()))
+    }
+
+    @Test
     fun installedChromeAndFirefoxMatchPinnedSigningCertificates() {
         val verified = CustomTabsBrowserResolver.installedVerifiedBrowsers(context)
         assertTrue(

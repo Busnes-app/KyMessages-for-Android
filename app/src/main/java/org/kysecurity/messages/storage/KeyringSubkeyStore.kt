@@ -186,7 +186,7 @@ class KeyringSubkeyStore(
             val meta = JSONObject(String(pendingMetaFile.readBytes(), StandardCharsets.UTF_8))
             val expiresAtMs = meta.getLong("expires_at_ms")
             if (expiresAtMs <= nowMs) {
-                clearPendingFlowLocked()
+                runCatching { clearPendingFlowLocked() }
                 return null
             }
             val state = meta.getString("state")
@@ -196,7 +196,7 @@ class KeyringSubkeyStore(
                 val sec = JSONObject(String(raw, StandardCharsets.UTF_8))
                 val seed = KeyringProtocol.decodeStrictBase64UrlNoPad(sec.getString("seed"))
                     ?: run {
-                        clearPendingFlowLocked()
+                        runCatching { clearPendingFlowLocked() }
                         return null
                     }
                 PendingNativeFlow(
@@ -217,7 +217,7 @@ class KeyringSubkeyStore(
                 raw.fill(0)
             }
         } catch (_: Exception) {
-            clearPendingFlowLocked()
+            runCatching { clearPendingFlowLocked() }
             null
         }
     }
@@ -226,9 +226,17 @@ class KeyringSubkeyStore(
         clearPendingFlowLocked()
     }
 
+    /**
+     * Deletes the pending sign-in. If a file survives, the Keystore key that seals its seed is
+     * destroyed so the leftover can never be opened, and the failure is reported.
+     */
     private fun clearPendingFlowLocked() {
         pendingFile.delete()
         pendingMetaFile.delete()
+        if (pendingFile.exists() || pendingMetaFile.exists()) {
+            runCatching { pendingCipher().deleteKey() }
+            throw java.io.IOException("Could not delete the pending sign-in.")
+        }
     }
 
     private fun cipherFor(owner: String, requireAuth: Boolean) = KeystoreCipher(

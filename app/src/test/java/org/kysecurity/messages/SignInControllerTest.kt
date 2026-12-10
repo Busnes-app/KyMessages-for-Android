@@ -8,6 +8,7 @@ import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -61,6 +62,17 @@ class SignInControllerTest {
     @Volatile
     private var settingsKeyring = false
     @Volatile
+    private var settingsAppUrl: String? = null
+
+    /** The device's memory of keyring origins, shared across "restarts" within one test. */
+    private val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
+        val seen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        override fun isKeyring(origin: String) = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin) in seen
+        override fun remember(origin: String) {
+            seen += org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
+        }
+    }
+    @Volatile
     private var callStateBody = """{"call":null,"sfu_available":false,"ice_servers":[]}"""
 
     @Before
@@ -110,9 +122,9 @@ class SignInControllerTest {
         server.createContext("/api/settings") { ex ->
             val body = (
                 if (settingsKeyring) {
-                    """{"app_name":"Custom","sign_in_mode":"hosted","sso_enabled":true,"keyring":{"issuer":"https://id.custom.example","client_id":"kymessages","redirect_uri":"x"}}"""
+                    """{"app_name":"Custom","app_url":"${settingsAppUrl ?: origin}","sign_in_mode":"hosted","sso_enabled":true,"keyring":{"issuer":"https://id.custom.example","client_id":"kymessages","redirect_uri":"x"}}"""
                 } else {
-                    """{"app_name":"Self","sign_in_mode":"password","sso_enabled":false}"""
+                    """{"app_name":"Self","app_url":"${settingsAppUrl ?: origin}","sign_in_mode":"password","sso_enabled":false}"""
                 }
                 ).toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(200, body.size.toLong())
@@ -443,11 +455,60 @@ class SignInControllerTest {
         assertEquals(0, clears.get())
     }
 
-    /** The same classification the app wires in: the server's own settings, fetched for real. */
-    private fun classifier(api: AuthApi): (String, String?) -> Boolean? = { origin, pin ->
-        runCatching {
-            org.kysecurity.messages.core.keyring.KeyringOriginPolicy.shouldUseKeyring(origin, api.fetchSettings(origin, pin), false)
-        }.getOrNull()
+    /** The classifier the app wires in, over the real settings route and a persistent memory. */
+    private fun classifier(api: AuthApi): (String, String?) -> Boolean? =
+        org.kysecurity.messages.keyring.KeyringClassifier({ o, p -> api.fetchSettings(o, p) }, keyringOrigins, stagingEnabled = false)::classify
+
+    /** One app start: a controller restoring [restored]; returns what the lifecycle was handed. */
+    private fun start(api: AuthApi, restored: StoredAccount): Pair<SignInController, RecordingOwner> {
+        val owner = RecordingOwner()
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { restored },
+            saveSession = {},
+            clearSession = {},
+            hosted = owner,
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        return controller to owner
+    }
+
+    @Test
+    fun keyringOnceSeenNeverDowngrades() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsKeyring = true
+        assertEquals(1, start(api, account("tok-a", hosted = false)).second.adopted.size)
+
+        // The server now says "not keyring", even for a session already marked classified.
+        settingsKeyring = false
+        val (_, owner) = start(api, account("tok-b", hosted = false).copy(keyringClassified = true))
+        assertEquals("a downgrade is ignored: still keyring", 1, owner.adopted.size)
+    }
+
+    @Test
+    fun anOrdinarySessionIsRelockedWhenTheServerLaterRequiresKeyring() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsKeyring = false
+        val (first, firstOwner) = start(api, account("tok-a", hosted = false))
+        assertTrue(first.account.value!!.keyringClassified)
+        assertTrue(firstOwner.adopted.isEmpty())
+
+        // Next start: the same classified session, but the server now advertises keyring mode.
+        settingsKeyring = true
+        val (_, owner) = start(api, first.account.value!!)
+        assertTrue("re-checked at start and handed to the lifecycle", owner.adopted.single().hostedKeyring)
+    }
+
+    @Test
+    fun aSettingsAnswerForAnotherOriginIsIgnored() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsKeyring = false
+        settingsAppUrl = "https://elsewhere.example"
+        val (controller, owner) = start(api, account("tok-a", hosted = false))
+        assertFalse("not classified from a foreign answer", controller.account.value!!.keyringClassified)
+        assertTrue(owner.adopted.isEmpty())
     }
 
     @Test
@@ -493,7 +554,9 @@ class SignInControllerTest {
         assertTrue(owner.adopted.single().hostedKeyring)
         assertEquals(0, writes.get())
 
-        // A self-hosted server: marked classified, so it may open an engine from now on.
+        // A self-hosted server, on a device that has never seen this origin in keyring mode:
+        // marked classified, so it may open an engine from now on.
+        keyringOrigins.seen.clear()
         settingsKeyring = false
         var saved: StoredAccount? = null
         val selfHosted = SignInController(

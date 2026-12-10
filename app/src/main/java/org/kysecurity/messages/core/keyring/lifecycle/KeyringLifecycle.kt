@@ -93,6 +93,9 @@ class KeyringLifecycle(
     /** Origin of the latest sign-in, so an interrupted one can offer Try again. */
     private var signInOrigin: String? = null
 
+    /** Pending sign-ins whose on-disk copy could not be deleted: never loaded again. */
+    private val abandonedStates = HashSet<String>()
+
     /** The session whose E2EE state the live verification may be writing, for sign-out to wipe. */
     private var verifying: HostedSession? = null
 
@@ -404,6 +407,7 @@ class KeyringLifecycle(
             vault.clearPendingFlow()
         } catch (x: Exception) {
             // Nobody else owns the flow now: wipe it here, then let the error path answer the verdict.
+            abandonedStates += flow.state
             flow.wipe()
             (parsed as? CallbackParseResult.Success)?.fragment?.wipe()
             throw x
@@ -878,11 +882,12 @@ class KeyringLifecycle(
     }
 
     private fun clearFlow() {
+        val state = pendingFlow?.state
         pendingFlow?.wipe()
         pendingFlow = null
         picker = null
-        // Best effort: the seed in memory is already wiped, and an unreadable leftover expires.
-        runCatching { vault.clearPendingFlow() }
+        // Best effort: the seed in memory is wiped; a leftover on disk is unreadable and never loaded again.
+        runCatching { vault.clearPendingFlow() }.onFailure { state?.let(abandonedStates::add) }
     }
 
     private fun activeFlow(): PendingNativeFlow? {
@@ -892,7 +897,12 @@ class KeyringLifecycle(
             clearFlow()
             return null
         }
-        return vault.loadPendingFlow(now)?.also { pendingFlow = it }
+        val loaded = vault.loadPendingFlow(now) ?: return null
+        if (loaded.state in abandonedStates) {
+            loaded.wipe()
+            return null
+        }
+        return loaded.also { pendingFlow = it }
     }
 
     private fun refreshCached() {

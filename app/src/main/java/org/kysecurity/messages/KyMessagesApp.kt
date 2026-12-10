@@ -47,6 +47,7 @@ import org.kysecurity.messages.keyring.AuthApiKeyringServer
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
 import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.keyring.FencedCryptoStorage
+import org.kysecurity.messages.keyring.KeyringClassifier
 import org.kysecurity.messages.keyring.restorableFor
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
@@ -495,10 +496,11 @@ class KyMessagesApp : Application() {
             isHostedKeyringOrigin = { origin ->
                 KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
             },
-            advertisesKeyring = { origin, pin ->
-                runCatching { KeyringOriginPolicy.shouldUseKeyring(origin, authApi.fetchSettings(origin, pin), BuildConfig.IS_STAGING) }
-                    .getOrNull()
-            },
+            advertisesKeyring = KeyringClassifier(
+                fetchSettings = { origin, pin -> authApi.fetchSettings(origin, pin) },
+                memory = preferencesStore.keyringOrigins,
+                stagingEnabled = BuildConfig.IS_STAGING,
+            )::classify,
             isAppLinkVerified = { origin ->
                 val host = KeyringOriginPolicy.hostOf(origin)
                 host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
@@ -519,12 +521,17 @@ class KyMessagesApp : Application() {
 
         override fun signOut() = keyring.signOut()
 
-        override fun adopt(account: StoredAccount) = keyring.adoptSession(account.toHostedSession())
+        override fun adopt(account: StoredAccount) {
+            // Leaving ordinary mode: its engine closes now and never reopens for this origin.
+            clearChatEngine()
+            keyring.adoptSession(account.toHostedSession())
+        }
     }
 
     /** Chat's half of the lifecycle. Every method but [HostedAppPort.verify] runs on the lifecycle's thread. */
     private val hostedPort = object : HostedAppPort {
         override fun persistSession(session: HostedSession) {
+            preferencesStore.keyringOrigins.remember(session.origin)
             val stored = session.toStoredAccount()
             sessionStore.save(stored)
             signInController.publishHostedAccount(stored)
@@ -668,6 +675,10 @@ class KyMessagesApp : Application() {
     private fun cryptoLockFor(origin: String, userId: String): ReentrantLock =
         accountCryptoLocks.computeIfAbsent("$origin\n$userId") { ReentrantLock() }
 
+    /** An ordinary engine needs a classified session on an origin never seen in keyring mode. */
+    private fun ordinaryEngineAllowed(account: StoredAccount): Boolean =
+        account.keyringClassified && !preferencesStore.keyringOrigins.isKeyring(account.origin)
+
     /** The hosted session's engine and the call manager built on it, published together. */
     private class HostedEngine(val key: String, val engine: ChatEngine) {
         var callManager: CallManager? = null
@@ -693,7 +704,7 @@ class KyMessagesApp : Application() {
      */
     fun peekChatEngine(account: StoredAccount): ChatEngine? {
         if (account.hostedKeyring) return liveHosted(account)?.engine
-        if (!account.keyringClassified) return null
+        if (!ordinaryEngineAllowed(account)) return null
         val entry = cachedEngineEntry
         return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
     }
@@ -739,8 +750,8 @@ class KyMessagesApp : Application() {
         if (account.hostedKeyring) {
             return liveHosted(account)?.engine ?: error("Hosted keyring must reach Ready before using ChatEngine.")
         }
-        if (!account.keyringClassified) {
-            // Not yet known whether this server needs keyring sign-in: ask again, open nothing.
+        if (!ordinaryEngineAllowed(account)) {
+            // Not yet known, or known to need keyring sign-in: ask again, open nothing.
             signInController.validateRestoredSession()
             error("Checking whether this server needs keyring sign-in. Try again.")
         }

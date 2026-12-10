@@ -29,6 +29,8 @@ data class ServerSettings(
     val ssoEnabled: Boolean,
     val captchaProvider: String,
     val keyring: KeyringServerConfig? = null,
+    /** The server's own idea of its origin (`app_url`), blank if it didn't say. */
+    val appUrl: String = "",
 )
 
 data class AccountProfile(
@@ -183,6 +185,7 @@ class AuthApi(
         return ServerSettings(
             origin = validOrigin,
             appName = json.optString("app_name", ""),
+            appUrl = json.optString("app_url", "").trim(),
             signInMode = mode,
             ssoEnabled = json.optBoolean("sso_enabled", false),
             captchaProvider = json.optString("captcha_provider", "none").lowercase(),
@@ -826,6 +829,8 @@ class AuthApi(
     ): HttpBytesResponse {
         val parsedUri = URI(url)
         val conn = parsedUri.toURL().openConnection() as HttpURLConnection
+        // Never answer from a cache: session state and server mode must come from the server now.
+        conn.useCaches = false
         val response = try {
             if (conn is HttpsURLConnection) {
                 tls.secure(conn, pin)
