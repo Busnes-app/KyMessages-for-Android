@@ -294,7 +294,7 @@ class KeyringLockGateInstrumentedTest {
 
     private fun installHarness(account: StoredAccount, vault: SubkeyVault) {
         val api = AuthApi(tls = httpsServer!!.tls)
-        val backup = app.installTestHarness(testAuthApi = api, testVault = vault, restored = account)
+        val backup = app.installTestHarness(testAuthApi = api, testVault = vault, restored = account, testCallbackHosts = setOf("127.0.0.1"))
         if (harnessBackup == null) harnessBackup = backup
     }
 

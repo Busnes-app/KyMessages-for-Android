@@ -47,7 +47,7 @@ import org.kysecurity.messages.keyring.AuthApiKeyringServer
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
 import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.keyring.FencedCryptoStorage
-import org.kysecurity.messages.keyring.migratedToKeyring
+import org.kysecurity.messages.keyring.restorableFor
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
 import org.kysecurity.messages.notifications.MessageNotifier
@@ -449,7 +449,7 @@ class KyMessagesApp : Application() {
                 )
             },
         )
-        install(vault, sessionStore.load()?.migratedToKeyring(BuildConfig.IS_STAGING))
+        install(vault, sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING))
         val restored = signInController.account.value
         if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring) {
             UnreadPollScheduler.schedule(this)
@@ -494,6 +494,10 @@ class KyMessagesApp : Application() {
             hosted = keyringOwner,
             isHostedKeyringOrigin = { origin ->
                 KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
+            },
+            advertisesKeyring = { origin, pin ->
+                runCatching { KeyringOriginPolicy.shouldUseKeyring(origin, authApi.fetchSettings(origin, pin), BuildConfig.IS_STAGING) }
+                    .getOrNull()
             },
             isAppLinkVerified = { origin ->
                 val host = KeyringOriginPolicy.hostOf(origin)
@@ -633,7 +637,8 @@ class KyMessagesApp : Application() {
      */
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
-            val active = signInController.account.value ?: sessionStore.load()?.takeIf { !it.hostedKeyring }
+            val active = signInController.account.value
+                ?: sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING)?.takeIf { !it.hostedKeyring }
             if (active == null || active.authMode == AuthMode.DEMO) {
                 if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
                 return@launch
@@ -688,6 +693,7 @@ class KyMessagesApp : Application() {
      */
     fun peekChatEngine(account: StoredAccount): ChatEngine? {
         if (account.hostedKeyring) return liveHosted(account)?.engine
+        if (!account.keyringClassified) return null
         val entry = cachedEngineEntry
         return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
     }
@@ -732,6 +738,11 @@ class KyMessagesApp : Application() {
     fun chatEngineFor(account: StoredAccount): ChatEngine {
         if (account.hostedKeyring) {
             return liveHosted(account)?.engine ?: error("Hosted keyring must reach Ready before using ChatEngine.")
+        }
+        if (!account.keyringClassified) {
+            // Not yet known whether this server needs keyring sign-in: ask again, open nothing.
+            signInController.validateRestoredSession()
+            error("Checking whether this server needs keyring sign-in. Try again.")
         }
         val key = accountEngineKey(account)
         cachedEngineEntry?.let { entry ->

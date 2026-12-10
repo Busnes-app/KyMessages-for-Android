@@ -88,6 +88,18 @@ fun StoredAccount.migratedToKeyring(stagingEnabled: Boolean): StoredAccount =
         this
     }
 
+/**
+ * The session a build may restore. A staging build shares the production app id, so it never
+ * restores a production session (left on disk for a production build); anything else is
+ * migrated with [migratedToKeyring].
+ */
+fun StoredAccount.restorableFor(stagingEnabled: Boolean): StoredAccount? =
+    if (stagingEnabled && KeyringOriginPolicy.isProductionOriginBlockedInStaging(origin, stagingEnabled)) {
+        null
+    } else {
+        migratedToKeyring(stagingEnabled)
+    }
+
 fun StoredAccount.toHostedSession() = HostedSession(
     origin = origin,
     pin = pin,

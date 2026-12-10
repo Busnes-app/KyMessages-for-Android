@@ -56,6 +56,11 @@ class SignInController(
     private val hosted: HostedSessionOwner? = null,
     private val isHostedKeyringOrigin: (String) -> Boolean = { false },
     private val isAppLinkVerified: (String) -> Boolean = { false },
+    /**
+     * Whether the server's public settings advertise keyring sign-in; null if they could not be
+     * read. A keyring server's session must never get an ordinary engine.
+     */
+    private val advertisesKeyring: (origin: String, pin: String?) -> Boolean? = { _, _ -> false },
     private val reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
     private val reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
     private val allowLoopbackReviewHttp: Boolean = false,
@@ -112,9 +117,21 @@ class SignInController(
             return
         }
         scope.launch(ioDispatcher) {
+            // Sessions saved without a classification: a keyring server's belongs to the lifecycle.
+            var current = restored
+            if (!current.keyringClassified) {
+                when (advertisesKeyring(current.origin, current.pin)) {
+                    true -> {
+                        if (_account.value == restored) hosted?.adopt(current.copy(hostedKeyring = true))
+                        return@launch
+                    }
+                    false -> current = current.copy(keyringClassified = true)
+                    null -> Unit
+                }
+            }
             try {
                 val profile = authApi.fetchMe(restored.origin, restored.sessionToken, restored.pin)
-                val refreshed = restored.copy(
+                val refreshed = current.copy(
                     userId = profile.id,
                     username = profile.username,
                     displayName = profile.displayName,
@@ -132,6 +149,10 @@ class SignInController(
                 }
             } catch (_: Exception) {
                 // Preserve restored session on offline or transient server errors.
+                if (current != restored && _account.value == restored) {
+                    runCatching { saveSession(current) }
+                    _account.value = current
+                }
             }
         }
     }
@@ -330,8 +351,11 @@ class SignInController(
     }
 
     private fun commitSession(session: SignedInSession) {
-        val hostedKeyring = session.paired && isHostedKeyringOrigin(session.origin)
-        val unverifiedBuild = hostedKeyring && !isAppLinkVerified(session.origin)
+        val pinned = session.paired && isHostedKeyringOrigin(session.origin)
+        // Pairing can reach any server: one advertising keyring mode is a keyring account too.
+        val keyringServer = if (pinned) true else advertisesKeyring(session.origin, session.pin)
+        val hostedKeyring = keyringServer == true
+        val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val stored = StoredAccount(
             origin = session.origin,
             pin = session.pin,
@@ -346,6 +370,7 @@ class SignInController(
             hostedKeyring = hostedKeyring,
             keyringUnverifiedBuild = unverifiedBuild,
             keyringState = if (unverifiedBuild) "locked" else session.user.keyringState.orEmpty(),
+            keyringClassified = keyringServer != null,
         )
         _pendingMfa.value = null
         _awaitingSsoPair.value = false

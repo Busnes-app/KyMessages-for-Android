@@ -276,7 +276,7 @@ fun SignInScreen(
                                     Text(stringResource(R.string.keyring_open_link_settings))
                                 }
                                 OutlinedButton(
-                                    onClick = { onRetryKeyringSignIn(ks.origin, false) },
+                                    onClick = { onRetryKeyringSignIn(ks.origin, ks.fresh) },
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {

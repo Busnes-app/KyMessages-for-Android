@@ -202,7 +202,7 @@ class KeyringLifecycle(
             is Event.Begin -> begin(event)
             is Event.Unsupported -> {
                 bump(settle = null)
-                setState(locked("This build can't use keyring sign-in with this server.", event.origin, allowRetry = false))
+                setState(locked(UNSUPPORTED_SERVER, event.origin, allowRetry = false))
             }
             is Event.Started -> started(event)
             is Event.Pick -> pick(event)
@@ -274,7 +274,7 @@ class KeyringLifecycle(
         when (val p = req.preflight) {
             is AppLinkPreflightResult.LinkHandlingDisabled -> {
                 bump(settle = null)
-                setState(KeyringUiState.LinkHandlingDisabled(norm, p.host, p.packageName))
+                setState(KeyringUiState.LinkHandlingDisabled(norm, p.host, p.packageName, req.fresh))
                 return
             }
             is AppLinkPreflightResult.UnverifiedBuild -> {
@@ -400,7 +400,14 @@ class KeyringLifecycle(
         if (parsed is CallbackParseResult.Ignored) return false
         // The seed is single-use from here on, whatever the outcome.
         pendingFlow = null
-        vault.clearPendingFlow()
+        try {
+            vault.clearPendingFlow()
+        } catch (x: Exception) {
+            // Nobody else owns the flow now: wipe it here, then let the error path answer the verdict.
+            flow.wipe()
+            (parsed as? CallbackParseResult.Success)?.fragment?.wipe()
+            throw x
+        }
         picker = null
         // A flow can outlive the process, so an unlock may be running: the callback supersedes it.
         bump(settle = null)
@@ -591,6 +598,11 @@ class KeyringLifecycle(
             else -> Unit
         }
         val origin = KeyringOriginPolicy.normalizeOrigin(s.origin)
+        if (KeyringOriginPolicy.hostOf(origin) !in callbackHosts) {
+            // A keyring server this build can't receive the callback for: never unlockable here.
+            setState(locked(UNSUPPORTED_SERVER, origin, allowRetry = false))
+            return
+        }
         if (s.unverifiedBuild) {
             setState(
                 KeyringUiState.Locked(
@@ -1011,6 +1023,7 @@ class KeyringLifecycle(
 
     companion object {
         const val LEGACY_KEY_ERROR_CODE = "legacy_key"
+        const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."
         const val LEGACY_KEY_LOCKED_REASON =
             "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."
     }

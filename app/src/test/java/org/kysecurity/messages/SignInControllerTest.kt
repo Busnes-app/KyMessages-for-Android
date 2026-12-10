@@ -59,6 +59,8 @@ class SignInControllerTest {
     @Volatile
     private var callStateStatus = 200
     @Volatile
+    private var settingsKeyring = false
+    @Volatile
     private var callStateBody = """{"call":null,"sfu_available":false,"ice_servers":[]}"""
 
     @Before
@@ -102,6 +104,17 @@ class SignInControllerTest {
                 .put("user", JSONObject().put("id", "u-1").put("username", "alice").put("display_name", meDisplayName).put("role", "user"))
                 .toString()
                 .toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/settings") { ex ->
+            val body = (
+                if (settingsKeyring) {
+                    """{"app_name":"Custom","sign_in_mode":"hosted","sso_enabled":true,"keyring":{"issuer":"https://id.custom.example","client_id":"kymessages","redirect_uri":"x"}}"""
+                } else {
+                    """{"app_name":"Self","sign_in_mode":"password","sso_enabled":false}"""
+                }
+                ).toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -427,5 +440,72 @@ class SignInControllerTest {
         runCatching { HttpChatServerClient(api, origin, "tok-self").listRooms() }
         assertEquals("tok-self", controller.account.value?.sessionToken)
         assertEquals(0, clears.get())
+    }
+
+    /** The same classification the app wires in: the server's own settings, fetched for real. */
+    private fun classifier(api: AuthApi): (String, String?) -> Boolean? = { origin, pin ->
+        runCatching {
+            org.kysecurity.messages.core.keyring.KeyringOriginPolicy.shouldUseKeyring(origin, api.fetchSettings(origin, pin), false)
+        }.getOrNull()
+    }
+
+    @Test
+    fun qrPairedCustomServerAdvertisingKeyringIsHandedToTheLifecycle() {
+        settingsKeyring = true
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = owner,
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        controller.pairDevice(PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        assertEquals("never saved as an ordinary session", 0, writes.get())
+        assertNull(controller.account.value)
+        assertTrue(owner.adopted.single().hostedKeyring)
+    }
+
+    @Test
+    fun restoredUnclassifiedSessionsAreClassifiedByTheServersSettings() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+
+        // A keyring server: the lifecycle takes it, the controller never saves it as ordinary.
+        settingsKeyring = true
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        SignInController(
+            authApi = api,
+            loadSession = { account("tok-old", hosted = false) },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = owner,
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertTrue(owner.adopted.single().hostedKeyring)
+        assertEquals(0, writes.get())
+
+        // A self-hosted server: marked classified, so it may open an engine from now on.
+        settingsKeyring = false
+        var saved: StoredAccount? = null
+        val selfHosted = SignInController(
+            authApi = api,
+            loadSession = { account("tok-self", hosted = false) },
+            saveSession = { saved = it },
+            clearSession = {},
+            hosted = RecordingOwner(),
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertTrue(selfHosted.account.value!!.keyringClassified)
+        assertTrue(saved!!.keyringClassified)
     }
 }

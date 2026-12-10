@@ -45,6 +45,16 @@ class KeyringMigrationTest {
     }
 
     @Test
+    fun stagingBuildNeverRestoresAProductionSession() {
+        // Staging and production share the app id; a production session must stay out of staging.
+        assertEquals(null, saved(KeyringOriginPolicy.PROD_CHAT_ORIGIN).restorableFor(stagingEnabled = true))
+        assertEquals(null, saved(KeyringOriginPolicy.PROD_CHAT_ORIGIN, AuthMode.SESSION).restorableFor(stagingEnabled = true))
+        assertTrue(saved(KeyringOriginPolicy.STAGING_CHAT_ORIGIN).restorableFor(stagingEnabled = true)!!.hostedKeyring)
+        assertFalse(saved("https://chat.example.org").restorableFor(stagingEnabled = true)!!.hostedKeyring)
+        assertTrue("production builds still restore it", saved(KeyringOriginPolicy.PROD_CHAT_ORIGIN).restorableFor(false)!!.hostedKeyring)
+    }
+
+    @Test
     fun migratedSessionStaysLockedAndARevocationWipesItsStores() = runTest {
         val app = FakeApp()
         val vault = FakeVault()

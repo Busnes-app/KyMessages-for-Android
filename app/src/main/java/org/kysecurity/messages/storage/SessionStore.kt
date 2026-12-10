@@ -29,6 +29,8 @@ data class StoredAccount(
     val keyringSubject: String = "",
     val keyringClientId: String = "",
     val keyringState: String = "",
+    /** Set once the server's settings showed it is not a keyring server; until then no engine opens. */
+    val keyringClassified: Boolean = false,
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
@@ -66,6 +68,7 @@ class SessionStore(context: Context) {
                 keyringSubject = json.optString("keyringSubject", ""),
                 keyringClientId = json.optString("keyringClientId", ""),
                 keyringState = json.optString("keyringState", ""),
+                keyringClassified = json.optBoolean("keyringClassified", false),
             )
         } catch (_: Exception) {
             null
@@ -93,6 +96,7 @@ class SessionStore(context: Context) {
             .put("keyringSubject", account.keyringSubject)
             .put("keyringClientId", account.keyringClientId)
             .put("keyringState", account.keyringState)
+            .put("keyringClassified", account.keyringClassified)
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {

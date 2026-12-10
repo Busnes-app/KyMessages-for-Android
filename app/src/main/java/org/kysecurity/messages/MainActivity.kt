@@ -566,6 +566,8 @@ class MainActivity : ComponentActivity() {
                                 ?: EngineLoadState.Loading,
                             key1 = Triple(active.origin, active.userId, active.sessionToken),
                             key2 = engineInitAttempt,
+                            // Reload by itself once the server is classified as non-keyring.
+                            key3 = active.keyringClassified,
                         ) {
                             val cached = app.peekChatEngine(active)
                             if (cached != null) {
