@@ -171,6 +171,9 @@
     <string name="keyring_browser_install_body">Install one of the verified browsers below to sign in and unlock your encryption keys.</string>
     <string name="keyring_browser_install_action">Install %1$s</string>
     <string name="keyring_unlock_button">Unlock encryption keys with %1$s</string>
+    <string name="keyring_unlock_device_button">Unlock with device lock</string>
+    <string name="keyring_unlocking_title">Unlocking encryption keys…</string>
+    <string name="keyring_unlocking_body">Verifying your device keyring before opening encrypted chats.</string>
     <string name="keyring_require_lock_title">Require device lock for encryption key</string>
     <string name="keyring_require_lock_summary">Prompt for device screen lock or biometrics when unlocking cached encryption keys.</string>
     <string name="keyring_device_lock_prompt_title">Unlock encryption keys</string>

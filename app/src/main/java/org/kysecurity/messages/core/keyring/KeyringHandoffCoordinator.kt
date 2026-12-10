@@ -20,6 +20,7 @@ import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
 import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * UI-observable state for the Wave 3 native Android keyring handoff and unlock lifecycle.
@@ -138,6 +139,18 @@ class KeyringHandoffCoordinator(
     private val rememberedSettings = ConcurrentHashMap<String, ServerSettings>()
 
     private val lock = Any()
+    // Monotonic fence bumped on every session revocation, expiry, reset, or new sign-in start so
+    // an in-flight unlock or handoff that started before a rejection can NEVER commit a session,
+    // leave stale cache artifacts, or complete as Ready after it.
+    private val sessionGeneration = AtomicLong(0L)
+
+    private fun setStateIfCurrent(opGen: Long, next: KeyringUiState): KeyringUiState = synchronized(lock) {
+        if (sessionGeneration.get() != opGen) {
+            return@synchronized _state.value
+        }
+        _state.value = next
+        next
+    }
 
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         clearPendingFlowLocked()
@@ -154,8 +167,11 @@ class KeyringHandoffCoordinator(
         scope ?: CoroutineScope(SupervisorJob() + ioDispatcher + exceptionHandler)
 
     fun resetToIdle() {
-        clearPendingFlowLocked()
-        _state.value = KeyringUiState.Idle
+        synchronized(lock) {
+            sessionGeneration.incrementAndGet()
+            clearPendingFlowLocked()
+            _state.value = KeyringUiState.Idle
+        }
     }
 
     fun rememberSettings(origin: String, settings: ServerSettings) {
@@ -264,8 +280,12 @@ class KeyringHandoffCoordinator(
         val redirectUri = "$normOrigin${KeyringProtocol.CALLBACK_PATH}"
 
         activeDeviceName = deviceName.ifBlank { "Android" }
-        clearPendingFlowLocked()
-        _state.value = KeyringUiState.Starting
+        val opGen = synchronized(lock) {
+            val gen = sessionGeneration.incrementAndGet()
+            clearPendingFlowLocked()
+            _state.value = KeyringUiState.Starting
+            gen
+        }
 
         coordinatorScope.launch(ioDispatcher + exceptionHandler) {
             val resolvedSettings = if (needsSettingsRefetch) {
@@ -273,21 +293,27 @@ class KeyringHandoffCoordinator(
                     val fetched = authApi.fetchSettings(normOrigin, pin)
                     rememberedSettings[normOrigin] = fetched
                     if (!KeyringOriginPolicy.shouldUseKeyring(normOrigin, fetched, stagingEnabled)) {
-                        _state.value = KeyringUiState.Locked(
-                            reason = "Server does not advertise hosted keyring sign-in.",
-                            origin = normOrigin,
-                            host = host,
-                            allowRetry = true,
+                        setStateIfCurrent(
+                            opGen,
+                            KeyringUiState.Locked(
+                                reason = "Server does not advertise hosted keyring sign-in.",
+                                origin = normOrigin,
+                                host = host,
+                                allowRetry = true,
+                            ),
                         )
                         return@launch
                     }
                     fetched
                 } catch (e: Exception) {
-                    _state.value = KeyringUiState.Locked(
-                        reason = e.message ?: "Could not fetch server keyring settings.",
-                        origin = normOrigin,
-                        host = host,
-                        allowRetry = true,
+                    setStateIfCurrent(
+                        opGen,
+                        KeyringUiState.Locked(
+                            reason = e.message ?: "Could not fetch server keyring settings.",
+                            origin = normOrigin,
+                            host = host,
+                            allowRetry = true,
+                        ),
                     )
                     return@launch
                 }
@@ -297,11 +323,14 @@ class KeyringHandoffCoordinator(
             val expectedIssuer = preResolvedIssuer
                 ?: KeyringOriginPolicy.expectedIssuer(normOrigin, resolvedSettings, stagingEnabled)
             if (expectedIssuer.isNullOrBlank()) {
-                _state.value = KeyringUiState.Locked(
-                    reason = "Server did not advertise a keyring issuer.",
-                    origin = normOrigin,
-                    host = host,
-                    allowRetry = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = "Server did not advertise a keyring issuer.",
+                        origin = normOrigin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
                 return@launch
             }
@@ -340,57 +369,88 @@ class KeyringHandoffCoordinator(
                     expiresAtMs = clockMs() + KeyringProtocol.SEED_TTL_MS,
                     fresh = fresh,
                 )
-                synchronized(lock) {
-                    activeFlow?.wipe()
-                    activeFlow = flow
-                    vault.savePendingFlow(flow)
+                val savedFlow = synchronized(lock) {
+                    if (sessionGeneration.get() != opGen) {
+                        false
+                    } else {
+                        activeFlow?.wipe()
+                        activeFlow = flow
+                        vault.savePendingFlow(flow)
+                        true
+                    }
+                }
+                if (!savedFlow) {
+                    creds.wipe()
+                    return@launch
                 }
                 handedOffToPending = true
 
                 when (browserSelection) {
                     is BrowserSelection.Direct -> {
-                        _state.value = KeyringUiState.AwaitingBrowser(
-                            origin = normOrigin,
-                            authorizeUrl = validatedUrl,
-                            browserPackage = browserSelection.browser.packageName,
-                            fresh = fresh,
-                        )
+                        val transitioned = synchronized(lock) {
+                            if (sessionGeneration.get() != opGen) {
+                                false
+                            } else {
+                                _state.value = KeyringUiState.AwaitingBrowser(
+                                    origin = normOrigin,
+                                    authorizeUrl = validatedUrl,
+                                    browserPackage = browserSelection.browser.packageName,
+                                    fresh = fresh,
+                                )
+                                true
+                            }
+                        }
+                        if (!transitioned) return@launch
                         val launched = runCatching {
                             onLaunchBrowser(browserSelection.browser.packageName, validatedUrl)
                         }.getOrDefault(false)
                         if (!launched) {
-                            clearPendingFlowLocked()
-                            _state.value = KeyringUiState.Locked(
-                                reason = "Could not open ${browserSelection.browser.displayName}.",
-                                origin = normOrigin,
-                                host = host,
-                                allowRetry = true,
-                            )
+                            synchronized(lock) {
+                                if (sessionGeneration.get() == opGen) {
+                                    clearPendingFlowLocked()
+                                    _state.value = KeyringUiState.Locked(
+                                        reason = "Could not open ${browserSelection.browser.displayName}.",
+                                        origin = normOrigin,
+                                        host = host,
+                                        allowRetry = true,
+                                    )
+                                }
+                            }
                         }
                     }
                     is BrowserSelection.Picker -> {
-                        _state.value = KeyringUiState.BrowserPicker(
-                            origin = normOrigin,
-                            authorizeUrl = validatedUrl,
-                            browsers = browserSelection.browsers,
+                        setStateIfCurrent(
+                            opGen,
+                            KeyringUiState.BrowserPicker(
+                                origin = normOrigin,
+                                authorizeUrl = validatedUrl,
+                                browsers = browserSelection.browsers,
+                            ),
                         )
                     }
                     is BrowserSelection.InstallRequired -> {
-                        clearPendingFlowLocked()
-                        _state.value = KeyringUiState.BrowserInstallRequired(browserSelection.candidates)
+                        synchronized(lock) {
+                            if (sessionGeneration.get() == opGen) {
+                                clearPendingFlowLocked()
+                                _state.value = KeyringUiState.BrowserInstallRequired(browserSelection.candidates)
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
                 if (!handedOffToPending) {
                     creds.wipe()
-                } else {
+                } else if (sessionGeneration.get() == opGen) {
                     clearPendingFlowLocked()
                 }
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Could not start sign-in.",
-                    origin = normOrigin,
-                    host = host,
-                    allowRetry = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = e.message ?: "Could not start sign-in.",
+                        origin = normOrigin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
             }
         }
@@ -457,6 +517,13 @@ class KeyringHandoffCoordinator(
      * Security invariant: if [rawUri] has a missing/mismatched `state` or wrong host/path,
      * returns immediately WITHOUT touching or wiping the live pending X-Wing seed.
      */
+    private data class TakenCallback(
+        val flow: PendingNativeFlow,
+        val host: String,
+        val parsed: CallbackParseResult,
+        val opGen: Long,
+    )
+
     fun deliverCallback(rawUri: String?) {
         val taken = synchronized(lock) {
             val flow = loadActiveFlowLocked() ?: return
@@ -473,19 +540,24 @@ class KeyringHandoffCoordinator(
             activeFlow = null
             vault.clearPendingFlow()
             lastOrigin = flow.origin
+            val opGen = sessionGeneration.get()
             _state.value = KeyringUiState.Exchanging
-            Triple(flow, host, parsed)
+            TakenCallback(flow, host, parsed, opGen)
         }
-        val (flow, host, parsed) = taken
+        val (flow, host, parsed, opGen) = taken
         coordinatorScope.launch(ioDispatcher + exceptionHandler) {
             val fragment = (parsed as? CallbackParseResult.Success)?.fragment
             try {
+                if (sessionGeneration.get() != opGen) return@launch
                 if (clockMs() > flow.expiresAtMs) {
-                    _state.value = KeyringUiState.Locked(
-                        reason = "Sign-in expired before completing. Please try again.",
-                        origin = flow.origin,
-                        host = host,
-                        allowRetry = true,
+                    setStateIfCurrent(
+                        opGen,
+                        KeyringUiState.Locked(
+                            reason = "Sign-in expired before completing. Please try again.",
+                            origin = flow.origin,
+                            host = host,
+                            allowRetry = true,
+                        ),
                     )
                     return@launch
                 }
@@ -493,35 +565,44 @@ class KeyringHandoffCoordinator(
                     CallbackParseResult.Ignored -> return@launch
                     is CallbackParseResult.OAuthError -> {
                         val msg = parsed.errorDescription.ifBlank { "Sign-in cancelled (${parsed.error})." }
-                        _state.value = KeyringUiState.Locked(
-                            reason = msg,
-                            origin = flow.origin,
-                            host = host,
-                            allowRetry = true,
+                        setStateIfCurrent(
+                            opGen,
+                            KeyringUiState.Locked(
+                                reason = msg,
+                                origin = flow.origin,
+                                host = host,
+                                allowRetry = true,
+                            ),
                         )
                         return@launch
                     }
                     is CallbackParseResult.FragmentRejected -> {
-                        _state.value = KeyringUiState.Locked(
-                            reason = parsed.message,
-                            origin = flow.origin,
-                            host = host,
-                            allowRetry = true,
+                        setStateIfCurrent(
+                            opGen,
+                            KeyringUiState.Locked(
+                                reason = parsed.message,
+                                origin = flow.origin,
+                                host = host,
+                                allowRetry = true,
+                            ),
                         )
                         return@launch
                     }
                     is CallbackParseResult.Success -> {
-                        completeExchange(flow, host, parsed.code, fragment)
+                        completeExchange(flow, host, parsed.code, fragment, opGen)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Could not complete sign-in.",
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = e.message ?: "Could not complete sign-in.",
+                        origin = flow.origin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
             } finally {
                 flow.wipe()
@@ -558,120 +639,139 @@ class KeyringHandoffCoordinator(
         clientId: String,
         unverifiedBuild: Boolean,
     ): KeyringUiState {
+        val opGen = sessionGeneration.get()
         val normOrigin = KeyringOriginPolicy.normalizeOrigin(session.origin)
         lastOrigin = normOrigin
         val host = KeyringOriginPolicy.hostOf(normOrigin)
         if (unverifiedBuild) {
-            val locked = KeyringUiState.Locked(
-                reason = "Automatic encryption-key unlock is unavailable for this build signature.",
-                origin = normOrigin,
-                host = host,
-                isUnverifiedBuild = true,
-                allowRetry = false,
+            return setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = "Automatic encryption-key unlock is unavailable for this build signature.",
+                    origin = normOrigin,
+                    host = host,
+                    isUnverifiedBuild = true,
+                    allowRetry = false,
+                ),
             )
-            _state.value = locked
-            return locked
         }
         return when (val loaded = vault.loadSubkey(issuer, orgId, subject, clientId)) {
             is SubkeyLoadResult.Loaded -> {
                 try {
+                    if (sessionGeneration.get() != opGen) {
+                        return _state.value
+                    }
                     val restored = onUnlockCrypto(session, loaded.scope, loaded.subkey)
-                    val ready = KeyringUiState.Ready(restored)
-                    _state.value = ready
-                    ready
+                    setStateIfCurrent(opGen, KeyringUiState.Ready(restored))
                 } catch (e: LegacyKeyIdentityException) {
-                    val locked = KeyringUiState.Locked(
-                        reason = e.message ?: LEGACY_KEY_LOCKED_REASON,
-                        origin = normOrigin,
-                        host = host,
-                        allowRetry = false,
-                        errorCode = LEGACY_KEY_ERROR_CODE,
+                    setStateIfCurrent(
+                        opGen,
+                        KeyringUiState.Locked(
+                            reason = e.message ?: LEGACY_KEY_LOCKED_REASON,
+                            origin = normOrigin,
+                            host = host,
+                            allowRetry = false,
+                            errorCode = LEGACY_KEY_ERROR_CODE,
+                        ),
                     )
-                    _state.value = locked
-                    locked
                 } catch (_: KeyServerStepUpException) {
-                    val stepUp = KeyringUiState.StepUpRequired(normOrigin)
-                    _state.value = stepUp
-                    stepUp
+                    setStateIfCurrent(opGen, KeyringUiState.StepUpRequired(normOrigin))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    val locked = KeyringUiState.Locked(
-                        reason = e.message ?: "Could not unlock encryption keys.",
-                        origin = normOrigin,
-                        host = host,
-                        allowRetry = true,
+                    setStateIfCurrent(
+                        opGen,
+                        KeyringUiState.Locked(
+                            reason = e.message ?: "Could not unlock encryption keys.",
+                            origin = normOrigin,
+                            host = host,
+                            allowRetry = true,
+                        ),
                     )
-                    _state.value = locked
-                    locked
                 } finally {
                     loaded.subkey.fill(0)
                 }
             }
             SubkeyLoadResult.AuthenticationRequired -> {
                 // Do NOT wipe: key is intact and waiting on fresh biometric/PIN confirmation.
-                val locked = KeyringUiState.Locked(
-                    reason = "Confirm your device lock to unlock encryption keys.",
-                    origin = normOrigin,
-                    host = host,
-                    allowRetry = true,
-                    requiresDeviceAuth = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = "Confirm your device lock to unlock encryption keys.",
+                        origin = normOrigin,
+                        host = host,
+                        allowRetry = true,
+                        requiresDeviceAuth = true,
+                    ),
                 )
-                _state.value = locked
-                locked
             }
             SubkeyLoadResult.Invalidated -> {
-                vault.wipeSubkey()
-                val locked = KeyringUiState.Locked(
-                    reason = "Device security key was invalidated. Sign in again to restore encryption keys.",
-                    origin = normOrigin,
-                    host = host,
-                    allowRetry = true,
+                if (sessionGeneration.get() == opGen) {
+                    vault.wipeSubkey()
+                }
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = "Device security key was invalidated. Sign in again to restore encryption keys.",
+                        origin = normOrigin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
-                _state.value = locked
-                locked
             }
             SubkeyLoadResult.ScopeMismatch -> {
-                vault.wipeSubkey()
-                val locked = KeyringUiState.Locked(
-                    reason = "Cached encryption key does not match this account. Sign in again.",
-                    origin = normOrigin,
-                    host = host,
-                    allowRetry = true,
+                if (sessionGeneration.get() == opGen) {
+                    vault.wipeSubkey()
+                }
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = "Cached encryption key does not match this account. Sign in again.",
+                        origin = normOrigin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
-                _state.value = locked
-                locked
             }
             SubkeyLoadResult.Missing -> {
-                val locked = KeyringUiState.Locked(
-                    reason = "Encryption keys are locked on this device. Sign in again to unlock.",
-                    origin = normOrigin,
-                    host = host,
-                    allowRetry = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = "Encryption keys are locked on this device. Sign in again to unlock.",
+                        origin = normOrigin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
-                _state.value = locked
-                locked
             }
         }
     }
 
     /**
      * Explicit sign-out or `401 session_revoked` (device revocation / back-channel logout):
-     * MUST wipe both the Keystore-backed subkey and any pending seed.
+     * bumps [sessionGeneration] to fence out any in-flight unlock or handoff and wipes both the
+     * Keystore-backed subkey and any pending seed.
      */
     fun onSessionRevoked() {
-        clearPendingFlowLocked()
-        vault.wipeSubkey()
-        _state.value = KeyringUiState.Idle
+        synchronized(lock) {
+            sessionGeneration.incrementAndGet()
+            clearPendingFlowLocked()
+            vault.wipeSubkey()
+            _state.value = KeyringUiState.Idle
+        }
     }
 
     /**
-     * Normal idle expiry (`401 session_expired`): clears any pending sign-in flow, but KEEPS the
-     * Keystore-backed subkey intact so re-authentication stays seamless (spec §2.3 step 8).
+     * Normal idle expiry (`401 session_expired`): bumps [sessionGeneration] and clears any pending
+     * sign-in flow, but KEEPS the Keystore-backed subkey intact so re-authentication stays seamless
+     * (spec §2.3 step 8).
      */
     fun onSessionExpired() {
-        clearPendingFlowLocked()
-        _state.value = KeyringUiState.Idle
+        synchronized(lock) {
+            sessionGeneration.incrementAndGet()
+            clearPendingFlowLocked()
+            _state.value = KeyringUiState.Idle
+        }
     }
 
     private suspend fun completeExchange(
@@ -679,6 +779,7 @@ class KeyringHandoffCoordinator(
         host: String,
         code: String,
         fragment: HandoffFragment?,
+        opGen: Long,
     ) {
         val exchange = try {
             authApi.exchangeNativeKeyringCode(
@@ -695,22 +796,29 @@ class KeyringHandoffCoordinator(
             } else {
                 e.message ?: "Could not complete sign-in."
             }
-            _state.value = KeyringUiState.Locked(
-                reason = msg,
-                origin = flow.origin,
-                host = host,
-                allowRetry = true,
+            setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = msg,
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                ),
             )
             return
         } catch (e: Exception) {
-            _state.value = KeyringUiState.Locked(
-                reason = e.message ?: "Could not complete sign-in.",
-                origin = flow.origin,
-                host = host,
-                allowRetry = true,
+            setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = e.message ?: "Could not complete sign-in.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                ),
             )
             return
         }
+        if (sessionGeneration.get() != opGen) return
 
         val profile: AccountProfile = try {
             authApi.fetchMe(flow.origin, exchange.token, flow.pin)
@@ -738,11 +846,14 @@ class KeyringHandoffCoordinator(
             // mode, every request carrying `keyring_pk` receives the `keyring_handoff` claim.
             // `handoff_expected=false` here means the server misbehaved or is not a valid keyring
             // server -> fail closed (Locked, no session committed, no subkey cached, no fallback).
-            _state.value = KeyringUiState.Locked(
-                reason = "Server did not confirm keyring handoff for this sign-in. Sign in again.",
-                origin = flow.origin,
-                host = host,
-                allowRetry = true,
+            setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = "Server did not confirm keyring handoff for this sign-in. Sign in again.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                ),
             )
             return
         }
@@ -750,21 +861,28 @@ class KeyringHandoffCoordinator(
         val binding = try {
             authApi.claimKeyringBinding(flow.origin, exchange.token, flow.pin)
         } catch (e: Exception) {
-            _state.value = KeyringUiState.Locked(
-                reason = e.message ?: "Could not verify keyring binding.",
-                origin = flow.origin,
-                host = host,
-                allowRetry = true,
+            setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = e.message ?: "Could not verify keyring binding.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                ),
             )
             return
         }
+        if (sessionGeneration.get() != opGen) return
 
         if (binding == null) {
-            _state.value = KeyringUiState.Locked(
-                reason = "Keyring handoff expired before binding could be claimed. Sign in again.",
-                origin = flow.origin,
-                host = host,
-                allowRetry = true,
+            setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = "Keyring handoff expired before binding could be claimed. Sign in again.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                ),
             )
             return
         }
@@ -772,21 +890,27 @@ class KeyringHandoffCoordinator(
         if (!binding.handoffExpected) {
             // Same fail-closed rule on the binding claim: never commit a keyless hosted session
             // and never fall back to per-app recovery-key E2EE.
-            _state.value = KeyringUiState.Locked(
-                reason = "Server declined keyring handoff for this sign-in. Sign in again.",
-                origin = flow.origin,
-                host = host,
-                allowRetry = true,
+            setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = "Server declined keyring handoff for this sign-in. Sign in again.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                ),
             )
             return
         }
 
         if (fragment == null) {
-            _state.value = KeyringUiState.Locked(
-                reason = "Keyring handoff packet was missing from the callback. Sign in again.",
-                origin = flow.origin,
-                host = host,
-                allowRetry = true,
+            setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = "Keyring handoff packet was missing from the callback. Sign in again.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                ),
             )
             return
         }
@@ -802,11 +926,14 @@ class KeyringHandoffCoordinator(
                 expectedKeyringPk = flow.keyringPk,
             )
         } catch (e: Exception) {
-            _state.value = KeyringUiState.Locked(
-                reason = e.message ?: "Could not decrypt keyring handoff packet.",
-                origin = flow.origin,
-                host = host,
-                allowRetry = true,
+            setStateIfCurrent(
+                opGen,
+                KeyringUiState.Locked(
+                    reason = e.message ?: "Could not decrypt keyring handoff packet.",
+                    origin = flow.origin,
+                    host = host,
+                    allowRetry = true,
+                ),
             )
             return
         }
@@ -823,63 +950,92 @@ class KeyringHandoffCoordinator(
             // Verify / restore / provision the Chat E2EE identity BEFORE caching the subkey or
             // committing the session so a legacy recovery-key identity (`legacy_key`, spec D2)
             // fails closed cleanly without entering the chat shell or overwriting local state.
+            if (sessionGeneration.get() != opGen) return
             val restored = try {
                 onUnlockCrypto(session, keyScope, subkey)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: LegacyKeyIdentityException) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: LEGACY_KEY_LOCKED_REASON,
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = false,
-                    errorCode = LEGACY_KEY_ERROR_CODE,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = e.message ?: LEGACY_KEY_LOCKED_REASON,
+                        origin = flow.origin,
+                        host = host,
+                        allowRetry = false,
+                        errorCode = LEGACY_KEY_ERROR_CODE,
+                    ),
                 )
                 return
             } catch (_: KeyServerStepUpException) {
                 if (!flow.fresh) {
-                    _state.value = KeyringUiState.StepUpRequired(flow.origin)
+                    setStateIfCurrent(opGen, KeyringUiState.StepUpRequired(flow.origin))
                 } else {
-                    _state.value = KeyringUiState.Locked(
-                        reason = "Fresh re-authentication is required to set up your encryption key.",
-                        origin = flow.origin,
-                        host = host,
-                        allowRetry = true,
+                    setStateIfCurrent(
+                        opGen,
+                        KeyringUiState.Locked(
+                            reason = "Fresh re-authentication is required to set up your encryption key.",
+                            origin = flow.origin,
+                            host = host,
+                            allowRetry = true,
+                        ),
                     )
                 }
                 return
             } catch (e: Exception) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Could not unlock encryption keys.",
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = e.message ?: "Could not unlock encryption keys.",
+                        origin = flow.origin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
                 return
             }
 
+            if (sessionGeneration.get() != opGen) return
             try {
                 vault.saveSubkey(keyScope, subkey)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: KeyringUserAuthRequiredException) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Confirm your device lock to protect encryption keys, then try again.",
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = true,
-                    requiresDeviceAuth = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = e.message ?: "Confirm your device lock to protect encryption keys, then try again.",
+                        origin = flow.origin,
+                        host = host,
+                        allowRetry = true,
+                        requiresDeviceAuth = true,
+                    ),
                 )
                 return
             } catch (e: Exception) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Could not save encryption key to device security hardware.",
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = e.message ?: "Could not save encryption key to device security hardware.",
+                        origin = flow.origin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
                 return
             }
+
+            // Fence after saveSubkey: if a rejection or reset arrived while saveSubkey was
+            // suspended (e.g. awaiting D1 CryptoObject), wipe any artifact and refuse commit/Ready.
+            val commitAuthorized = synchronized(lock) {
+                if (sessionGeneration.get() != opGen) {
+                    vault.wipeSubkey()
+                    false
+                } else {
+                    true
+                }
+            }
+            if (!commitAuthorized) return
 
             try {
                 onCommitSession(
@@ -890,16 +1046,25 @@ class KeyringHandoffCoordinator(
                     ),
                 )
             } catch (e: Exception) {
-                _state.value = KeyringUiState.Locked(
-                    reason = e.message ?: "Could not save signed-in session.",
-                    origin = flow.origin,
-                    host = host,
-                    allowRetry = true,
+                setStateIfCurrent(
+                    opGen,
+                    KeyringUiState.Locked(
+                        reason = e.message ?: "Could not save signed-in session.",
+                        origin = flow.origin,
+                        host = host,
+                        allowRetry = true,
+                    ),
                 )
                 return
             }
 
-            _state.value = KeyringUiState.Ready(restored)
+            synchronized(lock) {
+                if (sessionGeneration.get() != opGen) {
+                    vault.wipeSubkey()
+                } else {
+                    _state.value = KeyringUiState.Ready(restored)
+                }
+            }
         } finally {
             subkey.fill(0)
         }

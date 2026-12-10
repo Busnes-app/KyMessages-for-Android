@@ -62,13 +62,17 @@ import org.kysecurity.messages.core.chat.ChatEngine
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.core.keyring.BrowserAllowList
+import org.kysecurity.messages.core.keyring.HostedKeyringAccessGate
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.core.keyring.SessionShellGate
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
+import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
+import org.kysecurity.messages.ui.KeyringLockScreen
 import org.kysecurity.messages.ui.KyMessagesTheme
 import org.kysecurity.messages.ui.SettingsScreen
 import org.kysecurity.messages.ui.SignInScreen
@@ -439,6 +443,126 @@ class MainActivity : ComponentActivity() {
                     }
 
                     else -> {
+                        val shellGate = HostedKeyringAccessGate.evaluate(
+                            hostedKeyring = active.hostedKeyring,
+                            unverifiedBuild = active.keyringUnverifiedBuild,
+                            keyringState = keyringState,
+                        )
+                        if (active.hostedKeyring) {
+                            LaunchedEffect(
+                                active.origin,
+                                active.userId,
+                                active.sessionToken,
+                                active.keyringUnverifiedBuild,
+                            ) {
+                                val currentKs = app.keyringCoordinator.state.value
+                                if (currentKs is KeyringUiState.Idle) {
+                                    withContext(Dispatchers.IO) {
+                                        app.unlockHostedKeyringFromCache(active)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (shellGate != SessionShellGate.ALLOW_APP_SHELL) {
+                            val signOutFromLock: () -> Unit = {
+                                showSettings = false
+                                showCallScreen = true
+                                destination = TopDestination.CHATS
+                                selectedRoomId = null
+                                app.signInController.signOut()
+                            }
+                            if (showSettings) {
+                                SettingsScreen(
+                                    account = active,
+                                    crypto = null,
+                                    themeSelection = themeSelection,
+                                    railOnRight = railOnRight,
+                                    pendingRecoveryKey = null,
+                                    onSetupIdentity = {},
+                                    onAcknowledgeRecoveryKey = {},
+                                    pendingQrVerification = PendingQrVerification(),
+                                    onStartQrOffer = { error("Unavailable while keyring is locked") },
+                                    onPollQrPeer = { null },
+                                    onApproveQrPeer = { _, _ -> },
+                                    onJoinQrVerification = { error("Unavailable while keyring is locked") },
+                                    onPollFinishQrJoin = { null },
+                                    onCancelQrVerification = {},
+                                    scannedQrText = null,
+                                    onClearScannedQr = {},
+                                    onRequestScanQr = {},
+                                    onSelectTheme = { next ->
+                                        themeSelection = next
+                                        app.preferencesStore.setThemeSelection(next)
+                                    },
+                                    onSelectRailOnRight = { onRight ->
+                                        railOnRight = onRight
+                                        app.preferencesStore.setRailOnRight(onRight)
+                                    },
+                                    keyringState = keyringState,
+                                    requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                                    onToggleRequireDeviceLockForKeyring = { required ->
+                                        if (app.setRequireDeviceLockForKeyring(required)) {
+                                            requireDeviceLockForKeyring = required
+                                        } else {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                getString(R.string.keyring_device_lock_unavailable),
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
+                                    },
+                                    onUnlockKeyring = {
+                                        showSettings = false
+                                        val locked = keyringState as? KeyringUiState.Locked
+                                        if (locked?.requiresDeviceAuth == true && app.hasCachedKeyringSubkey()) {
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                app.unlockHostedKeyringFromCache(active)
+                                            }
+                                        } else {
+                                            startKeyringSignIn(
+                                                origin = active.origin,
+                                                settings = null,
+                                                fresh = false,
+                                                isRetry = true,
+                                                pin = active.pin,
+                                            )
+                                        }
+                                    },
+                                    onBack = { showSettings = false },
+                                )
+                            } else {
+                                KeyringLockScreen(
+                                    account = active,
+                                    gate = shellGate,
+                                    keyringState = keyringState,
+                                    hasCachedSubkey = app.hasCachedKeyringSubkey(),
+                                    onUnlockWithDeviceLock = {
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            app.unlockHostedKeyringFromCache(active)
+                                        }
+                                    },
+                                    onReauthenticate = { fresh ->
+                                        startKeyringSignIn(
+                                            origin = active.origin,
+                                            settings = null,
+                                            fresh = fresh,
+                                            isRetry = true,
+                                            pin = active.pin,
+                                        )
+                                    },
+                                    onPickBrowser = { browser ->
+                                        app.keyringCoordinator.launchPickedBrowser(browser) { _, url ->
+                                            CustomTabsBrowserResolver.launchCustomTab(this@MainActivity, url, browser)
+                                        }
+                                    },
+                                    onOpenInstallUrl = { url -> openExternalHttps(url) },
+                                    onOpenAppLinkSettings = { pkg -> openAppLinkSettings(pkg) },
+                                    onOpenSettings = { showSettings = true },
+                                    onSignOut = signOutFromLock,
+                                )
+                            }
+                        } else {
                         var engineInitAttempt by remember(active.origin, active.userId, active.sessionToken) {
                             mutableIntStateOf(0)
                         }
@@ -543,17 +667,8 @@ class MainActivity : ComponentActivity() {
                                 refreshJob?.cancel()
                             }
                         }
-                        LaunchedEffect(chatEngine, active.hostedKeyring, active.keyringUnverifiedBuild) {
-                            if (active.hostedKeyring) {
-                                val currentKs = app.keyringCoordinator.state.value
-                                if (currentKs !is KeyringUiState.Ready && currentKs !is KeyringUiState.Exchanging) {
-                                    withContext(Dispatchers.IO) {
-                                        app.unlockHostedKeyringFromCache(active)
-                                    }
-                                }
-                            }
-                        }
                         LaunchedEffect(chatEngine, callManager) {
+                            UnreadPollScheduler.schedule(this@MainActivity)
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                 !notificationPermissionRequested &&
                                 ContextCompat.checkSelfPermission(
@@ -766,6 +881,7 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                             }
+                        }
                         }
                     }
                 }

@@ -4,8 +4,6 @@ import android.content.Context
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.UserNotAuthenticatedException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
@@ -17,8 +15,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.locks.ReentrantLock
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
+import kotlin.concurrent.withLock
 
 /**
  * Hardware-backed Android Keystore storage for the 32-byte keyring subkey and transient
@@ -45,7 +45,28 @@ class KeyringSubkeyStore(
     private val metaFile = File(dir, META_FILENAME)
     private val pendingFile = File(dir, PENDING_SEED_FILENAME)
     private val pendingMetaFile = File(dir, PENDING_META_FILENAME)
-    private val subkeyMutex = Mutex()
+
+    // Single lock serializing save, load, policy rotation, hasCachedSubkey, and wipe.
+    // Never held across the suspendable BiometricPrompt callback; subkeyGeneration fences
+    // any in-flight D1 CryptoObject prompt against concurrent wipe or policy change.
+    private val subkeyLock = ReentrantLock()
+    private var subkeyGeneration: Long = 0L
+    private val pendingLock = ReentrantLock()
+
+    private data class PreparedEncrypt(
+        val startGen: Long,
+        val ksCipher: KeystoreCipher,
+        val encCipher: Cipher,
+    )
+
+    private data class PreparedDecrypt(
+        val startGen: Long,
+        val scope: KeyringSubkeyScope,
+        val ksCipher: KeystoreCipher,
+        val decCipher: Cipher,
+        val ciphertext: ByteArray,
+        val aad: ByteArray,
+    )
 
     private fun subkeyCipher(): KeystoreCipher = KeystoreCipher(
         alias = SUBKEY_KEY_ALIAS,
@@ -59,58 +80,27 @@ class KeyringSubkeyStore(
         userAuthenticationRequired = false,
     )
 
-    override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) = subkeyMutex.withLock {
-        require(subkey.size == KeyringProtocol.SUBKEY_BYTES) { "Subkey must be 32 bytes." }
-        val requireAuth = requireDeviceLockProvider()
-        val ksCipher = KeystoreCipher(
-            alias = SUBKEY_KEY_ALIAS,
-            unlockedDeviceRequired = true,
-            userAuthenticationRequired = requireAuth,
-        )
-        val aad = scope.aad(context.packageName)
-        val inner = try {
-            if (requireAuth) {
-                val encCipher = ksCipher.initEncryptCipher()
-                val auth = authenticateCipher
-                    ?: throw KeyringUserAuthRequiredException(
-                        "Confirm your device lock to protect encryption keys, then try again.",
-                    )
-                val pair = auth(encCipher, aad, subkey)
-                    ?: throw KeyringUserAuthRequiredException(
-                        "Confirm your device lock to protect encryption keys, then try again.",
-                    )
-                val iv = pair.first
-                    ?: throw KeyringUserAuthRequiredException("Authenticated cipher returned no IV.")
-                ksCipher.packSealed(iv, pair.second)
-            } else {
-                ksCipher.seal(subkey, aad)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: KeyringUserAuthRequiredException) {
-            throw e
-        } catch (e: UserNotAuthenticatedException) {
+    private fun mapSaveError(e: Exception): Nothing {
+        if (e is CancellationException) throw e
+        if (e is KeyringUserAuthRequiredException) throw e
+        if (e is UserNotAuthenticatedException || isDeviceAuthOrLockError(e)) {
             throw KeyringUserAuthRequiredException(
                 "Device unlock confirmation is required to protect your encryption key.",
                 e,
             )
-        } catch (e: Exception) {
-            if (isDeviceAuthOrLockError(e)) {
-                throw KeyringUserAuthRequiredException(
-                    "Device unlock confirmation is required to protect your encryption key.",
-                    e,
-                )
-            }
-            if (e.message.orEmpty().contains("Secure lock screen", ignoreCase = true) ||
-                e.cause?.message.orEmpty().contains("Secure lock screen", ignoreCase = true)
-            ) {
-                throw IllegalStateException(
-                    "Set a device PIN, pattern, password, or biometric lock in Android settings to protect your encryption key.",
-                    e,
-                )
-            }
-            throw e
         }
+        if (e.message.orEmpty().contains("Secure lock screen", ignoreCase = true) ||
+            e.cause?.message.orEmpty().contains("Secure lock screen", ignoreCase = true)
+        ) {
+            throw IllegalStateException(
+                "Set a device PIN, pattern, password, or biometric lock in Android settings to protect your encryption key.",
+                e,
+            )
+        }
+        throw e
+    }
+
+    private fun writeSealedSubkeyLocked(scope: KeyringSubkeyScope, inner: ByteArray) {
         // Format: 0x01 || iv[12] || ct[32] || tag[16] (inner is ivLen[1](=12) || iv[12] || ct || tag)
         val wire = ByteBuffer.allocate(1 + (inner.size - 1))
             .put(RECORD_VERSION)
@@ -129,112 +119,232 @@ class KeyringSubkeyStore(
         atomicWrite(subkeyFile, wire)
     }
 
+    override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) {
+        require(subkey.size == KeyringProtocol.SUBKEY_BYTES) { "Subkey must be 32 bytes." }
+        val aad = scope.aad(context.packageName)
+
+        val prepared: PreparedEncrypt? = subkeyLock.withLock {
+            val startGen = subkeyGeneration
+            val requireAuth = requireDeviceLockProvider()
+            val ksCipher = KeystoreCipher(
+                alias = SUBKEY_KEY_ALIAS,
+                unlockedDeviceRequired = true,
+                userAuthenticationRequired = requireAuth,
+            )
+            try {
+                if (!requireAuth) {
+                    val inner = ksCipher.seal(subkey, aad)
+                    writeSealedSubkeyLocked(scope, inner)
+                    return@withLock null
+                }
+                val encCipher = ksCipher.initEncryptCipher()
+                PreparedEncrypt(startGen, ksCipher, encCipher)
+            } catch (e: Exception) {
+                mapSaveError(e)
+            }
+        }
+        if (prepared == null) return
+
+        // D1 CryptoObject prompt runs outside subkeyLock so concurrent wipeSubkey() never deadlocks.
+        val inner = try {
+            val auth = authenticateCipher
+                ?: throw KeyringUserAuthRequiredException(
+                    "Confirm your device lock to protect encryption keys, then try again.",
+                )
+            val pair = auth(prepared.encCipher, aad, subkey)
+                ?: throw KeyringUserAuthRequiredException(
+                    "Confirm your device lock to protect encryption keys, then try again.",
+                )
+            val iv = pair.first
+                ?: throw KeyringUserAuthRequiredException("Authenticated cipher returned no IV.")
+            prepared.ksCipher.packSealed(iv, pair.second)
+        } catch (e: Exception) {
+            mapSaveError(e)
+        }
+
+        subkeyLock.withLock {
+            if (subkeyGeneration != prepared.startGen) {
+                // Concurrent wipe or D1 policy rotation occurred while awaiting device lock prompt:
+                // refuse to write stale cache artifacts and clean up any recreated alias.
+                subkeyFile.delete()
+                metaFile.delete()
+                runCatching { prepared.ksCipher.deleteKey() }
+                return@withLock
+            }
+            writeSealedSubkeyLocked(scope, inner)
+        }
+    }
+
     override suspend fun loadSubkey(
         expectedIssuer: String,
         expectedOrgId: String,
         expectedUserId: String,
         expectedClientId: String,
-    ): SubkeyLoadResult = subkeyMutex.withLock {
-        if (!subkeyFile.exists() || !metaFile.exists()) return@withLock SubkeyLoadResult.Missing
-        val scope = try {
-            val j = JSONObject(String(metaFile.readBytes(), StandardCharsets.UTF_8))
-            KeyringSubkeyScope(
-                issuer = j.getString("issuer"),
-                orgId = j.getString("org_id"),
-                userId = j.getString("user_id"),
-                clientId = j.getString("client_id"),
-                keyringVersion = j.getString("keyring_version"),
-                keyVersion = j.getInt("key_version"),
+    ): SubkeyLoadResult {
+        var immediateResult: SubkeyLoadResult? = null
+        val prepared: PreparedDecrypt? = subkeyLock.withLock {
+            val startGen = subkeyGeneration
+            if (!subkeyFile.exists() || !metaFile.exists()) {
+                immediateResult = SubkeyLoadResult.Missing
+                return@withLock null
+            }
+            val scope = try {
+                val j = JSONObject(String(metaFile.readBytes(), StandardCharsets.UTF_8))
+                KeyringSubkeyScope(
+                    issuer = j.getString("issuer"),
+                    orgId = j.getString("org_id"),
+                    userId = j.getString("user_id"),
+                    clientId = j.getString("client_id"),
+                    keyringVersion = j.getString("keyring_version"),
+                    keyVersion = j.getInt("key_version"),
+                )
+            } catch (_: Exception) {
+                wipeSubkeyLocked()
+                immediateResult = SubkeyLoadResult.Invalidated
+                return@withLock null
+            }
+            if (!scope.matchesAccount(expectedIssuer, expectedOrgId, expectedUserId, expectedClientId)) {
+                wipeSubkeyLocked()
+                immediateResult = SubkeyLoadResult.ScopeMismatch
+                return@withLock null
+            }
+            val wire = try {
+                subkeyFile.readBytes()
+            } catch (_: Exception) {
+                immediateResult = SubkeyLoadResult.Missing
+                return@withLock null
+            }
+            if (wire.size != 1 + 12 + KeyringProtocol.SUBKEY_BYTES + 16 || wire[0] != RECORD_VERSION) {
+                wipeSubkeyLocked()
+                immediateResult = SubkeyLoadResult.Invalidated
+                return@withLock null
+            }
+            val inner = ByteBuffer.allocate(1 + (wire.size - 1))
+                .put(12.toByte())
+                .put(wire, 1, wire.size - 1)
+                .array()
+            val requireAuth = requireDeviceLockProvider()
+            val ksCipher = KeystoreCipher(
+                alias = SUBKEY_KEY_ALIAS,
+                unlockedDeviceRequired = true,
+                userAuthenticationRequired = requireAuth,
             )
-        } catch (_: Exception) {
-            wipeSubkey()
-            return@withLock SubkeyLoadResult.Invalidated
-        }
-        if (!scope.matchesAccount(expectedIssuer, expectedOrgId, expectedUserId, expectedClientId)) {
-            wipeSubkey()
-            return@withLock SubkeyLoadResult.ScopeMismatch
-        }
-        val wire = try {
-            subkeyFile.readBytes()
-        } catch (_: Exception) {
-            return@withLock SubkeyLoadResult.Missing
-        }
-        if (wire.size != 1 + 12 + KeyringProtocol.SUBKEY_BYTES + 16 || wire[0] != RECORD_VERSION) {
-            wipeSubkey()
-            return@withLock SubkeyLoadResult.Invalidated
-        }
-        val inner = ByteBuffer.allocate(1 + (wire.size - 1))
-            .put(12.toByte())
-            .put(wire, 1, wire.size - 1)
-            .array()
-        val requireAuth = requireDeviceLockProvider()
-        val ksCipher = KeystoreCipher(
-            alias = SUBKEY_KEY_ALIAS,
-            unlockedDeviceRequired = true,
-            userAuthenticationRequired = requireAuth,
-        )
-        val aad = scope.aad(context.packageName)
-        return@withLock try {
-            val plain = if (requireAuth) {
+            val aad = scope.aad(context.packageName)
+            try {
+                if (!requireAuth) {
+                    val plain = ksCipher.open(inner, aad)
+                    if (plain.size != KeyringProtocol.SUBKEY_BYTES) {
+                        plain.fill(0)
+                        wipeSubkeyLocked()
+                        immediateResult = SubkeyLoadResult.Invalidated
+                    } else {
+                        immediateResult = SubkeyLoadResult.Loaded(scope, plain)
+                    }
+                    return@withLock null
+                }
                 val (decCipher, ciphertext) = ksCipher.initDecryptCipher(inner)
-                val auth = authenticateCipher ?: return@withLock SubkeyLoadResult.AuthenticationRequired
-                val pair = auth(decCipher, aad, ciphertext)
-                    ?: return@withLock SubkeyLoadResult.AuthenticationRequired
-                pair.second
-            } else {
-                ksCipher.open(inner, aad)
+                PreparedDecrypt(startGen, scope, ksCipher, decCipher, ciphertext, aad)
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                wipeSubkeyLocked()
+                immediateResult = SubkeyLoadResult.Invalidated
+                null
+            } catch (_: AEADBadTagException) {
+                wipeSubkeyLocked()
+                immediateResult = SubkeyLoadResult.Invalidated
+                null
+            } catch (_: UserNotAuthenticatedException) {
+                immediateResult = SubkeyLoadResult.AuthenticationRequired
+                null
+            } catch (e: Exception) {
+                if (isDeviceAuthOrLockError(e) && runCatching { ksCipher.hasKey() }.getOrDefault(false)) {
+                    immediateResult = SubkeyLoadResult.AuthenticationRequired
+                } else {
+                    wipeSubkeyLocked()
+                    immediateResult = SubkeyLoadResult.Invalidated
+                }
+                null
             }
-            if (plain.size != KeyringProtocol.SUBKEY_BYTES) {
-                plain.fill(0)
-                wipeSubkey()
-                SubkeyLoadResult.Invalidated
-            } else {
-                SubkeyLoadResult.Loaded(scope, plain)
-            }
+        }
+        immediateResult?.let { return it }
+        val ready = prepared ?: return SubkeyLoadResult.Missing
+
+        // D1 CryptoObject prompt runs outside subkeyLock so concurrent wipeSubkey() never deadlocks.
+        val plain = try {
+            val auth = authenticateCipher ?: return SubkeyLoadResult.AuthenticationRequired
+            val pair = auth(ready.decCipher, ready.aad, ready.ciphertext)
+                ?: return SubkeyLoadResult.AuthenticationRequired
+            pair.second
         } catch (e: CancellationException) {
             // Never wipe on coroutine cancellation (e.g. LaunchedEffect restart or activity recreation).
             throw e
         } catch (_: KeyPermanentlyInvalidatedException) {
-            wipeSubkey()
-            SubkeyLoadResult.Invalidated
+            subkeyLock.withLock {
+                if (subkeyGeneration == ready.startGen) wipeSubkeyLocked()
+            }
+            return SubkeyLoadResult.Invalidated
         } catch (_: AEADBadTagException) {
-            wipeSubkey()
-            SubkeyLoadResult.Invalidated
+            subkeyLock.withLock {
+                if (subkeyGeneration == ready.startGen) wipeSubkeyLocked()
+            }
+            return SubkeyLoadResult.Invalidated
         } catch (_: UserNotAuthenticatedException) {
-            // Do NOT wipe: device needs biometric/PIN CryptoObject confirmation.
-            SubkeyLoadResult.AuthenticationRequired
+            return SubkeyLoadResult.AuthenticationRequired
         } catch (e: Exception) {
-            if (isDeviceAuthOrLockError(e) && runCatching { ksCipher.hasKey() }.getOrDefault(false)) {
-                // Device is locked or needs fresh user auth; preserve cached subkey for prompt/retry.
-                SubkeyLoadResult.AuthenticationRequired
-            } else {
-                wipeSubkey()
+            if (isDeviceAuthOrLockError(e) && runCatching { ready.ksCipher.hasKey() }.getOrDefault(false)) {
+                return SubkeyLoadResult.AuthenticationRequired
+            }
+            subkeyLock.withLock {
+                if (subkeyGeneration == ready.startGen) wipeSubkeyLocked()
+            }
+            return SubkeyLoadResult.Invalidated
+        }
+
+        return subkeyLock.withLock {
+            if (subkeyGeneration != ready.startGen) {
+                // Concurrent wipe or policy rotation invalidated this load while prompt was open.
+                plain.fill(0)
+                return@withLock SubkeyLoadResult.Missing
+            }
+            if (plain.size != KeyringProtocol.SUBKEY_BYTES) {
+                plain.fill(0)
+                wipeSubkeyLocked()
                 SubkeyLoadResult.Invalidated
+            } else {
+                SubkeyLoadResult.Loaded(ready.scope, plain)
             }
         }
     }
 
-    @Synchronized
-    override fun hasCachedSubkey(): Boolean = subkeyFile.exists() && metaFile.exists()
+    override fun hasCachedSubkey(): Boolean = subkeyLock.withLock {
+        subkeyFile.exists() && metaFile.exists()
+    }
 
-    @Synchronized
     override fun wipeSubkey() {
+        subkeyLock.withLock {
+            wipeSubkeyLocked()
+        }
+    }
+
+    private fun wipeSubkeyLocked() {
+        subkeyGeneration++
         subkeyFile.delete()
         metaFile.delete()
         runCatching { subkeyCipher().deleteKey() }
     }
 
     /**
-     * Rotates the Keystore key when the user toggles D1 "Require device lock for encryption key".
-     * Caller re-seals if an unlocked subkey is available, or wipes so the next unlock re-creates it.
+     * Atomically applies a D1 policy change and wipes the Keystore key + wrapped subkey under
+     * [subkeyLock] so in-flight loads/saves are fenced out and the next unlock wraps under the
+     * new Keystore authentication policy.
      */
-    @Synchronized
-    fun recreateKeyForPolicyChange() {
-        wipeSubkey()
+    fun recreateKeyForPolicyChange(applyPolicyChange: () -> Unit = {}) {
+        subkeyLock.withLock {
+            applyPolicyChange()
+            wipeSubkeyLocked()
+        }
     }
 
-    @Synchronized
-    override fun savePendingFlow(flow: PendingNativeFlow) {
+    override fun savePendingFlow(flow: PendingNativeFlow) = pendingLock.withLock {
         val meta = JSONObject()
             .put("origin", flow.origin)
             .put("pin", flow.pin ?: "")
@@ -263,14 +373,13 @@ class KeyringSubkeyStore(
         }
     }
 
-    @Synchronized
-    override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? {
+    override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = pendingLock.withLock {
         if (!pendingFile.exists() || !pendingMetaFile.exists()) return null
         return try {
             val meta = JSONObject(String(pendingMetaFile.readBytes(), StandardCharsets.UTF_8))
             val expiresAtMs = meta.getLong("expires_at_ms")
             if (expiresAtMs <= nowMs) {
-                clearPendingFlow()
+                clearPendingFlowLocked()
                 return null
             }
             val state = meta.getString("state")
@@ -280,7 +389,7 @@ class KeyringSubkeyStore(
                 val sec = JSONObject(String(raw, StandardCharsets.UTF_8))
                 val seed = KeyringProtocol.decodeStrictBase64UrlNoPad(sec.getString("seed"))
                     ?: run {
-                        clearPendingFlow()
+                        clearPendingFlowLocked()
                         return null
                     }
                 PendingNativeFlow(
@@ -301,13 +410,16 @@ class KeyringSubkeyStore(
                 raw.fill(0)
             }
         } catch (_: Exception) {
-            clearPendingFlow()
+            clearPendingFlowLocked()
             null
         }
     }
 
-    @Synchronized
-    override fun clearPendingFlow() {
+    override fun clearPendingFlow() = pendingLock.withLock {
+        clearPendingFlowLocked()
+    }
+
+    private fun clearPendingFlowLocked() {
         pendingFile.delete()
         pendingMetaFile.delete()
     }

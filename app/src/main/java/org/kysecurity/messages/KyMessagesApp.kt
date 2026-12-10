@@ -33,9 +33,11 @@ import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
 import org.kysecurity.messages.core.crypto.SetupIdentityResult
 import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
+import org.kysecurity.messages.core.keyring.HostedKeyringAccessGate
 import org.kysecurity.messages.core.keyring.KeyringHandoffCoordinator
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.core.keyring.KeyringVault
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.notifications.MessageNotifier
@@ -82,6 +84,8 @@ class KyMessagesApp : Application() {
         private set
     lateinit var keyringCoordinator: KeyringHandoffCoordinator
         private set
+    @Volatile
+    private var activeKeyringVault: KeyringVault? = null
 
     @Volatile
     private var cachedEngineEntry: Pair<String, ChatEngine>? = null
@@ -437,6 +441,7 @@ class KyMessagesApp : Application() {
                 )
             },
         )
+        activeKeyringVault = keyringSubkeyStore
         keyringCoordinator = KeyringHandoffCoordinator(
             authApi = authApi,
             vault = keyringSubkeyStore,
@@ -465,7 +470,12 @@ class KyMessagesApp : Application() {
                     keyringState = session.user.keyringState ?: "ready",
                 )
                 val engine = chatEngineFor(account)
-                KeyringHandoffCoordinator.unlockOrProvisionChatCrypto(engine.crypto, scope, subkey)
+                try {
+                    KeyringHandoffCoordinator.unlockOrProvisionChatCrypto(engine.crypto, scope, subkey)
+                } catch (e: Exception) {
+                    clearChatEngine()
+                    throw e
+                }
             },
         )
         signInController = SignInController(
@@ -473,7 +483,15 @@ class KyMessagesApp : Application() {
             loadSession = { sessionStore.load() },
             saveSession = {
                 sessionStore.save(it)
-                UnreadPollScheduler.schedule(this)
+                if (!it.hostedKeyring ||
+                    HostedKeyringAccessGate.allowBackgroundSync(
+                        hostedKeyring = it.hostedKeyring,
+                        unverifiedBuild = it.keyringUnverifiedBuild,
+                        keyringState = keyringCoordinator.state.value,
+                    )
+                ) {
+                    UnreadPollScheduler.schedule(this)
+                }
             },
             clearSession = {
                 UnreadPollScheduler.cancel(this)
@@ -517,9 +535,54 @@ class KyMessagesApp : Application() {
                 host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
             },
         )
-        if (signInController.account.value?.let { it.authMode != AuthMode.DEMO } == true) {
+        val restored = signInController.account.value
+        if (restored != null &&
+            restored.authMode != AuthMode.DEMO &&
+            HostedKeyringAccessGate.allowBackgroundSync(
+                hostedKeyring = restored.hostedKeyring,
+                unverifiedBuild = restored.keyringUnverifiedBuild,
+                keyringState = keyringCoordinator.state.value,
+            )
+        ) {
             UnreadPollScheduler.schedule(this)
         }
+    }
+
+    fun hasCachedKeyringSubkey(): Boolean = (activeKeyringVault ?: keyringSubkeyStore).hasCachedSubkey()
+
+    internal data class TestHarnessBackup(
+        val authApi: AuthApi,
+        val vault: KeyringVault,
+        val coordinator: KeyringHandoffCoordinator,
+        val signInController: SignInController,
+    )
+
+    internal fun installTestHarness(
+        testAuthApi: AuthApi,
+        testVault: KeyringVault,
+        testCoordinator: KeyringHandoffCoordinator,
+        testSignInController: SignInController,
+    ): TestHarnessBackup {
+        val backup = TestHarnessBackup(
+            authApi = authApi,
+            vault = activeKeyringVault ?: keyringSubkeyStore,
+            coordinator = keyringCoordinator,
+            signInController = signInController,
+        )
+        clearChatEngine()
+        authApi = testAuthApi
+        activeKeyringVault = testVault
+        keyringCoordinator = testCoordinator
+        signInController = testSignInController
+        return backup
+    }
+
+    internal fun restoreTestHarness(backup: TestHarnessBackup) {
+        clearChatEngine()
+        authApi = backup.authApi
+        activeKeyringVault = backup.vault
+        keyringCoordinator = backup.coordinator
+        signInController = backup.signInController
     }
 
     /**
@@ -570,8 +633,9 @@ class KyMessagesApp : Application() {
     fun setRequireDeviceLockForKeyring(required: Boolean): Boolean {
         if (required && !DeviceLockAuthenticator.canAuthenticate(this)) return false
         if (preferencesStore.requireDeviceLockForKeyring() == required) return true
-        preferencesStore.setRequireDeviceLockForKeyring(required)
-        keyringSubkeyStore.wipeSubkey()
+        keyringSubkeyStore.recreateKeyForPolicyChange {
+            preferencesStore.setRequireDeviceLockForKeyring(required)
+        }
         return true
     }
 
@@ -593,6 +657,16 @@ class KyMessagesApp : Application() {
             val active = signInController.account.value ?: sessionStore.load()
             if (active == null || active.authMode == AuthMode.DEMO) {
                 if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
+                return@launch
+            }
+            if (!HostedKeyringAccessGate.allowBackgroundSync(
+                    hostedKeyring = active.hostedKeyring,
+                    unverifiedBuild = active.keyringUnverifiedBuild,
+                    keyringState = keyringCoordinator.state.value,
+                )
+            ) {
+                // Fail closed: never construct ChatEngine, open E2EE/chat stores, or poll network
+                // while a hosted keyring session is locked or not yet Ready.
                 return@launch
             }
             val unread = runCatching {

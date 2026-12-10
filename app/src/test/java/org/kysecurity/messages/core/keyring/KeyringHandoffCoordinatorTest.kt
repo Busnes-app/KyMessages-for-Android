@@ -961,4 +961,155 @@ class KeyringHandoffCoordinatorTest {
         assertEquals(0, commits.size)
         assertNull(vault.pending)
     }
+
+    @Test
+    fun rejectionDuringSubkeyLoadFencesStaleUnlockFromReachingReadyOrUnlockingCrypto() = runBlocking {
+        val loadStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseLoad = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val scope = KeyringSubkeyScope(issuerOrigin, "kyid-org-9", "kyid-sub-42", "kymessages", keyringVersion, 1)
+        val unlockCryptoCalls = AtomicInteger(0)
+
+        val racingVault = object : KeyringVault {
+            @Volatile
+            var stored = true
+            override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) {
+                stored = true
+            }
+            override suspend fun loadSubkey(
+                expectedIssuer: String,
+                expectedOrgId: String,
+                expectedUserId: String,
+                expectedClientId: String,
+            ): SubkeyLoadResult {
+                loadStarted.complete(Unit)
+                releaseLoad.await()
+                // Simulate a vault returning decrypted bytes from a prompt that started before wipe.
+                return SubkeyLoadResult.Loaded(scope, subkey.copyOf())
+            }
+            override fun hasCachedSubkey(): Boolean = stored
+            override fun wipeSubkey() {
+                stored = false
+            }
+            override fun savePendingFlow(flow: PendingNativeFlow) = Unit
+            override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = null
+            override fun clearPendingFlow() = Unit
+        }
+
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = racingVault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = {},
+            onUnlockCrypto = { _, _, _ ->
+                unlockCryptoCalls.incrementAndGet()
+                1
+            },
+        )
+        val session = SignedInSession(
+            origin = origin,
+            pin = null,
+            sessionToken = "tok-race-load",
+            user = AccountProfile("u1", "alice", "Alice", "user", "org1"),
+            deviceName = "Android",
+            paired = false,
+        )
+
+        val unlockJob = launch(Dispatchers.Default) {
+            coord.unlockFromCache(session, issuerOrigin, "kyid-org-9", "kyid-sub-42", "kymessages", unverifiedBuild = false)
+        }
+        loadStarted.await()
+
+        // Background 401 session_revoked fires while loadSubkey is suspended on the prompt.
+        coord.onSessionRevoked()
+        assertFalse(racingVault.hasCachedSubkey())
+        assertEquals(KeyringUiState.Idle, coord.state.value)
+
+        // Prompt completes with stale bytes: generation fence must prevent unlockCrypto and Ready.
+        releaseLoad.complete(Unit)
+        unlockJob.join()
+
+        assertEquals("Stale unlock after rejection must never reach Ready", KeyringUiState.Idle, coord.state.value)
+        assertEquals("Stale unlock after rejection must never call onUnlockCrypto", 0, unlockCryptoCalls.get())
+        assertFalse("Cached subkey must stay wiped", racingVault.hasCachedSubkey())
+    }
+
+    @Test
+    fun rejectionDuringSubkeySaveFencesHandoffFromCommittingOrLeavingCacheArtifacts() = runBlocking {
+        val saveStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseSave = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val commits = CopyOnWriteArrayList<KeyringSessionCommit>()
+
+        val racingVault = object : KeyringVault {
+            @Volatile
+            var pendingFlow: PendingNativeFlow? = null
+            @Volatile
+            var savedSubkey: ByteArray? = null
+
+            override suspend fun saveSubkey(scope: KeyringSubkeyScope, subkey: ByteArray) {
+                saveStarted.complete(Unit)
+                releaseSave.await()
+                // Simulate a stale save finishing right after rejection; coordinator fence must wipe it.
+                savedSubkey = subkey.copyOf()
+            }
+            override suspend fun loadSubkey(
+                expectedIssuer: String,
+                expectedOrgId: String,
+                expectedUserId: String,
+                expectedClientId: String,
+            ): SubkeyLoadResult = SubkeyLoadResult.Missing
+            override fun hasCachedSubkey(): Boolean = savedSubkey != null
+            override fun wipeSubkey() {
+                savedSubkey?.fill(0)
+                savedSubkey = null
+            }
+            override fun savePendingFlow(flow: PendingNativeFlow) {
+                pendingFlow = flow
+            }
+            override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = pendingFlow
+            override fun clearPendingFlow() {
+                pendingFlow = null
+            }
+        }
+
+        val coord = KeyringHandoffCoordinator(
+            authApi = api,
+            vault = racingVault,
+            allowLoopbackHttp = true,
+            clockMs = { nowMs },
+            onCommitSession = { commits.add(it) },
+            onUnlockCrypto = { _, _, _ -> 1 },
+        )
+        assertTrue(
+            coord.beginSignIn(
+                origin = origin,
+                settings = hostedSettings(),
+                preflightResult = AppLinkPreflightResult.Verified,
+                browserSelection = BrowserSelection.Direct(chrome),
+                onLaunchBrowser = { _, _ -> true },
+            ),
+        )
+        awaitState(coord) { it is KeyringUiState.AwaitingBrowser }
+        coord.deliverCallback(sealPacketForCurrentStart())
+
+        // Wait deterministically until completeExchange is suspended inside saveSubkey.
+        saveStarted.await()
+
+        // Background rejection fires mid-save.
+        coord.onSessionRevoked()
+        assertEquals(KeyringUiState.Idle, coord.state.value)
+
+        // Release saveSubkey and let completeExchange finish.
+        releaseSave.complete(Unit)
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (racingVault.hasCachedSubkey() && System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(15)
+        }
+        // Small settle window to confirm state never flips to Ready after release.
+        kotlinx.coroutines.delay(100)
+
+        assertEquals("Stale handoff after rejection must never reach Ready", KeyringUiState.Idle, coord.state.value)
+        assertEquals("Stale handoff after rejection must never commit session", 0, commits.size)
+        assertFalse("Coordinator must wipe any cache artifact left by a stale save", racingVault.hasCachedSubkey())
+    }
 }
