@@ -15,6 +15,9 @@ updates:
       # Needs compileSdk 37; move with compileSdk in its own change.
       - dependency-name: "androidx.core:core-ktx"
         versions: [">=1.19.0"]
+      # CodeQL java-kotlin extractor currently supports Kotlin < 2.4.30.
+      - dependency-name: "org.jetbrains.kotlin*"
+        versions: [">=2.4.30"]
 
   - package-ecosystem: github-actions
     directory: /
