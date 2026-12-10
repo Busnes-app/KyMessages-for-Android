@@ -1,11 +1,11 @@
 [versions]
 agp = "9.5.3"
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 coreKtx = "1.18.0"
 activityKtx = "1.13.0"
 appcompat = "1.8.0"
 material = "1.14.0"
-composeBom = "2026.06.01"
+composeBom = "2026.12.00"
 lifecycleRuntimeKtx = "2.10.0"
 coroutines = "1.11.0"
 junit = "4.13.2"
