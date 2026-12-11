@@ -35,4 +35,15 @@ class GatedEngineCache<E : Any>(private val close: (E) -> Unit) {
         entry?.second?.let(close)
         entry = null
     }
+
+    /**
+     * The flip to keyring as one step under the build lock: a build in progress finishes first,
+     * then its engine is closed and [atomically] runs (remember the origin as keyring, wipe the
+     * ordinary state the build persisted) before anything else can build or start.
+     */
+    fun closeForKeyring(atomically: () -> Unit) = lock.withLock {
+        entry?.second?.let(close)
+        entry = null
+        atomically()
+    }
 }

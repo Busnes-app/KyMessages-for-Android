@@ -518,8 +518,14 @@ class KyMessagesApp : Application() {
         override fun signOut() = keyring.signOut()
 
         override fun adopt(account: StoredAccount) {
-            // Leaving ordinary mode: its engine closes now and never reopens for this origin.
-            clearChatEngine()
+            // Leaving ordinary mode, atomically with any ordinary build: remember the origin as
+            // keyring, close the engine, and wipe the ordinary E2EE and chat state it persisted.
+            // Only then may the keyring session start.
+            ordinary.closeForKeyring {
+                preferencesStore.keyringOrigins.remember(account.origin)
+                AndroidCryptoStorage.wipe(this@KyMessagesApp, account.origin, account.userId)
+                AndroidChatStorage.wipe(this@KyMessagesApp, account.origin, account.userId)
+            }
             keyring.adoptSession(account.toHostedSession())
         }
     }

@@ -79,4 +79,52 @@ class GatedEngineCacheTest {
         assertEquals(listOf(1, 2), closed)
         assertNull(cache.current())
     }
+
+    @Test
+    fun aFlipDuringABuildWaitsForItThenClosesAndWipesWhatItPersisted() {
+        val keyring = AtomicBoolean(false)
+        val persisted = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val closed = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val cache = GatedEngineCache<Engine> { closed += it.id }
+
+        // An ordinary build that persists state, pauses mid-way (like CryptoEngine.open), then persists more.
+        val midBuild = CountDownLatch(1)
+        val finishBuild = CountDownLatch(1)
+        val builder = thread {
+            runCatching {
+                cache.getOrBuild("k", { !keyring.get() }) {
+                    persisted += "account-pickle"
+                    midBuild.countDown()
+                    finishBuild.await(5, TimeUnit.SECONDS)
+                    persisted += "device-keys"
+                    Engine(1)
+                }
+            }
+        }
+        assertTrue(midBuild.await(5, TimeUnit.SECONDS))
+
+        // The server flips to keyring while the build is mid-persist.
+        val flipper = thread {
+            cache.closeForKeyring {
+                keyring.set(true)
+                persisted.clear()
+                events += "wiped"
+            }
+            events += "keyring-session-started"
+        }
+        Thread.sleep(100)
+        assertTrue("the flip waits for the build in progress", flipper.isAlive)
+        assertTrue("nothing wiped mid-build", events.isEmpty())
+
+        finishBuild.countDown()
+        builder.join(5_000)
+        flipper.join(5_000)
+
+        assertEquals("the build's engine is closed", listOf(1), closed)
+        assertNull("no usable ordinary engine remains", cache.current())
+        assertTrue("no ordinary state survives the flip: $persisted", persisted.isEmpty())
+        assertEquals("the keyring session starts only after the wipe", listOf("wiped", "keyring-session-started"), events)
+        assertTrue("and no new ordinary build is allowed", runCatching { cache.getOrBuild("k", { !keyring.get() }) { Engine(2) } }.isFailure)
+    }
 }
