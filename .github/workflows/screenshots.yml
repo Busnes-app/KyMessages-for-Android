@@ -5,7 +5,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'app/src/main/**'
-      - 'app/src/play/**'
+      - 'app/src/krotri/**'
       - 'app/build.gradle.kts'
       - 'app/brand-build*.json'
       - 'scripts/capture-screenshots.sh'
@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        channel: [Play, Fdroid]
+        variant: [KrotriPlay, KyFdroid]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,20 +53,20 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" emulator platform-tools \
             "system-images;android-36;google_apis;x86_64" > /dev/null
-      - run: bash scripts/capture-screenshots.sh ${{ matrix.channel }}
+      - run: bash scripts/capture-screenshots.sh ${{ matrix.variant }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: screenshots-${{ matrix.channel }}
+          name: screenshots-${{ matrix.variant }}
           path: build/screenshots/*/
           if-no-files-found: error
       - name: Publish screen gallery summary
         if: always()
         run: |
           {
-            echo "## Screen gallery: \`screenshots-${{ matrix.channel }}\`"
+            echo "## Screen gallery: \`screenshots-${{ matrix.variant }}\`"
             echo ""
-            echo "Artifact: [screenshots-${{ matrix.channel }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts) (download and open \`index.html\` offline)."
+            echo "Artifact: [screenshots-${{ matrix.variant }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts) (download and open \`index.html\` offline)."
             echo ""
             for f in build/screenshots/*/gallery-summary.md; do
               if [ -f "$f" ]; then

@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+variant=${KYMESSAGES_VARIANT:-KrotriPlay}
+case $variant in
+  KrotriPlay|KrotriGithub|KrotriFdroid|KyFdroid) ;;
+  *) echo "KYMESSAGES_VARIANT must be KrotriPlay, KrotriGithub, KrotriFdroid or KyFdroid." >&2; exit 1 ;;
+esac
+
 # 1) Assemble APKs BEFORE unlocking the emulator so a multi-minute cold Gradle build in CI
 #    cannot let the emulator's default 30s screen timeout auto-lock the device before tests start.
-./gradlew --no-daemon "$@" assemblePlayDebug assemblePlayDebugAndroidTest
+./gradlew --no-daemon "$@" "assemble${variant}Debug" "assemble${variant}DebugAndroidTest"
 
 # 2) Keep the emulator display permanently awake and disable auto-lock for the test run.
 adb shell settings put global hide_error_dialogs 1 </dev/null
@@ -37,7 +43,7 @@ adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'
 adb shell dumpsys power </dev/null | grep -q 'mWakefulness=Awake'
 
 # 4) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
-./gradlew --no-daemon "$@" connectedPlayDebugAndroidTest \
+./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
   -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.messages.KeyringLockGateInstrumentedTest,org.kysecurity.messages.KeyringDeviceProofTest
 
 # 5) Confirm the emulator stayed unlocked throughout the entire test run.

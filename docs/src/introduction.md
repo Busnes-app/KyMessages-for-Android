@@ -4,15 +4,16 @@ KyMessages for Android (`org.kysecurity.messages`) is the native Android client 
 
 It provides end-to-end encrypted direct messages, group rooms, threaded replies, encrypted file attachments, on-device message search, contact key verification, and end-to-end encrypted 1:1 and group voice and video calls without Google Play Services, Firebase, ads, or analytics.
 
-## Build flavors
+## Build variants
 
-| Flavor | Brand | Launcher label | Default theme | Server target |
+| Variant | Brand | Launcher label | Default theme | Server target |
 | --- | --- | --- | --- | --- |
-| `play` | Krotri Chat | `Chat` | Heather (Light / Dark) | Built-in `https://chat.krotri.app` |
-| `github` | KyMessages | `KyMessages` | Busnes (Light / Dark) | Hosted or self-hosted origin |
-| `fdroid` | KyMessages | `KyMessages` | Busnes (Light / Dark) | Hosted or self-hosted origin |
+| `krotriPlay` | Krotri Chat | `Chat` | Heather (Light / Dark) | Built-in `https://chat.krotri.app` |
+| `krotriGithub` | Krotri Chat | `Chat` | Heather (Light / Dark) | Built-in `https://chat.krotri.app` |
+| `krotriFdroid` | Krotri Chat | `Chat` | Heather (Light / Dark) | Built-in `https://chat.krotri.app` |
+| `kyFdroid` | KyMessages | `KyMessages` | Busnes (Light / Dark) | Hosted or self-hosted origin |
 
-All three flavors share the application ID `org.kysecurity.messages` and target Android 16 (API 36, `minSdk = 31`).
+All four variants share the application ID `org.kysecurity.messages` and target Android 16 (API 36, `minSdk = 31`).
 
 ## Pre-release status
 

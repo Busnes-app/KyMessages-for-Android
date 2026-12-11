@@ -6,7 +6,8 @@ plugins {
 }
 
 // Product names, operator line, and default theme from ky-ui's generated brand-build files.
-// Play ships Krotri; F-Droid and GitHub ship Ky (owner decision, 2026-12-03).
+// Brand is independent of distribution channel (owner decision, 2026-12-10):
+// krotri ships Krotri Chat (play, github, fdroid); ky ships KyMessages (fdroid only).
 // Refresh from ky-ui:
 //   `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand.json > app/brand-build.json`
 //   `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand-krotri.json > app/brand-build-krotri.json`
@@ -120,29 +121,35 @@ android {
     // F-Droid rejects the Google-encrypted dependency block in an APK; Play reads it from the bundle.
     dependenciesInfo { includeInApk = false }
 
-    flavorDimensions += "channel"
+    flavorDimensions += listOf("brand", "channel")
     productFlavors {
+        create("krotri") {
+            dimension = "brand"
+            isDefault = true
+            applyBrand("krotri", krotriBrand)
+        }
+        create("ky") {
+            dimension = "brand"
+            applyBrand("ky", kyBrand)
+        }
         create("play") {
             dimension = "channel"
             isDefault = true
-            applyBrand("krotri", krotriBrand)
             buildConfigField("boolean", "IS_PLAY_CHANNEL", "true")
         }
         create("github") {
             dimension = "channel"
-            applyBrand("ky", kyBrand)
             buildConfigField("boolean", "IS_PLAY_CHANNEL", "false")
         }
         create("fdroid") {
             dimension = "channel"
-            applyBrand("ky", kyBrand)
             buildConfigField("boolean", "IS_PLAY_CHANNEL", "false")
         }
     }
 
     buildTypes {
         debug {
-            // Screenshot capture only: ./gradlew :app:assemblePlayDebug -PallowScreenshots=true
+            // Screenshot capture only: ./gradlew :app:assembleKrotriPlayDebug -PallowScreenshots=true
             val allowScreenshots = project.findProperty("allowScreenshots") == "true"
             buildConfigField("boolean", "ALLOW_SCREENSHOTS", allowScreenshots.toString())
         }
@@ -240,6 +247,16 @@ dependencies {
 // RealServerTest runs only with a built kymessages binary; a different binary must not reuse results.
 tasks.withType<Test>().configureEach {
     inputs.property("kymessagesServerBin", providers.environmentVariable("KYMESSAGES_SERVER_BIN").orElse(""))
+}
+
+// Only four brand × channel variants exist: krotriPlay, krotriGithub, krotriFdroid, kyFdroid.
+// kyPlay and kyGithub are disabled.
+androidComponents.beforeVariants { variant ->
+    val brand = variant.productFlavors.firstOrNull { it.first == "brand" }?.second
+    val channel = variant.productFlavors.firstOrNull { it.first == "channel" }?.second
+    if (brand == "ky" && channel != "fdroid") {
+        variant.enable = false
+    }
 }
 
 androidComponents.onVariants { variant ->

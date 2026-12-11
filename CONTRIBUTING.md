@@ -4,7 +4,7 @@ Contributions, bug reports, and feature requests are welcome through GitHub.
 
 ## Reporting Bugs and Requesting Features
 
-- File bugs and enhancement requests in [GitHub Issues](https://github.com/Busnes-app/KyMessages-for-Android/issues). Include the commit or build flavor (`play`, `github`, or `fdroid`), Android version, reproduction steps, and observed vs. expected behavior.
+- File bugs and enhancement requests in [GitHub Issues](https://github.com/Busnes-app/KyMessages-for-Android/issues). Include the commit or build variant (`krotriPlay`, `krotriGithub`, `krotriFdroid`, or `kyFdroid`), Android version, reproduction steps, and observed vs. expected behavior.
 - Report security vulnerabilities privately following [SECURITY.md](SECURITY.md) rather than opening a public issue.
 
 ## Pull Requests
@@ -17,10 +17,14 @@ Contributions, bug reports, and feature requests are welcome through GitHub.
    (cd native/kymessages-crypto && cargo test --locked)
    ./scripts/build-vodozemac.sh --host
    ./gradlew \
-     testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
-     lintPlayDebug lintGithubDebug lintFdroidDebug \
-     checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
-     checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+     testKrotriPlayDebugUnitTest testKrotriGithubDebugUnitTest testKrotriFdroidDebugUnitTest testKyFdroidDebugUnitTest \
+     lintKrotriPlayDebug lintKrotriGithubDebug lintKrotriFdroidDebug lintKyFdroidDebug \
+     checkExportedComponentsKrotriPlayDebug checkExportedComponentsKrotriGithubDebug \
+     checkExportedComponentsKrotriFdroidDebug checkExportedComponentsKyFdroidDebug \
+     checkExportedComponentsKrotriPlayRelease checkExportedComponentsKrotriGithubRelease \
+     checkExportedComponentsKrotriFdroidRelease checkExportedComponentsKyFdroidRelease \
+     checkExportedComponentsKrotriPlayStaging checkExportedComponentsKrotriGithubStaging \
+     checkExportedComponentsKrotriFdroidStaging checkExportedComponentsKyFdroidStaging
    mdbook build docs && python3 scripts/check-docs.py
    ```
 5. Any Gradle dependency addition or version bump must regenerate `gradle/verification-metadata.xml` locally (`./gradlew --write-verification-metadata sha256 help`) in its own commit. Never regenerate verification metadata in CI.

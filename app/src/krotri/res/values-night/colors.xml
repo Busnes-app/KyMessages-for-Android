@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Krotri Heather Dark, from ky-ui src/tokens.css & src/themes.js (Play flavor). Keep identical. -->
+<!-- Krotri Heather Dark, from ky-ui src/tokens.css & src/themes.js (Krotri brand). Keep identical. -->
 <resources>
     <color name="bg">#1e212b</color>
     <color name="panel">#282c38</color>

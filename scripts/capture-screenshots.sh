@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Captures every screen in light and dark, on a phone and a tablet, into build/screenshots/<brand>/.
-# Uses offline Try demo data so no server is needed. Pass Play or Fdroid as $1.
+# Uses offline Try demo data so no server is needed. Pass KrotriPlay, KrotriGithub, KrotriFdroid, or KyFdroid as $1.
 set -euo pipefail
 
 sdk=${ANDROID_HOME:?set ANDROID_HOME}
@@ -9,20 +9,23 @@ export ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-$HOME/.android/avd}
 mkdir -p "$ANDROID_AVD_HOME"
 image="system-images;android-36;google_apis;x86_64"
 
-channel=${1:-Play}
-case $channel in
-  Play)          brand_profile=krotri; brand_file=app/brand-build-krotri.json ;;
-  Github|Fdroid) brand_profile=ky;     brand_file=app/brand-build.json ;;
-  *) echo "Channel must be Play, Github or Fdroid." >&2; exit 1 ;;
+variant=${1:-KrotriPlay}
+case $variant in
+  KrotriPlay)   brand_profile=krotri; channel=play;   brand_file=app/brand-build-krotri.json ;;
+  KrotriGithub) brand_profile=krotri; channel=github; brand_file=app/brand-build-krotri.json ;;
+  KrotriFdroid) brand_profile=krotri; channel=fdroid; brand_file=app/brand-build-krotri.json ;;
+  KyFdroid)     brand_profile=ky;     channel=fdroid; brand_file=app/brand-build.json ;;
+  *) echo "Variant must be KrotriPlay, KrotriGithub, KrotriFdroid or KyFdroid." >&2; exit 1 ;;
 esac
+flavor=${variant,}
 
 out="build/screenshots/$brand_profile"
 brand=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["products"]["kymessage"]["native"]["name"])' "$brand_file")
 rm -rf "$out"
 mkdir -p "$out"
 
-./gradlew -q ":app:assemble${channel}Debug" -PallowScreenshots=true
-apk="app/build/outputs/apk/${channel,,}/debug/app-${channel,,}-debug.apk"
+./gradlew -q ":app:assemble${variant}Debug" -PallowScreenshots=true
+apk="app/build/outputs/apk/${flavor}/debug/app-${brand_profile}-${channel}-debug.apk"
 
 tap() {
   local needle="$1"
@@ -169,7 +172,7 @@ for form in phone tablet; do
   trap - EXIT
 done
 
-python3 -I - "$out" "$brand" "$channel" <<'PY'
+python3 -I - "$out" "$brand" "$variant" <<'PY'
 import html
 import sys
 from pathlib import Path

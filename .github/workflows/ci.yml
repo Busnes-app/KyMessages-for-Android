@@ -55,17 +55,21 @@ jobs:
           (cd native/kymessages-crypto && cargo test --locked)
           ./scripts/build-vodozemac.sh --host
       # Never add --write-verification-metadata here: CI must fail on an unrecorded artifact.
-      # Play runs the full JVM suite (core/ is brand-independent); github/fdroid share identical
-      # Ky sources and verify all BuildConfig/brand-gated unit tests plus full exported-component gates.
+      # Runs JVM unit tests, lint, and exported-component + keyringCallbackHost gates across all
+      # four valid brand × channel variants (krotriPlay, krotriGithub, krotriFdroid, kyFdroid).
       - name: unit tests, lint, exported-component gate
         run: |
           set -euo pipefail
           ./gradlew \
-            testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
-            lintPlayDebug lintGithubDebug lintFdroidDebug \
-            compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin \
-            checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
-            checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+            testKrotriPlayDebugUnitTest testKrotriGithubDebugUnitTest testKrotriFdroidDebugUnitTest testKyFdroidDebugUnitTest \
+            lintKrotriPlayDebug lintKrotriGithubDebug lintKrotriFdroidDebug lintKyFdroidDebug \
+            compileKrotriPlayDebugAndroidTestKotlin compileKyFdroidDebugAndroidTestKotlin \
+            checkExportedComponentsKrotriPlayDebug checkExportedComponentsKrotriGithubDebug \
+            checkExportedComponentsKrotriFdroidDebug checkExportedComponentsKyFdroidDebug \
+            checkExportedComponentsKrotriPlayRelease checkExportedComponentsKrotriGithubRelease \
+            checkExportedComponentsKrotriFdroidRelease checkExportedComponentsKyFdroidRelease \
+            checkExportedComponentsKrotriPlayStaging checkExportedComponentsKrotriGithubStaging \
+            checkExportedComponentsKrotriFdroidStaging checkExportedComponentsKyFdroidStaging
       - name: dependency verification metadata is unchanged
         run: git diff --exit-code -- gradle/verification-metadata.xml
       - name: unit test report
@@ -96,7 +100,7 @@ jobs:
       - name: fuzz PairPayload.parse
         env:
           JAZZER_FUZZ: '1'
-        run: ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'
+        run: ./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'
       - name: keep a finding
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -138,15 +142,22 @@ jobs:
       - name: assemble release
         run: >-
           ./gradlew :app:assembleRelease
-          -x lintVitalPlayRelease -x lintVitalGithubRelease -x lintVitalFdroidRelease
+          -x lintVitalKrotriPlayRelease -x lintVitalKrotriGithubRelease
+          -x lintVitalKrotriFdroidRelease -x lintVitalKyFdroidRelease
       - name: no Google Play Services or Firebase code
         run: |
           set -euo pipefail
-          for flavor in play github fdroid; do
-            mapping="app/build/outputs/mapping/${flavor}Release/mapping.txt"
+          for variant in krotriPlay krotriGithub krotriFdroid kyFdroid; do
+            mapping="app/build/outputs/mapping/${variant}Release/mapping.txt"
             test -f "$mapping"
             if grep -qE '^com\.google\.(firebase|android\.gms|mlkit)\.' "$mapping"; then
-              echo "The ${flavor} release build contains proprietary Google code; F-Droid will refuse it." >&2
+              echo "The ${variant} release build contains proprietary Google code." >&2
+              exit 1
+            fi
+          done
+          for forbidden in kyPlay kyGithub; do
+            if [ -e "app/build/outputs/mapping/${forbidden}Release" ] || [ -e "app/build/outputs/apk/${forbidden}" ]; then
+              echo "Forbidden variant ${forbidden} was produced." >&2
               exit 1
             fi
           done
@@ -155,8 +166,10 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           from zipfile import ZipFile
-          apks = list(Path('app/build/outputs/apk').glob('*/release/*.apk'))
-          assert len(apks) == 3, f'expected 3 release APKs, got {apks}'
+          apks = sorted(Path('app/build/outputs/apk').glob('*/release/*.apk'))
+          expected = {'krotriPlay', 'krotriGithub', 'krotriFdroid', 'kyFdroid'}
+          found = {apk.parents[1].name for apk in apks}
+          assert found == expected and len(apks) == 4, f'expected 4 release APKs for {expected}, got {apks}'
           bad_ext = ('.pem', '.key', '.crt', '.p12', '.jks')
           expected_libs = {
               'lib/arm64-v8a/libkymessages_crypto.so',
@@ -247,7 +260,7 @@ jobs:
           KYMESSAGES_SERVER_BIN="$RUNNER_TEMP/kymessages-server" \
           KY_TEST_LIVEKIT_URL="ws://127.0.0.1:7880" \
           PUSH_RELAY_URL="" APNS_RELAY_URL="" \
-            ./gradlew testPlayDebugUnitTest \
+            ./gradlew testKrotriPlayDebugUnitTest \
             --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientsExchangeCallKeysAndEscalateToSfuOnRealServer'
 
           DATA_DIR="$(mktemp -d)"
@@ -265,7 +278,7 @@ jobs:
 
           PLAYWRIGHT_MODULE="$PWD/.ci-kymessages-native/web/node_modules/@playwright/test" \
           KY_INTEROP_ORIGIN="http://127.0.0.1:18443" \
-          KY_INTEROP_ANDROID_CMD="./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientInteroperatesWithRealPwaInBrowserAgainstRealServer'" \
+          KY_INTEROP_ANDROID_CMD="./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientInteroperatesWithRealPwaInBrowserAgainstRealServer'" \
             node scripts/run-pwa-call-interop.mjs
 
   keyring-device-tests:
