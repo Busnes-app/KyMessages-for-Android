@@ -1,5 +1,6 @@
 package org.kysecurity.messages.core.keyring
 
+import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.SignInMode
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringAdvert
@@ -49,14 +50,16 @@ object KeyringOriginPolicy {
 
     /**
      * The one canonical origin form, used for every origin comparison and key: `scheme://host[:port]`
-     * with scheme and host lowercased, a default port (443 for https, 80 for http) dropped, and any
-     * path or trailing slash removed. Unparsable input falls back to a trimmed, lowercased string.
+     * with the scheme lowercased, the host in [PairPayload.canonicalHost] form (so `chat.krotri.app.`
+     * is `chat.krotri.app`), a default port (443 for https, 80 for http) dropped, and any path or
+     * trailing slash removed. Unparsable input falls back to a trimmed, lowercased string, which
+     * matches no real origin and is never connectable.
      */
     fun normalizeOrigin(origin: String): String {
         val trimmed = origin.trim()
         val uri = runCatching { URI(trimmed) }.getOrNull()
         val scheme = uri?.scheme?.lowercase()
-        val host = uri?.host?.lowercase()
+        val host = uri?.host?.let(PairPayload::canonicalHost)
         if (scheme == null || host == null) return trimmed.trimEnd('/').lowercase()
         val port = when {
             uri.port == -1 || (scheme == "https" && uri.port == 443) || (scheme == "http" && uri.port == 80) -> ""
@@ -142,7 +145,7 @@ object KeyringOriginPolicy {
         advert?.clientId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLIENT_ID
 
     fun hostOf(origin: String): String? = try {
-        URI(origin).host?.lowercase()
+        URI(origin.trim()).host?.let(PairPayload::canonicalHost)
     } catch (_: Exception) {
         null
     }

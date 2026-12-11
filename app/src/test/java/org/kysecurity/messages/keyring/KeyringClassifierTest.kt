@@ -27,6 +27,9 @@ class KeyringClassifierTest {
             "HTTPS://Chat.Example.Test/",
             "https://chat.example.test:443/",
             " https://chat.example.test/some/path ",
+            "https://chat.example.test.",
+            "HTTPS://CHAT.EXAMPLE.TEST.:443/",
+            "https://chat.example.test:/",
         )
         assertEquals(setOf("https://chat.example.test"), forms.map(KeyringOriginPolicy::normalizeOrigin).toSet())
         assertEquals("http://127.0.0.1:8080", KeyringOriginPolicy.normalizeOrigin("http://127.0.0.1:8080/"))
@@ -71,5 +74,49 @@ class KeyringClassifierTest {
         val staging = KeyringClassifier({ _, _ -> answer }, memory, stagingEnabled = true)
         answer = answer.copy(signInMode = SignInMode.HOSTED, keyring = org.kysecurity.messages.core.KeyringServerConfig("https://id.krotri.app", "kymessages", "x"))
         assertEquals(ServerMode.DENIED, staging.classify("https://chat.example.test", null))
+    }
+
+    @Test
+    fun aTrailingDotProductionOriginIsStillDeniedWithoutAskingIt() {
+        var fetches = 0
+        val staging = KeyringClassifier({ _, _ -> fetches++; answer }, memory, stagingEnabled = true)
+        assertEquals(ServerMode.DENIED, staging.classify("https://chat.krotri.app.", null))
+        assertEquals(ServerMode.DENIED, staging.classify("HTTPS://CHAT.KROTRI.APP.:443/", null))
+        assertEquals(0, fetches)
+        answer = answer.copy(signInMode = SignInMode.HOSTED, keyring = org.kysecurity.messages.core.KeyringServerConfig("https://id.krotri.app.", "kymessages", "x"))
+        assertEquals(ServerMode.DENIED, staging.classify("https://chat.example.test", null))
+    }
+
+    @Test
+    fun aTrailingDotSpellingOfAKeyringOriginIsStillKeyring() {
+        memory.remember("https://chat.example.test")
+        assertEquals(ServerMode.KEYRING, classifier.classify("https://chat.example.test.", null))
+        memory.remember("https://other.example.test.:443")
+        assertEquals(ServerMode.KEYRING, classifier.classify("https://other.example.test", null))
+    }
+
+    @Test
+    fun ipv6LiteralsHaveOneSpelling() {
+        assertEquals("https://[::1]:8443", KeyringOriginPolicy.normalizeOrigin("https://[0:0:0:0:0:0:0:1]:8443"))
+        assertEquals("https://[::1]:8443", KeyringOriginPolicy.normalizeOrigin("https://[0000::0001]:8443/"))
+        assertEquals("https://[2001:db8::1:0:0:1]", KeyringOriginPolicy.normalizeOrigin("https://[2001:DB8:0:0:1:0:0:1]"))
+        assertEquals("https://[2001:db8::1:0:0:1]", org.kysecurity.messages.core.PairPayload.parseOrigin("https://[2001:db8:0000:0:1::1]"))
+    }
+
+    @Test
+    fun spellingsThatCouldNameAServerAnotherWayAreRejected() {
+        val parse = org.kysecurity.messages.core.PairPayload::parseOrigin
+        assertEquals("https://chat.krotri.app", parse("https://chat.krotri.app.", false))
+        for (bad in listOf(
+            "https://\uFF43\uFF48\uFF41\uFF54.krotri.app", // fullwidth "chat": IDN folds it to chat.krotri.app
+            "https://chat.krotri.app..",
+            "https://127.1",
+            "https://0x7f.0.0.1",
+            "https://2130706433",
+            "https://[::ffff:1.2.3.4]",
+            "https://[fe80::1%25eth0]",
+        )) {
+            assertEquals(bad, null, parse(bad, false))
+        }
     }
 }

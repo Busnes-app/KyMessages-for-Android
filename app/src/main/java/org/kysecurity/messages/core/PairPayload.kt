@@ -114,7 +114,7 @@ data class PairPayload(
             val withScheme = if ("://" in trimmed) trimmed else "https://$trimmed"
             val uri = parseUri(withScheme) ?: return null
             val scheme = uri.scheme?.lowercase() ?: return null
-            val host = uri.host?.lowercase() ?: return null
+            val host = canonicalHost(uri.host ?: return null) ?: return null
             if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
             if (uri.rawPath.orEmpty() !in setOf("", "/")) return null
             if (uri.port != -1 && uri.port !in 1..65535) return null
@@ -143,6 +143,52 @@ data class PairPayload(
             if (!allowedScheme) return null
             return trimmed
         }
+
+        /**
+         * The one spelling of a host, used for every connection and comparison: lowercase, no
+         * trailing root dot, an IPv6 literal in RFC 5952 form. Null for anything else that could
+         * name the same server another way: non-ASCII (IDN) hosts, IPv4 shorthands such as `127.1`
+         * or `0x7f.0.0.1`, zone IDs and embedded IPv4 in IPv6.
+         */
+        fun canonicalHost(raw: String): String? {
+            val host = raw.lowercase().removeSuffix(".")
+            if (host.startsWith("[") && host.endsWith("]")) return canonicalIpv6(host.substring(1, host.length - 1))?.let { "[$it]" }
+            val labels = host.split('.')
+            if (labels.any { !DNS_LABEL.matches(it) }) return null
+            // DNS has no numeric top-level labels: this is an IPv4 literal, allowed only as a dotted quad.
+            if (labels.last().all(Char::isDigit) || labels.last().startsWith("0x")) return host.takeIf { IPV4.matches(it) }
+            return host
+        }
+
+        private fun canonicalIpv6(text: String): String? {
+            if (!IPV6_CHARS.matches(text)) return null
+            val halves = text.split("::")
+            if (halves.size > 2) return null
+            fun groups(s: String) = if (s.isEmpty()) emptyList() else s.split(':')
+            val head = groups(halves[0])
+            val tail = if (halves.size == 2) groups(halves[1]) else emptyList()
+            val fill = 8 - head.size - tail.size
+            if (if (halves.size == 2) fill < 1 else fill != 0) return null
+            val all = head + List(fill) { "0" } + tail
+            if (all.any { it.isEmpty() || it.length > 4 }) return null
+            val g = all.map { it.trimStart('0').ifEmpty { "0" } }
+            // Compress the first longest run of two or more zero groups.
+            var best = -1
+            var bestLen = 1
+            var i = 0
+            while (i < 8) {
+                var j = i
+                while (j < 8 && g[j] == "0") j++
+                if (j - i > bestLen) { best = i; bestLen = j - i }
+                i = maxOf(j, i + 1)
+            }
+            if (best < 0) return g.joinToString(":")
+            return g.subList(0, best).joinToString(":") + "::" + g.subList(best + bestLen, 8).joinToString(":")
+        }
+
+        private val DNS_LABEL = Regex("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+        private val IPV4 = Regex("(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(\\.(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}")
+        private val IPV6_CHARS = Regex("[0-9a-f:]+")
 
         private fun parseUri(text: String): URI? = try {
             URI(text)

@@ -725,6 +725,54 @@ class SignInControllerTest {
     }
 
     @Test
+    fun aTrailingDotProductionOriginIsNeverContactedFromStaging() {
+        val prodDot = "https://chat.krotri.app."
+        val secret = "0123456789abcdef0123456789abcdef0123456789abcdef"
+        server.createContext("/review/pair") { ex ->
+            val qr = JSONObject().put("action", "ky_pair").put("app_url", prodDot).put("secret", secret)
+            val body = JSONObject().put("origin", prodDot).put("payload", qr.toString()).toString().toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        // Every HTTPS connection passes TLS setup first: count attempts and refuse them, so
+        // production is never really contacted even when the guard fails.
+        val tlsAttempts = AtomicInteger(0)
+        val api = AuthApi(
+            tls = Tls { _, _ ->
+                tlsAttempts.incrementAndGet()
+                throw java.io.IOException("test: production would have been contacted")
+            },
+            allowLoopbackHttp = true,
+            deniesOrigin = { org.kysecurity.messages.core.keyring.KeyringOriginPolicy.isProductionOriginBlockedInStaging(it, true) },
+        )
+        val writes = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = RecordingOwner(),
+            reviewPairUrl = "$origin/review/pair",
+            reviewAppOrigin = prodDot,
+            allowLoopbackReviewHttp = true,
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        val errors = linkedMapOf<String, String?>()
+        controller.pairDevice(PairPayload(origin = prodDot, secret = secret), deviceName = "TestPhone")
+        errors["QR"] = controller.error.value
+        controller.signInWithPassword(prodDot, "alice", "pw".toCharArray())
+        errors["password"] = controller.error.value
+        controller.submitManualPairing("KR-7F3A9-2K4M8-5N6P7-8Q9R2", "TestPhone")
+        errors["review-code"] = controller.error.value
+        // MFA carries only the origin a login returned, which went through the same check.
+
+        assertEquals("production never contacted", 0, tlsAttempts.get())
+        assertEquals(errors.mapValues { "This build can't sign in to that server." }, errors)
+        assertEquals(0, writes.get())
+    }
+
+    @Test
     fun aDeniedRestoredSessionIsClearedNotOpened() {
         settingsKeyring = false
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
