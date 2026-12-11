@@ -44,8 +44,16 @@ class SourceRulesTest {
 
     @Test
     fun activeFlavorBrandConfigMatchesProfile() {
-        if (BuildConfig.BRAND_PROFILE == "krotri") {
-            assertTrue(BuildConfig.IS_PLAY_CHANNEL)
+        assertTrue(
+            "unexpected flavor ${BuildConfig.FLAVOR}",
+            BuildConfig.FLAVOR in setOf("krotriPlay", "krotriGithub", "krotriFdroid", "kyFdroid"),
+        )
+        assertEquals("org.kysecurity.messages", BuildConfig.APPLICATION_ID)
+        val isKrotri = BuildConfig.FLAVOR_brand == "krotri"
+        val isPlay = BuildConfig.FLAVOR_channel == "play"
+        assertEquals(isPlay, BuildConfig.IS_PLAY_CHANNEL)
+        if (isKrotri) {
+            assertEquals("krotri", BuildConfig.BRAND_PROFILE)
             assertEquals("Krotri Chat", BuildConfig.BRAND_NAME)
             assertEquals("Krotri Account", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("heather-pair", BuildConfig.DEFAULT_THEME_PAIR)
@@ -54,7 +62,6 @@ class SourceRulesTest {
                 BuildConfig.OPERATOR_LINE,
             )
         } else {
-            assertFalse(BuildConfig.IS_PLAY_CHANNEL)
             assertEquals("ky", BuildConfig.BRAND_PROFILE)
             assertEquals("KyMessages", BuildConfig.BRAND_NAME)
             assertEquals("KyIdentity", BuildConfig.ACCOUNT_BRAND_NAME)

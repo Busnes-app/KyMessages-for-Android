@@ -15,18 +15,22 @@
    ./scripts/build-vodozemac.sh --host
    ./scripts/build-vodozemac.sh --android
    ```
-2. **Unit tests, Android lint, and exported-component gate (all 3 flavors):**
+2. **Unit tests, Android lint, and exported-component gate (all 4 variants):**
    ```bash
    ./gradlew \
-     testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
-     lintPlayDebug lintGithubDebug lintFdroidDebug \
-     compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin \
-     checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
-     checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+     testKrotriPlayDebugUnitTest testKrotriGithubDebugUnitTest testKrotriFdroidDebugUnitTest testKyFdroidDebugUnitTest \
+     lintKrotriPlayDebug lintKrotriGithubDebug lintKrotriFdroidDebug lintKyFdroidDebug \
+     compileKrotriPlayDebugAndroidTestKotlin compileKyFdroidDebugAndroidTestKotlin \
+     checkExportedComponentsKrotriPlayDebug checkExportedComponentsKrotriGithubDebug \
+     checkExportedComponentsKrotriFdroidDebug checkExportedComponentsKyFdroidDebug \
+     checkExportedComponentsKrotriPlayRelease checkExportedComponentsKrotriGithubRelease \
+     checkExportedComponentsKrotriFdroidRelease checkExportedComponentsKyFdroidRelease \
+     checkExportedComponentsKrotriPlayStaging checkExportedComponentsKrotriGithubStaging \
+     checkExportedComponentsKrotriFdroidStaging checkExportedComponentsKyFdroidStaging
    ```
 3. **Jazzer fuzz test (`PairPayload.parse`):**
    ```bash
-   JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'
+   JAZZER_FUZZ=1 ./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'
    ```
 4. **Unsigned release assembly (includes Play Services / Firebase / cert-fixture / ABI checks in CI):**
    ```bash

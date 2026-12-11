@@ -29,6 +29,6 @@ Production builds require bare `https://` origins with no userinfo, path, query,
 
 When a pairing payload includes a valid `pin=sha256/<base64>` value, `FloorTrustManager` verifies the server's leaf certificate against both Android's system trust store plus `CertFloor` and the pinned SHA-256 digest before sending request bytes. Different pins use distinct `SSLContext` instances so resumed TLS sessions cannot cross pins.
 
-## Krotri review codes (`play` flavor only)
+## Krotri review codes (`krotri` builds only)
 
-In the `play` flavor, `KR-` review codes are routed exclusively to the compiled-in `https://id.demo.krotri.app/review/pair` endpoint (`ReviewPairing.kt`), and the returned origin and pairing payload must match `https://chat.demo.krotri.app`. The `github` and `fdroid` flavors refuse `KR-` codes locally.
+In `krotri` builds (`krotriPlay`, `krotriGithub`, `krotriFdroid`), `KR-` review codes are routed exclusively to the compiled-in `https://id.demo.krotri.app/review/pair` endpoint (`ReviewPairing.kt`), and the returned origin and pairing payload must match `https://chat.demo.krotri.app`. The `kyFdroid` build refuses `KR-` codes locally.

@@ -11,7 +11,7 @@
 ## External inputs and URI formats
 
 - **Device pairing (`PairPayload.parse`):** JSON `{"action":"ky_pair","app_url":"https://...","secret":"<48-hex>",...}` or `kymessages://pair?host=https://...&secret=<48-hex>[&pin=sha256/<b64>]` (max 2,048 chars).
-- **Review pairing (`play` flavor only):** `KR-` codes sent exclusively to `https://id.demo.krotri.app/review/pair`, requiring returned origin `https://chat.demo.krotri.app`.
+- **Review pairing (`krotri` builds only):** `KR-` codes sent exclusively to `https://id.demo.krotri.app/review/pair`, requiring returned origin `https://chat.demo.krotri.app`.
 
 ## Server HTTP and WebSocket API surface
 

@@ -7,15 +7,16 @@ Native Android client (`org.kysecurity.messages`) for [KyMessages-Native](https:
 
 This is pre-release software. Read the [documentation manual](docs/src/introduction.md) for setup, pairing, chat, calls, key verification, troubleshooting, and API reference. Report bugs or request features in [Issues](https://github.com/Busnes-app/KyMessages-for-Android/issues).
 
-## Build Flavors
+## Build Variants
 
-| Flavor | Brand | Launcher label | Default theme | Distribution |
+| Variant | Brand | Launcher label | Default theme | Distribution |
 |---|---|---|---|---|
-| `play` | Krotri Chat | `Chat` | Heather (Light/Dark) | Google Play |
-| `github` | KyMessages | `KyMessages` | Busnes (Light/Dark) | GitHub Releases |
-| `fdroid` | KyMessages | `KyMessages` | Busnes (Light/Dark) | F-Droid |
+| `krotriPlay` | Krotri Chat | `Chat` | Heather (Light/Dark) | Google Play |
+| `krotriGithub` | Krotri Chat | `Chat` | Heather (Light/Dark) | GitHub Releases (Google-free) |
+| `krotriFdroid` | Krotri Chat | `Chat` | Heather (Light/Dark) | Krotri F-Droid repo (Google-free) |
+| `kyFdroid` | KyMessages | `KyMessages` | Busnes (Light/Dark) | Main F-Droid repo (Google-free) |
 
-All flavors share the application ID `org.kysecurity.messages` and target Android 16 (API 36, minSdk 31).
+All four variants share the application ID `org.kysecurity.messages` and target Android 16 (API 36, minSdk 31). `kyPlay` and `kyGithub` are disabled.
 
 ## Building & Testing
 
@@ -23,9 +24,10 @@ Requires JDK 25 and Android SDK 36.1.
 
 ```bash
 ./gradlew \
-  testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
-  lintPlayDebug lintGithubDebug lintFdroidDebug \
-  checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug
+  testKrotriPlayDebugUnitTest testKrotriGithubDebugUnitTest testKrotriFdroidDebugUnitTest testKyFdroidDebugUnitTest \
+  lintKrotriPlayDebug lintKrotriGithubDebug lintKrotriFdroidDebug lintKyFdroidDebug \
+  checkExportedComponentsKrotriPlayDebug checkExportedComponentsKrotriGithubDebug \
+  checkExportedComponentsKrotriFdroidDebug checkExportedComponentsKyFdroidDebug
 ```
 
 Build unsigned release APKs for all flavors:

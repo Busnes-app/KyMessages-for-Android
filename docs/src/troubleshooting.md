@@ -9,7 +9,7 @@
 ## Pairing code rejected
 
 - Ensure the QR code or `kymessages://pair` URI has not expired (`expires` timestamp) and contains the 48-character lowercase hex `secret`.
-- `KR-` review codes work only on the `play` flavor and are refused locally on `github` and `fdroid` builds.
+- `KR-` review codes work only on `krotri` builds (`krotriPlay`, `krotriGithub`, `krotriFdroid`) and are refused locally on `kyFdroid`.
 
 ## Key loading or verification errors
 
