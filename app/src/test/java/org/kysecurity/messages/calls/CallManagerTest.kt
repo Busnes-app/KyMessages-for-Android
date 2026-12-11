@@ -758,4 +758,14 @@ class CallManagerTest {
                 .exceptionOrNull() is org.kysecurity.messages.core.DeniedOriginException,
         )
     }
+
+    @Test
+    fun callUrlsUseTheCanonicalHostAndRefuseAmbiguousOnes() {
+        val socket = org.kysecurity.messages.core.calls.CallSocket
+        assertEquals("wss://chat.example.test/api/v1/ws", socket.buildWebSocketUrl("https://Chat.Example.Test.", "/api/v1/ws", false))
+        assertEquals("ws://[::1]:8080/api/v1/ws", socket.buildWebSocketUrl("http://[0:0:0:0:0:0:0:1]:8080", "/api/v1/ws", true))
+        for (bad in listOf("wss://127.1/rtc", "wss://0x7f.0.0.1/rtc")) {
+            assertTrue(bad, runCatching { socket.validateLiveKitUrl(bad, false) }.isFailure)
+        }
+    }
 }

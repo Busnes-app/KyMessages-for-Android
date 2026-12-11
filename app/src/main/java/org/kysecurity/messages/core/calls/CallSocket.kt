@@ -8,6 +8,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import org.kysecurity.messages.core.PairPayload
 import java.net.URI
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -287,15 +288,15 @@ class CallSocket(
             val uri = URI(origin.trim().trimEnd('/'))
             val scheme = uri.scheme?.lowercase()
                 ?: throw IllegalArgumentException("Missing URL scheme for call WebSocket")
-            val host = uri.host?.lowercase()
-                ?: throw IllegalArgumentException("Missing host for call WebSocket")
             if (!uri.userInfo.isNullOrEmpty()) {
                 throw IllegalArgumentException("Userinfo is not allowed in call WebSocket origin")
             }
+            val (host, port) = PairPayload.hostPort(uri)
+                ?: throw IllegalArgumentException("Missing or invalid host for call WebSocket")
             val wsScheme = when (scheme) {
                 "https" -> "wss"
                 "http" -> {
-                    if (!allowLoopbackHttp || host !in setOf("127.0.0.1", "localhost", "::1")) {
+                    if (!allowLoopbackHttp || host !in LOOPBACK_HOSTS) {
                         throw IllegalArgumentException("Cleartext ws:// is forbidden outside loopback tests")
                     }
                     "ws"
@@ -306,7 +307,7 @@ class CallSocket(
             require(normalizedPath.startsWith("/") && !normalizedPath.startsWith("//")) {
                 "Invalid call WebSocket path: $path"
             }
-            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            val portPart = if (port > 0) ":$port" else ""
             return "$wsScheme://$host$portPart$normalizedPath"
         }
 
@@ -315,15 +316,15 @@ class CallSocket(
             val uri = URI(trimmed)
             val scheme = uri.scheme?.lowercase()
                 ?: throw IllegalArgumentException("LiveKit URL is missing a scheme")
-            val host = uri.host?.lowercase()
-                ?: throw IllegalArgumentException("LiveKit URL is missing a host")
             if (!uri.userInfo.isNullOrEmpty()) {
                 throw IllegalArgumentException("LiveKit URL must not contain userinfo")
             }
+            val host = PairPayload.hostPort(uri)?.first
+                ?: throw IllegalArgumentException("LiveKit URL is missing a valid host")
             when (scheme) {
                 "wss", "https" -> Unit
                 "ws", "http" -> {
-                    if (!allowLoopbackHttp || host !in setOf("127.0.0.1", "localhost", "::1")) {
+                    if (!allowLoopbackHttp || host !in LOOPBACK_HOSTS) {
                         throw IllegalArgumentException("Refusing unencrypted LiveKit URL: $scheme://$host")
                     }
                 }
@@ -331,6 +332,9 @@ class CallSocket(
             }
             return trimmed
         }
+
+        // Canonical hosts (PairPayload.hostPort).
+        private val LOOPBACK_HOSTS = setOf("127.0.0.1", "localhost", "[::1]")
 
         fun parseServerFrame(rawText: String): CallWireEvent? {
             val obj = try {

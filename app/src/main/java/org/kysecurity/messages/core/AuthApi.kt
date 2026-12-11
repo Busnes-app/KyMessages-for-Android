@@ -878,15 +878,8 @@ class AuthApi(
             conn.disconnect()
         }
         if (notifyRejection && !bearerToken.isNullOrEmpty() && (response.code == 401 || response.code == 403)) {
-            val reqOrigin = buildString {
-                append(parsedUri.scheme?.lowercase().orEmpty())
-                append("://")
-                append(parsedUri.host?.lowercase().orEmpty())
-                if (parsedUri.port != -1) {
-                    append(':')
-                    append(parsedUri.port)
-                }
-            }
+            val (reqHost, reqPort) = PairPayload.hostPort(parsedUri) ?: ("" to -1)
+            val reqOrigin = parsedUri.scheme?.lowercase().orEmpty() + "://" + reqHost + if (reqPort != -1) ":$reqPort" else ""
             val errCode = extractErrorCode(String(response.body, StandardCharsets.UTF_8))
             notifyAuthenticatedRejection(
                 origin = reqOrigin,

@@ -242,6 +242,7 @@ object KeyringProtocol {
         val scheme = uri.scheme?.lowercase() ?: return CallbackParseResult.Ignored
         val schemeOk = scheme == "https" || (allowLoopbackHttp && scheme == "http" && isLoopback(PairPayload.hostPort(uri)?.first))
         if (!schemeOk) return CallbackParseResult.Ignored
+        // The declared callback host exactly: an alternate spelling is ignored, never accepted.
         if (!uri.host.equals(expectedHost, ignoreCase = true)) return CallbackParseResult.Ignored
         if (uri.rawPath != expectedPath) return CallbackParseResult.Ignored
 
