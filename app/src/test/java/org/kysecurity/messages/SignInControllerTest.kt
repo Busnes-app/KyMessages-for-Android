@@ -470,7 +470,7 @@ class SignInControllerTest {
     }
 
     /** The classifier the app wires in, over the real settings route and a persistent memory. */
-    private fun classifier(api: AuthApi): (String, String?) -> Boolean? =
+    private fun classifier(api: AuthApi): (String, String?) -> org.kysecurity.messages.keyring.ServerMode =
         org.kysecurity.messages.keyring.KeyringClassifier({ o, p -> api.fetchSettings(o, p) }, keyringOrigins, stagingEnabled = false)::classify
 
     /** One app start: a controller restoring [restored]; returns what the lifecycle was handed. */
@@ -584,6 +584,65 @@ class SignInControllerTest {
         assertEquals("never saved as an ordinary session", 0, writes.get())
         assertNull(controller.account.value)
         assertTrue(owner.adopted.single().hostedKeyring)
+    }
+
+    /**
+     * A staging build's classifier, fresh memory, seeing the session's server as production. The
+     * loopback test server stands in for production and would answer "ordinary".
+     */
+    private fun stagingClassifierSeeingProduction(api: AuthApi, fetches: AtomicInteger): (String, String?) -> org.kysecurity.messages.keyring.ServerMode {
+        val staging = org.kysecurity.messages.keyring.KeyringClassifier(
+            { o, p -> fetches.incrementAndGet(); api.fetchSettings(o, p) }, keyringOrigins, stagingEnabled = true,
+        )
+        return { _, pin -> staging.classify(org.kysecurity.messages.core.keyring.KeyringOriginPolicy.PROD_CHAT_ORIGIN, pin) }
+    }
+
+    @Test
+    fun stagingQrPairingToProductionIsRejected() {
+        settingsKeyring = false
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        val fetches = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = owner,
+            advertisesKeyring = stagingClassifierSeeingProduction(api, fetches),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        controller.pairDevice(PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        assertEquals("nothing saved", 0, writes.get())
+        assertNull("nothing published, so no ordinary engine can open", controller.account.value)
+        assertTrue("nothing handed to the lifecycle", owner.adopted.isEmpty())
+        assertEquals("This build can't sign in to that server.", controller.error.value)
+        assertEquals("production's settings are never fetched", 0, fetches.get())
+        assertTrue(keyringOrigins.seen.isEmpty())
+    }
+
+    @Test
+    fun aDeniedRestoredSessionIsClearedNotOpened() {
+        settingsKeyring = false
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val owner = RecordingOwner()
+        val clears = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { account("tok-a", hosted = false).copy(keyringClassified = true) },
+            saveSession = {},
+            clearSession = { clears.incrementAndGet() },
+            hosted = owner,
+            advertisesKeyring = stagingClassifierSeeingProduction(api, AtomicInteger(0)),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        controller.validateRestoredSession()
+        assertNull(controller.account.value)
+        assertEquals(1, clears.get())
+        assertTrue(owner.adopted.isEmpty())
     }
 
     @Test

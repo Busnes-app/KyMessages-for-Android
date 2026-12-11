@@ -22,6 +22,7 @@ import org.kysecurity.messages.core.ReviewPairing
 import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.VerifiedPairing
 import org.kysecurity.messages.core.chat.DemoChat
+import org.kysecurity.messages.keyring.ServerMode
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -57,10 +58,10 @@ class SignInController(
     private val isHostedKeyringOrigin: (String) -> Boolean = { false },
     private val isAppLinkVerified: (String) -> Boolean = { false },
     /**
-     * Whether the server's public settings advertise keyring sign-in; null if they could not be
-     * read. A keyring server's session must never get an ordinary engine.
+     * The server's mode from its public settings. A keyring server's session must never get an
+     * ordinary engine, and a denied one is never saved or published.
      */
-    private val advertisesKeyring: (origin: String, pin: String?) -> Boolean? = { _, _ -> false },
+    private val advertisesKeyring: (origin: String, pin: String?) -> ServerMode = { _, _ -> ServerMode.ORDINARY },
     private val reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
     private val reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
     private val allowLoopbackReviewHttp: Boolean = false,
@@ -126,12 +127,19 @@ class SignInController(
             var current = restored
             run {
                 when (advertisesKeyring(current.origin, current.pin)) {
-                    true -> {
+                    ServerMode.KEYRING -> {
                         if (_account.value == restored) hosted?.adopt(current.copy(hostedKeyring = true))
                         return@launch
                     }
-                    false -> current = current.copy(keyringClassified = true)
-                    null -> Unit
+                    ServerMode.DENIED -> {
+                        if (_account.value == restored) {
+                            runCatching { clearSession() }
+                            _account.value = null
+                        }
+                        return@launch
+                    }
+                    ServerMode.ORDINARY -> current = current.copy(keyringClassified = true)
+                    ServerMode.UNKNOWN -> Unit
                 }
             }
             try {
@@ -365,8 +373,9 @@ class SignInController(
     private fun commitSession(session: SignedInSession) {
         val pinned = session.paired && isHostedKeyringOrigin(session.origin)
         // Pairing can reach any server: one advertising keyring mode is a keyring account too.
-        val keyringServer = if (pinned) true else advertisesKeyring(session.origin, session.pin)
-        val hostedKeyring = keyringServer == true
+        val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(session.origin, session.pin)
+        check(mode != ServerMode.DENIED) { "This build can't sign in to that server." }
+        val hostedKeyring = mode == ServerMode.KEYRING
         val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val stored = StoredAccount(
             origin = session.origin,
@@ -382,7 +391,7 @@ class SignInController(
             hostedKeyring = hostedKeyring,
             keyringUnverifiedBuild = unverifiedBuild,
             keyringState = if (unverifiedBuild) "locked" else session.user.keyringState.orEmpty(),
-            keyringClassified = keyringServer != null,
+            keyringClassified = mode != ServerMode.UNKNOWN,
         )
         _pendingMfa.value = null
         _awaitingSsoPair.value = false
