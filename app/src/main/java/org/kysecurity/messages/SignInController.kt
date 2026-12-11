@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.AuthenticatedRejection
@@ -90,6 +92,9 @@ class SignInController(
     @Volatile
     private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null
 
+    /** Restored-session checks run one at a time. */
+    private val validation = Mutex()
+
     init {
         // Hosted sessions get the spec §4 tiers from the lifecycle; it ignores tokens it does not own.
         hosted?.let { owner -> authApi.onAuthenticatedRejection = owner::onRejection }
@@ -121,51 +126,55 @@ class SignInController(
             _account.value = null
             return
         }
-        scope.launch(ioDispatcher) {
-            // Re-checked at every start: a server that now requires keyring takes the session to the
-            // lifecycle, and once keyring, an origin never goes back (KeyringClassifier).
-            var current = restored
-            run {
-                when (advertisesKeyring(current.origin, current.pin)) {
-                    ServerMode.KEYRING -> {
-                        if (_account.value == restored) hosted?.adopt(current.copy(hostedKeyring = true))
-                        return@launch
-                    }
-                    ServerMode.DENIED -> {
-                        if (_account.value == restored) {
-                            runCatching { clearSession() }
-                            _account.value = null
-                        }
-                        return@launch
-                    }
-                    ServerMode.ORDINARY -> current = current.copy(keyringClassified = true)
-                    ServerMode.UNKNOWN -> Unit
-                }
+        // One check at a time, each starting from the account the previous one left: overlapping
+        // checks could publish "ordinary" while a later "keyring" answer missed the session.
+        scope.launch(ioDispatcher) { validation.withLock { validateNow() } }
+    }
+
+    private fun validateNow() {
+        val restored = _account.value ?: return
+        if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring || restored.sessionToken.isBlank()) return
+        // Re-checked at every start: a server that now requires keyring takes the session to the
+        // lifecycle, and once keyring, an origin never goes back (KeyringClassifier).
+        var current = restored
+        when (advertisesKeyring(current.origin, current.pin)) {
+            ServerMode.KEYRING -> {
+                if (_account.value == restored) hosted?.adopt(current.copy(hostedKeyring = true))
+                return
             }
-            try {
-                val profile = authApi.fetchMe(restored.origin, restored.sessionToken, restored.pin)
-                val refreshed = current.copy(
-                    userId = profile.id,
-                    username = profile.username,
-                    displayName = profile.displayName,
-                    role = profile.role,
-                    orgId = profile.orgId,
-                )
-                if (_account.value == restored && refreshed != restored) {
-                    runCatching { saveSession(refreshed) }
-                    _account.value = refreshed
-                }
-            } catch (e: AuthApiException) {
-                if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
+            ServerMode.DENIED -> {
+                if (_account.value == restored) {
                     runCatching { clearSession() }
                     _account.value = null
-                } else {
-                    keepClassification(restored, current)
                 }
-            } catch (_: Exception) {
-                // Preserve restored session on offline or transient server errors.
+                return
+            }
+            ServerMode.ORDINARY -> current = current.copy(keyringClassified = true)
+            ServerMode.UNKNOWN -> Unit
+        }
+        try {
+            val profile = authApi.fetchMe(restored.origin, restored.sessionToken, restored.pin)
+            val refreshed = current.copy(
+                userId = profile.id,
+                username = profile.username,
+                displayName = profile.displayName,
+                role = profile.role,
+                orgId = profile.orgId,
+            )
+            if (_account.value == restored && refreshed != restored) {
+                runCatching { saveSession(refreshed) }
+                _account.value = refreshed
+            }
+        } catch (e: AuthApiException) {
+            if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
+                runCatching { clearSession() }
+                _account.value = null
+            } else {
                 keepClassification(restored, current)
             }
+        } catch (_: Exception) {
+            // Preserve restored session on offline or transient server errors.
+            keepClassification(restored, current)
         }
     }
 

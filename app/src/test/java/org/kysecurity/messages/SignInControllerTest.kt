@@ -69,6 +69,12 @@ class SignInControllerTest {
     private var settingsEntered: CountDownLatch? = null
     @Volatile
     private var settingsRelease: CountDownLatch? = null
+    /** Per-call hooks for /api/settings: [settingsGate] runs first, [settingsModeFor] picks the answer. */
+    private val settingsCalls = AtomicInteger(0)
+    @Volatile
+    private var settingsGate: ((Int) -> Unit)? = null
+    @Volatile
+    private var settingsModeFor: ((Int) -> Boolean)? = null
 
     /** The device's memory of keyring origins, shared across "restarts" within one test. */
     private val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
@@ -128,6 +134,9 @@ class SignInControllerTest {
         server.createContext("/api/settings") { ex ->
             settingsEntered?.countDown()
             settingsRelease?.await(5, TimeUnit.SECONDS)
+            val call = settingsCalls.incrementAndGet()
+            settingsGate?.invoke(call)
+            val settingsKeyring = settingsModeFor?.invoke(call) ?: settingsKeyring
             if (settingsDown) {
                 val err = """{"error":"down"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(503, err.size.toLong())
@@ -643,6 +652,47 @@ class SignInControllerTest {
         assertNull(controller.account.value)
         assertEquals(1, clears.get())
         assertTrue(owner.adopted.isEmpty())
+    }
+
+    @Test
+    fun overlappingChecksNeverLeaveAKeyringSessionOrdinary() {
+        val entered = List(2) { CountDownLatch(1) }
+        val release = List(2) { CountDownLatch(1) }
+        settingsGate = { n ->
+            entered.getOrNull(n - 1)?.countDown()
+            release.getOrNull(n - 1)?.await(5, TimeUnit.SECONDS)
+        }
+        // The server's answers alternate: "ordinary", then "keyring".
+        settingsModeFor = { n -> n % 2 == 0 }
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val owner = RecordingOwner()
+        try {
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { account("tok-a", hosted = false) },
+                saveSession = {},
+                clearSession = {},
+                hosted = owner,
+                advertisesKeyring = classifier(api),
+                ioDispatcher = Dispatchers.IO,
+                scope = ioScope,
+            )
+            assertTrue("the startup check is asking", entered[0].await(5, TimeUnit.SECONDS))
+            controller.validateRestoredSession() // the UI asks too, while the startup check is open
+
+            release[0].countDown() // startup check: "ordinary", so an engine may open
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (controller.account.value?.keyringClassified != true && System.nanoTime() < deadline) Thread.sleep(10)
+            assertTrue(controller.account.value!!.keyringClassified)
+
+            release[1].countDown() // the next answer: "keyring"
+            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) Thread.sleep(10)
+            assertEquals("the keyring answer takes the session to the lifecycle", 1, owner.adopted.size)
+            assertTrue(owner.adopted.single().hostedKeyring)
+        } finally {
+            ioScope.cancel()
+        }
     }
 
     @Test
