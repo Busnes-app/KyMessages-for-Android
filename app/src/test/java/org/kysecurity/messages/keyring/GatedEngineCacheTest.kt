@@ -106,8 +106,7 @@ class GatedEngineCacheTest {
 
         // The server flips to keyring while the build is mid-persist.
         val flipper = thread {
-            cache.closeForKeyring {
-                keyring.set(true)
+            cache.closeForKeyring({ keyring.set(true) }) {
                 persisted.clear()
                 events += "wiped"
             }
@@ -141,5 +140,31 @@ class GatedEngineCacheTest {
         assertNull("the closed engine is not served", cache.current())
         assertNull(cache.peek("a"))
         assertEquals("its key rebuilds instead of reusing the closed engine", 3, cache.getOrBuild("a", { true }) { Engine(3) }.id)
+    }
+
+    @Test
+    fun aBlockingCloseNeverLeavesTheClosingEngineVisible() {
+        val keyring = AtomicBoolean(false)
+        val flip: (GatedEngineCache<Engine>) -> Unit = { it.closeForKeyring({ keyring.set(true) }) {} }
+        val clear: (GatedEngineCache<Engine>) -> Unit = { it.clear() }
+        for (op in listOf(flip, clear)) {
+            val closing = CountDownLatch(1)
+            val finishClose = CountDownLatch(1)
+            val cache = GatedEngineCache<Engine> {
+                closing.countDown()
+                finishClose.await(5, TimeUnit.SECONDS)
+            }
+            cache.getOrBuild("k", { true }) { Engine(1) }
+            val closer = thread { op(cache) }
+            assertTrue(closing.await(5, TimeUnit.SECONDS))
+
+            // Mid-close, lock-free readers get nothing.
+            assertNull(cache.current())
+            assertNull(cache.peek("k"))
+            if (op === flip) assertTrue("the origin is keyring before the engine closes", keyring.get())
+
+            finishClose.countDown()
+            closer.join(5_000)
+        }
     }
 }

@@ -36,19 +36,23 @@ class GatedEngineCache<E : Any>(private val close: (E) -> Unit) {
         entry?.takeIf { it.first == key }?.second?.let(block)
     }
 
+    // Unpublish first: lock-free readers never see an engine that is closing.
     fun clear() = lock.withLock {
-        entry?.second?.let(close)
+        val old = entry?.second
         entry = null
+        old?.let(close)
     }
 
     /**
-     * The flip to keyring as one step under the build lock: a build in progress finishes first,
-     * then its engine is closed and [atomically] runs (remember the origin as keyring, wipe the
-     * ordinary state the build persisted) before anything else can build or start.
+     * The flip to keyring as one step under the build lock: a build in progress finishes first;
+     * then the engine is unpublished and the origin marked keyring before the engine closes and
+     * the ordinary state it persisted is wiped, all before anything else can build or start.
      */
-    fun closeForKeyring(atomically: () -> Unit) = lock.withLock {
-        entry?.second?.let(close)
+    fun closeForKeyring(markKeyring: () -> Unit, wipe: () -> Unit) = lock.withLock {
+        val old = entry?.second
         entry = null
-        atomically()
+        markKeyring()
+        old?.let(close)
+        wipe()
     }
 }
