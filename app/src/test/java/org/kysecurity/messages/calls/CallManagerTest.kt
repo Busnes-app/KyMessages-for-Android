@@ -740,4 +740,22 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun aTrailingDotSpellingOfTheAccountHostKeepsItsLeafPin() {
+        val pin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val accountHost = org.kysecurity.messages.core.PairPayload.hostPort(java.net.URI("https://Chat.Example.Test"))?.first
+        assertEquals("chat.example.test" to pin, CallManager.clientTarget("wss://chat.example.test./livekit", accountHost, pin, false))
+        assertEquals("chat.example.test" to pin, CallManager.clientTarget("https://CHAT.example.test:443", accountHost, pin, false))
+        // Another host never gets the account's pin.
+        assertEquals("sfu.example.test" to null, CallManager.clientTarget("wss://sfu.example.test/rtc", accountHost, pin, false))
+        // Invalid or denied hosts never connect.
+        for (bad in listOf("wss://127.1/rtc", "wss://\uFF43hat.example.test/rtc")) {
+            assertTrue(bad, runCatching { CallManager.clientTarget(bad, accountHost, pin, false) }.isFailure)
+        }
+        assertTrue(
+            runCatching { CallManager.clientTarget("wss://chat.krotri.app./rtc", accountHost, pin, stagingEnabled = true) }
+                .exceptionOrNull() is org.kysecurity.messages.core.DeniedOriginException,
+        )
+    }
 }
