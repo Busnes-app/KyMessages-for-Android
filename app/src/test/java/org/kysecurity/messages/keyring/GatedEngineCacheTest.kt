@@ -127,4 +127,19 @@ class GatedEngineCacheTest {
         assertEquals("the keyring session starts only after the wipe", listOf("wiped", "keyring-session-started"), events)
         assertTrue("and no new ordinary build is allowed", runCatching { cache.getOrBuild("k", { !keyring.get() }) { Engine(2) } }.isFailure)
     }
+
+    @Test
+    fun aFailedReplacementBuildLeavesNoClosedEngineBehind() {
+        val closed = mutableListOf<Int>()
+        val cache = GatedEngineCache<Engine> { closed += it.id }
+        cache.getOrBuild("a", { true }) { Engine(1) }
+
+        // Replacing it for another key fails, as opening Keystore-backed storage can.
+        assertTrue(runCatching { cache.getOrBuild("b", { true }) { error("keystore unavailable") } }.isFailure)
+
+        assertEquals(listOf(1), closed)
+        assertNull("the closed engine is not served", cache.current())
+        assertNull(cache.peek("a"))
+        assertEquals("its key rebuilds instead of reusing the closed engine", 3, cache.getOrBuild("a", { true }) { Engine(3) }.id)
+    }
 }

@@ -21,7 +21,12 @@ class GatedEngineCache<E : Any>(private val close: (E) -> Unit) {
     /** The engine for [key], building it if needed. Throws if [allowed] is false at that moment. */
     fun getOrBuild(key: String, allowed: () -> Boolean, build: () -> E): E = lock.withLock {
         check(allowed()) { "This session may not open an ordinary engine." }
-        entry?.let { (k, e) -> if (k == key) return e else close(e) }
+        entry?.let { (k, e) ->
+            if (k == key) return e
+            // Unpublish before closing, so a failed replacement build leaves an empty cache.
+            entry = null
+            close(e)
+        }
         build().also { entry = key to it }
     }
 
