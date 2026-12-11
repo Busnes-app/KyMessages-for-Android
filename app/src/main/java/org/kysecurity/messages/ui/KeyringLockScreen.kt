@@ -169,7 +169,7 @@ fun KeyringLockScreen(
                                     Text(stringResource(R.string.keyring_open_link_settings))
                                 }
                                 OutlinedButton(
-                                    onClick = { onReauthenticate(false) },
+                                    onClick = { onReauthenticate(keyringState.fresh) },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Text(stringResource(R.string.keyring_try_again))

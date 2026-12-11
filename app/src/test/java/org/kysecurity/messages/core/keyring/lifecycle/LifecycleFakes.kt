@@ -207,8 +207,11 @@ internal class FakeVault : SubkeyVault {
         pending = flow.copy(seed = flow.seed.copyOf())
     }
 
+    /** Every flow handed out, so a test can check its seed was wiped. */
+    val loadedFlows = mutableListOf<PendingNativeFlow>()
+
     override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? =
-        pending?.takeIf { nowMs <= it.expiresAtMs }?.let { it.copy(seed = it.seed.copyOf()) }
+        pending?.takeIf { nowMs <= it.expiresAtMs }?.let { it.copy(seed = it.seed.copyOf()) }?.also { loadedFlows += it }
 
     override fun clearPendingFlow() {
         clearPendingError?.let { throw it }

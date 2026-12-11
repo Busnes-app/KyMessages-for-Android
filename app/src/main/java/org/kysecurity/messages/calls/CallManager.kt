@@ -17,8 +17,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.DeviceTls
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.DeniedOriginException
+import org.kysecurity.messages.core.PairPayload
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.calls.CallCrypto
 import org.kysecurity.messages.core.calls.CallMediaBackend
 import org.kysecurity.messages.core.calls.CallServerClient
@@ -130,7 +134,7 @@ class CallManager internal constructor(
     @Volatile
     private var closed = false
 
-    private val originHost: String = runCatching { URI(account.origin).host?.lowercase().orEmpty() }.getOrDefault("")
+    private val originHost: String? = runCatching { PairPayload.hostPort(URI(account.origin))?.first }.getOrNull()
 
     private fun startForegroundService(cameraActive: Boolean) {
         onForegroundService?.invoke(true, cameraActive)
@@ -143,8 +147,7 @@ class CallManager internal constructor(
     }
 
     private fun okHttpForUrl(rawUrl: String): OkHttpClient {
-        val host = URI(rawUrl).host?.lowercase().orEmpty()
-        val pin = if (host.isNotEmpty() && host == originHost) account.pin else null
+        val (host, pin) = clientTarget(rawUrl, originHost, account.pin, BuildConfig.IS_STAGING)
         return customOkHttpFactory?.invoke(host, pin) ?: DeviceTls.okHttpClientForHost(host, pin)
     }
 
@@ -678,4 +681,18 @@ class CallManager internal constructor(
         val coord: CallSessionCoordinator?,
         val media: CallMediaBackend?,
     )
+
+    internal companion object {
+        /**
+         * The canonical host a call URL (the account's socket or the server-supplied LiveKit URL)
+         * connects to, with the account's leaf pin when it is the account's own host. Throws for an
+         * invalid host or a denied origin.
+         */
+        fun clientTarget(rawUrl: String, accountHost: String?, accountPin: String?, stagingEnabled: Boolean): Pair<String, String?> {
+            val host = PairPayload.hostPort(URI(rawUrl.trim()))?.first
+                ?: throw IllegalArgumentException("Invalid call server host.")
+            if (KeyringOriginPolicy.isProductionOriginBlockedInStaging(rawUrl, stagingEnabled)) throw DeniedOriginException()
+            return host to accountPin.takeIf { host == accountHost }
+        }
+    }
 }

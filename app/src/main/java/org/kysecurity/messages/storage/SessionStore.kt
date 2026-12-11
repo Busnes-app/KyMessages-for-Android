@@ -29,6 +29,8 @@ data class StoredAccount(
     val keyringSubject: String = "",
     val keyringClientId: String = "",
     val keyringState: String = "",
+    /** Set once the server's settings showed it is not a keyring server; until then no engine opens. */
+    val keyringClassified: Boolean = false,
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
@@ -66,6 +68,7 @@ class SessionStore(context: Context) {
                 keyringSubject = json.optString("keyringSubject", ""),
                 keyringClientId = json.optString("keyringClientId", ""),
                 keyringState = json.optString("keyringState", ""),
+                keyringClassified = json.optBoolean("keyringClassified", false),
             )
         } catch (_: Exception) {
             null
@@ -93,6 +96,7 @@ class SessionStore(context: Context) {
             .put("keyringSubject", account.keyringSubject)
             .put("keyringClientId", account.keyringClientId)
             .put("keyringState", account.keyringState)
+            .put("keyringClassified", account.keyringClassified)
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
@@ -151,7 +155,26 @@ class PreferencesStore(context: Context) {
         prefs.edit().putBoolean(KEY_KEYRING_REQUIRE_LOCK, required).apply()
     }
 
+    /** Origins seen in keyring mode; only ever added to. */
+    val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
+        // Stored entries are canonicalized on read too, so an entry saved in an older form still matches.
+        override fun isKeyring(origin: String): Boolean {
+            val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
+            return prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+                .any { org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(it) == norm }
+        }
+
+        override fun remember(origin: String) {
+            val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
+            synchronized(this) {
+                val now = prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+                if (norm !in now) prefs.edit().putStringSet(KEY_KEYRING_ORIGINS, now + norm).commit()
+            }
+        }
+    }
+
     companion object {
+        private const val KEY_KEYRING_ORIGINS = "keyring_origins"
         private const val KEY_THEME_PAIR = "theme_pair"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_RAIL_RIGHT = "rail_on_right"

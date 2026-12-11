@@ -119,7 +119,8 @@ class KeyringDeviceProofTest {
         // A scope mismatch fails closed: the lifecycle wipes the real cache and never unlocks.
         assertEquals(SubkeyLoadStart.ScopeMismatch, store.beginLoad(scope.account().copy(subject = "different-sub")))
         val port = RecordingPort()
-        val lc = deviceLifecycle(AuthApi(tls = org.kysecurity.messages.core.Tls { _, _ -> }), store, port, hostedSession("https://chat.example.test", "tok", scope.copy(userId = "different-sub")))
+        // A declared callback host: an undeclared one is locked as unsupported before the vault is read.
+        val lc = deviceLifecycle(AuthApi(tls = org.kysecurity.messages.core.Tls { _, _ -> }), store, port, hostedSession("https://127.0.0.1", "tok", scope.copy(userId = "different-sub")))
         lc.unlock()
         val locked = lc.awaitState { it is KeyringUiState.Locked }
         assertTrue(locked is KeyringUiState.Locked)
@@ -127,6 +128,88 @@ class KeyringDeviceProofTest {
         assertFalse(store.hasCachedSubkey())
         assertEquals(emptyList<String>(), keyringArtifacts(context))
         assertNull(port.verifiedSubkey)
+    }
+
+    @Test
+    fun pendingSignInCleanupLeavesNothingLoadableEvenWhenADeleteFails() {
+        fun flow() = org.kysecurity.messages.core.keyring.PendingNativeFlow(
+            origin = "https://chat.example.test",
+            pin = null,
+            expectedIssuer = "https://id.example.test",
+            expectedClientId = "kymessages",
+            redirectUri = "https://chat.example.test/auth/android/callback",
+            state = "cleanup-state",
+            keyringPk = "pk",
+            seed = ByteArray(32) { 0x6B },
+            codeVerifier = "verifier",
+            codeChallenge = "challenge",
+            expiresAtMs = System.currentTimeMillis() + 600_000L,
+        )
+        val now = { System.currentTimeMillis() }
+
+        // A clear that works leaves nothing to load.
+        store.savePendingFlow(flow())
+        assertNotNull(store.loadPendingFlow(now()))
+        store.clearPendingFlow()
+        assertNull(store.loadPendingFlow(now()))
+
+        // A clear whose delete fails says so, and the leftover can't be opened.
+        store.savePendingFlow(flow())
+        val dir = context.noBackupFilesDir
+        assertTrue(dir.setWritable(false))
+        try {
+            assertTrue(
+                "a failed delete must be reported",
+                runCatching { store.clearPendingFlow() }.exceptionOrNull() is java.io.IOException,
+            )
+            assertNull("the leftover must not load", store.loadPendingFlow(now()))
+        } finally {
+            dir.setWritable(true)
+            store.clearPendingFlow()
+        }
+        assertNull(store.loadPendingFlow(now()))
+    }
+
+    @Test
+    fun anAbandonedPendingSignInStaysUnloadableAcrossARestart() {
+        val flow = org.kysecurity.messages.core.keyring.PendingNativeFlow(
+            origin = "https://chat.example.test",
+            pin = null,
+            expectedIssuer = "https://id.example.test",
+            expectedClientId = "kymessages",
+            redirectUri = "https://chat.example.test/auth/android/callback",
+            state = "abandoned-state",
+            keyringPk = "pk",
+            seed = ByteArray(32) { 0x7C },
+            codeVerifier = "verifier",
+            codeChallenge = "challenge",
+            expiresAtMs = System.currentTimeMillis() + 600_000L,
+        )
+        val now = { System.currentTimeMillis() }
+        // Both the file delete and the Keystore delete fail.
+        val realKeys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val brokenKeystore = object : KeyringSubkeyStore.PendingKeys {
+            override fun delete(alias: String) = Unit
+            override fun aliases(): List<String> =
+                realKeys.aliases().toList().filter { it.startsWith(KeyringSubkeyStore.PENDING_SEED_KEY_ALIAS) }
+        }
+        val failing = KeyringSubkeyStore(context, requireDeviceLockProvider = { false }, pendingKeys = brokenKeystore)
+        failing.savePendingFlow(flow)
+        assertNotNull(failing.loadPendingFlow(now()))
+        val dir = context.noBackupFilesDir
+        assertTrue(dir.setWritable(false))
+        try {
+            assertTrue(runCatching { failing.clearPendingFlow() }.exceptionOrNull() is java.io.IOException)
+        } finally {
+            dir.setWritable(true)
+        }
+        assertTrue("the leftover file and key are both still there", File(dir, KeyringSubkeyStore.PENDING_SEED_FILENAME).exists())
+
+        // "Restart": a fresh store must still never load the abandoned flow.
+        val restarted = KeyringSubkeyStore(context, requireDeviceLockProvider = { false })
+        assertNull("an abandoned flow is never reloaded after a restart", restarted.loadPendingFlow(now()))
+        restarted.clearPendingFlow()
+        assertTrue("a working cleanup removes every pending-seed key", brokenKeystore.aliases().isEmpty())
     }
 
     @Test

@@ -6,6 +6,7 @@ import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.floorSocketFactory
 import org.kysecurity.messages.core.floorTls
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.util.concurrent.ConcurrentHashMap
@@ -40,7 +41,11 @@ object DeviceTls {
                 ?: throw CertificateException("Missing target host for TLS validation")
             ofHost(host).secure(conn, pin)
         }
-        return AuthApi(tls = tls, allowLoopbackHttp = false)
+        return AuthApi(
+            tls = tls,
+            allowLoopbackHttp = false,
+            deniesOrigin = { KeyringOriginPolicy.isProductionOriginBlockedInStaging(it, BuildConfig.IS_STAGING) },
+        )
     }
 
     /**

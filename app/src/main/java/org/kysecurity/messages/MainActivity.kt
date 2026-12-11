@@ -566,6 +566,8 @@ class MainActivity : ComponentActivity() {
                                 ?: EngineLoadState.Loading,
                             key1 = Triple(active.origin, active.userId, active.sessionToken),
                             key2 = engineInitAttempt,
+                            // Reload by itself once the server is classified as non-keyring.
+                            key3 = active.keyringClassified,
                         ) {
                             val cached = app.peekChatEngine(active)
                             if (cached != null) {
@@ -1086,8 +1088,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openExternalHttps(url: String): Boolean {
-        val uri = Uri.parse(url)
-        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) return false
+        // Every browser launch: HTTPS, canonical host, never a denied origin.
+        val uri = Uri.parse(KeyringOriginPolicy.browserUrlFor(url, BuildConfig.IS_STAGING) ?: return false)
         return try {
             startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
             true

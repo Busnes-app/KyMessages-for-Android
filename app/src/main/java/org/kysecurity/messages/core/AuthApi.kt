@@ -29,6 +29,8 @@ data class ServerSettings(
     val ssoEnabled: Boolean,
     val captchaProvider: String,
     val keyring: KeyringServerConfig? = null,
+    /** The server's own idea of its origin (`app_url`), blank if it didn't say. */
+    val appUrl: String = "",
 )
 
 data class AccountProfile(
@@ -107,11 +109,16 @@ class AuthApiException(
  *
  * All production traffic passes through [tls] with redirects disabled and bounded reads.
  */
+/** A server this build may never contact, such as production from a staging build. */
+class DeniedOriginException : SecurityException("This build can't sign in to that server.")
+
 class AuthApi(
     private val tls: Tls,
     private val allowLoopbackHttp: Boolean = false,
     private val connectTimeoutMs: Int = 15_000,
     private val readTimeoutMs: Int = 15_000,
+    /** Checked before every request and every sign-in URL: a denied origin is never contacted. */
+    private val deniesOrigin: (String) -> Boolean = { false },
 ) {
     /**
      * Centralized observer invoked on authenticated `401`/`403` responses across all callers.
@@ -183,6 +190,7 @@ class AuthApi(
         return ServerSettings(
             origin = validOrigin,
             appName = json.optString("app_name", ""),
+            appUrl = json.optString("app_url", "").trim(),
             signInMode = mode,
             ssoEnabled = json.optBoolean("sso_enabled", false),
             captchaProvider = json.optString("captcha_provider", "none").lowercase(),
@@ -242,8 +250,10 @@ class AuthApi(
         }
         val json = parseObject(resp.body, "Invalid SSO start response")
         val rawUrl = json.optString("authorization_url", "")
-        return PairPayload.parseSafeBrowserUrl(rawUrl, allowLoopbackHttp)
+        val url = PairPayload.parseSafeBrowserUrl(rawUrl, allowLoopbackHttp)
             ?: throw AuthApiException(resp.code, "Server returned an unsafe SSO redirect URL")
+        if (deniesOrigin(url)) throw DeniedOriginException()
+        return url
     }
 
     fun verifyPairing(payload: PairPayload, deviceName: String = "Android"): VerifiedPairing {
@@ -497,6 +507,7 @@ class AuthApi(
         if (authorizeUrl.isBlank() || state.isBlank()) {
             throw AuthApiException(502, "Incomplete native sign-in start response")
         }
+        if (deniesOrigin(authorizeUrl)) throw DeniedOriginException()
         return NativeKeyringStartResponse(authorizeUrl = authorizeUrl, state = state)
     }
 
@@ -765,9 +776,12 @@ class AuthApi(
         )
     }
 
-    private fun requireOrigin(origin: String): String =
-        PairPayload.parseOrigin(origin, allowLoopbackHttp)
+    private fun requireOrigin(origin: String): String {
+        val valid = PairPayload.parseOrigin(origin, allowLoopbackHttp)
             ?: throw IllegalArgumentException("Enter a valid HTTPS server URL.")
+        if (deniesOrigin(valid)) throw DeniedOriginException()
+        return valid
+    }
 
     private data class HttpResponse(
         val code: Int,
@@ -824,8 +838,11 @@ class AuthApi(
         readTimeoutOverrideMs: Int?,
         notifyRejection: Boolean = true,
     ): HttpBytesResponse {
+        if (deniesOrigin(url)) throw DeniedOriginException()
         val parsedUri = URI(url)
         val conn = parsedUri.toURL().openConnection() as HttpURLConnection
+        // Never answer from a cache: session state and server mode must come from the server now.
+        conn.useCaches = false
         val response = try {
             if (conn is HttpsURLConnection) {
                 tls.secure(conn, pin)
@@ -861,15 +878,8 @@ class AuthApi(
             conn.disconnect()
         }
         if (notifyRejection && !bearerToken.isNullOrEmpty() && (response.code == 401 || response.code == 403)) {
-            val reqOrigin = buildString {
-                append(parsedUri.scheme?.lowercase().orEmpty())
-                append("://")
-                append(parsedUri.host?.lowercase().orEmpty())
-                if (parsedUri.port != -1) {
-                    append(':')
-                    append(parsedUri.port)
-                }
-            }
+            val (reqHost, reqPort) = PairPayload.hostPort(parsedUri) ?: ("" to -1)
+            val reqOrigin = parsedUri.scheme?.lowercase().orEmpty() + "://" + reqHost + if (reqPort != -1) ":$reqPort" else ""
             val errCode = extractErrorCode(String(response.body, StandardCharsets.UTF_8))
             notifyAuthenticatedRejection(
                 origin = reqOrigin,

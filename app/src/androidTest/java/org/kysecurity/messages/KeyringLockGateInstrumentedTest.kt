@@ -167,6 +167,7 @@ class KeyringLockGateInstrumentedTest {
                                     .put("keyring_pk", b.keyringPk)
                                     .toString()
                             }
+                            path == "/api/settings" -> 200 to """{"app_name":"Self-hosted","sign_in_mode":"password","sso_enabled":false}"""
                             path.startsWith("/api/auth/me") -> 200 to JSONObject()
                                 .put("authenticated", true)
                                 .put(
@@ -294,7 +295,7 @@ class KeyringLockGateInstrumentedTest {
 
     private fun installHarness(account: StoredAccount, vault: SubkeyVault) {
         val api = AuthApi(tls = httpsServer!!.tls)
-        val backup = app.installTestHarness(testAuthApi = api, testVault = vault, restored = account)
+        val backup = app.installTestHarness(testAuthApi = api, testVault = vault, restored = account, testCallbackHosts = setOf("127.0.0.1"))
         if (harnessBackup == null) harnessBackup = backup
     }
 
@@ -415,14 +416,47 @@ class KeyringLockGateInstrumentedTest {
         )
         installHarness(selfHosted, StaticVault(SubkeyLoadStart.Missing, hasCached = false))
 
+        // Owner decision (10 Dec): an unclassified session gets no engine until /api/settings is read once.
+        assertNull("no engine before classification", app.peekChatEngine(selfHosted))
+
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val texts = awaitComposeTexts(scenario, requiredText = selfHostedRoom, timeoutMs = 20_000L)
+            val classified = app.signInController.account.value
             assertTrue(
-                "Self-hosted account must open AppShell and show cached room; saw $texts (engine=${app.peekChatEngine(selfHosted) != null})",
+                "Self-hosted account must open AppShell and show cached room; saw $texts (account=$classified)",
                 texts.any { it.contains(selfHostedRoom) },
             )
             assertFalse("Self-hosted account must not show keyring lock screen", texts.any { it.contains("Encryption keys locked") })
-            assertNotNull("Self-hosted account must construct ChatEngine as before", app.peekChatEngine(selfHosted))
+            assertTrue("the session is classified as self-hosted", classified?.keyringClassified == true && !classified.hostedKeyring)
+            assertNull("the stale unclassified account still gets nothing", app.peekChatEngine(selfHosted))
+            assertNotNull("once classified, the self-hosted engine opens as before", app.peekChatEngine(classified!!))
+        }
+    }
+
+    @Test
+    fun demoModeOpensOfflineAndNeverGetsARealEngine() {
+        // Store-reviewer path: the offline demo renders from its local session, with no settings
+        // check, and a DEMO account can't be used to get a real engine past the classification gate.
+        val demo = StoredAccount(
+            origin = org.kysecurity.messages.core.chat.DemoChat.DEMO_ORIGIN,
+            pin = null,
+            authMode = AuthMode.DEMO,
+            userId = org.kysecurity.messages.core.chat.DemoChat.DEMO_USER_ID,
+            username = "demo",
+            displayName = "Demo",
+            role = "user",
+            orgId = "",
+            sessionToken = "",
+            deviceName = "TestDevice",
+        )
+        installHarness(demo, StaticVault(SubkeyLoadStart.Missing, hasCached = false))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val texts = awaitComposeTexts(scenario, requiredText = "product-design", timeoutMs = 20_000L)
+            assertTrue("the demo must open offline; saw $texts", texts.any { it.contains("product-design") })
+            assertFalse(texts.any { it.contains("Checking whether this server needs keyring sign-in") })
+            assertNull("a demo account never gets a real engine", app.peekChatEngine(demo))
+            assertTrue(runCatching { app.chatEngineFor(demo) }.isFailure)
+            assertEquals("the demo makes no server calls", emptyList<String>(), forbiddenApiHits.toList())
         }
     }
 

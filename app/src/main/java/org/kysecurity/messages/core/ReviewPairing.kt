@@ -89,14 +89,14 @@ object ManualPairRouter {
             return null
         }
         val scheme = uri.scheme?.lowercase() ?: return null
-        val host = uri.host?.lowercase() ?: return null
+        val (host, port) = PairPayload.hostPort(uri) ?: return null
         val path = uri.rawPath.orEmpty()
         if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
         if (path.isEmpty() || !path.startsWith("/") || path.startsWith("//")) return null
         val allowedScheme = scheme == "https" ||
             (allowLoopbackHttp && scheme == "http" && host in setOf("127.0.0.1", "localhost", "[::1]"))
         if (!allowedScheme) return null
-        val origin = "$scheme://$host" + if (uri.port == -1) "" else ":${uri.port}"
+        val origin = "$scheme://$host" + if (port == -1) "" else ":$port"
         return origin to path
     }
 }

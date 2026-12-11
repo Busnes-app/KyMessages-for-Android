@@ -47,7 +47,9 @@ import org.kysecurity.messages.keyring.AuthApiKeyringServer
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
 import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.keyring.FencedCryptoStorage
-import org.kysecurity.messages.keyring.migratedToKeyring
+import org.kysecurity.messages.keyring.GatedEngineCache
+import org.kysecurity.messages.keyring.KeyringClassifier
+import org.kysecurity.messages.keyring.restorableFor
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
 import org.kysecurity.messages.notifications.MessageNotifier
@@ -95,16 +97,11 @@ class KyMessagesApp : Application() {
         private set
 
     @Volatile
-    private var cachedEngineEntry: Pair<String, ChatEngine>? = null
-    @Volatile
-    private var cachedCallManagerEntry: Pair<String, CallManager>? = null
-    @Volatile
     private var demoChatSessionInstance: DemoChatSession? = null
     @Volatile
     private var activeActivityRef: WeakReference<ComponentActivity> = WeakReference(null)
     private val cachedChatEngine: ChatEngine?
-        get() = hosted.current()?.engine ?: cachedEngineEntry?.second
-    private val engineInitLock = ReentrantLock()
+        get() = hosted.current()?.engine ?: ordinary.current()?.engine
     private val accountCacheLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val accountCryptoLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -449,7 +446,7 @@ class KyMessagesApp : Application() {
                 )
             },
         )
-        install(vault, sessionStore.load()?.migratedToKeyring(BuildConfig.IS_STAGING))
+        install(vault, sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING))
         val restored = signInController.account.value
         if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring) {
             UnreadPollScheduler.schedule(this)
@@ -495,6 +492,11 @@ class KyMessagesApp : Application() {
             isHostedKeyringOrigin = { origin ->
                 KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
             },
+            advertisesKeyring = KeyringClassifier(
+                fetchSettings = { origin, pin -> authApi.fetchSettings(origin, pin) },
+                memory = preferencesStore.keyringOrigins,
+                stagingEnabled = BuildConfig.IS_STAGING,
+            )::classify,
             isAppLinkVerified = { origin ->
                 val host = KeyringOriginPolicy.hostOf(origin)
                 host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
@@ -515,12 +517,25 @@ class KyMessagesApp : Application() {
 
         override fun signOut() = keyring.signOut()
 
-        override fun adopt(account: StoredAccount) = keyring.adoptSession(account.toHostedSession())
+        override fun adopt(account: StoredAccount) {
+            // Leaving ordinary mode, atomically with any ordinary build: remember the origin as
+            // keyring, close the engine, and wipe the ordinary E2EE and chat state it persisted.
+            // Only then may the keyring session start.
+            ordinary.closeForKeyring(
+                markKeyring = { preferencesStore.keyringOrigins.remember(account.origin) },
+                wipe = {
+                    AndroidCryptoStorage.wipe(this@KyMessagesApp, account.origin, account.userId)
+                    AndroidChatStorage.wipe(this@KyMessagesApp, account.origin, account.userId)
+                },
+            )
+            keyring.adoptSession(account.toHostedSession())
+        }
     }
 
     /** Chat's half of the lifecycle. Every method but [HostedAppPort.verify] runs on the lifecycle's thread. */
     private val hostedPort = object : HostedAppPort {
         override fun persistSession(session: HostedSession) {
+            preferencesStore.keyringOrigins.remember(session.origin)
             val stored = session.toStoredAccount()
             sessionStore.save(stored)
             signInController.publishHostedAccount(stored)
@@ -633,7 +648,9 @@ class KyMessagesApp : Application() {
      */
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
-            val active = signInController.account.value ?: sessionStore.load()?.takeIf { !it.hostedKeyring }
+            val active = signInController.account.value
+                // Straight from disk: never trusted as classified, so it can't open an engine here.
+                ?: sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING)?.takeIf { !it.hostedKeyring }?.copy(keyringClassified = false)
             if (active == null || active.authMode == AuthMode.DEMO) {
                 if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
                 return@launch
@@ -655,13 +672,28 @@ class KyMessagesApp : Application() {
         }
     }
 
-    internal fun hasAnyCachedChatEngineForTest(): Boolean = cachedEngineEntry != null || hosted.current() != null
+    internal fun hasAnyCachedChatEngineForTest(): Boolean = ordinary.current() != null || hosted.current() != null
+
+    /** An ordinary session's engine and the call manager built on it, closed together. */
+    private class OrdinaryEngine(val engine: ChatEngine) {
+        var callManager: CallManager? = null
+    }
+
+    private val ordinary = GatedEngineCache<OrdinaryEngine> { o ->
+        o.callManager?.close()
+        o.engine.close()
+        clearInFlightUiState()
+    }
 
     private fun accountEngineKey(account: StoredAccount): String =
         "${account.origin}\n${account.userId}\n${account.sessionToken.hashCode()}"
 
     private fun cryptoLockFor(origin: String, userId: String): ReentrantLock =
         accountCryptoLocks.computeIfAbsent("$origin\n$userId") { ReentrantLock() }
+
+    /** An ordinary engine needs a classified session on an origin never seen in keyring mode. */
+    private fun ordinaryEngineAllowed(account: StoredAccount): Boolean =
+        account.keyringClassified && !preferencesStore.keyringOrigins.isKeyring(account.origin)
 
     /** The hosted session's engine and the call manager built on it, published together. */
     private class HostedEngine(val key: String, val engine: ChatEngine) {
@@ -688,14 +720,14 @@ class KyMessagesApp : Application() {
      */
     fun peekChatEngine(account: StoredAccount): ChatEngine? {
         if (account.hostedKeyring) return liveHosted(account)?.engine
-        val entry = cachedEngineEntry
-        return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
+        if (!ordinaryEngineAllowed(account)) return null
+        return ordinary.peek(accountEngineKey(account))?.engine
     }
 
     fun peekCallManager(account: StoredAccount): CallManager? {
         if (account.hostedKeyring) return liveHosted(account)?.callManager
-        val entry = cachedCallManagerEntry
-        return if (entry != null && entry.first == accountEngineKey(account)) entry.second else null
+        if (!ordinaryEngineAllowed(account)) return null
+        return ordinary.peek(accountEngineKey(account))?.callManager
     }
 
     fun callManagerFor(account: StoredAccount, engine: ChatEngine): CallManager {
@@ -707,15 +739,11 @@ class KyMessagesApp : Application() {
                 h.callManager ?: newCallManager(account, engine).also { h.callManager = it }
             } ?: error("Hosted keyring must reach Ready before constructing CallManager.")
         }
-        cachedCallManagerEntry?.let { entry ->
-            if (entry.first == key) return entry.second
-        }
-        return engineInitLock.withLock {
-            val current = cachedCallManagerEntry
-            if (current != null && current.first == key) return@withLock current.second
-            current?.second?.close()
-            newCallManager(account, engine).also { cachedCallManagerEntry = key to it }
-        }
+        // Gated under the cache lock, like the engine build: a flip to keyring stops it.
+        return ordinary.withLive(key, { ordinaryEngineAllowed(account) }) { o ->
+            check(o.engine === engine) { "CallManager requested for an engine that is no longer current." }
+            o.callManager ?: newCallManager(account, engine).also { o.callManager = it }
+        } ?: error("Checking whether this server needs keyring sign-in. Try again.")
     }
 
     private fun newCallManager(account: StoredAccount, engine: ChatEngine) = CallManager(
@@ -733,21 +761,16 @@ class KyMessagesApp : Application() {
         if (account.hostedKeyring) {
             return liveHosted(account)?.engine ?: error("Hosted keyring must reach Ready before using ChatEngine.")
         }
-        val key = accountEngineKey(account)
-        cachedEngineEntry?.let { entry ->
-            if (entry.first == key) return entry.second
+        if (!ordinaryEngineAllowed(account)) {
+            // Not yet known, or known to need keyring sign-in: ask again, open nothing.
+            signInController.validateRestoredSession()
+            error("Checking whether this server needs keyring sign-in. Try again.")
         }
-        return engineInitLock.withLock {
-            val current = cachedEngineEntry
-            if (current != null && current.first == key) return@withLock current.second
-            if (current != null) {
-                cachedCallManagerEntry?.second?.close()
-                cachedCallManagerEntry = null
-                current.second.close()
-                clearInFlightUiState()
-            }
-            buildEngine(account).also { cachedEngineEntry = key to it }
-        }
+        // Re-checked under the cache lock: a build waiting there while the origin flips to
+        // keyring fails instead of producing a fresh ordinary engine.
+        return ordinary.getOrBuild(accountEngineKey(account), { ordinaryEngineAllowed(account) }) {
+            OrdinaryEngine(buildEngine(account))
+        }.engine
     }
 
     private fun buildEngine(account: StoredAccount): ChatEngine {
@@ -773,15 +796,7 @@ class KyMessagesApp : Application() {
 
     fun clearChatEngine() {
         hosted.unpublish()
-        engineInitLock.withLock {
-            val prevCall = cachedCallManagerEntry?.second
-            cachedCallManagerEntry = null
-            prevCall?.close()
-            val prev = cachedEngineEntry?.second
-            cachedEngineEntry = null
-            prev?.close()
-            clearInFlightUiState()
-        }
+        ordinary.clear()
     }
 
     @Synchronized

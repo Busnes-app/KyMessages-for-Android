@@ -21,10 +21,12 @@ sealed class KeyringUiState {
         val fresh: Boolean = false,
     ) : KeyringUiState()
 
+    /** [fresh] is the requested freshness, kept so the retry after fixing the setting asks for it again. */
     data class LinkHandlingDisabled(
         val origin: String,
         val host: String,
         val packageName: String,
+        val fresh: Boolean = false,
     ) : KeyringUiState()
 
     data class UnverifiedBuild(

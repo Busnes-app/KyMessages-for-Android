@@ -1,5 +1,6 @@
 package org.kysecurity.messages.core.keyring
 
+import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.SignInMode
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringAdvert
@@ -47,13 +48,39 @@ object KeyringOriginPolicy {
     const val DOMAIN_STATE_SELECTED = 1
     const val DOMAIN_STATE_VERIFIED = 2
 
-    fun normalizeOrigin(origin: String): String = origin.trim().trimEnd('/').lowercase()
+    /**
+     * The one canonical origin form, used for every origin comparison and key: `scheme://host[:port]`
+     * with the scheme lowercased, the host in [PairPayload.canonicalHost] form (so `chat.krotri.app.`
+     * is `chat.krotri.app`), a default port (443 for https, 80 for http) dropped, and any path or
+     * trailing slash removed. Unparsable input falls back to a trimmed, lowercased string, which
+     * matches no real origin and is never connectable.
+     */
+    fun normalizeOrigin(origin: String): String {
+        val trimmed = origin.trim()
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase()
+        val (host, rawPort) = uri?.let(PairPayload::hostPort) ?: (null to -1)
+        if (scheme == null || host == null) return trimmed.trimEnd('/').lowercase()
+        val port = when {
+            rawPort == -1 || (scheme == "https" && rawPort == 443) || (scheme == "http" && rawPort == 80) -> ""
+            else -> ":$rawPort"
+        }
+        return "$scheme://$host$port"
+    }
 
+    /** By canonical host, whatever the scheme, port or path: origins, browser URLs and call URLs alike. */
     fun isProductionOriginBlockedInStaging(origin: String, stagingEnabled: Boolean): Boolean {
         if (!stagingEnabled) return false
-        val norm = normalizeOrigin(origin)
-        return norm == PROD_CHAT_ORIGIN || norm == PROD_ISSUER_ORIGIN
+        val host = hostOf(origin) ?: return false
+        return host == hostOf(PROD_CHAT_ORIGIN) || host == hostOf(PROD_ISSUER_ORIGIN)
     }
+
+    /**
+     * A server-supplied URL this build may open in a browser: HTTPS, rebuilt around its canonical
+     * host, and never a denied origin. Null otherwise.
+     */
+    fun browserUrlFor(url: String, stagingEnabled: Boolean): String? =
+        PairPayload.parseSafeBrowserUrl(url)?.takeUnless { isProductionOriginBlockedInStaging(it, stagingEnabled) }
 
     fun isPinnedHostedOrigin(origin: String, stagingEnabled: Boolean = false): Boolean {
         val norm = normalizeOrigin(origin)
@@ -126,7 +153,7 @@ object KeyringOriginPolicy {
         advert?.clientId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLIENT_ID
 
     fun hostOf(origin: String): String? = try {
-        URI(origin).host?.lowercase()
+        PairPayload.hostPort(URI(origin.trim()))?.first
     } catch (_: Exception) {
         null
     }

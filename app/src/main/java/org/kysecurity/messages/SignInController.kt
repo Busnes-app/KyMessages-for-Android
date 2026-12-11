@@ -8,9 +8,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.AuthenticatedRejection
+import org.kysecurity.messages.core.DeniedOriginException
 import org.kysecurity.messages.core.LoginOutcome
 import org.kysecurity.messages.core.ManualPairRejection
 import org.kysecurity.messages.core.ManualPairRoute
@@ -22,6 +25,7 @@ import org.kysecurity.messages.core.ReviewPairing
 import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.VerifiedPairing
 import org.kysecurity.messages.core.chat.DemoChat
+import org.kysecurity.messages.keyring.ServerMode
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 
@@ -56,13 +60,22 @@ class SignInController(
     private val hosted: HostedSessionOwner? = null,
     private val isHostedKeyringOrigin: (String) -> Boolean = { false },
     private val isAppLinkVerified: (String) -> Boolean = { false },
+    /**
+     * The server's mode from its public settings. A keyring server's session must never get an
+     * ordinary engine, and a denied one is never saved or published.
+     */
+    private val advertisesKeyring: (origin: String, pin: String?) -> ServerMode = { _, _ -> ServerMode.ORDINARY },
     private val reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
     private val reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
     private val allowLoopbackReviewHttp: Boolean = false,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) {
-    private val _account = MutableStateFlow(loadSession())
+    // A restored ordinary session is unclassified until this start's check succeeds: a stored
+    // "classified" flag is never trusted on its own, so no engine opens before the check.
+    private val _account = MutableStateFlow(
+        loadSession()?.let { if (!it.hostedKeyring && it.authMode != AuthMode.DEMO) it.copy(keyringClassified = false) else it },
+    )
     val account: StateFlow<StoredAccount?> = _account.asStateFlow()
 
     private val _busy = MutableStateFlow(false)
@@ -79,6 +92,9 @@ class SignInController(
 
     @Volatile
     private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null
+
+    /** Restored-session checks run one at a time. */
+    private val validation = Mutex()
 
     init {
         // Hosted sessions get the spec §4 tiers from the lifecycle; it ignores tokens it does not own.
@@ -111,28 +127,63 @@ class SignInController(
             _account.value = null
             return
         }
-        scope.launch(ioDispatcher) {
-            try {
-                val profile = authApi.fetchMe(restored.origin, restored.sessionToken, restored.pin)
-                val refreshed = restored.copy(
-                    userId = profile.id,
-                    username = profile.username,
-                    displayName = profile.displayName,
-                    role = profile.role,
-                    orgId = profile.orgId,
-                )
-                if (_account.value == restored && refreshed != restored) {
-                    runCatching { saveSession(refreshed) }
-                    _account.value = refreshed
-                }
-            } catch (e: AuthApiException) {
-                if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
+        // One check at a time, each starting from the account the previous one left: overlapping
+        // checks could publish "ordinary" while a later "keyring" answer missed the session.
+        scope.launch(ioDispatcher) { validation.withLock { validateNow() } }
+    }
+
+    private fun validateNow() {
+        val restored = _account.value ?: return
+        if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring || restored.sessionToken.isBlank()) return
+        // Re-checked at every start: a server that now requires keyring takes the session to the
+        // lifecycle, and once keyring, an origin never goes back (KeyringClassifier).
+        var current = restored
+        when (advertisesKeyring(current.origin, current.pin)) {
+            ServerMode.KEYRING -> {
+                if (_account.value == restored) hosted?.adopt(current.copy(hostedKeyring = true))
+                return
+            }
+            ServerMode.DENIED -> {
+                if (_account.value == restored) {
                     runCatching { clearSession() }
                     _account.value = null
                 }
-            } catch (_: Exception) {
-                // Preserve restored session on offline or transient server errors.
+                return
             }
+            ServerMode.ORDINARY -> current = current.copy(keyringClassified = true)
+            ServerMode.UNKNOWN -> Unit
+        }
+        try {
+            val profile = authApi.fetchMe(restored.origin, restored.sessionToken, restored.pin)
+            val refreshed = current.copy(
+                userId = profile.id,
+                username = profile.username,
+                displayName = profile.displayName,
+                role = profile.role,
+                orgId = profile.orgId,
+            )
+            if (_account.value == restored && refreshed != restored) {
+                runCatching { saveSession(refreshed) }
+                _account.value = refreshed
+            }
+        } catch (e: AuthApiException) {
+            if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
+                runCatching { clearSession() }
+                _account.value = null
+            } else {
+                keepClassification(restored, current)
+            }
+        } catch (_: Exception) {
+            // Preserve restored session on offline or transient server errors.
+            keepClassification(restored, current)
+        }
+    }
+
+    /** A profile outage must not undo a classification that succeeded. */
+    private fun keepClassification(restored: StoredAccount, classified: StoredAccount) {
+        if (classified != restored && _account.value == restored) {
+            runCatching { saveSession(classified) }
+            _account.value = classified
         }
     }
 
@@ -330,8 +381,17 @@ class SignInController(
     }
 
     private fun commitSession(session: SignedInSession) {
-        val hostedKeyring = session.paired && isHostedKeyringOrigin(session.origin)
-        val unverifiedBuild = hostedKeyring && !isAppLinkVerified(session.origin)
+        val pinned = session.paired && isHostedKeyringOrigin(session.origin)
+        // Pairing can reach any server: one advertising keyring mode is a keyring account too.
+        val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(session.origin, session.pin)
+        if (mode == ServerMode.DENIED) {
+            // Denied only after the server minted a session: revoke it and drop the cached token.
+            pendingPairing = null
+            runCatching { authApi.logout(session.origin, session.sessionToken, session.pin) }
+            throw DeniedOriginException()
+        }
+        val hostedKeyring = mode == ServerMode.KEYRING
+        val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val stored = StoredAccount(
             origin = session.origin,
             pin = session.pin,
@@ -346,6 +406,7 @@ class SignInController(
             hostedKeyring = hostedKeyring,
             keyringUnverifiedBuild = unverifiedBuild,
             keyringState = if (unverifiedBuild) "locked" else session.user.keyringState.orEmpty(),
+            keyringClassified = mode != ServerMode.UNKNOWN,
         )
         _pendingMfa.value = null
         _awaitingSsoPair.value = false

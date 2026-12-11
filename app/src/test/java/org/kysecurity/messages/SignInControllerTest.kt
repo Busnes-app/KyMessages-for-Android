@@ -8,6 +8,7 @@ import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -59,6 +60,32 @@ class SignInControllerTest {
     @Volatile
     private var callStateStatus = 200
     @Volatile
+    private var settingsKeyring = false
+    @Volatile
+    private var settingsAppUrl: String? = null
+    @Volatile
+    private var settingsDown = false
+    @Volatile
+    private var settingsEntered: CountDownLatch? = null
+    @Volatile
+    private var settingsRelease: CountDownLatch? = null
+    /** Per-call hooks for /api/settings: [settingsGate] runs first, [settingsModeFor] picks the answer. */
+    private val settingsCalls = AtomicInteger(0)
+    private val logoutCalls = AtomicInteger(0)
+    @Volatile
+    private var settingsGate: ((Int) -> Unit)? = null
+    @Volatile
+    private var settingsModeFor: ((Int) -> Boolean)? = null
+
+    /** The device's memory of keyring origins, shared across "restarts" within one test. */
+    private val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
+        val seen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        override fun isKeyring(origin: String) = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin) in seen
+        override fun remember(origin: String) {
+            seen += org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
+        }
+    }
+    @Volatile
     private var callStateBody = """{"call":null,"sfu_available":false,"ice_servers":[]}"""
 
     @Before
@@ -105,7 +132,30 @@ class SignInControllerTest {
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
+        server.createContext("/api/settings") { ex ->
+            settingsEntered?.countDown()
+            settingsRelease?.await(5, TimeUnit.SECONDS)
+            val call = settingsCalls.incrementAndGet()
+            settingsGate?.invoke(call)
+            val settingsKeyring = settingsModeFor?.invoke(call) ?: settingsKeyring
+            if (settingsDown) {
+                val err = """{"error":"down"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(503, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
+            val body = (
+                if (settingsKeyring) {
+                    """{"app_name":"Custom","app_url":"${settingsAppUrl ?: origin}","sign_in_mode":"hosted","sso_enabled":true,"keyring":{"issuer":"https://id.custom.example","client_id":"kymessages","redirect_uri":"x"}}"""
+                } else {
+                    """{"app_name":"Self","app_url":"${settingsAppUrl ?: origin}","sign_in_mode":"password","sso_enabled":false}"""
+                }
+                ).toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
         server.createContext("/api/auth/logout") { ex ->
+            logoutCalls.incrementAndGet()
             val body = """{"logged_out":true}""".toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
@@ -291,6 +341,7 @@ class SignInControllerTest {
             orgId = "",
             sessionToken = "valid-tok",
             deviceName = "TestPhone",
+            keyringClassified = true,
         )
         var persisted: StoredAccount? = stored
         val controller = SignInController(
@@ -427,5 +478,455 @@ class SignInControllerTest {
         runCatching { HttpChatServerClient(api, origin, "tok-self").listRooms() }
         assertEquals("tok-self", controller.account.value?.sessionToken)
         assertEquals(0, clears.get())
+    }
+
+    /** The classifier the app wires in, over the real settings route and a persistent memory. */
+    private fun classifier(api: AuthApi): (String, String?) -> org.kysecurity.messages.keyring.ServerMode =
+        org.kysecurity.messages.keyring.KeyringClassifier({ o, p -> api.fetchSettings(o, p) }, keyringOrigins, stagingEnabled = false)::classify
+
+    /** One app start: a controller restoring [restored]; returns what the lifecycle was handed. */
+    private fun start(api: AuthApi, restored: StoredAccount): Pair<SignInController, RecordingOwner> {
+        val owner = RecordingOwner()
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { restored },
+            saveSession = {},
+            clearSession = {},
+            hosted = owner,
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        return controller to owner
+    }
+
+    @Test
+    fun keyringOnceSeenNeverDowngrades() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsKeyring = true
+        assertEquals(1, start(api, account("tok-a", hosted = false)).second.adopted.size)
+
+        // The server now says "not keyring", even for a session already marked classified.
+        settingsKeyring = false
+        val (_, owner) = start(api, account("tok-b", hosted = false).copy(keyringClassified = true))
+        assertEquals("a downgrade is ignored: still keyring", 1, owner.adopted.size)
+    }
+
+    @Test
+    fun anOrdinarySessionIsRelockedWhenTheServerLaterRequiresKeyring() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsKeyring = false
+        val (first, firstOwner) = start(api, account("tok-a", hosted = false))
+        assertTrue(first.account.value!!.keyringClassified)
+        assertTrue(firstOwner.adopted.isEmpty())
+
+        // Next start: the same classified session, but the server now advertises keyring mode.
+        settingsKeyring = true
+        val (_, owner) = start(api, first.account.value!!)
+        assertTrue("re-checked at start and handed to the lifecycle", owner.adopted.single().hostedKeyring)
+    }
+
+    @Test
+    fun aRestoredClassifiedSessionOpensNothingUntilThisStartsCheckSucceeds() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsKeyring = false
+        settingsEntered = CountDownLatch(1)
+        settingsRelease = CountDownLatch(1)
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { account("tok-a", hosted = false).copy(keyringClassified = true) },
+                saveSession = {},
+                clearSession = {},
+                hosted = RecordingOwner(),
+                advertisesKeyring = classifier(api),
+                ioDispatcher = Dispatchers.IO,
+                scope = ioScope,
+            )
+            assertFalse("the stored flag is not trusted before this start's check", controller.account.value!!.keyringClassified)
+            assertTrue(settingsEntered!!.await(5, TimeUnit.SECONDS))
+            assertFalse("still closed while the check is slow", controller.account.value!!.keyringClassified)
+            settingsRelease!!.countDown()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (controller.account.value?.keyringClassified != true && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            assertTrue("open once the check succeeds", controller.account.value!!.keyringClassified)
+        } finally {
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aRestoredClassifiedSessionStaysClosedWhenSettingsAreDown() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsDown = true
+        val (controller, owner) = start(api, account("tok-a", hosted = false).copy(keyringClassified = true))
+        assertFalse(controller.account.value!!.keyringClassified)
+        assertTrue(owner.adopted.isEmpty())
+    }
+
+    @Test
+    fun aSettingsAnswerForAnotherOriginIsIgnored() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        settingsKeyring = false
+        settingsAppUrl = "https://elsewhere.example"
+        val (controller, owner) = start(api, account("tok-a", hosted = false))
+        assertFalse("not classified from a foreign answer", controller.account.value!!.keyringClassified)
+        assertTrue(owner.adopted.isEmpty())
+    }
+
+    @Test
+    fun qrPairedCustomServerAdvertisingKeyringIsHandedToTheLifecycle() {
+        settingsKeyring = true
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = owner,
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        controller.pairDevice(PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        assertEquals("never saved as an ordinary session", 0, writes.get())
+        assertNull(controller.account.value)
+        assertTrue(owner.adopted.single().hostedKeyring)
+    }
+
+    /**
+     * A staging build's classifier, fresh memory, seeing the session's server as production. The
+     * loopback test server stands in for production and would answer "ordinary".
+     */
+    private fun stagingClassifierSeeingProduction(api: AuthApi, fetches: AtomicInteger): (String, String?) -> org.kysecurity.messages.keyring.ServerMode {
+        val staging = org.kysecurity.messages.keyring.KeyringClassifier(
+            { o, p -> fetches.incrementAndGet(); api.fetchSettings(o, p) }, keyringOrigins, stagingEnabled = true,
+        )
+        return { _, pin -> staging.classify(org.kysecurity.messages.core.keyring.KeyringOriginPolicy.PROD_CHAT_ORIGIN, pin) }
+    }
+
+    @Test
+    fun stagingQrPairingToProductionIsRejected() {
+        settingsKeyring = false
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        val fetches = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = owner,
+            advertisesKeyring = stagingClassifierSeeingProduction(api, fetches),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        val payload = PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef")
+        controller.pairDevice(payload, deviceName = "TestPhone")
+        assertEquals("nothing saved", 0, writes.get())
+        assertNull("nothing published, so no ordinary engine can open", controller.account.value)
+        assertTrue("nothing handed to the lifecycle", owner.adopted.isEmpty())
+        assertEquals("This build can't sign in to that server.", controller.error.value)
+        assertEquals("production's settings are never fetched", 0, fetches.get())
+        assertTrue(keyringOrigins.seen.isEmpty())
+        assertEquals("the session minted before the denial is revoked", 1, logoutCalls.get())
+
+        // The minted token is not cached for a retry: retrying asks the server again.
+        controller.pairDevice(payload, deviceName = "TestPhone")
+        assertEquals(2, verifyCalls.get())
+        assertEquals(0, writes.get())
+    }
+
+    @Test
+    fun aDeniedOriginIsNeverContactedOnAnySignInPath() {
+        val denied = "http://localhost:${server.address.port}"
+        val secret = "0123456789abcdef0123456789abcdef0123456789abcdef"
+        val loginCalls = AtomicInteger(0)
+        val mfaCalls = AtomicInteger(0)
+        val reviewCalls = AtomicInteger(0)
+        fun respond(ex: com.sun.net.httpserver.HttpExchange, code: Int, text: String) {
+            val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(code, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/auth/login") { ex ->
+            loginCalls.incrementAndGet()
+            respond(ex, 200, """{"mfa_required":true,"mfa_token":"m-1"}""")
+        }
+        server.createContext("/api/auth/mfa/totp") { ex ->
+            mfaCalls.incrementAndGet()
+            respond(ex, 401, """{"error":"no"}""")
+        }
+        // The review service is allowed; the server it pairs with is denied.
+        server.createContext("/review/pair") { ex ->
+            reviewCalls.incrementAndGet()
+            val qr = JSONObject().put("action", "ky_pair").put("app_url", denied).put("secret", secret)
+            respond(ex, 200, JSONObject().put("origin", denied).put("payload", qr.toString()).toString())
+        }
+        val denyMfaServer = java.util.concurrent.atomic.AtomicBoolean(false)
+        val api = AuthApi(
+            tls = Tls { _, _ -> },
+            allowLoopbackHttp = true,
+            deniesOrigin = { o ->
+                val n = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(o)
+                n == denied || (denyMfaServer.get() && n == origin)
+            },
+        )
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = owner,
+            reviewPairUrl = "$origin/review/pair",
+            reviewAppOrigin = denied,
+            allowLoopbackReviewHttp = true,
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        val deniedMessage = "This build can't sign in to that server."
+        val reached = linkedMapOf<String, Int>()
+        val errors = linkedMapOf<String, String?>()
+
+        controller.pairDevice(PairPayload(origin = denied, secret = secret), deviceName = "TestPhone")
+        reached["QR pair verify"] = verifyCalls.get()
+        errors["QR"] = controller.error.value
+
+        controller.signInWithPassword(denied, "alice", "pw".toCharArray())
+        reached["password settings+login"] = settingsCalls.get() + loginCalls.get()
+        errors["password"] = controller.error.value
+
+        val verifiesBefore = verifyCalls.get()
+        controller.submitManualPairing("KR-7F3A9-2K4M8-5N6P7-8Q9R2", "TestPhone")
+        assertEquals("review: the (allowed) review service answered", 1, reviewCalls.get())
+        reached["review-code pair verify"] = verifyCalls.get() - verifiesBefore
+        errors["review-code"] = controller.error.value
+
+        // MFA: the challenge came from a server that is denied by the time the code is sent.
+        controller.signOut()
+        controller.signInWithPassword(origin, "alice", "pw".toCharArray())
+        assertNotNull(controller.pendingMfa.value)
+        denyMfaServer.set(true)
+        controller.submitMfa("123456", isRecoveryCode = false)
+        reached["MFA verify"] = mfaCalls.get()
+        errors["MFA"] = controller.error.value
+
+        assertEquals("no denied endpoint is reached", reached.mapValues { 0 }, reached)
+        assertEquals(errors.mapValues { deniedMessage }, errors)
+        assertEquals(0, writes.get())
+        assertNull(controller.account.value)
+        assertTrue(owner.adopted.isEmpty())
+    }
+
+    @Test
+    fun aTrailingDotProductionOriginIsNeverContactedFromStaging() {
+        val prodDot = "https://chat.krotri.app."
+        val secret = "0123456789abcdef0123456789abcdef0123456789abcdef"
+        server.createContext("/review/pair") { ex ->
+            val qr = JSONObject().put("action", "ky_pair").put("app_url", prodDot).put("secret", secret)
+            val body = JSONObject().put("origin", prodDot).put("payload", qr.toString()).toString().toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        // Every HTTPS connection passes TLS setup first: count attempts and refuse them, so
+        // production is never really contacted even when the guard fails.
+        val tlsAttempts = AtomicInteger(0)
+        val api = AuthApi(
+            tls = Tls { _, _ ->
+                tlsAttempts.incrementAndGet()
+                throw java.io.IOException("test: production would have been contacted")
+            },
+            allowLoopbackHttp = true,
+            deniesOrigin = { org.kysecurity.messages.core.keyring.KeyringOriginPolicy.isProductionOriginBlockedInStaging(it, true) },
+        )
+        val writes = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = RecordingOwner(),
+            reviewPairUrl = "$origin/review/pair",
+            reviewAppOrigin = prodDot,
+            allowLoopbackReviewHttp = true,
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        val errors = linkedMapOf<String, String?>()
+        controller.pairDevice(PairPayload(origin = prodDot, secret = secret), deviceName = "TestPhone")
+        errors["QR"] = controller.error.value
+        controller.signInWithPassword(prodDot, "alice", "pw".toCharArray())
+        errors["password"] = controller.error.value
+        controller.submitManualPairing("KR-7F3A9-2K4M8-5N6P7-8Q9R2", "TestPhone")
+        errors["review-code"] = controller.error.value
+        // MFA carries only the origin a login returned, which went through the same check.
+
+        assertEquals("production never contacted", 0, tlsAttempts.get())
+        assertEquals(errors.mapValues { "This build can't sign in to that server." }, errors)
+        assertEquals(0, writes.get())
+    }
+
+    @Test
+    fun aStagingBuildNeverOpensAProductionUrlAServerReturns() {
+        val prod = "https://id.krotri.app./authorize?client_id=x"
+        fun respond(ex: com.sun.net.httpserver.HttpExchange, text: String) {
+            val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/sso/kyidentity/login") { ex -> respond(ex, JSONObject().put("authorization_url", prod).toString()) }
+        server.createContext("/api/sso/kyidentity/native/start") { ex ->
+            respond(ex, JSONObject().put("authorize_url", prod).put("state", "s").toString())
+        }
+        val policy = org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+        val staging = AuthApi(
+            tls = Tls { _, _ -> },
+            allowLoopbackHttp = true,
+            deniesOrigin = { policy.isProductionOriginBlockedInStaging(it, true) },
+        )
+        // A custom server hands a staging build a production sign-in URL (trailing-dot spelling).
+        val sso = runCatching { staging.startEmailSso(origin, "a@example.test") }.exceptionOrNull()
+        assertTrue("SSO: $sso", sso is org.kysecurity.messages.core.DeniedOriginException)
+        val pk = "A".repeat(org.kysecurity.messages.core.keyring.KeyringProtocol.XWING_PK_B64_LEN)
+        val native = runCatching { staging.startNativeKeyringSignIn(origin, pk, "challenge") }.exceptionOrNull()
+        assertTrue("native: $native", native is org.kysecurity.messages.core.DeniedOriginException)
+
+        // The gate every browser and Custom Tabs launch goes through.
+        assertNull(policy.browserUrlFor(prod, stagingEnabled = true))
+        assertNull(policy.browserUrlFor("https://CHAT.KROTRI.APP:443/x", stagingEnabled = true))
+        assertNull(policy.browserUrlFor("http://chat.example.test/", stagingEnabled = true))
+        assertEquals("https://id.krotri.app/authorize?client_id=x", policy.browserUrlFor(prod, stagingEnabled = false))
+        assertEquals("https://chat.example.test/p?q=1#f", policy.browserUrlFor("https://Chat.Example.Test./p?q=1#f", stagingEnabled = true))
+    }
+
+    @Test
+    fun aDeniedRestoredSessionIsClearedNotOpened() {
+        settingsKeyring = false
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val owner = RecordingOwner()
+        val clears = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { account("tok-a", hosted = false).copy(keyringClassified = true) },
+            saveSession = {},
+            clearSession = { clears.incrementAndGet() },
+            hosted = owner,
+            advertisesKeyring = stagingClassifierSeeingProduction(api, AtomicInteger(0)),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        controller.validateRestoredSession()
+        assertNull(controller.account.value)
+        assertEquals(1, clears.get())
+        assertTrue(owner.adopted.isEmpty())
+    }
+
+    @Test
+    fun overlappingChecksNeverLeaveAKeyringSessionOrdinary() {
+        val entered = List(2) { CountDownLatch(1) }
+        val release = List(2) { CountDownLatch(1) }
+        settingsGate = { n ->
+            entered.getOrNull(n - 1)?.countDown()
+            release.getOrNull(n - 1)?.await(5, TimeUnit.SECONDS)
+        }
+        // The server's answers alternate: "ordinary", then "keyring".
+        settingsModeFor = { n -> n % 2 == 0 }
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val owner = RecordingOwner()
+        try {
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { account("tok-a", hosted = false) },
+                saveSession = {},
+                clearSession = {},
+                hosted = owner,
+                advertisesKeyring = classifier(api),
+                ioDispatcher = Dispatchers.IO,
+                scope = ioScope,
+            )
+            assertTrue("the startup check is asking", entered[0].await(5, TimeUnit.SECONDS))
+            controller.validateRestoredSession() // the UI asks too, while the startup check is open
+
+            release[0].countDown() // startup check: "ordinary", so an engine may open
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (controller.account.value?.keyringClassified != true && System.nanoTime() < deadline) Thread.sleep(10)
+            assertTrue(controller.account.value!!.keyringClassified)
+
+            release[1].countDown() // the next answer: "keyring"
+            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) Thread.sleep(10)
+            assertEquals("the keyring answer takes the session to the lifecycle", 1, owner.adopted.size)
+            assertTrue(owner.adopted.single().hostedKeyring)
+        } finally {
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun restoredUnclassifiedSessionsAreClassifiedByTheServersSettings() {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+
+        // A keyring server: the lifecycle takes it, the controller never saves it as ordinary.
+        settingsKeyring = true
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        SignInController(
+            authApi = api,
+            loadSession = { account("tok-old", hosted = false) },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = owner,
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertTrue(owner.adopted.single().hostedKeyring)
+        assertEquals(0, writes.get())
+
+        // A self-hosted server, on a device that has never seen this origin in keyring mode:
+        // marked classified, so it may open an engine from now on.
+        keyringOrigins.seen.clear()
+        settingsKeyring = false
+        var saved: StoredAccount? = null
+        val selfHosted = SignInController(
+            authApi = api,
+            loadSession = { account("tok-self", hosted = false) },
+            saveSession = { saved = it },
+            clearSession = {},
+            hosted = RecordingOwner(),
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertTrue(selfHosted.account.value!!.keyringClassified)
+        assertTrue(saved!!.keyringClassified)
+    }
+
+    @Test
+    fun classificationSurvivesAProfileOutage() {
+        // Settings say self-hosted, but /api/auth/me answers 503: keep the classification anyway.
+        settingsKeyring = false
+        failMeCallsRemaining.set(1)
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        var saved: StoredAccount? = null
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { account("tok-self", hosted = false) },
+            saveSession = { saved = it },
+            clearSession = {},
+            hosted = RecordingOwner(),
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        assertTrue("classified despite the profile outage", controller.account.value!!.keyringClassified)
+        assertTrue(saved!!.keyringClassified)
+        assertEquals("tok-self", controller.account.value!!.sessionToken)
     }
 }

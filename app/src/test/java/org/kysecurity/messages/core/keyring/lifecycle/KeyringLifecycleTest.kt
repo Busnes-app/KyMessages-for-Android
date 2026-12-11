@@ -440,6 +440,56 @@ class KeyringLifecycleTest {
         assertTrue(lc.state.value is KeyringUiState.Locked)
     }
 
+    @Test
+    fun customKeyringServerSessionStaysLockedWithAClearMessage() = runTest {
+        // A QR-paired custom server advertising keyring mode: this build can't take its callback.
+        val custom = Fx.session("tok-c").copy(origin = "https://chat.custom.example", account = null)
+        val lc = lifecycle(restored = custom)
+        lc.unlock()
+        advanceUntilIdle()
+        val locked = lc.state.value as KeyringUiState.Locked
+        assertEquals(KeyringLifecycle.UNSUPPORTED_SERVER, locked.reason)
+        assertFalse(locked.allowRetry)
+        assertEquals(0, app.publishCount)
+        assertEquals(0, app.verifyCalls)
+    }
+
+    @Test
+    fun callbackWhoseCleanupFailsStillWipesTheSeed() = runTest {
+        // The flow comes from disk after a restart, so the test can see the copy the lifecycle owns.
+        val beforeDeath = lifecycle()
+        assertTrue(beforeDeath.beginSignIn(request()))
+        advanceUntilIdle()
+        val lc = lifecycle()
+        vault.clearPendingError = java.io.IOException("disk gone")
+        val verdict = lc.deliverCallback(server.callback())
+        advanceUntilIdle()
+        assertFalse(verdict.await())
+        val owned = vault.loadedFlows.last()
+        assertTrue("the seed is wiped even though the clear failed", owned.seed.all { it == 0.toByte() })
+
+        // Its copy is still on disk. Even once the disk recovers, this process never loads it again.
+        vault.clearPendingError = null
+        assertNotNull(vault.pending)
+        val tokens = server.tokenCount
+        assertFalse(lc.deliverCallback(server.callback()).also { advanceUntilIdle() }.await())
+        assertEquals("no second exchange from the abandoned flow", tokens, server.tokenCount)
+    }
+
+    @Test
+    fun linkHandlingDisabledKeepsTheRequestedFreshness() = runTest {
+        val lc = lifecycle()
+        assertTrue(lc.beginSignIn(request(fresh = true, preflight = AppLinkPreflightResult.LinkHandlingDisabled("chat.example.test", "pkg"))))
+        advanceUntilIdle()
+        val disabled = lc.state.value as KeyringUiState.LinkHandlingDisabled
+        assertTrue(disabled.fresh)
+
+        // The retry both screens offer passes it back.
+        assertTrue(lc.beginSignIn(request(origin = disabled.origin, advert = null, fresh = disabled.fresh, isRetry = true)))
+        advanceUntilIdle()
+        assertTrue(server.lastFresh)
+    }
+
     // ---- Every epoch bump leaves a retryable state ----
 
     @Test
