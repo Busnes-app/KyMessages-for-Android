@@ -59,11 +59,11 @@ object KeyringOriginPolicy {
         val trimmed = origin.trim()
         val uri = runCatching { URI(trimmed) }.getOrNull()
         val scheme = uri?.scheme?.lowercase()
-        val host = uri?.host?.let(PairPayload::canonicalHost)
+        val (host, rawPort) = uri?.let(PairPayload::hostPort) ?: (null to -1)
         if (scheme == null || host == null) return trimmed.trimEnd('/').lowercase()
         val port = when {
-            uri.port == -1 || (scheme == "https" && uri.port == 443) || (scheme == "http" && uri.port == 80) -> ""
-            else -> ":${uri.port}"
+            rawPort == -1 || (scheme == "https" && rawPort == 443) || (scheme == "http" && rawPort == 80) -> ""
+            else -> ":$rawPort"
         }
         return "$scheme://$host$port"
     }
@@ -145,7 +145,7 @@ object KeyringOriginPolicy {
         advert?.clientId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLIENT_ID
 
     fun hostOf(origin: String): String? = try {
-        URI(origin.trim()).host?.let(PairPayload::canonicalHost)
+        PairPayload.hostPort(URI(origin.trim()))?.first
     } catch (_: Exception) {
         null
     }

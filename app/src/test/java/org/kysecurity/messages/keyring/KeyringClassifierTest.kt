@@ -119,4 +119,15 @@ class KeyringClassifierTest {
             assertEquals(bad, null, parse(bad, false))
         }
     }
+
+    @Test
+    fun privateDnsNamesWithANumericLastLabelAreAccepted() {
+        val parse = org.kysecurity.messages.core.PairPayload::parseOrigin
+        assertEquals("https://chat.123", parse("https://chat.123", false))
+        assertEquals("https://chat.0x1", parse("https://CHAT.0x1.", false))
+        assertEquals("https://10.0.0.7", parse("https://10.0.0.7", false))
+        for (ip in listOf("https://127.1", "https://0x7f.0.0.1", "https://0177.0.0.1", "https://2130706433", "https://1.2.3.4.5")) {
+            assertEquals(ip, null, parse(ip, false))
+        }
+    }
 }

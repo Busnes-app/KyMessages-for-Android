@@ -114,17 +114,33 @@ data class PairPayload(
             val withScheme = if ("://" in trimmed) trimmed else "https://$trimmed"
             val uri = parseUri(withScheme) ?: return null
             val scheme = uri.scheme?.lowercase() ?: return null
-            val host = canonicalHost(uri.host ?: return null) ?: return null
-            if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
+            val (host, port) = hostPort(uri) ?: return null
+            if (uri.rawQuery != null || uri.rawFragment != null) return null
             if (uri.rawPath.orEmpty() !in setOf("", "/")) return null
-            if (uri.port != -1 && uri.port !in 1..65535) return null
             val allowedScheme = when (scheme) {
                 "https" -> true
                 "http" -> allowLoopbackHttp && host in LOOPBACK_HOSTS
                 else -> false
             }
             if (!allowedScheme) return null
-            return "$scheme://$host" + if (uri.port == -1) "" else ":${uri.port}"
+            return "$scheme://$host" + if (port == -1) "" else ":$port"
+        }
+
+        /**
+         * The URI's host in [canonicalHost] form and its port (-1 if none), or null if it has user
+         * info, an invalid port or a host that fails [canonicalHost]. Java's URI leaves the host
+         * null for valid private names such as `chat.123`, so the raw authority is read then.
+         */
+        fun hostPort(uri: URI): Pair<String, Int>? {
+            if (uri.rawUserInfo != null) return null
+            if (uri.host != null) {
+                if (uri.port != -1 && uri.port !in 1..65535) return null
+                return canonicalHost(uri.host)?.let { it to uri.port }
+            }
+            val m = AUTHORITY.matchEntire(uri.rawAuthority ?: return null) ?: return null
+            val port = m.groupValues[2].ifEmpty { null }?.toInt() ?: -1
+            if (port != -1 && port !in 1..65535) return null
+            return canonicalHost(m.groupValues[1])?.let { it to port }
         }
 
         /** Validates an SSO authorization redirect URL returned by the server. */
@@ -133,15 +149,16 @@ data class PairPayload(
             if (trimmed.isEmpty() || trimmed.length > 4096) return null
             val uri = parseUri(trimmed) ?: return null
             val scheme = uri.scheme?.lowercase() ?: return null
-            val host = uri.host?.lowercase() ?: return null
-            if (uri.rawUserInfo != null) return null
+            val (host, port) = hostPort(uri) ?: return null
             val allowedScheme = when (scheme) {
                 "https" -> true
                 "http" -> allowLoopbackHttp && host in LOOPBACK_HOSTS
                 else -> false
             }
             if (!allowedScheme) return null
-            return trimmed
+            // Rebuilt around the canonical host, so what is checked is exactly what is opened.
+            return "$scheme://$host" + (if (port == -1) "" else ":$port") + uri.rawPath.orEmpty() +
+                (uri.rawQuery?.let { "?$it" } ?: "") + (uri.rawFragment?.let { "#$it" } ?: "")
         }
 
         /**
@@ -155,8 +172,9 @@ data class PairPayload(
             if (host.startsWith("[") && host.endsWith("]")) return canonicalIpv6(host.substring(1, host.length - 1))?.let { "[$it]" }
             val labels = host.split('.')
             if (labels.any { !DNS_LABEL.matches(it) }) return null
-            // DNS has no numeric top-level labels: this is an IPv4 literal, allowed only as a dotted quad.
-            if (labels.last().all(Char::isDigit) || labels.last().startsWith("0x")) return host.takeIf { IPV4.matches(it) }
+            // A host made only of number-like labels is an IPv4 literal to the resolver (127.1,
+            // 0x7f.0.0.1, 2130706433): allowed only as a canonical dotted quad.
+            if (labels.all { IP_PART.matches(it) }) return host.takeIf { IPV4.matches(it) }
             return host
         }
 
@@ -189,6 +207,8 @@ data class PairPayload(
         private val DNS_LABEL = Regex("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
         private val IPV4 = Regex("(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(\\.(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}")
         private val IPV6_CHARS = Regex("[0-9a-f:]+")
+        private val IP_PART = Regex("[0-9]+|0x[0-9a-f]*")
+        private val AUTHORITY = Regex("([^:@\\[\\]]+|\\[[0-9A-Fa-f:]+\\])(?::([0-9]{0,5}))?")
 
         private fun parseUri(text: String): URI? = try {
             URI(text)
