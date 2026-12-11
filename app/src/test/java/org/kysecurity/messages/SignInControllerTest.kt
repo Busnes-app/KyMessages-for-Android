@@ -71,6 +71,7 @@ class SignInControllerTest {
     private var settingsRelease: CountDownLatch? = null
     /** Per-call hooks for /api/settings: [settingsGate] runs first, [settingsModeFor] picks the answer. */
     private val settingsCalls = AtomicInteger(0)
+    private val logoutCalls = AtomicInteger(0)
     @Volatile
     private var settingsGate: ((Int) -> Unit)? = null
     @Volatile
@@ -154,6 +155,7 @@ class SignInControllerTest {
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/auth/logout") { ex ->
+            logoutCalls.incrementAndGet()
             val body = """{"logged_out":true}""".toByteArray(StandardCharsets.UTF_8)
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
@@ -623,13 +625,103 @@ class SignInControllerTest {
             ioDispatcher = Dispatchers.Unconfined,
             scope = scope,
         )
-        controller.pairDevice(PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        val payload = PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef")
+        controller.pairDevice(payload, deviceName = "TestPhone")
         assertEquals("nothing saved", 0, writes.get())
         assertNull("nothing published, so no ordinary engine can open", controller.account.value)
         assertTrue("nothing handed to the lifecycle", owner.adopted.isEmpty())
         assertEquals("This build can't sign in to that server.", controller.error.value)
         assertEquals("production's settings are never fetched", 0, fetches.get())
         assertTrue(keyringOrigins.seen.isEmpty())
+        assertEquals("the session minted before the denial is revoked", 1, logoutCalls.get())
+
+        // The minted token is not cached for a retry: retrying asks the server again.
+        controller.pairDevice(payload, deviceName = "TestPhone")
+        assertEquals(2, verifyCalls.get())
+        assertEquals(0, writes.get())
+    }
+
+    @Test
+    fun aDeniedOriginIsNeverContactedOnAnySignInPath() {
+        val denied = "http://localhost:${server.address.port}"
+        val secret = "0123456789abcdef0123456789abcdef0123456789abcdef"
+        val loginCalls = AtomicInteger(0)
+        val mfaCalls = AtomicInteger(0)
+        val reviewCalls = AtomicInteger(0)
+        fun respond(ex: com.sun.net.httpserver.HttpExchange, code: Int, text: String) {
+            val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(code, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/auth/login") { ex ->
+            loginCalls.incrementAndGet()
+            respond(ex, 200, """{"mfa_required":true,"mfa_token":"m-1"}""")
+        }
+        server.createContext("/api/auth/mfa/totp") { ex ->
+            mfaCalls.incrementAndGet()
+            respond(ex, 401, """{"error":"no"}""")
+        }
+        // The review service is allowed; the server it pairs with is denied.
+        server.createContext("/review/pair") { ex ->
+            reviewCalls.incrementAndGet()
+            val qr = JSONObject().put("action", "ky_pair").put("app_url", denied).put("secret", secret)
+            respond(ex, 200, JSONObject().put("origin", denied).put("payload", qr.toString()).toString())
+        }
+        val denyMfaServer = java.util.concurrent.atomic.AtomicBoolean(false)
+        val api = AuthApi(
+            tls = Tls { _, _ -> },
+            allowLoopbackHttp = true,
+            deniesOrigin = { o ->
+                val n = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(o)
+                n == denied || (denyMfaServer.get() && n == origin)
+            },
+        )
+        val owner = RecordingOwner()
+        val writes = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = { writes.incrementAndGet() },
+            clearSession = {},
+            hosted = owner,
+            reviewPairUrl = "$origin/review/pair",
+            reviewAppOrigin = denied,
+            allowLoopbackReviewHttp = true,
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+        )
+        val deniedMessage = "This build can't sign in to that server."
+        val reached = linkedMapOf<String, Int>()
+        val errors = linkedMapOf<String, String?>()
+
+        controller.pairDevice(PairPayload(origin = denied, secret = secret), deviceName = "TestPhone")
+        reached["QR pair verify"] = verifyCalls.get()
+        errors["QR"] = controller.error.value
+
+        controller.signInWithPassword(denied, "alice", "pw".toCharArray())
+        reached["password settings+login"] = settingsCalls.get() + loginCalls.get()
+        errors["password"] = controller.error.value
+
+        val verifiesBefore = verifyCalls.get()
+        controller.submitManualPairing("KR-7F3A9-2K4M8-5N6P7-8Q9R2", "TestPhone")
+        assertEquals("review: the (allowed) review service answered", 1, reviewCalls.get())
+        reached["review-code pair verify"] = verifyCalls.get() - verifiesBefore
+        errors["review-code"] = controller.error.value
+
+        // MFA: the challenge came from a server that is denied by the time the code is sent.
+        controller.signOut()
+        controller.signInWithPassword(origin, "alice", "pw".toCharArray())
+        assertNotNull(controller.pendingMfa.value)
+        denyMfaServer.set(true)
+        controller.submitMfa("123456", isRecoveryCode = false)
+        reached["MFA verify"] = mfaCalls.get()
+        errors["MFA"] = controller.error.value
+
+        assertEquals("no denied endpoint is reached", reached.mapValues { 0 }, reached)
+        assertEquals(errors.mapValues { deniedMessage }, errors)
+        assertEquals(0, writes.get())
+        assertNull(controller.account.value)
+        assertTrue(owner.adopted.isEmpty())
     }
 
     @Test

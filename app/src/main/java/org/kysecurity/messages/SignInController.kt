@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.withLock
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.AuthenticatedRejection
+import org.kysecurity.messages.core.DeniedOriginException
 import org.kysecurity.messages.core.LoginOutcome
 import org.kysecurity.messages.core.ManualPairRejection
 import org.kysecurity.messages.core.ManualPairRoute
@@ -383,7 +384,12 @@ class SignInController(
         val pinned = session.paired && isHostedKeyringOrigin(session.origin)
         // Pairing can reach any server: one advertising keyring mode is a keyring account too.
         val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(session.origin, session.pin)
-        check(mode != ServerMode.DENIED) { "This build can't sign in to that server." }
+        if (mode == ServerMode.DENIED) {
+            // Denied only after the server minted a session: revoke it and drop the cached token.
+            pendingPairing = null
+            runCatching { authApi.logout(session.origin, session.sessionToken, session.pin) }
+            throw DeniedOriginException()
+        }
         val hostedKeyring = mode == ServerMode.KEYRING
         val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val stored = StoredAccount(

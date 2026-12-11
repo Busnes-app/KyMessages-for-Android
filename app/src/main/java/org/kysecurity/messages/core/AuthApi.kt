@@ -109,11 +109,16 @@ class AuthApiException(
  *
  * All production traffic passes through [tls] with redirects disabled and bounded reads.
  */
+/** A server this build may never contact, such as production from a staging build. */
+class DeniedOriginException : SecurityException("This build can't sign in to that server.")
+
 class AuthApi(
     private val tls: Tls,
     private val allowLoopbackHttp: Boolean = false,
     private val connectTimeoutMs: Int = 15_000,
     private val readTimeoutMs: Int = 15_000,
+    /** Checked before every request and every sign-in URL: a denied origin is never contacted. */
+    private val deniesOrigin: (String) -> Boolean = { false },
 ) {
     /**
      * Centralized observer invoked on authenticated `401`/`403` responses across all callers.
@@ -768,9 +773,12 @@ class AuthApi(
         )
     }
 
-    private fun requireOrigin(origin: String): String =
-        PairPayload.parseOrigin(origin, allowLoopbackHttp)
+    private fun requireOrigin(origin: String): String {
+        val valid = PairPayload.parseOrigin(origin, allowLoopbackHttp)
             ?: throw IllegalArgumentException("Enter a valid HTTPS server URL.")
+        if (deniesOrigin(valid)) throw DeniedOriginException()
+        return valid
+    }
 
     private data class HttpResponse(
         val code: Int,
@@ -827,6 +835,7 @@ class AuthApi(
         readTimeoutOverrideMs: Int?,
         notifyRejection: Boolean = true,
     ): HttpBytesResponse {
+        if (deniesOrigin(url)) throw DeniedOriginException()
         val parsedUri = URI(url)
         val conn = parsedUri.toURL().openConnection() as HttpURLConnection
         // Never answer from a cache: session state and server mode must come from the server now.
