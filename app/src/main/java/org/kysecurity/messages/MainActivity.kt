@@ -1088,8 +1088,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openExternalHttps(url: String): Boolean {
-        val uri = Uri.parse(url)
-        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) return false
+        // Every browser launch: HTTPS, canonical host, never a denied origin.
+        val uri = Uri.parse(KeyringOriginPolicy.browserUrlFor(url, BuildConfig.IS_STAGING) ?: return false)
         return try {
             startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
             true

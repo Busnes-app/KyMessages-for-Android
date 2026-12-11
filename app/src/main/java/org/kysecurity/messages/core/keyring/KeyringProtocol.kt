@@ -3,6 +3,7 @@ package org.kysecurity.messages.core.keyring
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.params.HKDFParameters
+import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.crypto.XWing
 import java.net.URI
 import java.net.URLDecoder
@@ -168,7 +169,7 @@ object KeyringProtocol {
         }
         val scheme = uri.scheme?.lowercase() ?: ""
         val issuerScheme = issuer.scheme?.lowercase() ?: ""
-        val allowedScheme = scheme == "https" || (allowLoopbackHttp && scheme == "http" && isLoopback(uri.host))
+        val allowedScheme = scheme == "https" || (allowLoopbackHttp && scheme == "http" && isLoopback(PairPayload.hostPort(uri)?.first))
         if (!allowedScheme || scheme != issuerScheme) {
             throw KeyringException(KeyringErrorCode.INVALID_AUTHORIZE_URL, "Authorize URL scheme rejected.")
         }
@@ -239,7 +240,7 @@ object KeyringProtocol {
             return CallbackParseResult.Ignored
         }
         val scheme = uri.scheme?.lowercase() ?: return CallbackParseResult.Ignored
-        val schemeOk = scheme == "https" || (allowLoopbackHttp && scheme == "http" && isLoopback(uri.host))
+        val schemeOk = scheme == "https" || (allowLoopbackHttp && scheme == "http" && isLoopback(PairPayload.hostPort(uri)?.first))
         if (!schemeOk) return CallbackParseResult.Ignored
         if (!uri.host.equals(expectedHost, ignoreCase = true)) return CallbackParseResult.Ignored
         if (uri.rawPath != expectedPath) return CallbackParseResult.Ignored
@@ -492,22 +493,21 @@ object KeyringProtocol {
     }
 
     private fun originEquals(a: URI, b: URI): Boolean {
-        val hostA = a.host?.lowercase() ?: return false
-        val hostB = b.host?.lowercase() ?: return false
-        val portA = effectivePort(a)
-        val portB = effectivePort(b)
-        return hostA == hostB && portA == portB
+        val (hostA, portA) = PairPayload.hostPort(a) ?: return false
+        val (hostB, portB) = PairPayload.hostPort(b) ?: return false
+        return hostA == hostB && effectivePort(a.scheme, portA) == effectivePort(b.scheme, portB)
     }
 
-    private fun effectivePort(uri: URI): Int = when {
-        uri.port != -1 -> uri.port
-        uri.scheme.equals("https", ignoreCase = true) -> 443
-        uri.scheme.equals("http", ignoreCase = true) -> 80
+    private fun effectivePort(scheme: String?, port: Int): Int = when {
+        port != -1 -> port
+        scheme.equals("https", ignoreCase = true) -> 443
+        scheme.equals("http", ignoreCase = true) -> 80
         else -> -1
     }
 
+    // Canonical hosts only (PairPayload.hostPort).
     private fun isLoopback(host: String?): Boolean =
-        host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        host == "127.0.0.1" || host == "localhost" || host == "[::1]"
 
     private fun parseQueryMulti(raw: String?): Map<String, List<String>> {
         if (raw.isNullOrEmpty()) return emptyMap()

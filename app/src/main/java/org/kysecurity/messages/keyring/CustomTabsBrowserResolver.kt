@@ -11,6 +11,7 @@ import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.core.keyring.AllowedBrowser
 import org.kysecurity.messages.core.keyring.BrowserAllowList
 import org.kysecurity.messages.core.keyring.BrowserSelection
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import java.security.MessageDigest
 
 /**
@@ -76,12 +77,13 @@ object CustomTabsBrowserResolver {
         if (!isPackageAllowedAndSupportsCustomTabs(context.packageManager, browser)) {
             return false
         }
+        val safe = KeyringOriginPolicy.browserUrlFor(url, BuildConfig.IS_STAGING) ?: return false
         return try {
             val customTabsIntent = CustomTabsIntent.Builder()
                 .setShowTitle(true)
                 .build()
             customTabsIntent.intent.setPackage(browser.packageName)
-            customTabsIntent.launchUrl(context, Uri.parse(url))
+            customTabsIntent.launchUrl(context, Uri.parse(safe))
             true
         } catch (_: Exception) {
             false

@@ -68,11 +68,19 @@ object KeyringOriginPolicy {
         return "$scheme://$host$port"
     }
 
+    /** By canonical host, whatever the scheme, port or path: origins, browser URLs and call URLs alike. */
     fun isProductionOriginBlockedInStaging(origin: String, stagingEnabled: Boolean): Boolean {
         if (!stagingEnabled) return false
-        val norm = normalizeOrigin(origin)
-        return norm == PROD_CHAT_ORIGIN || norm == PROD_ISSUER_ORIGIN
+        val host = hostOf(origin) ?: return false
+        return host == hostOf(PROD_CHAT_ORIGIN) || host == hostOf(PROD_ISSUER_ORIGIN)
     }
+
+    /**
+     * A server-supplied URL this build may open in a browser: HTTPS, rebuilt around its canonical
+     * host, and never a denied origin. Null otherwise.
+     */
+    fun browserUrlFor(url: String, stagingEnabled: Boolean): String? =
+        PairPayload.parseSafeBrowserUrl(url)?.takeUnless { isProductionOriginBlockedInStaging(it, stagingEnabled) }
 
     fun isPinnedHostedOrigin(origin: String, stagingEnabled: Boolean = false): Boolean {
         val norm = normalizeOrigin(origin)

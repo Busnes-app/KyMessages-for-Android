@@ -773,6 +773,39 @@ class SignInControllerTest {
     }
 
     @Test
+    fun aStagingBuildNeverOpensAProductionUrlAServerReturns() {
+        val prod = "https://id.krotri.app./authorize?client_id=x"
+        fun respond(ex: com.sun.net.httpserver.HttpExchange, text: String) {
+            val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/sso/kyidentity/login") { ex -> respond(ex, JSONObject().put("authorization_url", prod).toString()) }
+        server.createContext("/api/sso/kyidentity/native/start") { ex ->
+            respond(ex, JSONObject().put("authorize_url", prod).put("state", "s").toString())
+        }
+        val policy = org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+        val staging = AuthApi(
+            tls = Tls { _, _ -> },
+            allowLoopbackHttp = true,
+            deniesOrigin = { policy.isProductionOriginBlockedInStaging(it, true) },
+        )
+        // A custom server hands a staging build a production sign-in URL (trailing-dot spelling).
+        val sso = runCatching { staging.startEmailSso(origin, "a@example.test") }.exceptionOrNull()
+        assertTrue("SSO: $sso", sso is org.kysecurity.messages.core.DeniedOriginException)
+        val pk = "A".repeat(org.kysecurity.messages.core.keyring.KeyringProtocol.XWING_PK_B64_LEN)
+        val native = runCatching { staging.startNativeKeyringSignIn(origin, pk, "challenge") }.exceptionOrNull()
+        assertTrue("native: $native", native is org.kysecurity.messages.core.DeniedOriginException)
+
+        // The gate every browser and Custom Tabs launch goes through.
+        assertNull(policy.browserUrlFor(prod, stagingEnabled = true))
+        assertNull(policy.browserUrlFor("https://CHAT.KROTRI.APP:443/x", stagingEnabled = true))
+        assertNull(policy.browserUrlFor("http://chat.example.test/", stagingEnabled = true))
+        assertEquals("https://id.krotri.app/authorize?client_id=x", policy.browserUrlFor(prod, stagingEnabled = false))
+        assertEquals("https://chat.example.test/p?q=1#f", policy.browserUrlFor("https://Chat.Example.Test./p?q=1#f", stagingEnabled = true))
+    }
+
+    @Test
     fun aDeniedRestoredSessionIsClearedNotOpened() {
         settingsKeyring = false
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)

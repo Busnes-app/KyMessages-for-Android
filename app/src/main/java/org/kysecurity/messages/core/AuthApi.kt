@@ -250,8 +250,10 @@ class AuthApi(
         }
         val json = parseObject(resp.body, "Invalid SSO start response")
         val rawUrl = json.optString("authorization_url", "")
-        return PairPayload.parseSafeBrowserUrl(rawUrl, allowLoopbackHttp)
+        val url = PairPayload.parseSafeBrowserUrl(rawUrl, allowLoopbackHttp)
             ?: throw AuthApiException(resp.code, "Server returned an unsafe SSO redirect URL")
+        if (deniesOrigin(url)) throw DeniedOriginException()
+        return url
     }
 
     fun verifyPairing(payload: PairPayload, deviceName: String = "Android"): VerifiedPairing {
@@ -505,6 +507,7 @@ class AuthApi(
         if (authorizeUrl.isBlank() || state.isBlank()) {
             throw AuthApiException(502, "Incomplete native sign-in start response")
         }
+        if (deniesOrigin(authorizeUrl)) throw DeniedOriginException()
         return NativeKeyringStartResponse(authorizeUrl = authorizeUrl, state = state)
     }
 
