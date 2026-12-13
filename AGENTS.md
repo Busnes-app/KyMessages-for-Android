@@ -75,6 +75,8 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 
 ## Verification
 
+- `python3 scripts/test-chat-pins.py` verifies offline hosted SPKI generation. See SECURITY.md for the four approved public inputs and rotation review.
+
 - Rust vodozemac JNI tests and host/Android `.so` builds:
   ```bash
   (cd native/kymessages-crypto && cargo test --locked)

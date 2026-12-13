@@ -35,3 +35,26 @@ KyMessages for Android is an end-to-end encrypted client for `KyMessages-Native`
 - **Transport security:** HTTPS only with `usesCleartextTraffic="false"`, system CAs only (`network_security_config.xml`), certificate strength floor (`RSA >= 2048`, `EC >= 256`, `SHA-2+` signatures), optional leaf-certificate SHA-256 pinning on pairing links, and HTTP redirects disabled.
 - **Minimal attack surface:** Exported Android components are gated in CI by `checkExportedComponents<Variant>` to `MainActivity` (launcher) only.
 - **Supply chain:** Gradle dependency verification (`gradle/verification-metadata.xml`), pinned GitHub Actions SHAs, CodeQL, and OpenSSF Scorecard.
+
+## Preparing hosted TLS pins
+
+Use OpenSSL 3 and Python 3.9+ on the operator workstation. Obtain each active
+leaf certificate and the **distinct** standby public key from the TLS operator.
+Verify ownership and the rotation plan independently. Supply one PEM certificate
+or PEM SubjectPublicKeyInfo public key per file. Keep private keys with the
+TLS operator. A certificate renewal that changes keys must use a key already
+covered by installed clients.
+
+```sh
+python3 scripts/chat-pins.py \
+  --production prod-leaf.pem prod-backup-public.pem \
+  --staging staging-leaf.pem staging-backup-public.pem
+```
+
+The command prints candidate Android XML to stdout, with the active SHA-256
+SPKI pin first for each exact chat domain. It makes no network requests and
+does not install pins. Compare the hashes with the operator's records, then
+review the XML for `app/src/main/res/xml/network_security_config.xml` and test
+both keys and an unrelated key on Android before rollout. Never redirect
+output onto the input XML. Self-hosted origins keep system trust and the
+optional QR leaf pin. This generator alone does not enable hosted pinning.

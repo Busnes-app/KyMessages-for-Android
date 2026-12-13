@@ -49,6 +49,8 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 3 https://raw.githubusercontent.com/Busnes-app/ky-primitives/master/kt/testdata/safety-number.json \
             | cmp - app/src/test/resources/kt/safety-number.json
+      - name: Check hosted certificate pin generation
+        run: python3 scripts/test-chat-pins.py
       - name: Rust vodozemac JNI unit tests and host build
         run: |
           set -euo pipefail
