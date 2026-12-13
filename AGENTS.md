@@ -75,6 +75,8 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 
 ## Verification
 
+- `python3 scripts/test-chat-pins.py` verifies offline hosted SPKI generation. See SECURITY.md for the four approved public inputs and rotation review.
+
 - Rust vodozemac JNI tests and host/Android `.so` builds:
   ```bash
   (cd native/kymessages-crypto && cargo test --locked)
@@ -94,6 +96,7 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
     checkExportedComponentsKrotriFdroidStaging checkExportedComponentsKyFdroidStaging
   ```
 - Optional real-server E2EE interop tests (with `PUSH_RELAY_URL=` and `APNS_RELAY_URL=` empty):
+  - Both call interop Gradle invocations use `--rerun` on the test task. Cached results cannot interact with live peers or create this run’s readiness marker.
   - Messaging/crypto: `KYMESSAGES_SERVER_BIN=/path/to/kymessages-server ./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.messages.core.crypto.RealKyMessagesServerCryptoTest'`
   - Calls + LiveKit SFU: `KYMESSAGES_SERVER_BIN=/path/to/kymessages-server KY_TEST_LIVEKIT_URL=ws://127.0.0.1:7880 ./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest'`
   - Real PWA + Android call interop (also runs in CI `calls-interop`): `scripts/run-pwa-call-interop.mjs`
