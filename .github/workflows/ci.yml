@@ -259,10 +259,11 @@ jobs:
         run: |
           set -euo pipefail
           trap 'docker rm -f livekit-ci >/dev/null 2>&1 || true; kill "${SRV_PID:-}" >/dev/null 2>&1 || true' EXIT
+          # The live peers and readiness marker belong to this invocation. Rerun just the test task.
           KYMESSAGES_SERVER_BIN="$RUNNER_TEMP/kymessages-server" \
           KY_TEST_LIVEKIT_URL="ws://127.0.0.1:7880" \
           PUSH_RELAY_URL="" APNS_RELAY_URL="" \
-            ./gradlew testKrotriPlayDebugUnitTest \
+            ./gradlew testKrotriPlayDebugUnitTest --rerun \
             --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientsExchangeCallKeysAndEscalateToSfuOnRealServer'
 
           DATA_DIR="$(mktemp -d)"
@@ -280,7 +281,7 @@ jobs:
 
           PLAYWRIGHT_MODULE="$PWD/.ci-kymessages-native/web/node_modules/@playwright/test" \
           KY_INTEROP_ORIGIN="http://127.0.0.1:18443" \
-          KY_INTEROP_ANDROID_CMD="./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientInteroperatesWithRealPwaInBrowserAgainstRealServer'" \
+          KY_INTEROP_ANDROID_CMD="./gradlew testKrotriPlayDebugUnitTest --rerun --tests 'org.kysecurity.messages.core.calls.RealKyMessagesServerCallsTest.androidClientInteroperatesWithRealPwaInBrowserAgainstRealServer'" \
             node scripts/run-pwa-call-interop.mjs
 
   keyring-device-tests:
