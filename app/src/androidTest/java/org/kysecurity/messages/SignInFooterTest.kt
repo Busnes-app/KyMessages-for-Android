@@ -64,7 +64,8 @@ class SignInFooterTest {
                 assertNull("Krotri builds have no Self-hosted tab", selfHosted)
             } else {
                 assertNull(eula)
-                assertNull(privacy)
+                assertNotNull(privacy)
+                assertTrue("privacy link sits above the operator line", bounds(privacy!!).bottom <= row.top)
                 assertNotNull("Ky builds open on server address entry", address)
                 assertNotNull(selfHosted)
             }
@@ -104,7 +105,7 @@ class SignInFooterTest {
                 val bottomGap = screen.bottom - navBar - row.bottom
                 val density = instrumentation.targetContext.resources.displayMetrics.density
                 assertTrue("operator line is not pinned above the navigation bar (gap $bottomGap px)", bottomGap in 0..(16 * density).toInt())
-                if (krotri) assertTrue("links sit above the operator line", bounds(find("EULA")!!).bottom <= row.top)
+                assertTrue("links sit above the operator line", bounds(find("Privacy Policy")!!).bottom <= row.top)
             }
         }
     }
