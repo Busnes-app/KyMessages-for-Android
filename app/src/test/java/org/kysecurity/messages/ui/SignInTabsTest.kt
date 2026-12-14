@@ -24,7 +24,7 @@ class SignInTabsTest {
     fun krotriServerAndLegalPagesAreBuiltIn() {
         assertEquals("https://chat.krotri.app", AuthApi.HOSTED_ORIGIN)
         val urls = listOf(BuildConfig.EULA_URL, BuildConfig.PRIVACY_URL)
-        assertEquals(if (krotri) listOf("https://krotri.com/eula.html", "https://krotri.com/privacy.html") else listOf("", ""), urls)
+        assertEquals(if (krotri) listOf("https://krotri.com/eula.html", "https://krotri.com/privacy.html") else listOf("", "https://busnes.app/privacy.html"), urls)
         val review = listOf(BuildConfig.REVIEW_PAIR_URL, BuildConfig.REVIEW_APP_ORIGIN)
         assertEquals(
             if (krotri) listOf("https://id.demo.krotri.app/review/pair", "https://chat.demo.krotri.app") else listOf("", ""),

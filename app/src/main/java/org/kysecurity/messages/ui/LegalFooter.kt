@@ -35,11 +35,12 @@ fun LegalFooter(onOpenUrl: (String) -> Unit) {
         modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (BuildConfig.EULA_URL.isNotEmpty()) {
-            Row {
+        Row {
+            // Ky builds have no EULA page, only the privacy policy.
+            if (BuildConfig.EULA_URL.isNotEmpty()) {
                 LegalLink(stringResource(R.string.legal_eula)) { onOpenUrl(BuildConfig.EULA_URL) }
-                LegalLink(stringResource(R.string.legal_privacy)) { onOpenUrl(BuildConfig.PRIVACY_URL) }
             }
+            LegalLink(stringResource(R.string.legal_privacy)) { onOpenUrl(BuildConfig.PRIVACY_URL) }
         }
         OperatorLine()
     }

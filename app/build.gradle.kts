@@ -60,7 +60,7 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     buildConfigField("String", "DEFAULT_THEME_PAIR", "\"$defaultThemePair\"")
     // Krotri's legal pages, linked above the operator line; Ky builds have none.
     buildConfigField("String", "EULA_URL", if (profile == "krotri") "\"https://krotri.com/eula.html\"" else "\"\"")
-    buildConfigField("String", "PRIVACY_URL", if (profile == "krotri") "\"https://krotri.com/privacy.html\"" else "\"\"")
+    buildConfigField("String", "PRIVACY_URL", if (profile == "krotri") "\"https://krotri.com/privacy.html\"" else "\"https://busnes.app/privacy.html\"")
     // Krotri store-reviewer pairing endpoint and pinned demo origin; Ky builds refuse KR- codes.
     buildConfigField(
         "String",
