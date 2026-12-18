@@ -167,38 +167,27 @@ class RawCallKeyProvider(
             if (!manager.enabled) {
                 manager.enableE2EE(true)
             }
-            val updatedDirectly = try {
-                val field = E2EEManager::class.java.getDeclaredField("frameCryptors")
+            // A sender cryptor created after this call reads getLatestKeyIndex, so only existing
+            // ones need moving. livekit-android 2.32 made re-attaching tracks internal, so the
+            // private map is the only route; RawCallKeyProviderTest pins that it still exists.
+            try {
+                val field = E2EEManager::class.java.getDeclaredField(FRAME_CRYPTORS_FIELD)
                 field.isAccessible = true
                 @Suppress("UNCHECKED_CAST")
-                val map = field.get(manager) as? Map<Pair<String, Any?>, FrameCryptor>
-                if (map != null) {
-                    var anyUpdated = false
-                    for ((key, cryptor) in map) {
-                        val identityStr = key.second?.toString()
-                        // Participant.Identity inline value class boxes as Identity(value=...) or raw String.
-                        if (identityStr == selfPeerId || identityStr == "Identity(value=$selfPeerId)") {
-                            cryptor.setKeyIndex(slot)
-                            if (!cryptor.isEnabled) cryptor.setEnabled(true)
-                            anyUpdated = true
-                        }
+                val map = field.get(manager) as? Map<Pair<String, Any?>, FrameCryptor> ?: return
+                for ((key, cryptor) in map) {
+                    val identityStr = key.second?.toString()
+                    // Participant.Identity inline value class boxes as Identity(value=...) or raw String.
+                    if (identityStr == selfPeerId || identityStr == "Identity(value=$selfPeerId)") {
+                        cryptor.setKeyIndex(slot)
+                        if (!cryptor.isEnabled) cryptor.setEnabled(true)
                     }
-                    anyUpdated
-                } else {
-                    false
                 }
             } catch (_: Throwable) {
-                false
-            }
-            if (!updatedDirectly) {
-                // Atomic fallback: re-attach published tracks (replaces RtpSender FrameEncryptor with
-                // enabled=true and the new keyIndex from getLatestKeyIndex without ever disabling E2EE).
-                val local = room.localParticipant
-                for ((_, pub) in local.trackPublications) {
-                    val track = pub.track ?: continue
-                    runCatching { manager.addPublishedTrack(track, pub, local, room) }
-                }
+                // Never let a key-index update break the call; encryption stays enabled.
             }
         }
+
+        internal const val FRAME_CRYPTORS_FIELD = "frameCryptors"
     }
 }
