@@ -53,7 +53,7 @@ jobs:
         if: matrix.build-mode == 'manual'
         run: mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" && printf 'systemProp.org.gradle.internal.repository.max.tentatives=6\nsystemProp.org.gradle.internal.repository.initial.backoff=2000\n' >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           queries: security-and-quality
@@ -62,6 +62,6 @@ jobs:
         if: matrix.build-mode == 'manual'
         run: ./gradlew assembleKrotriPlayDebug --no-build-cache
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:${{ matrix.language }}"
