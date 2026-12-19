@@ -313,6 +313,27 @@ class CallRotationTest {
     }
 
     @Test
+    fun hugeBudgetGrantsSaturateInsteadOfWrappingAround() = runTest {
+        // Two joins at 2^30 each would wrap an Int sum negative: every key refused, every jump capped.
+        val limits = RotationLimits(budgetPerRoster = (1 shl 30), budgetPerHello = Int.MAX_VALUE)
+        val net = call(listOf("a", "b", "c"), limits)
+        val a = net.part("a")
+        val c = net.part("c")
+        net.roster(listOf("a", "b", "c", "x", "y"), only = listOf("a", "b", "c"))
+        settle()
+        c.newKeys!!.recover("a")
+        settle()
+        assertEquals(a.sink.sends.last(), c.sink.installed("a"))
+        val g = a.newKeys!!.currentGeneration
+        a.keys.onSignal("b", hello("b", have = g + 16L * 100))
+        settle(100)
+        assertEquals("a full JUMP_MAX jump", g + 256, a.newKeys!!.currentGeneration)
+        assertEquals(a.sink.sends.last(), c.sink.installed("a"))
+        assertTrue(c.refused().none { it.peer == "a" })
+        assertTrue(a.events.none { it is CallKeyEvent.JumpCapped })
+    }
+
+    @Test
     fun jumpsAddAtMostJumpTotalOverADay() = runTest {
         val net = call(listOf("a", "b"))
         val a = net.part("a")

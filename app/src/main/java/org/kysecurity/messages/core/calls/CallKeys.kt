@@ -350,6 +350,13 @@ class CallKeys(
     // the roster updates and recovery hellos we see, and spends on each generation we mint. A
     // jump never goes past what every member other than the claimant will accept.
     private val credit = HashMap<String, Long>()
+    // No key ever needs more budget than every generation up to GEN_MAX, so earnings saturate
+    // here (in Long, before any narrowing). Both the budget and its mirror share the cap, so the
+    // mirror stays a lower bound.
+    private val budgetCap: Long = maxOf(1L, limits.genMax.toLong() / limits.step)
+
+    private fun earn(have: Long, rotations: Long, each: Int): Long =
+        minOf(budgetCap, have + minOf(rotations, budgetCap) * minOf(each.toLong(), budgetCap))
     private var closed = false
 
     /** Stall recovery hears here when a key from a peer opened, accepted or refused (§5.7). */
@@ -414,9 +421,9 @@ class CallKeys(
             }
             // §1.5: every member who joins or leaves earns each remaining sender one rotation of
             // budget, since each of them mints one generation per roster update it applies.
-            val changes = left.size + joined.size
-            for (peer in budget.keys.toList()) budget[peer] = budget.getValue(peer) + changes * limits.budgetPerRoster
-            for (peer in credit.keys.toList()) credit[peer] = credit.getValue(peer) + changes * limits.budgetPerRoster
+            val changes = (left.size + joined.size).toLong()
+            for (peer in budget.keys.toList()) budget[peer] = earn(budget.getValue(peer).toLong(), changes, limits.budgetPerRoster).toInt()
+            for (peer in credit.keys.toList()) credit[peer] = earn(credit.getValue(peer), changes, limits.budgetPerRoster)
             if (changes > 0) {
                 // Its key may already name the departure (it saw it first), or need not any more.
                 for (peer in members.keys.toList()) checkLocked(o, peer)
@@ -450,7 +457,7 @@ class CallKeys(
      */
     fun recover(peer: String): Boolean = act { o ->
         if (closed || peer !in members) return@act false
-        budget[peer]?.let { budget[peer] = it + limits.budgetPerHello }
+        budget[peer]?.let { budget[peer] = earn(it.toLong(), 1L, limits.budgetPerHello).toInt() }
         o.signals += peer to hello(latest[peer]?.generation?.toLong())
         true
     }
@@ -524,7 +531,7 @@ class CallKeys(
             }
             val b = budget[peer]
             budget[peer] = if (newest != null && b != null) {
-                b - ceilDiv(k.generation.toLong() - newest.generation, limits.step.toLong()).toInt()
+                (b.toLong() - ceilDiv(k.generation.toLong() - newest.generation, limits.step.toLong())).toInt()
             } else {
                 limits.budgetStart
             }
@@ -566,7 +573,7 @@ class CallKeys(
             !rot2 -> credit.remove(peer)
             !same -> credit[peer] = limits.budgetStart.toLong()
             // Only a recovery hello names `have`, and sending it earned the peer BUDGET_PER_HELLO.
-            w.have != null -> credit[peer] = (credit[peer] ?: limits.budgetStart.toLong()) + limits.budgetPerHello
+            w.have != null -> credit[peer] = earn(credit[peer] ?: limits.budgetStart.toLong(), 1L, limits.budgetPerHello)
         }
         // A receiver ahead of us (§1.5 "Ahead"): jump past its newest, rate-limited and capped. The
         // jump rotation sends the new key to every member, this peer included.
