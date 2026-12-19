@@ -84,11 +84,6 @@ class StallWatch(
         senders.remove(peer)
     }
 
-    /** Tracks that are gone (unsubscribed, link closed) stop counting. */
-    fun keepTracks(peer: String, tracks: Set<String>) {
-        senders[peer]?.failing?.keys?.retainAll(tracks)
-    }
-
     private fun stalled(s: Sender, now: Long) = s.failing.values.any { it <= now - limits.stallMs }
 
     /** Runs every POLL_MS. */
@@ -127,5 +122,58 @@ class StallWatch(
             s.unanswered++
             s.next = now + minOf(limits.helloEveryMs * (1L shl (s.unanswered - 1)), limits.helloMaxIntervalMs)
         }
+    }
+}
+
+/**
+ * Each remote track's last receive state, between the media backend and [StallWatch]: a track
+ * that stops (muted), goes (unsubscribed, unpublished, its participant or link gone) or loses
+ * its connection reports `failing = false` to [report], so a stall never outlives its track. A
+ * muted track that was failing reports failing again when it resumes, since its cryptor will not
+ * repeat a state it already reported. Thread-safe.
+ */
+class ReceiveTrackStates(private val report: (peerId: String, trackId: String, failing: Boolean) -> Unit) {
+    private val failing = HashMap<String, HashMap<String, Boolean>>()
+
+    private fun send(changes: List<Triple<String, String, Boolean>>) {
+        for ((peer, track, f) in changes) runCatching { report(peer, track, f) }
+    }
+
+    /** The track's frames fail to open ([isFailing]) or open again. */
+    fun state(peer: String, track: String, isFailing: Boolean) {
+        synchronized(this) { failing.getOrPut(peer) { HashMap() }[track] = isFailing }
+        send(listOf(Triple(peer, track, isFailing)))
+    }
+
+    /** The sender stopped this track (muted): no frames, so no stall, but its state is kept. */
+    fun paused(peer: String, track: String) = send(listOf(Triple(peer, track, false)))
+
+    /** The track resumed: a state that was failing counts again from now. */
+    fun resumed(peer: String, track: String) {
+        val was = synchronized(this) { failing[peer]?.get(track) == true }
+        if (was) send(listOf(Triple(peer, track, true)))
+    }
+
+    fun gone(peer: String, track: String) {
+        synchronized(this) { failing[peer]?.remove(track) }
+        send(listOf(Triple(peer, track, false)))
+    }
+
+    /** Every track of [peer] whose id [owns] matches (all of them by default) is gone. */
+    fun peerGone(peer: String, owns: (String) -> Boolean = { true }) {
+        val tracks = synchronized(this) {
+            val m = failing[peer] ?: return
+            m.keys.filter(owns).also { ids -> ids.forEach { m.remove(it) } }
+        }
+        send(tracks.map { Triple(peer, it, false) })
+    }
+
+    /** Every track whose id [owns] matches is gone (a transport closed). */
+    fun allGone(owns: (String) -> Boolean) {
+        val tracks = synchronized(this) {
+            failing.flatMap { (peer, m) -> m.keys.filter(owns).map { peer to it } }
+                .onEach { (peer, t) -> failing[peer]?.remove(t) }
+        }
+        send(tracks.map { (peer, t) -> Triple(peer, t, false) })
     }
 }

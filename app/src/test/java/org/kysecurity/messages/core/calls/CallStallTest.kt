@@ -56,6 +56,51 @@ class CallStallTest {
     }
 
     @Test
+    fun aFailingTrackThatIsUnsubscribedGetsNoFurtherHellosAndNoStalled() {
+        for (answers in listOf(true, false)) {
+            val w = Watch()
+            val states = ReceiveTrackStates { p, t, f -> w.watch.receiveState(p, t, f, w.now) }
+            states.state("s", "sfu:TR_a", isFailing = true)
+            w.run(3_000)
+            assertEquals(listOf(2_000L), w.hellos.map { it.first })
+            // A healthy sender answers each hello, which would reset the backoff forever.
+            if (answers) w.watch.answered("s")
+            states.gone("s", "sfu:TR_a")
+            w.run(400_000)
+            assertEquals("answers=$answers", listOf(2_000L), w.hellos.map { it.first })
+            assertTrue("answers=$answers", w.events.isEmpty())
+        }
+    }
+
+    @Test
+    fun aTrackThatStopsOrWhoseTransportOrParticipantGoesStopsCounting() {
+        val w = Watch()
+        val states = ReceiveTrackStates { p, t, f -> w.watch.receiveState(p, t, f, w.now) }
+        // Muted: no frames, no stall; unmuted while still failing, it counts again from then.
+        states.state("m", "sfu:TR_m", isFailing = true)
+        states.paused("m", "sfu:TR_m")
+        w.run(10_000)
+        assertTrue(w.hellos.isEmpty())
+        states.resumed("m", "sfu:TR_m")
+        w.run(12_500)
+        assertEquals(listOf(12_000L to "m"), w.hellos)
+        states.state("m", "sfu:TR_m", isFailing = false)
+        // A participant leaving the media room takes its SFU tracks with it, not its P2P ones.
+        states.state("p", "sfu:TR_p", isFailing = true)
+        states.state("p", "p2p:r1", isFailing = true)
+        states.peerGone("p") { it.startsWith("sfu:") }
+        w.run(15_000)
+        assertEquals(listOf(12_000L to "m", 14_500L to "p"), w.hellos)
+        // The P2P link closing ends that one too; the SFU room closing ends every SFU track.
+        states.peerGone("p") { it.startsWith("p2p:") }
+        states.state("q", "sfu:TR_q", isFailing = true)
+        states.allGone { it.startsWith("sfu:") }
+        w.run(200_000)
+        assertEquals(2, w.hellos.size)
+        assertTrue(w.events.isEmpty())
+    }
+
+    @Test
     fun theCallWideLimitGoesRoundSoNoSenderStarves() {
         val w = Watch()
         val senders = (1..6).map { "s$it" }

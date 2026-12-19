@@ -242,4 +242,21 @@ class SourceRulesTest {
             provider.contains("if (participantId == selfPeerId) SEND_SLOT"),
         )
     }
+
+    /** §5.7: a remote track that stops or goes, or whose transport closes, stops counting towards a stall. */
+    @Test
+    fun everyRemoteTrackEndReachesTheStallWatch() {
+        val backend = File("src/main/java/org/kysecurity/messages/calls/AndroidCallMediaBackend.kt").readText()
+        fun branch(event: String) = backend.substringAfter("is RoomEvent.$event ->").substringBefore("is RoomEvent.")
+        assertTrue(branch("TrackUnsubscribed").contains("receiveTracks.gone("))
+        assertTrue(branch("TrackUnpublished").contains("receiveTracks.gone("))
+        assertTrue(branch("TrackMuted").contains("receiveTracks.paused("))
+        assertTrue(branch("TrackUnmuted").contains("receiveTracks.resumed("))
+        assertTrue(branch("ParticipantDisconnected").contains("receiveTracks.peerGone("))
+        assertTrue(backend.substringAfter("private fun disconnectSfuLocked()").substringBefore("\n    private fun ").contains("receiveTracks.allGone"))
+        assertTrue(backend.substringAfter("override fun onRemoveTrack(").substringBefore("}").contains("receiveTracks.gone("))
+        assertTrue(backend.substringAfter("private fun disposeP2PLinkLocked(").substringBefore("\n    private fun ").contains("receiveTracks.peerGone("))
+        // Every receive state goes through ReceiveTrackStates, so none can skip its bookkeeping.
+        assertEquals(1, Regex("""receiveKeyListener\?\.invoke""").findAll(backend).count())
+    }
 }
