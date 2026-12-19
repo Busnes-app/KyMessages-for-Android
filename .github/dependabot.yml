@@ -18,6 +18,10 @@ updates:
       # CodeQL java-kotlin extractor currently supports Kotlin < 2.4.30.
       - dependency-name: "org.jetbrains.kotlin*"
         versions: [">=2.4.30"]
+      # 2.32 made E2EEManager.addPublishedTrack internal, which call-key rotation needs. Stay on
+      # 2.31.x until LiveKit offers a public rotation API; move with that change, under review.
+      - dependency-name: "io.livekit:livekit-android"
+        versions: [">=2.32.0"]
 
   - package-ecosystem: github-actions
     directory: /
