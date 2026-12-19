@@ -202,4 +202,44 @@ class SourceRulesTest {
             gradle.contains("""manifestPlaceholders["keyringCallbackHost"] = "chat.staging.krotri.app""""),
         )
     }
+
+    /**
+     * Call key rotation v2 §5.1 test 3: nothing reaches into LiveKit's private state, and no
+     * sender's key index is ever moved. Same-slot rotation needs neither.
+     */
+    @Test
+    fun callMediaNeverReflectsIntoLiveKitOrMovesASendersKeyIndex() {
+        val reflective = Regex("""getDeclaredField|getDeclaredMethod|setAccessible|isAccessible\s*=|java\.lang\.reflect|kotlin\.reflect\.full""")
+        for (file in sources) {
+            val text = file.readText()
+            if (!Regex("""import (io\.livekit|livekit\.org)""").containsMatchIn(text)) continue
+            assertFalse("${file.path} reflects into LiveKit", reflective.containsMatchIn(text))
+        }
+        for (file in sources) {
+            for (call in Regex("""\.setKeyIndex\(([^)]*)\)""").findAll(file.readText())) {
+                assertEquals(
+                    "${file.path}: a sender's key index is only ever the fixed send slot",
+                    "RawCallKeyProvider.SEND_SLOT",
+                    call.groupValues[1].trim(),
+                )
+            }
+        }
+    }
+
+    /** §5.1 tests 3 and 4: our send key only ever goes to slot 1, and no frame leaves before a key. */
+    @Test
+    fun rawCallKeyProviderPinsTheSendSlotAndDropsFramesBeforeAKey() {
+        val provider = File("src/main/java/org/kysecurity/messages/calls/RawCallKeyProvider.kt").readText()
+        val setSendKey = provider.substringAfter("override fun setSendKey(").substringBefore("override fun suspendSend(")
+        assertTrue("setSendKey must take its slot from CallFrameFormat.sendSlot", setSendKey.contains("CallFrameFormat.sendSlot(index)"))
+        assertFalse("setSendKey must not compute a slot of its own", setSendKey.contains("floorMod"))
+        assertTrue(
+            "discardFrameWhenCryptorNotReady must stay true",
+            Regex("""\btrue,\s*// discardFrameWhenCryptorNotReady""").containsMatchIn(provider),
+        )
+        assertTrue(
+            "our own identity always reports the send slot to LiveKit",
+            provider.contains("if (participantId == selfPeerId) SEND_SLOT"),
+        )
+    }
 }

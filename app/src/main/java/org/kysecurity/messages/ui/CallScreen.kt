@@ -196,6 +196,21 @@ fun CallScreen(
                 }
             }
 
+            if (snapshot.unrostered.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = stringResource(R.string.call_unrostered, snapshot.unrostered.joinToString(", ")),
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+
             if (snapshot.consent != null) {
                 GuestConsentCard(
                     consent = snapshot.consent,

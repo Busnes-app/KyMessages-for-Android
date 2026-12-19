@@ -340,6 +340,23 @@ class CallManager internal constructor(
                             }
                         }
                     },
+                    onKeyFailure = { restart, message ->
+                        // Rotation v2 §1.8 / §1.5: the coordinator already stopped media. Leave;
+                        // past GEN_MAX join again (a fresh peer ID starts a fresh key state).
+                        val failed = createdCoord
+                        teardownScope.launch {
+                            val (current, withVideo) = synchronized(callStateLock) {
+                                (failed != null && coordinator === failed) to (_activeCall.value?.video ?: video)
+                            }
+                            if (!current) return@launch
+                            leaveCall()
+                            if (restart) {
+                                startOrJoinCall(roomId, withVideo, protectIp)
+                            } else {
+                                _callError.value = message
+                            }
+                        }
+                    },
                     parentScope = scope,
                 )
                 createdCoord = coord

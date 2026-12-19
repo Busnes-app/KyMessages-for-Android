@@ -6,7 +6,7 @@ See the repository's [SECURITY.md](https://github.com/Busnes-app/KyMessages-for-
 
 - **Messages:** Olm and Megolm via pinned Rust JNI crate `native/kymessages-crypto` (`vodozemac = "=0.11.2"`), with post-quantum X-Wing (`ML-KEM-768 + X25519`, HPKE KEM `0x647A`) room-key sealing (`kymessages.room_key.v2`) and hybrid `ML-DSA-65 + Ed25519` master identities (`HybridSig`) via BouncyCastle.
 - **Attachments:** Client-side `A256GCM-STREAM` v1 (64 KiB chunks, per-file 32-byte key + 7-byte nonce prefix, bound AAD, ciphertext SHA-256).
-- **Calls:** LiveKit `FrameCryptor` AES-256-GCM with per-peer 32-byte keys sealed via `kymessages.call_key.v3` (X-Wing inside Olm), departure-barrier key rotation, loud `v2` refusal, and explicit per-call consent for unencrypted guest calls.
+- **Calls:** LiveKit `FrameCryptor` AES-256-GCM with per-peer 32-byte keys sealed via `kymessages.call_key.v3` (X-Wing inside Olm), departure-barrier key rotation on every join and departure (same-slot overwrite, acknowledged delivery, bounded receiver acceptance), a warning for media-server participants who are not on the roster, loud `v2` refusal, and explicit per-call consent for unencrypted guest calls.
 - **Randomness:** Keys, IVs, salts, and nonces come exclusively from `java.security.SecureRandom`, Android Keystore, or `vodozemac`'s OS CSPRNG.
 
 ## Device and transport protections

@@ -133,6 +133,16 @@ interface CallMediaBackend {
      */
     fun revokeP2PPeersImmediately(peerIds: Set<String>) = Unit
 
+    /**
+     * Rotation v2 stall recovery (§1.2 receiver step 4): reports each receiving cryptor's state,
+     * per sender peer and track: [failing] while its frames fail to open or have no key, false
+     * once they open. Null stops reporting.
+     */
+    fun setReceiveKeyListener(listener: ((peerId: String, trackId: String, failing: Boolean) -> Unit)?) = Unit
+
+    /** Reports the remote identities in the SFU room whenever they change (rotation v2 Q4). */
+    fun setSfuParticipantsListener(listener: ((Set<String>) -> Unit)?) = Unit
+
     suspend fun close()
 }
 
@@ -161,7 +171,13 @@ class CallSessionCoordinator(
     private val rejoin: (suspend (audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) -> CallJoinResponse)? = null,
     private val onChange: (CallSnapshot) -> Unit,
     private val onEnded: () -> Unit = {},
+    /**
+     * Our call key can no longer reach media (rotation v2 §1.8), or would pass GEN_MAX
+     * ([restart]: leave and join again for a fresh peer ID). Media is already stopped.
+     */
+    private val onKeyFailure: (restart: Boolean, message: String) -> Unit = { _, _ -> },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val stallLimits: StallLimits = StallLimits(),
     private val protectIpTimeoutMs: Long = 10_000L,
     private val roomSocketConnectTimeoutMs: Long = 10_000L,
     private val p2pStepDownTimeoutMs: Long = 10_000L,
@@ -190,6 +206,13 @@ class CallSessionCoordinator(
     private val eventQueue = Channel<QueuedEvent>(Channel.UNLIMITED)
 
     init {
+        media.setReceiveKeyListener { peer, track, failing ->
+            synchronized(stallLock) { stall?.receiveState(peer, track, failing, clockMs()) }
+        }
+        media.setSfuParticipantsListener { ids ->
+            stateLock.withLock { sfuIdentities = ids }
+            emit()
+        }
         scope.launch {
             for (ev in eventQueue) {
                 try {
@@ -252,6 +275,14 @@ class CallSessionCoordinator(
 
     private var keyFanout: KeyFanout? = null
     private var callKeys: CallKeys? = null
+
+    // Rotation v2 stall recovery: its own lock, taken before the call keys' and never under stateLock.
+    private val stallLock = Any()
+    private var stall: StallWatch? = null
+    private var stallJob: Job? = null
+    private var stallRoster: Set<String> = emptySet()
+    private val keyEvents = ArrayDeque<CallKeyEvent>()
+    private var sfuIdentities: Set<String> = emptySet()
 
     private var sfuConnected = false
     private var relayE2EE = false
@@ -1522,6 +1553,7 @@ class CallSessionCoordinator(
             Triple(k, s, sd)
         }
         stepDownToCancel?.cancel()
+        stopStallWatch()
         clearProtectIpTimer()
         eventQueue.close()
         runCatching { keysToClose?.close() }
@@ -1917,7 +1949,7 @@ class CallSessionCoordinator(
                 callKeys?.close()
                 val cId = callId
                 val rId = roomId
-                callKeys = CallKeys(
+                val keys = CallKeys(
                     callId = cId,
                     roomId = rId,
                     crypto = crypto,
@@ -1927,7 +1959,12 @@ class CallSessionCoordinator(
                     },
                     onError = { err -> keyFailure(err) },
                     parentScope = scope,
+                    onFatal = { err -> keyFatal(restart = false, err = err) },
+                    onRestart = { keyFatal(restart = true, err = null) },
+                    onEvent = { e -> recordKeyEvent(e) },
                 )
+                keys.answered = { peer -> synchronized(stallLock) { stall?.answered(peer) } }
+                callKeys = keys
                 started = true
             }
             val mems = LinkedHashMap<String, String>()
@@ -1944,9 +1981,74 @@ class CallSessionCoordinator(
             runCatching { media.revokeP2PPeersImmediately(departedPeers) }
         }
         if (keysToUpdate != null) {
-            if (startJob) keysToUpdate.start()
+            if (startJob) {
+                startStallWatch(keysToUpdate)
+                keysToUpdate.start()
+            }
+            // Stall recovery restarts stopped senders only when the member set changes (§5.7).
+            synchronized(stallLock) {
+                if (membersMap.keys != stallRoster) {
+                    for (gone in stallRoster - membersMap.keys) stall?.forget(gone)
+                    stallRoster = membersMap.keys.toSet()
+                    stall?.roster()
+                }
+            }
             keysToUpdate.setMembers(membersMap)
         }
+    }
+
+    /** Polls the receive state every POLL_MS and sends paced recovery hellos (§1.2, §5.7). */
+    private fun startStallWatch(keys: CallKeys) {
+        synchronized(stallLock) {
+            stallJob?.cancel()
+            stallRoster = emptySet()
+            stall = StallWatch(
+                hello = { peer -> keys.recover(peer) },
+                event = { e -> recordKeyEvent(e) },
+                limits = stallLimits,
+            )
+            stallJob = scope.launch {
+                while (true) {
+                    delay(stallLimits.pollMs)
+                    synchronized(stallLock) { stall?.tick(clockMs()) }
+                }
+            }
+        }
+    }
+
+    private fun stopStallWatch() {
+        synchronized(stallLock) {
+            stallJob?.cancel()
+            stallJob = null
+            stall = null
+            stallRoster = emptySet()
+        }
+    }
+
+    private fun recordKeyEvent(e: CallKeyEvent) {
+        stateLock.withLock {
+            keyEvents.addLast(e)
+            while (keyEvents.size > 256) keyEvents.removeFirst()
+        }
+    }
+
+    /** Rotation v2 telemetry (§5.0): the most recent key events, never a key. */
+    internal fun keyEventLog(): List<CallKeyEvent> = stateLock.withLock { keyEvents.toList() }
+
+    /**
+     * Our key can no longer be written where frames are encrypted (or would pass GEN_MAX): stop
+     * media at once, then hand the call back to the manager to leave (and, on [restart], rejoin).
+     */
+    private fun keyFatal(restart: Boolean, err: Throwable?) {
+        val message = if (restart) {
+            "This call used every encryption key it can. Rejoining it."
+        } else {
+            val why = err?.message?.takeIf { it.isNotBlank() } ?: "our call key could not be set"
+            "Encrypted call media stopped ($why), so the call ended. Join it again."
+        }
+        if (stateLock.withLock { disposed }) return
+        abortImmediately()
+        onKeyFailure(restart, message)
     }
 
     private fun keyFailure(err: Throwable) {
@@ -2038,6 +2140,11 @@ class CallSessionCoordinator(
             encryption = deriveEncryptionLocked(),
             consent = consent,
             tiles = tiles,
+            unrostered = if (sfuConnected) {
+                (sfuIdentities - peersMeta.keys - myPeerId).sorted()
+            } else {
+                emptyList()
+            },
         )
     }
 
