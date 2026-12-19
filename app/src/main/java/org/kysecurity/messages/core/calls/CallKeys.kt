@@ -250,7 +250,8 @@ sealed class CallKeyEvent(val kind: String) {
     /** [rule]: `ceiling`, `step`, `newer` or `budget`. */
     data class Refused(val peer: String, val rule: String, val generation: Int, val jump: Long) : CallKeyEvent("call_key_refused")
     data class Jump(val peer: String, val from: Int, val to: Int) : CallKeyEvent("call_key_jump")
-    data class JumpCapped(val peer: String) : CallKeyEvent("call_key_jump_capped")
+    /** [reason]: `total` (JUMP_TOTAL spent) or `budget` (another member would refuse the jump). */
+    data class JumpCapped(val peer: String, val reason: String = "total") : CallKeyEvent("call_key_jump_capped")
     data class GenMax(val generation: Int) : CallKeyEvent("call_key_gen_max")
     data class Keyframe(val generation: Int, val n: Int) : CallKeyEvent("call_key_keyframe")
     data class Stalled(val peer: String) : CallKeyEvent("call_key_stalled")
@@ -345,6 +346,10 @@ class CallKeys(
     // `have` jumps (§1.5): when the last one was, and the generations they added beyond the step.
     private var lastJump: Long? = null
     private var jumped = 0L
+    // Our mirror of each rot2 member's budget for OUR keys (§1.5): what it starts with, earns from
+    // the roster updates and recovery hellos we see, and spends on each generation we mint. A
+    // jump never goes past what every member other than the claimant will accept.
+    private val credit = HashMap<String, Long>()
     private var closed = false
 
     /** Stall recovery hears here when a key from a peer opened, accepted or refused (§5.7). */
@@ -411,6 +416,7 @@ class CallKeys(
             // budget, since each of them mints one generation per roster update it applies.
             val changes = left.size + joined.size
             for (peer in budget.keys.toList()) budget[peer] = budget.getValue(peer) + changes * limits.budgetPerRoster
+            for (peer in credit.keys.toList()) credit[peer] = credit.getValue(peer) + changes * limits.budgetPerRoster
             if (changes > 0) {
                 // Its key may already name the departure (it saw it first), or need not any more.
                 for (peer in members.keys.toList()) checkLocked(o, peer)
@@ -556,6 +562,12 @@ class CallKeys(
         if (prev != null && prev.deviceId != w.deviceId) dropAckLocked(peer)
         val same = prev != null && prev.deviceId == w.deviceId && prev.rot2 == rot2 && prev.userId == user
         devices[peer] = if (same) prev!! else DeviceRecord(user, w.deviceId, rot2)
+        when {
+            !rot2 -> credit.remove(peer)
+            !same -> credit[peer] = limits.budgetStart.toLong()
+            // Only a recovery hello names `have`, and sending it earned the peer BUDGET_PER_HELLO.
+            w.have != null -> credit[peer] = (credit[peer] ?: limits.budgetStart.toLong()) + limits.budgetPerHello
+        }
         // A receiver ahead of us (§1.5 "Ahead"): jump past its newest, rate-limited and capped. The
         // jump rotation sends the new key to every member, this peer included.
         val have = w.have
@@ -580,6 +592,14 @@ class CallKeys(
         var target = Math.floorDiv(have - 1, step) * step + step + 1
         target = minOf(target, generation.toLong() + limits.jumpMax)
         target = minOf(target, generation.toLong() + step + Math.floorDiv(limits.jumpTotal - jumped, step) * step)
+        // Never past what every other rot2 member will accept: STEP times the least credit.
+        credit.filterKeys { it != peer }.values.minOrNull()?.let { least ->
+            target = minOf(target, generation.toLong() + step * least)
+        }
+        if (target <= generation.toLong()) {
+            o.events += CallKeyEvent.JumpCapped(peer, "budget")
+            return null
+        }
         lastJump = now
         jumped += target - generation - step
         o.events += CallKeyEvent.Jump(peer, generation, target.toInt())
@@ -622,6 +642,7 @@ class CallKeys(
         named.clear()
         taken.clear()
         budget.clear()
+        credit.clear()
         early.clear()
         runCatching { sink.suspendSend() }
         for (peer in peers) runCatching { sink.dropPeer(peer) }
@@ -641,6 +662,7 @@ class CallKeys(
         named.remove(peer)
         taken.remove(peer)
         budget.remove(peer)
+        credit.remove(peer)
         dropAckLocked(peer)
         sink.dropPeer(peer)
     }
@@ -710,6 +732,10 @@ class CallKeys(
             return null
         }
         endRotationLocked()
+        if (generation != 0) {
+            val spent = ceilDiv(next - generation, limits.step.toLong())
+            for (peer in credit.keys.toList()) credit[peer] = credit.getValue(peer) - spent
+        }
         generation = next.toInt()
         val r = Rotation(generation, ByteArray(CallFrameFormat.KEY_BYTES).also { random.nextBytes(it) })
         rot = r

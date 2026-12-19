@@ -278,6 +278,41 @@ class CallRotationTest {
     }
 
     @Test
+    fun aJumpNeverGoesPastWhatAnotherMemberWillAccept() = runTest {
+        val net = call(listOf("a", "b", "c"))
+        val a = net.part("a")
+        val c = net.part("c")
+        val g = a.newKeys!!.currentGeneration
+        fun cOpensA() = c.sink.opens("a", a.sink.encrypt()!!)
+        // b names a generation of a's far ahead; c holds a's current key and its starting budget.
+        a.keys.onSignal("b", hello("b", have = g + 16L * 100))
+        settle(100)
+        assertEquals("bounded by c's 4 rotations, not JUMP_MAX", g + 16 * 4, a.newKeys!!.currentGeneration)
+        assertTrue(cOpensA())
+        // c's budget is spent: a later claim makes no rotation, and c keeps opening a's frames.
+        settle(15_000)
+        a.keys.onSignal("b", hello("b", have = g + 16L * 100))
+        settle(100)
+        assertEquals(g + 64, a.newKeys!!.currentGeneration)
+        assertEquals("budget", a.events.filterIsInstance<CallKeyEvent.JumpCapped>().last().reason)
+        assertTrue(cOpensA())
+        // A recovery hello from c earns it 8 rotations on both sides; a roster change earns and
+        // spends one. The next claim jumps exactly as far as c will now accept.
+        c.newKeys!!.recover("a")
+        settle(100)
+        net.roster(listOf("a", "b", "c", "x"), only = listOf("a", "b", "c"))
+        settle(15_000)
+        val before = a.newKeys!!.currentGeneration
+        assertEquals(g + 80, before)
+        a.keys.onSignal("b", hello("b", have = g + 16L * 100))
+        settle(100)
+        assertEquals(before + 16 * 8, a.newKeys!!.currentGeneration)
+        assertTrue(cOpensA())
+        assertEquals(a.sink.sends.last(), c.sink.installed("a"))
+        assertTrue(c.refused().none { it.peer == "a" })
+    }
+
+    @Test
     fun jumpsAddAtMostJumpTotalOverADay() = runTest {
         val net = call(listOf("a", "b"))
         val a = net.part("a")
