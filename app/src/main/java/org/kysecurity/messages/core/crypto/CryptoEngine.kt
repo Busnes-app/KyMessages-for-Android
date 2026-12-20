@@ -2,6 +2,7 @@ package org.kysecurity.messages.core.crypto
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.kysecurity.messages.core.AuthApiException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -139,10 +140,10 @@ sealed interface DecryptedMessageResult {
  */
 class CryptoEngine private constructor(
     val userId: String,
-    val deviceId: String,
-    val curve25519: String,
-    val ed25519: String,
-    val xwingPublicBase64: String,
+    deviceId: String,
+    curve25519: String,
+    ed25519: String,
+    xwingPublicBase64: String,
     private val server: KeyServerClient,
     private val storage: CryptoStorage,
     private val pickleKey: ByteArray,
@@ -150,6 +151,22 @@ class CryptoEngine private constructor(
     initialSnapshot: CryptoSnapshot,
     private val storageLock: ReentrantLock = ReentrantLock(),
 ) {
+    @Volatile
+    var deviceId: String = deviceId
+        private set
+
+    @Volatile
+    var curve25519: String = curve25519
+        private set
+
+    @Volatile
+    var ed25519: String = ed25519
+        private set
+
+    @Volatile
+    var xwingPublicBase64: String = xwingPublicBase64
+        private set
+
     private val lock = ReentrantLock()
     private val closed = AtomicBoolean(false)
     private var cachedSnapshot: CryptoSnapshot? = initialSnapshot
@@ -198,29 +215,90 @@ class CryptoEngine private constructor(
         }
     }
 
+    /** True when the server forgot the prior device (HTTP 404 on keys/upload) and this device re-registered fresh keys. */
+    fun reregisteredNoticePending(): Boolean = lock.withLock {
+        readSnapshotLocked().reregisteredNotice
+    }
+
+    /** Clears the persisted notice shown after automatic device re-registration. */
+    fun dismissReregisteredNotice(): Unit = lock.withLock {
+        val snap = loadMutableSnapshotLocked()
+        if (snap.reregisteredNotice) {
+            snap.reregisteredNotice = false
+            saveSnapshotLocked(snap)
+        }
+    }
+
     fun publishKeys(): Int = lock.withLock {
         val snap = loadMutableSnapshotLocked()
-        val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
+        var acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
+        var reregistered = false
         try {
-            if (!snap.fallbackGenerated) {
-                acct.generateFallbackKey()
-                snap.fallbackGenerated = true
+            fun uploadWithReregister(): KeyUploadResponse {
+                if (!snap.fallbackGenerated) {
+                    acct.generateFallbackKey()
+                    snap.fallbackGenerated = true
+                }
+                return try {
+                    uploadPending(snap, acct)
+                } catch (err: AuthApiException) {
+                    if (!reregistered && snap.registered && err.statusCode == 404) {
+                        reregistered = true
+                        acct.close()
+                        acct = rotateToFreshDeviceLocked(snap)
+                        acct.generateFallbackKey()
+                        snap.fallbackGenerated = true
+                        uploadPending(snap, acct)
+                    } else {
+                        throw err
+                    }
+                }
             }
-            var up = uploadPending(snap, acct)
+
+            var up = uploadWithReregister()
             if (!up.hasFallbackKey) {
                 acct.generateFallbackKey()
-                up = uploadPending(snap, acct)
+                up = uploadWithReregister()
             }
             var count = up.oneTimeKeyCount
             val max = acct.maxOneTimeKeys
             if (count < max) {
                 acct.generateOneTimeKeys(max - count)
-                count = uploadPending(snap, acct).oneTimeKeyCount
+                count = uploadWithReregister().oneTimeKeyCount
             }
             count
         } finally {
             acct.close()
         }
+    }
+
+    /**
+     * Replaces local device keys with a fresh device when the server answers 404 for a
+     * previously registered device (issue #23), matching web `e2ee.ts` recovery: generates a new
+     * `deviceId`, Vodozemac account, and X-Wing keypair, clears device-bound Olm/outbound state,
+     * marks `registered = false`, and sets `reregisteredNotice = true`.
+     */
+    private fun rotateToFreshDeviceLocked(snap: CryptoSnapshot): VodozemacAccount {
+        val idBytes = ByteArray(16).also { random.nextBytes(it) }
+        val freshId = E2eeId.encodeBase64Url(idBytes)
+        val freshAcct = VodozemacAccount.create()
+        val xw = XWing.generate()
+        snap.deviceId = freshId
+        snap.registered = false
+        snap.fallbackGenerated = false
+        snap.reregisteredNotice = true
+        snap.accountPickle = freshAcct.pickle(pickleKey)
+        snap.xwingSeedBase64 = E2eeId.encodeBase64(xw.seed)
+        snap.xwingPublicBase64 = E2eeId.encodeBase64(xw.publicKey.bytes)
+        snap.olmSessions.clear()
+        snap.outboundSessions.clear()
+        snap.seenIndices.clear()
+        deviceId = freshId
+        curve25519 = freshAcct.curve25519
+        ed25519 = freshAcct.ed25519
+        xwingPublicBase64 = snap.xwingPublicBase64
+        saveSnapshotLocked(snap)
+        return freshAcct
     }
 
     private fun uploadPending(snap: CryptoSnapshot, acct: VodozemacAccount): KeyUploadResponse {

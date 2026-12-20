@@ -29,6 +29,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -77,6 +78,8 @@ fun AppShell(
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     keyringLockedBanner: String? = null,
+    deviceReregisteredBanner: String? = null,
+    onDismissDeviceReregisteredBanner: () -> Unit = {},
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
@@ -105,6 +108,12 @@ fun AppShell(
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                                 )
                             }
+                        }
+                        if (!deviceReregisteredBanner.isNullOrBlank()) {
+                            DeviceReregisteredBanner(
+                                message = deviceReregisteredBanner,
+                                onDismiss = onDismissDeviceReregisteredBanner,
+                            )
                         }
                         if (minimizedCall != null) {
                             ActiveCallMiniBar(
@@ -191,6 +200,12 @@ fun AppShell(
                             )
                         }
                     }
+                    if (!deviceReregisteredBanner.isNullOrBlank()) {
+                        DeviceReregisteredBanner(
+                            message = deviceReregisteredBanner,
+                            onDismiss = onDismissDeviceReregisteredBanner,
+                        )
+                    }
                     if (minimizedCall != null) {
                         ActiveCallMiniBar(
                             snapshot = minimizedCall,
@@ -219,6 +234,33 @@ fun AppShell(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceReregisteredBanner(
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.e2ee_device_reregistered_dismiss))
             }
         }
     }

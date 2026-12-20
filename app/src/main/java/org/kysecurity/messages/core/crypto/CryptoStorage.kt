@@ -91,6 +91,7 @@ class CryptoSnapshot(
     var deviceId: String = "",
     var registered: Boolean = false,
     var fallbackGenerated: Boolean = false,
+    var reregisteredNotice: Boolean = false,
     var accountPickle: String = "",
     var xwingSeedBase64: String = "",
     var xwingPublicBase64: String = "",
@@ -114,6 +115,7 @@ class CryptoSnapshot(
             .put("device_id", deviceId)
             .put("registered", registered)
             .put("fallback_generated", fallbackGenerated)
+            .put("reregistered_notice", reregisteredNotice)
             .put("account_pickle", accountPickle)
             .put("xwing_seed", xwingSeedBase64)
             .put("xwing_public", xwingPublicBase64)
@@ -267,6 +269,7 @@ class CryptoSnapshot(
                 deviceId = root.optString("device_id", ""),
                 registered = root.optBoolean("registered", false),
                 fallbackGenerated = root.optBoolean("fallback_generated", false),
+                reregisteredNotice = root.optBoolean("reregistered_notice", false),
                 accountPickle = root.optString("account_pickle", ""),
                 xwingSeedBase64 = root.optString("xwing_seed", ""),
                 xwingPublicBase64 = root.optString("xwing_public", ""),
