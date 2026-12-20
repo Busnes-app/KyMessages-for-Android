@@ -3,6 +3,7 @@ import com.android.build.api.artifact.SingleArtifact
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.google.services)
 }
 
 // Product names, operator line, and default theme from ky-ui's generated brand-build files.
@@ -81,11 +82,22 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
 
 // Every exported component is reachable by any app on the device. The merged manifest must
 // export exactly these; checkExportedComponents<Variant> fails on anything else.
-val allowedExportedComponents = setOf(
+val baseAllowedExportedComponents = setOf(
     "org.kysecurity.messages.MainActivity", // launcher
     "org.kysecurity.messages.KeyringCallbackActivity", // verified HTTPS App Link callback for keyring handoff
     // Third-party; callers need the platform DUMP permission.
     "androidx.profileinstaller.ProfileInstallReceiver",
+    // UnifiedPush distributor-facing surface (2026-12-11-android-call-ringing-design.md §5.2).
+    "org.unifiedpush.android.connector.internal.MessagingReceiverImpl",
+    "org.unifiedpush.android.connector.internal.RaiseToForegroundService",
+    // Core-Telecom API 31-33 system-guarded Telecom & mute-broadcast integration (§5.5).
+    "androidx.core.telecom.internal.JetpackConnectionService",
+    "androidx.core.telecom.internal.MuteStateReceiver",
+)
+
+// Exported by Play (Firebase-carrying) variants ONLY; non-Play variants stay Google-free.
+val playOnlyExportedComponents = setOf(
+    "com.google.firebase.iid.FirebaseInstanceIdReceiver",
 )
 
 android {
@@ -144,6 +156,22 @@ android {
         create("fdroid") {
             dimension = "channel"
             buildConfigField("boolean", "IS_PLAY_CHANNEL", "false")
+        }
+    }
+
+    sourceSets {
+        getByName("play") {
+            java.directories += "src/play/java"
+            kotlin.directories += "src/play/java"
+            manifest.srcFile("src/play/AndroidManifest.xml")
+        }
+        getByName("github") {
+            java.directories += "src/nonplay/java"
+            kotlin.directories += "src/nonplay/java"
+        }
+        getByName("fdroid") {
+            java.directories += "src/nonplay/java"
+            kotlin.directories += "src/nonplay/java"
         }
     }
 
@@ -208,6 +236,7 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core.telecom)
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.appcompat)
@@ -227,6 +256,14 @@ dependencies {
     implementation(libs.livekit.android)
     // Shared with livekit-android for authenticated WebSocket call signalling and custom CertFloor TLS.
     implementation(libs.okhttp)
+    // Incoming-call push ringing (2026-12-11-android-call-ringing-design.md §3, §5.1):
+    // Play carries Firebase Messaging; F-Droid and GitHub stay Google-free with UnifiedPush only.
+    "playImplementation"(platform(libs.firebase.bom))
+    "playImplementation"(libs.firebase.messaging)
+    "playImplementation"(libs.kotlinx.coroutines.play.services)
+    implementation(libs.unifiedpush.connector) {
+        exclude(group = "com.google.crypto.tink", module = "tink")
+    }
 
     androidTestImplementation("androidx.test:core:1.7.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
@@ -259,9 +296,24 @@ androidComponents.beforeVariants { variant ->
     }
 }
 
+// Non-Play variants must stay Google-free: disable google-services tasks per variant by name
+// (exact KyPost-for-Android pattern).
+val expectedGoogleServicesTaskNames = mutableListOf<String>()
+
 androidComponents.onVariants { variant ->
+    val channel = variant.productFlavors.firstOrNull { it.first == "channel" }?.second
+    if (channel != "play") {
+        val gsTask = "process${variant.name.replaceFirstChar { it.uppercase() }}GoogleServices"
+        expectedGoogleServicesTaskNames += gsTask
+        tasks.matching { it.name == gsTask }.configureEach { enabled = false }
+    }
+
     val mergedManifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
-    val allowed = allowedExportedComponents
+    val allowed = if (channel == "play") {
+        baseAllowedExportedComponents + playOnlyExportedComponents
+    } else {
+        baseAllowedExportedComponents
+    }
     val variantName = variant.name
     val expectedCallbackHost = if (variant.buildType == "staging") {
         "chat.staging.krotri.app"
@@ -314,4 +366,13 @@ androidComponents.onVariants { variant ->
         }
     }
     tasks.named("check") { dependsOn(gate) }
+}
+
+afterEvaluate {
+    val missing = expectedGoogleServicesTaskNames.filterNot { it in tasks.names }
+    if (missing.isNotEmpty()) {
+        throw GradleException(
+            "Expected google-services task(s) not found: $missing. Non-Play variants disable them by name.",
+        )
+    }
 }

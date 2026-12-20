@@ -53,6 +53,8 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" emulator platform-tools \
             "system-images;android-36;google_apis;x86_64" > /dev/null
+      - name: CI placeholder google-services.json (Play only)
+        run: bash scripts/ci-google-services.sh
       - run: bash scripts/capture-screenshots.sh ${{ matrix.variant }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

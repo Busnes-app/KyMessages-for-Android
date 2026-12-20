@@ -66,6 +66,8 @@ class KeyringLifecycle(
     private val callbackHosts: Set<String>,
     /** Routes whose 403 means the session itself was refused, not one resource. */
     private val sessionPaths: Set<String> = emptySet(),
+    /** Synchronous ring teardown hook called on every lifecycle epoch bump (§5.4). */
+    private val onEpochBump: ((SessionIdentity?) -> Unit)? = null,
     private val stagingEnabled: Boolean = false,
     private val allowLoopbackHttp: Boolean = false,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
@@ -99,7 +101,14 @@ class KeyringLifecycle(
     /** The session whose E2EE state the live verification may be writing, for sign-out to wipe. */
     private var verifying: HostedSession? = null
 
-    /** The most recent committed session, kept after it is cleared so later rejections still escalate. */
+    @Volatile
+    private var ringSnapshot: Pair<HostedSession?, Long> = restored to 0L
+
+    /**
+     * Current `(session, epoch)` snapshot for [org.kysecurity.messages.core.ring.RingController]
+     * fencing (§5.4). Readable from any thread without opening any engine or store.
+     */
+    fun currentRingSession(): Pair<HostedSession?, Long> = ringSnapshot
     private var lastSession: HostedSession? = restored
     private var applied = Severity.NONE
     private val diagnosing = HashSet<SessionIdentity>()
@@ -813,6 +822,7 @@ class KeyringLifecycle(
         app.persistSession(next)
         session = next
         lastSession = next
+        ringSnapshot = next to epoch
         applied = Severity.NONE
         diagnosing.clear()
         // Spec §4: re-auth as a different account is a Tier 1 wipe of the old one's stores.
@@ -855,7 +865,11 @@ class KeyringLifecycle(
      * user is never stuck. Callers that set the next state themselves pass null.
      */
     private fun bump(settle: String? = "This was interrupted. Try again.") {
+        val bumpedIdentity = session?.identity ?: lastSession?.identity
         epoch++
+        ringSnapshot = session to epoch
+        // Spec §5.4: EVERY epoch bump stops ringing synchronously on the actor BEFORE bump completes.
+        onEpochBump?.invoke(bumpedIdentity)
         closeFence()
         clearFlow()
         val reason = settle ?: return

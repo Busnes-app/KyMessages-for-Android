@@ -1,0 +1,565 @@
+package org.kysecurity.messages.core.ring
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.core.keyring.lifecycle.HostedAppPort
+import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringProfile
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringServer
+import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
+import org.kysecurity.messages.core.keyring.lifecycle.SubkeyVault
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * JVM unit tests and revert proofs for incoming-call push ringing
+ * (`2026-12-11-android-call-ringing-design.md` §4.4, §5.1–§5.5, §7).
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class RingControllerTest {
+
+    private val validWake1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" // 43 base64url chars
+    private val validWake2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    private val validWakeEnd = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+
+    @Test
+    fun `payload parser accepts only exact 43-char w field and rejects extra keys`() {
+        assertEquals(validWake1, RingProtocol.parseWakePayload("""{"w":"$validWake1"}"""))
+        assertEquals(validWake1, RingProtocol.parseWakeMap(mapOf("w" to validWake1)))
+        // Extra key refused (§4.4 golden invariant)
+        assertNull(RingProtocol.parseWakePayload("""{"w":"$validWake1","type":"ring"}"""))
+        assertNull(RingProtocol.parseWakeMap(mapOf("w" to validWake1, "room_id" to "r1")))
+        // Wrong length or non-base64url refused
+        assertNull(RingProtocol.parseWakePayload("""{"w":"short"}"""))
+        assertNull(RingProtocol.parseWakePayload("""{"w":"${validWake1.dropLast(1)}="}"""))
+        assertNull(RingProtocol.parseWakePayload("not-json"))
+    }
+
+    @Test
+    fun `registration cache refreshes on session change and after 24h eviction window`() {
+        val t0 = 1_700_000_000_000L
+        val cache = NativePushRegistrationCache(
+            sessionTokenHash = RingProtocol.sha256Hex("sess-1"),
+            transport = RingProtocol.TRANSPORT_FCM,
+            tokenHash = RingProtocol.sha256Hex("fcm-tok-1"),
+            registeredAtMs = t0,
+        )
+        // Unchanged within 24 h -> skip redundant PUT
+        assertFalse(
+            cache.needsRegistration(
+                sessionTokenHash = RingProtocol.sha256Hex("sess-1"),
+                transport = RingProtocol.TRANSPORT_FCM,
+                tokenHash = RingProtocol.sha256Hex("fcm-tok-1"),
+                nowMs = t0 + 23L * 3600L * 1000L,
+            ),
+        )
+        // Session token changed (e.g. re-auth after Tier 3 session_expired) with same FCM token -> PUT!
+        assertTrue(
+            cache.needsRegistration(
+                sessionTokenHash = RingProtocol.sha256Hex("sess-2"),
+                transport = RingProtocol.TRANSPORT_FCM,
+                tokenHash = RingProtocol.sha256Hex("fcm-tok-1"),
+                nowMs = t0 + 60_000L,
+            ),
+        )
+        // 24 h elapsed with unchanged session & token -> PUT to reconcile 10-target eviction!
+        assertTrue(
+            cache.needsRegistration(
+                sessionTokenHash = RingProtocol.sha256Hex("sess-1"),
+                transport = RingProtocol.TRANSPORT_FCM,
+                tokenHash = RingProtocol.sha256Hex("fcm-tok-1"),
+                nowMs = t0 + RingProtocol.REGISTRATION_REFRESH_MS,
+            ),
+        )
+    }
+
+    @Test
+    fun `RingWakePort compile-time isolation has zero engine or store methods`() {
+        val methods = RingWakePort::class.java.declaredMethods.map { it.name }.toSet()
+        assertEquals(setOf("claim", "decline"), methods)
+    }
+
+    @Test
+    fun `refused auth context (DENIED or UNKNOWN) never claims and never rings`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        var claimCalls = 0
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Refused },
+            currentSessionAndEpoch = { null },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { 1_000L },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceUntilIdle()
+
+        assertEquals(0, claimCalls)
+        assertTrue(platform.startedRings.isEmpty())
+        val wake = store.snapshotWake(RingProtocol.sha256Hex(validWake1))!!
+        assertEquals(WakeState.DONE_IGNORED, wake.state)
+        assertNull(wake.wakeSealed, "wake_sealed must be NULL on terminal state")
+    }
+
+    @Test
+    fun `transient claim failure retries via timer and clears wake_sealed when rang`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val attempts = AtomicInteger(0)
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult {
+                return if (attempts.incrementAndGet() == 1) {
+                    RingClaimResult.TransientError(503)
+                } else {
+                    RingClaimResult.LiveRing(
+                        ringId = "ring-1",
+                        roomId = "room-1",
+                        callerUserId = "u-alice",
+                        callerDisplayName = "Alice",
+                        video = false,
+                        expiresAtMs = clock.get() + 45_000L,
+                        guests = false,
+                    )
+                }
+            }
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        // First attempt hits 503 -> RETRY(after = now + 1000ms)
+        advanceTimeBy(500L)
+        val midWake = store.snapshotWake(RingProtocol.sha256Hex(validWake1))!!
+        assertEquals(WakeState.RETRY, midWake.state)
+        assertNotNull(midWake.wakeSealed, "wake_sealed must remain sealed while retryable")
+
+        // Advance clock past retry_after -> retry timer fires automatically and rings!
+        clock.addAndGet(1_500L)
+        advanceTimeBy(1_500L)
+        assertEquals(2, attempts.get())
+        assertEquals(1, platform.startedRings.size)
+        val finalWake = store.snapshotWake(RingProtocol.sha256Hex(validWake1))!!
+        assertEquals(WakeState.DONE_RANG, finalWake.state)
+        assertNull(finalWake.wakeSealed, "wake_sealed must be cleared to NULL after DONE_RANG")
+    }
+
+    @Test
+    fun `mid-ring process death is not recovered and later expired end wake posts generic missed call`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform1 = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+
+        val port1 = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = RingClaimResult.LiveRing(
+                ringId = "ring-dead-proc",
+                roomId = "room-secret",
+                callerUserId = "u-bob",
+                callerDisplayName = "Bob",
+                video = false,
+                expiresAtMs = clock.get() + 45_000L,
+                guests = false,
+            )
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val proc1 = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform1,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+            ownerId = "proc-1",
+        )
+        proc1.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        assertEquals(1, platform1.startedRings.size)
+
+        // Simulate process death & cold restart in proc-2 sharing the same durable store.
+        val platform2 = FakePlatformPort()
+        val port2 = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.FinalState("ring_end", "ring-dead-proc", "expired")
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+        val proc2 = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform2,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port2) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+            ownerId = "proc-2",
+        )
+        proc2.onStart()
+        // Mid-ring slot from proc-1 is compensated (stopped) and marked ENDED; NEVER rings again!
+        assertEquals(listOf("ring-dead-proc"), platform2.stoppedRings)
+        assertEquals(RingSlotState.ENDED, store.getSlot("ring-dead-proc")?.state)
+        assertTrue(platform2.startedRings.isEmpty())
+
+        // Later end wake arrives: posts generic "Missed call" (callerName=null, roomId=null)
+        proc2.onWakeReceived(validWakeEnd)
+        advanceTimeBy(100L)
+        assertEquals(1, platform2.missedCalls.size)
+        val missed = platform2.missedCalls.single()
+        assertEquals("ring-dead-proc", missed.first)
+        assertNull(missed.second, "callerName must be null after mid-ring process death")
+        assertNull(missed.third, "roomId must be null after mid-ring process death")
+    }
+
+    @Test
+    fun `two simultaneous rings have distinct local handles and request codes`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = when (wakeId) {
+                validWake1 -> RingClaimResult.LiveRing("ring-A", "room-A", "u1", "Alice", false, clock.get() + 45_000L, false)
+                else -> RingClaimResult.LiveRing("ring-B", "room-B", "u2", "Bob", true, clock.get() + 45_000L, false)
+            }
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        controller.onWakeReceived(validWake2)
+        advanceTimeBy(100L)
+
+        assertEquals(2, platform.startedRings.size)
+        val (recA, handleA) = platform.startedRings[0]
+        val (recB, handleB) = platform.startedRings[1]
+        assertNotEquals(handleA, handleB)
+        assertNotEquals(recA.requestCodeBase, recB.requestCodeBase)
+        assertEquals("ring-A", controller.activeRingForHandle(handleA)?.ringId)
+        assertEquals("ring-B", controller.activeRingForHandle(handleB)?.ringId)
+
+        // Declining ring B leaves ring A ringing untouched!
+        assertTrue(controller.onDeclineByHandle(handleB))
+        assertNull(controller.activeRingForHandle(handleB))
+        assertEquals("ring-A", controller.activeRingForHandle(handleA)?.ringId)
+    }
+
+    @Test
+    fun `durable pending decline survives process restart and retries lost HTTP response`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(20_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform1 = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val declineAttempts = AtomicInteger(0)
+
+        val port1 = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-dec", "room-1", "u1", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult {
+                declineAttempts.incrementAndGet()
+                // Simulate lost HTTP response on first process
+                return RingDeclineResult.TransientError(0)
+            }
+        }
+
+        val proc1 = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform1,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+            ownerId = "proc-1",
+        )
+
+        proc1.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        val handle = platform1.startedRings.single().second
+        assertTrue(proc1.onDeclineByHandle(handle))
+        // Persisted BEFORE teardown + scheduled PendingDeclineJobService
+        assertEquals(1, store.snapshotDeclines().size)
+        assertEquals(1, platform1.scheduledDeclineJobs)
+        advanceTimeBy(100L)
+        assertEquals(1, declineAttempts.get())
+        assertEquals(1, store.snapshotDeclines().size, "Pending decline must remain after transient failure")
+
+        // Process dies and restarts as proc-2 within 60 s window; retry succeeds with idempotent 200!
+        clock.addAndGet(2_000L)
+        val platform2 = FakePlatformPort()
+        val port2 = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = RingClaimResult.NotFound
+            override suspend fun decline(ringId: String): RingDeclineResult {
+                declineAttempts.incrementAndGet()
+                return RingDeclineResult.Done(ringId, "declined")
+            }
+        }
+        val proc2 = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform2,
+            resolveAuth = { RingAuthContext.Authorized(identity, 2L, null, true, port2) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 2L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+            ownerId = "proc-2",
+        )
+        proc2.onStart()
+        advanceTimeBy(100L)
+        assertEquals(2, declineAttempts.get())
+        assertTrue(store.snapshotDeclines().isEmpty(), "Pending decline deleted after idempotent 200")
+        assertTrue(platform2.cancelledDeclineJobs > 0)
+    }
+
+    @Test
+    fun `cancelled unlock rotates handle and request codes and refreshes notification`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-ans", "room-42", "u1", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        val (origRec, oldHandle) = platform.startedRings.single()
+
+        val pending = controller.onAnswerByHandle(oldHandle)
+        assertNotNull(pending)
+        assertEquals("ring-ans", pending?.ringId)
+
+        // User cancels keyguard unlock -> handle and request codes rotate, notification refreshes
+        val newHandle = controller.onUnlockCancelled("ring-ans")
+        assertNotNull(newHandle)
+        assertNotEquals(oldHandle, newHandle)
+        assertNull(controller.activeRingForHandle(oldHandle), "Old handle must be invalidated")
+        val rotatedRec = controller.activeRingForHandle(newHandle!!)!!
+        assertNotEquals(origRec.requestCodeBase, rotatedRec.requestCodeBase)
+        assertEquals(1, platform.refreshedRings.size)
+        assertNull(controller.pendingAnswerSnapshot())
+    }
+
+    @Test
+    fun `epoch bump synchronously tears down ringing, pending answer, and pending declines`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val epoch = AtomicLong(1L)
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-bump", "room-9", "u1", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.TransientError(503)
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, epoch.get(), null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to epoch.get() },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        val handle = platform.startedRings.single().second
+        assertNotNull(controller.onAnswerByHandle(handle))
+
+        // Synchronous epoch bump (e.g. from KeyringLifecycle.bump() on sign-out/Tier 1/2/3/policy change)
+        epoch.incrementAndGet()
+        controller.onEpochBump(identity)
+
+        assertEquals(listOf("ring-bump"), platform.stoppedRings)
+        assertNull(controller.activeRingForHandle(handle))
+        assertNull(controller.consumePendingAnswerIfStillCurrent())
+        assertTrue(platform.cancelledMissedCalls > 0)
+    }
+
+    @Test
+    fun `local expires_at timeout stops ringing cleanly when Doze defers ring_end`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-doze", "room-7", "u1", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        assertEquals(1, platform.startedRings.size)
+
+        // No ring_end arrives (deferred by Doze); advance 45 s -> local timer stops cleanly!
+        clock.addAndGet(45_000L)
+        advanceTimeBy(45_000L)
+        assertEquals(listOf("ring-doze"), platform.stoppedRings)
+        assertEquals(RingSlotState.ENDED, store.getSlot("ring-doze")?.state)
+        assertEquals(1, platform.missedCalls.size)
+    }
+
+    private class FakeWakeSealer : WakeSealer {
+        var deleted = false
+        override fun seal(rawWakeId: String, wakeHash: String): ByteArray =
+            "$wakeHash:$rawWakeId".toByteArray(StandardCharsets.UTF_8)
+
+        override fun open(sealed: ByteArray, wakeHash: String): String? {
+            if (deleted) return null
+            val s = String(sealed, StandardCharsets.UTF_8)
+            val prefix = "$wakeHash:"
+            return if (s.startsWith(prefix)) s.removePrefix(prefix) else null
+        }
+
+        override fun deleteKey() {
+            deleted = true
+        }
+    }
+
+    private class FakePlatformPort : RingPlatformPort {
+        val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
+        val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
+        val stoppedRings = mutableListOf<String>()
+        val missedCalls = mutableListOf<Triple<String, String?, String?>>()
+        var cancelledMissedCalls = 0
+        var scheduledDeclineJobs = 0
+        var cancelledDeclineJobs = 0
+
+        override suspend fun startRinging(record: ActiveRingRecord, localHandle: String): Boolean {
+            startedRings += record to localHandle
+            return true
+        }
+
+        override fun refreshRingNotification(record: ActiveRingRecord, localHandle: String) {
+            refreshedRings += record to localHandle
+        }
+
+        override fun stopRinging(ringId: String, notificationId: Int) {
+            stoppedRings += ringId
+        }
+
+        override fun postMissedCall(ringId: String, callerName: String?, roomId: String?) {
+            missedCalls += Triple(ringId, callerName, roomId)
+        }
+
+        override fun cancelMissedCalls() {
+            cancelledMissedCalls++
+        }
+
+        override fun schedulePendingDeclineJob() {
+            scheduledDeclineJobs++
+        }
+
+        override fun cancelPendingDeclineJob() {
+            cancelledDeclineJobs++
+        }
+    }
+}

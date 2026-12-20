@@ -1,0 +1,729 @@
+package org.kysecurity.messages.core.ring
+
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * In-memory active ring metadata held ONLY for the lifetime of an active ring in this process
+ * (`2026-12-11-android-call-ringing-design.md` §5.2–§5.4). Never persisted to disk or Intent extras.
+ */
+data class ActiveRingRecord(
+    val ringId: String,
+    val roomId: String,
+    val callerUserId: String,
+    val callerName: String,
+    val video: Boolean,
+    val guests: Boolean,
+    val expiresAtMs: Long,
+    val notificationId: Int,
+    val requestCodeBase: Int,
+    val identity: SessionIdentity,
+    val epoch: Long,
+)
+
+data class PendingAnswer(
+    val ringId: String,
+    val roomId: String,
+    val video: Boolean,
+    val guests: Boolean,
+    val identity: SessionIdentity,
+    val epoch: Long,
+)
+
+/** Resolved session credential + classification for claiming or declining a ring. */
+sealed class RingAuthContext {
+    data class Authorized(
+        val identity: SessionIdentity,
+        val epoch: Long,
+        val pin: String?,
+        val isHostedKeyring: Boolean,
+        val port: RingWakePort,
+        val onUnauthorized: (statusCode: Int, errorCode: String?, path: String) -> Unit,
+    ) : RingAuthContext()
+
+    /** DENIED or UNKNOWN origin, guest, demo, or no active account: never claim, never ring. */
+    data object Refused : RingAuthContext()
+}
+
+/** Platform side effects owned by Android (notifications, Core-Telecom, RingActivity, JobScheduler). */
+interface RingPlatformPort {
+    /**
+     * Posts the `CallStyle` incoming-call notification (by tag `record.ringId`) AND registers
+     * Core-Telecom `addCall`. Returns `true` ONLY when BOTH succeeded; if either failed, the
+     * implementation must already have compensated the other before returning `false`.
+     */
+    suspend fun startRinging(record: ActiveRingRecord, localHandle: String): Boolean
+
+    /** Re-posts the active notification with fresh `FLAG_IMMUTABLE | FLAG_ONE_SHOT` PendingIntents (`setOnlyAlertOnce(true)`). */
+    fun refreshRingNotification(record: ActiveRingRecord, localHandle: String)
+
+    /** Cancels notification by tag (`ringId`), disconnects Telecom scope, and stops ring service if idle. */
+    fun stopRinging(ringId: String, notificationId: Int)
+
+    /** Posts a missed-call notification (named if `callerName`/`roomId` known, generic otherwise). */
+    fun postMissedCall(ringId: String, callerName: String?, roomId: String?)
+
+    /** Cancels all missed-call notifications for the wiped/bumped identity. */
+    fun cancelMissedCalls()
+
+    /** Schedules expedited `PendingDeclineJobService` (`setExpedited(true)`, `NETWORK_TYPE_ANY`). */
+    fun schedulePendingDeclineJob()
+
+    /** Cancels `PendingDeclineJobService` once `pending_declines` is empty or wiped. */
+    fun cancelPendingDeclineJob()
+
+    /** Notifies any open `RingActivity` of a rotated handle after cancelled unlock (§5.4). */
+    fun onHandleRotated(ringId: String, newHandle: String) {}
+}
+
+/**
+ * Single serial actor owning incoming-call wake dedup, ring slot lifecycle, handle fencing,
+ * local timeout fallback, Answer fencing, and durable Decline retries
+ * (`2026-12-11-android-call-ringing-design.md` §5.2–§5.5).
+ */
+class RingController(
+    private val store: RingStore,
+    private val sealer: WakeSealer,
+    private val platform: RingPlatformPort,
+    private val resolveAuth: suspend () -> RingAuthContext,
+    private val currentSessionAndEpoch: () -> Pair<SessionIdentity, Long>?,
+    private val scope: CoroutineScope,
+    private val workDispatcher: CoroutineDispatcher,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+    val ownerId: String = UUID.randomUUID().toString(),
+) {
+    private val lock = Any()
+    private val taskGenSeq = AtomicLong(0L)
+    private val activeTaskGens = ConcurrentHashMap.newKeySet<Long>()
+
+    // Active ring state in memory ONLY (never persisted to disk).
+    private val activeByRingId = LinkedHashMap<String, ActiveRingRecord>()
+    private val handleToRingId = LinkedHashMap<String, String>()
+    private val ringIdToHandle = LinkedHashMap<String, String>()
+    private val timeoutJobs = HashMap<String, Job>()
+    private var pendingAnswer: PendingAnswer? = null
+    private var retryTimerJob: Job? = null
+
+    private val random = SecureRandom()
+
+    fun activeRingForHandle(handle: String): ActiveRingRecord? = synchronized(lock) {
+        val current = currentSessionAndEpoch() ?: return null
+        val ringId = handleToRingId[handle] ?: return null
+        val rec = activeByRingId[ringId] ?: return null
+        if (rec.identity != current.first || rec.epoch != current.second) null else rec
+    }
+
+    fun pendingAnswerSnapshot(): PendingAnswer? = synchronized(lock) { pendingAnswer }
+
+    /**
+     * Startup / recovery pass (§5.3–§5.4): purges expired rows, compensates any abandoned slots
+     * from a dead process, re-enqueues eligible wakes and pending declines, and arms the retry timer.
+     */
+    fun onStart() {
+        val report = store.purge(ownerId, activeTaskGens, nowMs())
+        for (slot in report.abandonedSlots) {
+            platform.stopRinging(slot.ringId, slot.notificationId)
+        }
+        scanAndSchedule()
+    }
+
+    /** Entry point for FCM (`KyFirebaseMessagingService`) and UnifiedPush (`KyMessagesUnifiedPushService`). */
+    fun onWakeReceived(rawWakeId: String) {
+        val wakeHash = RingProtocol.sha256Hex(rawWakeId)
+        val now = nowMs()
+        val sealed = try {
+            sealer.seal(rawWakeId, wakeHash)
+        } catch (_: Exception) {
+            return
+        }
+        val gen = taskGenSeq.incrementAndGet()
+        activeTaskGens.add(gen)
+        val taken = store.tryTakeWake(
+            wakeHash = wakeHash,
+            wakeSealed = sealed,
+            owner = ownerId,
+            taskGen = gen,
+            leaseUntilMs = now + LEASE_MS,
+            windowEndMs = now + WAKE_WINDOW_MS,
+            activeTaskGens = activeTaskGens,
+            nowMs = now,
+        )
+        if (taken !is TakeWakeResult.Acquired) {
+            activeTaskGens.remove(gen)
+            return
+        }
+        launchWakeTask(taken.row, rawWakeId, gen)
+    }
+
+    /**
+     * Synchronous epoch-bump teardown (§5.4): MUST complete before `KeyringLifecycle.bump()` returns.
+     * Stops all ringing, cancels notifications, invalidates handles & pending answers, deletes
+     * `pending_declines` for the identity, and cancels `PendingDeclineJobService` if empty.
+     */
+    fun onEpochBump(identity: SessionIdentity?, wipeAllStorage: Boolean = false) {
+        val toStop: List<Pair<String, Int>>
+        synchronized(lock) {
+            toStop = activeByRingId.values
+                .filter { identity == null || it.identity == identity }
+                .map { it.ringId to it.notificationId }
+            for ((ringId, _) in toStop) {
+                removeActiveLocked(ringId)
+            }
+            if (identity == null || pendingAnswer?.identity == identity) {
+                pendingAnswer = null
+            }
+        }
+        for ((ringId, notifId) in toStop) {
+            platform.stopRinging(ringId, notifId)
+            store.markSlotEnded(ringId, locallyDeclined = false, nowMs = nowMs())
+        }
+        platform.cancelMissedCalls()
+        if (wipeAllStorage) {
+            store.wipeAll()
+            sealer.deleteKey()
+            platform.cancelPendingDeclineJob()
+        } else if (identity != null) {
+            store.deletePendingDeclinesForSession(
+                sessionOrigin = KeyringOriginPolicy.normalizeOrigin(identity.origin),
+                sessionTokenHash = RingProtocol.sha256Hex(identity.token),
+            )
+            if (!store.hasPendingDeclines()) {
+                platform.cancelPendingDeclineJob()
+            }
+        } else {
+            store.deleteAllPendingDeclines()
+            platform.cancelPendingDeclineJob()
+        }
+    }
+
+    /**
+     * Durable, session- and epoch-fenced Decline (§5.4).
+     * Persists `pending_declines` + marks slot `ENDED` in ONE transaction BEFORE tearing down local UI.
+     */
+    fun onDeclineByHandle(handle: String): Boolean {
+        val now = nowMs()
+        val current = currentSessionAndEpoch() ?: return false
+        val rec = synchronized(lock) {
+            val ringId = handleToRingId[handle] ?: return false
+            val active = activeByRingId[ringId] ?: return false
+            if (active.identity != current.first || active.epoch != current.second) return false
+            active
+        }
+        return declineRingInternal(rec, now)
+    }
+
+    /** Decline from Core-Telecom callback (identified directly by `ringId`). */
+    fun onDeclineByRingId(ringId: String): Boolean {
+        val now = nowMs()
+        val current = currentSessionAndEpoch() ?: return false
+        val rec = synchronized(lock) {
+            val active = activeByRingId[ringId] ?: return false
+            if (active.identity != current.first || active.epoch != current.second) return false
+            active
+        }
+        return declineRingInternal(rec, now)
+    }
+
+    private fun declineRingInternal(rec: ActiveRingRecord, now: Long): Boolean {
+        val deadline = minOf(now + DECLINE_WINDOW_MS, rec.expiresAtMs + 15_000L)
+        val row = PendingDeclineRow(
+            ringId = rec.ringId,
+            sessionOrigin = KeyringOriginPolicy.normalizeOrigin(rec.identity.origin),
+            sessionTokenHash = RingProtocol.sha256Hex(rec.identity.token),
+            owner = ownerId,
+            epoch = rec.epoch,
+            taskGen = null,
+            leaseUntilMs = null,
+            deadlineAtMs = deadline,
+            retryAfterMs = now,
+            attempts = 0,
+        )
+        // Step 2: Persist BEFORE tearing down UI.
+        val persisted = store.insertPendingDeclineAndEndSlot(row, now)
+        if (!persisted) return false
+
+        // Step 3: Schedule expedited background delivery BEFORE stopping foreground work.
+        platform.schedulePendingDeclineJob()
+
+        // Step 4: Tear down local ringing synchronously.
+        synchronized(lock) {
+            removeActiveLocked(rec.ringId)
+            if (pendingAnswer?.ringId == rec.ringId) {
+                pendingAnswer = null
+            }
+        }
+        platform.stopRinging(rec.ringId, rec.notificationId)
+
+        // Step 5: Start immediate delivery attempt.
+        scanAndSchedule()
+        return true
+    }
+
+    /**
+     * Begins Answer from `RingActivity` or Core-Telecom (§5.4).
+     * Holds [PendingAnswer] in memory fenced on `(SessionIdentity, epoch)`.
+     */
+    fun onAnswerByHandle(handle: String): PendingAnswer? {
+        val current = currentSessionAndEpoch() ?: return null
+        return synchronized(lock) {
+            val ringId = handleToRingId[handle] ?: return null
+            val active = activeByRingId[ringId] ?: return null
+            if (active.identity != current.first || active.epoch != current.second) return null
+            val pending = PendingAnswer(
+                ringId = active.ringId,
+                roomId = active.roomId,
+                video = active.video,
+                guests = active.guests,
+                identity = active.identity,
+                epoch = active.epoch,
+            )
+            pendingAnswer = pending
+            pending
+        }
+    }
+
+    /**
+     * Called when Ready completes and the app is about to call `POST /api/v1/rooms/{roomId}/calls/join`
+     * with `ring_id`. Returns `null` if the pending answer was cancelled by an end wake or epoch bump.
+     */
+    fun consumePendingAnswerIfStillCurrent(): PendingAnswer? {
+        val current = currentSessionAndEpoch() ?: return null
+        return synchronized(lock) {
+            val pending = pendingAnswer ?: return null
+            if (pending.identity != current.first || pending.epoch != current.second) {
+                pendingAnswer = null
+                return null
+            }
+            if (!activeByRingId.containsKey(pending.ringId)) {
+                pendingAnswer = null
+                return null
+            }
+            pendingAnswer = null
+            pending
+        }
+    }
+
+    /** Called after `calls/join` with `ring_id` succeeds or returns `409 ring_ended` / `404`. */
+    fun finishAnsweredOrEndedRing(ringId: String) {
+        val notifId = synchronized(lock) {
+            val rec = activeByRingId[ringId]
+            removeActiveLocked(ringId)
+            if (pendingAnswer?.ringId == ringId) pendingAnswer = null
+            rec?.notificationId ?: store.getSlot(ringId)?.notificationId
+        }
+        store.markSlotEnded(ringId, locallyDeclined = false, nowMs = nowMs())
+        if (notifId != null) {
+            platform.stopRinging(ringId, notifId)
+        }
+    }
+
+    /**
+     * Cancelled unlock while the ring is still active (§5.4):
+     * clears pending answer, rotates local handle & request codes, updates open `RingActivity`,
+     * and re-posts notification with `setOnlyAlertOnce(true)` + fresh `FLAG_ONE_SHOT` PendingIntents.
+     */
+    fun onUnlockCancelled(ringId: String): String? {
+        val updatedPair: Pair<ActiveRingRecord, String>? = synchronized(lock) {
+            if (pendingAnswer?.ringId == ringId) pendingAnswer = null
+            val current = currentSessionAndEpoch() ?: return null
+            val rec = activeByRingId[ringId] ?: return null
+            if (rec.identity != current.first || rec.epoch != current.second) return null
+            val rotatedSlot = store.rotateSlotRequestCodes(ringId) ?: return null
+            val oldHandle = ringIdToHandle.remove(ringId)
+            if (oldHandle != null) handleToRingId.remove(oldHandle)
+            val newHandle = allocateHandle()
+            val updatedRec = rec.copy(requestCodeBase = rotatedSlot.requestCodeBase)
+            activeByRingId[ringId] = updatedRec
+            handleToRingId[newHandle] = ringId
+            ringIdToHandle[ringId] = newHandle
+            updatedRec to newHandle
+        }
+        val (rec, newHandle) = updatedPair ?: return null
+        platform.onHandleRotated(ringId, newHandle)
+        platform.refreshRingNotification(rec, newHandle)
+        return newHandle
+    }
+
+    /** Scans persisted eligible wakes & pending declines and re-arms the in-process retry timer (§5.3). */
+    fun scanAndSchedule() {
+        val now = nowMs()
+        val wakes = store.findEligibleWakes(ownerId, activeTaskGens, now)
+        for (wake in wakes) {
+            val raw = wake.wakeSealed?.let { sealer.open(it, wake.wakeHash) }
+            if (raw == null) {
+                store.forceWakeIgnored(wake.wakeHash, now)
+                continue
+            }
+            val gen = taskGenSeq.incrementAndGet()
+            activeTaskGens.add(gen)
+            val taken = store.tryTakeWake(
+                wakeHash = wake.wakeHash,
+                wakeSealed = wake.wakeSealed,
+                owner = ownerId,
+                taskGen = gen,
+                leaseUntilMs = now + LEASE_MS,
+                windowEndMs = wake.windowEndMs,
+                activeTaskGens = activeTaskGens,
+                nowMs = now,
+            )
+            if (taken is TakeWakeResult.Acquired) {
+                launchWakeTask(taken.row, raw, gen)
+            } else {
+                activeTaskGens.remove(gen)
+            }
+        }
+
+        val declines = store.findEligibleDeclines(ownerId, activeTaskGens, now)
+        for (decline in declines) {
+            launchDeclineTask(decline)
+        }
+        if (!store.hasPendingDeclines()) {
+            platform.cancelPendingDeclineJob()
+        }
+        rearmRetryTimer()
+    }
+
+    private fun launchWakeTask(row: WakeRow, rawWakeId: String, taskGen: Long) {
+        scope.launch(workDispatcher) {
+            val renewJob = scope.launch(workDispatcher) {
+                while (true) {
+                    delay(LEASE_RENEW_MS)
+                    if (!store.renewWakeLease(row.wakeHash, ownerId, taskGen, nowMs() + LEASE_MS)) {
+                        break
+                    }
+                }
+            }
+            try {
+                processWake(row, rawWakeId, taskGen)
+            } finally {
+                renewJob.cancel()
+                activeTaskGens.remove(taskGen)
+                rearmRetryTimer()
+            }
+        }
+    }
+
+    private suspend fun processWake(row: WakeRow, rawWakeId: String, taskGen: Long) {
+        val auth = resolveAuth()
+        if (auth !is RingAuthContext.Authorized) {
+            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
+            return
+        }
+        val claimResult = auth.port.claim(rawWakeId)
+
+        // Fence check: drop stale result if (SessionIdentity, epoch) changed during claim (§5.4).
+        val current = currentSessionAndEpoch()
+        if (current == null || current.first != auth.identity || current.second != auth.epoch) {
+            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
+            return
+        }
+
+        when (claimResult) {
+            is RingClaimResult.LiveRing -> {
+                handleLiveRing(row, taskGen, auth, claimResult)
+            }
+            is RingClaimResult.FinalState -> {
+                handleFinalRingState(row, taskGen, claimResult)
+            }
+            RingClaimResult.NotFound,
+            RingClaimResult.DeniedOrigin,
+                -> {
+                store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
+            }
+            is RingClaimResult.Unauthorized -> {
+                store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
+                auth.onUnauthorized(claimResult.statusCode, claimResult.errorCode, "/api/v1/wakes/claim")
+            }
+            is RingClaimResult.TransientError -> {
+                scheduleWakeRetryOrIgnore(row, taskGen)
+            }
+        }
+    }
+
+    private suspend fun handleLiveRing(
+        row: WakeRow,
+        taskGen: Long,
+        auth: RingAuthContext.Authorized,
+        live: RingClaimResult.LiveRing,
+    ) {
+        val now = nowMs()
+        if (now >= live.expiresAtMs) {
+            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, now)
+            return
+        }
+        val reserved = store.tryReserveSlot(
+            ringId = live.ringId,
+            owner = ownerId,
+            taskGen = taskGen,
+            leaseUntilMs = now + LEASE_MS,
+            ringExpiresAtMs = live.expiresAtMs,
+            activeTaskGens = activeTaskGens,
+            nowMs = now,
+        )
+        val slot = when (reserved) {
+            is ReserveSlotResult.AlreadyExists -> {
+                // Another wake already reserved/rang or ended this ring.
+                store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, now)
+                return
+            }
+            is ReserveSlotResult.Acquired -> {
+                if (reserved.tookOverStale) {
+                    platform.stopRinging(reserved.slot.ringId, reserved.slot.notificationId)
+                }
+                reserved.slot
+            }
+        }
+
+        // Re-check fencing before side effects.
+        val current = currentSessionAndEpoch()
+        if (current == null || current.first != auth.identity || current.second != auth.epoch) {
+            store.markSlotEnded(live.ringId, locallyDeclined = false, nowMs = nowMs())
+            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
+            return
+        }
+
+        val handle = allocateHandle()
+        val record = ActiveRingRecord(
+            ringId = live.ringId,
+            roomId = live.roomId,
+            callerUserId = live.callerUserId,
+            callerName = live.callerDisplayName,
+            video = live.video,
+            guests = live.guests,
+            expiresAtMs = live.expiresAtMs,
+            notificationId = slot.notificationId,
+            requestCodeBase = slot.requestCodeBase,
+            identity = auth.identity,
+            epoch = auth.epoch,
+        )
+        synchronized(lock) {
+            activeByRingId[live.ringId] = record
+            handleToRingId[handle] = live.ringId
+            ringIdToHandle[live.ringId] = handle
+        }
+
+        val started = platform.startRinging(record, handle)
+        if (!started) {
+            synchronized(lock) { removeActiveLocked(live.ringId) }
+            scheduleWakeRetryOrIgnore(row, taskGen)
+            return
+        }
+
+        // Re-check fencing after side effects in case epoch bumped concurrently during addCall.
+        val after = currentSessionAndEpoch()
+        if (after == null || after.first != auth.identity || after.second != auth.epoch) {
+            synchronized(lock) { removeActiveLocked(live.ringId) }
+            platform.stopRinging(live.ringId, slot.notificationId)
+            store.markSlotEnded(live.ringId, locallyDeclined = false, nowMs = nowMs())
+            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
+            return
+        }
+
+        store.markSlotRinging(live.ringId, ownerId, taskGen)
+        // Terminal ONLY after side effects complete; clears wake_sealed = NULL (§5.3).
+        store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_RANG, nowMs())
+        armRingTimeout(record)
+    }
+
+    private fun handleFinalRingState(
+        row: WakeRow,
+        taskGen: Long,
+        finalState: RingClaimResult.FinalState,
+    ) {
+        val now = nowMs()
+        store.deletePendingDecline(finalState.ringId)
+        if (!store.hasPendingDeclines()) {
+            platform.cancelPendingDeclineJob()
+        }
+        val activeRec = synchronized(lock) {
+            val rec = activeByRingId[finalState.ringId]
+            removeActiveLocked(finalState.ringId)
+            if (pendingAnswer?.ringId == finalState.ringId) {
+                pendingAnswer = null
+            }
+            rec
+        }
+        val endedSlot = store.markSlotEnded(finalState.ringId, locallyDeclined = false, nowMs = now)
+        val notifId = activeRec?.notificationId ?: endedSlot?.notificationId
+        if (notifId != null) {
+            platform.stopRinging(finalState.ringId, notifId)
+        }
+        val locallyDeclined = endedSlot?.locallyDeclined == true
+        if ((finalState.state == "expired" || finalState.state == "cancelled") && !locallyDeclined) {
+            // In-memory record present -> named missed call opening room_id;
+            // after mid-ring process death -> generic "Missed call" opening room list (§5.5).
+            platform.postMissedCall(
+                ringId = finalState.ringId,
+                callerName = activeRec?.callerName,
+                roomId = activeRec?.roomId,
+            )
+        }
+        store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_STOPPED, now)
+    }
+
+    private fun armRingTimeout(record: ActiveRingRecord) {
+        val delayMs = (record.expiresAtMs - nowMs()).coerceAtLeast(0L)
+        val job = scope.launch(workDispatcher) {
+            delay(delayMs)
+            val removed = synchronized(lock) {
+                val cur = activeByRingId[record.ringId] ?: return@synchronized null
+                if (cur.identity != record.identity || cur.epoch != record.epoch) return@synchronized null
+                removeActiveLocked(record.ringId)
+                if (pendingAnswer?.ringId == record.ringId) pendingAnswer = null
+                cur
+            } ?: return@launch
+            val ended = store.markSlotEnded(removed.ringId, locallyDeclined = false, nowMs = nowMs())
+            platform.stopRinging(removed.ringId, removed.notificationId)
+            if (ended?.locallyDeclined != true) {
+                platform.postMissedCall(
+                    ringId = removed.ringId,
+                    callerName = removed.callerName,
+                    roomId = removed.roomId,
+                )
+            }
+        }
+        synchronized(lock) {
+            timeoutJobs.remove(record.ringId)?.cancel()
+            timeoutJobs[record.ringId] = job
+        }
+    }
+
+    private fun scheduleWakeRetryOrIgnore(row: WakeRow, taskGen: Long) {
+        val now = nowMs()
+        if (row.attempts >= MAX_WAKE_ATTEMPTS) {
+            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, now)
+            return
+        }
+        val backoffMs = (1_000L shl (row.attempts - 1).coerceIn(0, 4))
+        val retryAt = now + backoffMs
+        if (retryAt >= row.windowEndMs) {
+            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, now)
+        } else {
+            store.markWakeRetry(row.wakeHash, ownerId, taskGen, retryAt, row.attempts)
+        }
+    }
+
+    private fun launchDeclineTask(row: PendingDeclineRow) {
+        val gen = taskGenSeq.incrementAndGet()
+        activeTaskGens.add(gen)
+        scope.launch(workDispatcher) {
+            try {
+                val now = nowMs()
+                if (now >= row.deadlineAtMs) {
+                    store.deletePendingDecline(row.ringId)
+                    return@launch
+                }
+                val current = currentSessionAndEpoch()
+                if (current == null ||
+                    KeyringOriginPolicy.normalizeOrigin(current.first.origin) != row.sessionOrigin ||
+                    RingProtocol.sha256Hex(current.first.token) != row.sessionTokenHash
+                ) {
+                    store.deletePendingDecline(row.ringId)
+                    return@launch
+                }
+                val auth = resolveAuth()
+                if (auth !is RingAuthContext.Authorized) {
+                    store.deletePendingDecline(row.ringId)
+                    return@launch
+                }
+                val leased = store.tryLeasePendingDecline(
+                    ringId = row.ringId,
+                    owner = ownerId,
+                    taskGen = gen,
+                    epoch = auth.epoch,
+                    leaseUntilMs = now + LEASE_MS,
+                    activeTaskGens = activeTaskGens,
+                    nowMs = now,
+                ) ?: return@launch
+
+                val res = auth.port.decline(leased.ringId)
+                val after = currentSessionAndEpoch()
+                if (after == null || after.first != auth.identity || after.second != auth.epoch) {
+                    return@launch
+                }
+                when (res) {
+                    is RingDeclineResult.Done,
+                    is RingDeclineResult.PermanentFailure,
+                    RingDeclineResult.DeniedOrigin,
+                        -> {
+                        store.deletePendingDecline(leased.ringId)
+                    }
+                    is RingDeclineResult.Unauthorized -> {
+                        store.deletePendingDecline(leased.ringId)
+                        auth.onUnauthorized(res.statusCode, res.errorCode, "/api/v1/rings/decline")
+                    }
+                    is RingDeclineResult.TransientError -> {
+                        val tNow = nowMs()
+                        val backoffSec = res.retryAfterSec
+                            ?: (1L shl leased.attempts.coerceIn(0, 4)).coerceAtMost(16L)
+                        val nextRetry = tNow + backoffSec * 1_000L
+                        if (tNow >= leased.deadlineAtMs || nextRetry >= leased.deadlineAtMs) {
+                            store.deletePendingDecline(leased.ringId)
+                        } else {
+                            store.updatePendingDeclineRetry(
+                                ringId = leased.ringId,
+                                owner = ownerId,
+                                taskGen = gen,
+                                retryAfterMs = nextRetry,
+                                attempts = leased.attempts + 1,
+                            )
+                        }
+                    }
+                }
+            } finally {
+                activeTaskGens.remove(gen)
+                if (!store.hasPendingDeclines()) {
+                    platform.cancelPendingDeclineJob()
+                }
+                rearmRetryTimer()
+            }
+        }
+    }
+
+    private fun rearmRetryTimer() {
+        val nextAt = store.earliestPendingDeadlineMs(nowMs())
+        synchronized(lock) {
+            retryTimerJob?.cancel()
+            retryTimerJob = if (nextAt != null) {
+                val waitMs = (nextAt - nowMs()).coerceAtLeast(1L)
+                scope.launch(workDispatcher) {
+                    delay(waitMs)
+                    scanAndSchedule()
+                }
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun removeActiveLocked(ringId: String) {
+        activeByRingId.remove(ringId)
+        val oldHandle = ringIdToHandle.remove(ringId)
+        if (oldHandle != null) handleToRingId.remove(oldHandle)
+        timeoutJobs.remove(ringId)?.cancel()
+    }
+
+    private fun allocateHandle(): String {
+        val bytes = ByteArray(16)
+        random.nextBytes(bytes)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
+    companion object {
+        const val LEASE_MS = 15_000L
+        const val LEASE_RENEW_MS = 10_000L
+        const val WAKE_WINDOW_MS = 60_000L
+        const val DECLINE_WINDOW_MS = 60_000L
+        const val MAX_WAKE_ATTEMPTS = 3
+    }
+}
