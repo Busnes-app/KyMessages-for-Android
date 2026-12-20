@@ -750,10 +750,13 @@ class KeyringLifecycle(
         val last = lastSession ?: return
         if (last.identity != identity || severity <= applied) return
         applied = severity
-        bump(settle = if (session?.identity == identity) null else "Your previous session ended. Sign in again.")
-        if (session?.identity == identity) {
+        val clearingLive = session?.identity == identity
+        bump(
+            settle = if (clearingLive) null else "Your previous session ended. Sign in again.",
+            clearSessionSnapshot = clearingLive,
+        )
+        if (clearingLive) {
             setState(KeyringUiState.Idle)
-            session = null
             app.clearSession()
         }
         if (severity >= Severity.UNAUTHENTICATED) {
@@ -771,10 +774,9 @@ class KeyringLifecycle(
     private fun signOutNow() {
         val live = session
         val accounts = listOfNotNull(live ?: lastSession, verifying).distinctBy { KeyringOriginPolicy.normalizeOrigin(it.origin) to it.profile.id }
-        bump(settle = null)
+        bump(settle = null, clearSessionSnapshot = true)
         setState(KeyringUiState.Idle)
         if (live != null) {
-            session = null
             app.clearSession()
         }
         applied = Severity.REVOKED
@@ -812,6 +814,7 @@ class KeyringLifecycle(
         if (updated == s) return
         session = updated
         lastSession = updated
+        ringSnapshot = updated to epoch
         app.persistSession(updated)
     }
 
@@ -864,9 +867,15 @@ class KeyringLifecycle(
      * was waiting on that work becomes a retryable Locked with [settle] as the reason, so the
      * user is never stuck. Callers that set the next state themselves pass null.
      */
-    private fun bump(settle: String? = "This was interrupted. Try again.") {
+    private fun bump(
+        settle: String? = "This was interrupted. Try again.",
+        clearSessionSnapshot: Boolean = false,
+    ) {
         val bumpedIdentity = session?.identity ?: lastSession?.identity
         epoch++
+        if (clearSessionSnapshot) {
+            session = null
+        }
         ringSnapshot = session to epoch
         // Spec §5.4: EVERY epoch bump stops ringing synchronously on the actor BEFORE bump completes.
         onEpochBump?.invoke(bumpedIdentity)

@@ -14,13 +14,13 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.kysecurity.messages.core.keyring.KeyringUiState
-import org.kysecurity.messages.core.keyring.lifecycle.HostedAppPort
-import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
+import org.kysecurity.messages.core.keyring.lifecycle.FakeApp
+import org.kysecurity.messages.core.keyring.lifecycle.FakeServer
+import org.kysecurity.messages.core.keyring.lifecycle.FakeVault
+import org.kysecurity.messages.core.keyring.lifecycle.Fx
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
-import org.kysecurity.messages.core.keyring.lifecycle.KeyringProfile
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringServer
 import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
-import org.kysecurity.messages.core.keyring.lifecycle.SubkeyVault
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -505,6 +505,141 @@ class RingControllerTest {
         assertEquals(listOf("ring-doze"), platform.stoppedRings)
         assertEquals(RingSlotState.ENDED, store.getSlot("ring-doze")?.state)
         assertEquals(1, platform.missedCalls.size)
+    }
+
+    @Test
+    fun `sign-out with blocked server logout clears ring snapshot and blocks subsequent wakes`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val claimCalls = AtomicInteger(0)
+
+        val restored = Fx.session("tok-signout-1")
+        val baseServer = FakeServer()
+        val server = object : KeyringServer by baseServer {
+            override suspend fun logout(origin: String, token: String, pin: String?) {
+                // Simulate blocked/failing server logout: local teardown must still clear ringSnapshot!
+                throw java.io.IOException("server logout failed")
+            }
+        }
+        val appPort = FakeApp()
+        val vault = FakeVault()
+        val wakePort = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult {
+                claimCalls.incrementAndGet()
+                return RingClaimResult.LiveRing("ring-post-signout", "room-1", "u2", "Bob", false, clock.get() + 45_000L, false)
+            }
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+
+        lateinit var controller: RingController
+        val lifecycle = KeyringLifecycle(
+            server = server,
+            vault = vault,
+            app = appPort,
+            restored = restored,
+            scope = CoroutineScope(dispatcher),
+            actorDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+            callbackHosts = setOf("chat.example.test"),
+            onEpochBump = { id -> controller.onEpochBump(id) },
+        )
+        controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = {
+                val (s, ep) = lifecycle.currentRingSession()
+                if (s == null) {
+                    RingAuthContext.Refused
+                } else {
+                    RingAuthContext.Authorized(s.identity, ep, null, true, wakePort) { _, _, _ -> }
+                }
+            },
+            currentSessionAndEpoch = {
+                val (s, ep) = lifecycle.currentRingSession()
+                s?.let { it.identity to ep }
+            },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        assertNotNull(lifecycle.currentRingSession().first)
+        lifecycle.signOut()
+        advanceUntilIdle()
+
+        assertNull(lifecycle.currentRingSession().first, "signOut must clear hosted ringSnapshot even if server logout fails")
+        controller.onWakeReceived(validWake1)
+        advanceUntilIdle()
+        assertEquals(0, claimCalls.get(), "wake arriving after sign-out must not claim")
+        assertTrue(platform.startedRings.isEmpty(), "wake arriving after sign-out must not ring")
+        assertTrue(platform.missedCalls.isEmpty(), "wake arriving after sign-out must not post missed call")
+    }
+
+    @Test
+    fun `final-state missed-call posting is fenced against concurrent sign-out teardown`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-fence-1")
+        var currentSnap: Pair<SessionIdentity, Long>? = identity to 1L
+
+        val livePort = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = when (wakeId) {
+                validWake1 -> RingClaimResult.LiveRing("ring-race", "room-priv", "u2", "Secret Caller", false, clock.get() + 45_000L, false)
+                else -> RingClaimResult.FinalState("ring_end", "ring-race", "expired")
+            }
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+
+        // Hook right before postMissedCall: stopRinging fires right before the missed-call fence!
+        lateinit var controller: RingController
+        var triggerSignOutOnStop = false
+        val racingPlatform = object : RingPlatformPort by platform {
+            override fun stopRinging(ringId: String, notificationId: Int) {
+                platform.stopRinging(ringId, notificationId)
+                if (triggerSignOutOnStop) {
+                    triggerSignOutOnStop = false
+                    // Simulate concurrent sign-out bumping epoch & clearing session right before postMissedCall.
+                    currentSnap = null
+                    controller.onEpochBump(identity)
+                }
+            }
+        }
+
+        controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = racingPlatform,
+            resolveAuth = {
+                val snap = currentSnap ?: return@RingController RingAuthContext.Refused
+                RingAuthContext.Authorized(snap.first, snap.second, null, true, livePort) { _, _, _ -> }
+            },
+            currentSessionAndEpoch = { currentSnap },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        // Start ringing first so activeRec has callerName = "Secret Caller".
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        assertEquals(1, platform.startedRings.size)
+
+        // Deliver final-state wake; sign-out fires right after stopRinging and before postMissedCall.
+        triggerSignOutOnStop = true
+        controller.onWakeReceived(validWakeEnd)
+        advanceUntilIdle()
+
+        assertTrue(
+            platform.missedCalls.isEmpty(),
+            "named missed-call notification must NOT be posted after concurrent sign-out teardown",
+        )
     }
 
     private class FakeWakeSealer : WakeSealer {

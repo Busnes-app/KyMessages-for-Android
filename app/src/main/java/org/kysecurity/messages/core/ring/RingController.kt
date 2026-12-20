@@ -103,6 +103,8 @@ class RingController(
     val ownerId: String = UUID.randomUUID().toString(),
 ) {
     private val lock = Any()
+    /** Serializes missed-call notification posting against session teardown (`onEpochBump`). */
+    private val notifFence = Any()
     private val taskGenSeq = AtomicLong(0L)
     private val activeTaskGens = ConcurrentHashMap.newKeySet<Long>()
 
@@ -187,7 +189,9 @@ class RingController(
             platform.stopRinging(ringId, notifId)
             store.markSlotEnded(ringId, locallyDeclined = false, nowMs = nowMs())
         }
-        platform.cancelMissedCalls()
+        synchronized(notifFence) {
+            platform.cancelMissedCalls()
+        }
         if (wipeAllStorage) {
             store.wipeAll()
             sealer.deleteKey()
@@ -433,7 +437,7 @@ class RingController(
                 handleLiveRing(row, taskGen, auth, claimResult)
             }
             is RingClaimResult.FinalState -> {
-                handleFinalRingState(row, taskGen, claimResult)
+                handleFinalRingState(row, taskGen, auth, claimResult)
             }
             RingClaimResult.NotFound,
             RingClaimResult.DeniedOrigin,
@@ -538,6 +542,7 @@ class RingController(
     private fun handleFinalRingState(
         row: WakeRow,
         taskGen: Long,
+        auth: RingAuthContext.Authorized,
         finalState: RingClaimResult.FinalState,
     ) {
         val now = nowMs()
@@ -560,13 +565,18 @@ class RingController(
         }
         val locallyDeclined = endedSlot?.locallyDeclined == true
         if ((finalState.state == "expired" || finalState.state == "cancelled") && !locallyDeclined) {
-            // In-memory record present -> named missed call opening room_id;
-            // after mid-ring process death -> generic "Missed call" opening room list (§5.5).
-            platform.postMissedCall(
-                ringId = finalState.ringId,
-                callerName = activeRec?.callerName,
-                roomId = activeRec?.roomId,
-            )
+            synchronized(notifFence) {
+                val after = currentSessionAndEpoch()
+                if (after != null && after.first == auth.identity && after.second == auth.epoch) {
+                    // In-memory record present -> named missed call opening room_id;
+                    // after mid-ring process death -> generic "Missed call" opening room list (§5.5).
+                    platform.postMissedCall(
+                        ringId = finalState.ringId,
+                        callerName = activeRec?.callerName,
+                        roomId = activeRec?.roomId,
+                    )
+                }
+            }
         }
         store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_STOPPED, now)
     }
@@ -585,11 +595,16 @@ class RingController(
             val ended = store.markSlotEnded(removed.ringId, locallyDeclined = false, nowMs = nowMs())
             platform.stopRinging(removed.ringId, removed.notificationId)
             if (ended?.locallyDeclined != true) {
-                platform.postMissedCall(
-                    ringId = removed.ringId,
-                    callerName = removed.callerName,
-                    roomId = removed.roomId,
-                )
+                synchronized(notifFence) {
+                    val after = currentSessionAndEpoch()
+                    if (after != null && after.first == removed.identity && after.second == removed.epoch) {
+                        platform.postMissedCall(
+                            ringId = removed.ringId,
+                            callerName = removed.callerName,
+                            roomId = removed.roomId,
+                        )
+                    }
+                }
             }
         }
         synchronized(lock) {
