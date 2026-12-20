@@ -176,4 +176,56 @@ class DeviceReregistrationTest {
         assertEquals(1, server.uploads.size)
         assertFalse(storage.load().reregisteredNotice)
     }
+
+    @Test
+    fun `404 reregistration cross-signs and enlists replacement device so verified identity stays usable`() {
+        val server = CryptoEngineInteropTest.FakeKeyServer()
+        val aliceStorage = InMemoryCryptoStorage()
+        val bobStorage = InMemoryCryptoStorage()
+        val alice = CryptoEngine.open(userId = "alice", server = server.clientFor("alice"), storage = aliceStorage, publish = true)
+        val bob = CryptoEngine.open(userId = "bob", server = server.clientFor("bob"), storage = bobStorage, publish = true)
+        try {
+            alice.setupIdentity()
+            bob.setupIdentity()
+            assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+            val originalDeviceId = alice.deviceId
+
+            // Server forgets only Alice's device record while keeping her master identity.
+            server.forgetDevice("alice", originalDeviceId)
+
+            alice.publishKeys()
+
+            assertNotEquals(originalDeviceId, alice.deviceId)
+            assertTrue(alice.reregisteredNoticePending())
+            assertEquals(
+                IdentityState.VERIFIED,
+                alice.identityStatus().state,
+                "replacement device must be cross-signed and enlisted in the master device list",
+            )
+            val deviceIds = server.masterFor("alice")?.deviceList?.deviceIds.orEmpty()
+            assertTrue(alice.deviceId in deviceIds, "replacement deviceId must appear in signed device list")
+
+            // Encrypted room send must succeed with the re-enlisted device.
+            val ciphertext = alice.encryptRoomMessage(
+                roomId = "room-after-reregister",
+                memberUserIds = listOf("alice", "bob"),
+                inner = RoomMessageInner("room-after-reregister", "text", "hello after recovery"),
+            )
+            assertTrue(ciphertext.isNotBlank())
+            bob.receiveToDevice()
+            val opened = bob.decryptRoomMessage(
+                SealedRoomMessage(
+                    id = "msg-after-reregister",
+                    roomId = "room-after-reregister",
+                    senderId = "alice",
+                    body = ciphertext,
+                ),
+            )
+            assertTrue(opened is DecryptedMessageResult.Decrypted)
+            assertEquals("hello after recovery", (opened as DecryptedMessageResult.Decrypted).inner.body)
+        } finally {
+            alice.close()
+            bob.close()
+        }
+    }
 }

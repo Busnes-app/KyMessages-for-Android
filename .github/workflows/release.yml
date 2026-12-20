@@ -103,8 +103,22 @@ jobs:
             :app:bundleKrotriPlayRelease \
             :app:assembleKrotriGithubRelease \
             :app:assembleKrotriFdroidRelease \
-            :app:assembleKyFdroidRelease \
             --no-daemon
+
+      - name: Verify release AAB and APKs (no cert fixtures)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          bundles = sorted(Path('app/build/outputs/bundle/krotriPlayRelease').glob('*.aab'))
+          apks = sorted(Path('app/build/outputs/apk').glob('*/release/*.apk'))
+          assert len(bundles) == 1, f'expected 1 Play AAB, got {bundles}'
+          assert len(apks) == 2, f'expected 2 Krotri APKs (github, fdroid), got {apks}'
+          for artifact in bundles + apks:
+              with ZipFile(artifact) as archive:
+                  fixtures = [p for p in archive.namelist() if Path(p).suffix.lower() in {'.pem', '.key', '.crt', '.p12', '.jks'}]
+                  assert not fixtures, f'{artifact} contains certificate/key fixtures: {fixtures}'
+          PY
 
       - name: Collect release artifacts & SHA-256 checksums
         run: |
@@ -113,7 +127,6 @@ jobs:
           cp app/build/outputs/bundle/krotriPlayRelease/*.aab "dist/krotri-chat-${GITHUB_REF_NAME}-play.aab"
           cp app/build/outputs/apk/krotriGithub/release/*.apk "dist/krotri-chat-${GITHUB_REF_NAME}-github.apk"
           cp app/build/outputs/apk/krotriFdroid/release/*.apk "dist/krotri-chat-${GITHUB_REF_NAME}-krotri-fdroid.apk"
-          cp app/build/outputs/apk/kyFdroid/release/*.apk "dist/kymessages-${GITHUB_REF_NAME}-fdroid.apk"
           (cd dist && sha256sum * > SHA256SUMS.txt)
 
       - name: Attest build provenance

@@ -266,6 +266,19 @@ class CryptoEngine private constructor(
                 acct.generateOneTimeKeys(max - count)
                 count = uploadWithReregister().oneTimeKeyCount
             }
+            if (reregistered) {
+                val local = snap.localIdentity
+                if (local != null) {
+                    val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+                    try {
+                        val masterPriv = E2eeId.masterFromSeed(masterSeed)
+                        crossSignAndEnlistSelf(snap, local, masterPriv)
+                        saveSnapshotLocked(snap)
+                    } finally {
+                        masterSeed.fill(0)
+                    }
+                }
+            }
             count
         } finally {
             acct.close()
