@@ -276,9 +276,13 @@ dependencies {
     "playImplementation"(platform(libs.firebase.bom))
     "playImplementation"(libs.firebase.messaging)
     "playImplementation"(libs.kotlinx.coroutines.play.services)
+    // org.unifiedpush.android:connector declares JVM `tink` (which pulls protobuf-java and
+    // collides with livekit-android's protobuf-javalite). Swap in `tink-android` so RFC 8291
+    // WebPush decryption (`WebPushHybridDecrypt`) works at runtime on F-Droid, GitHub, and Play.
     implementation(libs.unifiedpush.connector) {
         exclude(group = "com.google.crypto.tink", module = "tink")
     }
+    implementation(libs.tink.android)
 
     androidTestImplementation("androidx.test:core:1.7.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
