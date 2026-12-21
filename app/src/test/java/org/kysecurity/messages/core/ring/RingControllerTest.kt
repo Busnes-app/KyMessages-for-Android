@@ -1346,6 +1346,163 @@ class RingControllerTest {
         assertEquals(listOf("ring-ans-1"), platform.disconnectedTelecom)
     }
 
+    @Test
+    fun `RingNotificationCoordinator keeps first ring foreground and posts second overlapping ring normally`() {
+        val visibleNotifications = mutableMapOf<Int, String>()
+        var fgNotifId: Int? = null
+        var fgStarts = 0
+        var fgStops = 0
+        val coordinator = RingNotificationCoordinator(
+            startForeground = { record, handle, _, _ ->
+                fgStarts++
+                // Mirror Android's single-slot Service.startForeground semantics: switching to a
+                // different notification ID cancels the previous foreground notification.
+                fgNotifId?.takeIf { it != record.notificationId }?.let { visibleNotifications.remove(it) }
+                fgNotifId = record.notificationId
+                visibleNotifications[record.notificationId] = handle
+                true
+            },
+            postNotification = { record, handle, _ ->
+                visibleNotifications[record.notificationId] = handle
+                true
+            },
+            cancelNotification = { _, notifId ->
+                if (fgNotifId != notifId) {
+                    visibleNotifications.remove(notifId)
+                }
+            },
+            stopForeground = {
+                fgStops++
+                fgNotifId?.let { visibleNotifications.remove(it) }
+                fgNotifId = null
+            },
+        )
+        val id = SessionIdentity("https://chat.krotri.app", "tok-fg")
+        val ring1 = ActiveRingRecord("ring-1", "room-1", "u1", "Alice", false, false, 60_000L, 1001, 100, id, 1L)
+        val ring2 = ActiveRingRecord("ring-2", "room-2", "u2", "Bob", true, false, 60_000L, 1002, 200, id, 1L)
+
+        assertTrue(coordinator.onRingStarted(ring1, "h1"))
+        assertEquals(1, fgStarts)
+        assertEquals(1001, fgNotifId)
+        assertEquals(mapOf(1001 to "h1"), visibleNotifications)
+
+        // Second overlapping ring must NOT call startForeground again (which would cancel ring1).
+        assertTrue(coordinator.onRingStarted(ring2, "h2"))
+        assertEquals(1, fgStarts)
+        assertEquals(1001, fgNotifId)
+        assertEquals(mapOf(1001 to "h1", 1002 to "h2"), visibleNotifications)
+
+        // Ending the non-foreground ring cancels only ring2 and leaves ring1 + FGS alive.
+        coordinator.onRingStopped("ring-2", 1002)
+        assertEquals(0, fgStops)
+        assertEquals(1001, fgNotifId)
+        assertEquals(mapOf(1001 to "h1"), visibleNotifications)
+
+        // Ending the last ring stops FGS and clears everything.
+        coordinator.onRingStopped("ring-1", 1001)
+        assertEquals(1, fgStops)
+        assertNull(fgNotifId)
+        assertTrue(visibleNotifications.isEmpty())
+    }
+
+    @Test
+    fun `RingNotificationCoordinator promotes surviving ring with refreshed handle when foreground ring ends first`() {
+        val visibleNotifications = mutableMapOf<Int, String>()
+        var fgNotifId: Int? = null
+        val fgCalls = mutableListOf<Triple<Int, String, Pair<Boolean, Boolean>>>()
+        var fgStops = 0
+        val coordinator = RingNotificationCoordinator(
+            startForeground = { record, handle, onlyAlertOnce, allowFullScreen ->
+                fgCalls += Triple(record.notificationId, handle, onlyAlertOnce to allowFullScreen)
+                fgNotifId?.takeIf { it != record.notificationId }?.let { visibleNotifications.remove(it) }
+                fgNotifId = record.notificationId
+                visibleNotifications[record.notificationId] = handle
+                true
+            },
+            postNotification = { record, handle, _ ->
+                visibleNotifications[record.notificationId] = handle
+                true
+            },
+            cancelNotification = { _, notifId ->
+                if (fgNotifId != notifId) {
+                    visibleNotifications.remove(notifId)
+                }
+            },
+            stopForeground = {
+                fgStops++
+                fgNotifId?.let { visibleNotifications.remove(it) }
+                fgNotifId = null
+            },
+        )
+        val id = SessionIdentity("https://chat.krotri.app", "tok-fg-promote")
+        val ring1 = ActiveRingRecord("ring-1", "room-1", "u1", "Alice", false, false, 60_000L, 2001, 100, id, 1L)
+        val ring2 = ActiveRingRecord("ring-2", "room-2", "u2", "Bob", false, false, 60_000L, 2002, 200, id, 1L)
+
+        assertTrue(coordinator.onRingStarted(ring1, "h1"))
+        assertTrue(coordinator.onRingStarted(ring2, "h2"))
+        coordinator.onRingRefreshed(ring2, "h2-rotated")
+        assertEquals(mapOf(2001 to "h1", 2002 to "h2-rotated"), visibleNotifications)
+
+        // Ending foreground ring1 promotes ring2 silently with its latest rotated handle.
+        coordinator.onRingStopped("ring-1", 2001)
+        assertEquals(0, fgStops)
+        assertEquals(2002, fgNotifId)
+        assertEquals("ring-2", coordinator.foregroundRingIdOrNull())
+        assertEquals(mapOf(2002 to "h2-rotated"), visibleNotifications)
+        assertEquals(
+            Triple(2002, "h2-rotated", true to false),
+            fgCalls.last(),
+            "foreground promotion must use latest handle, onlyAlertOnce=true, allowFullScreen=false",
+        )
+
+        // Ending surviving ring2 stops FGS cleanly.
+        coordinator.onRingStopped("ring-2", 2002)
+        assertEquals(1, fgStops)
+        assertNull(fgNotifId)
+        assertNull(coordinator.foregroundRingIdOrNull())
+        assertTrue(visibleNotifications.isEmpty())
+    }
+
+    @Test
+    fun `RingNotificationCoordinator falls back to normal notification when startForeground fails`() {
+        val visibleNotifications = mutableMapOf<Int, String>()
+        var allowFg = false
+        var fgStops = 0
+        val coordinator = RingNotificationCoordinator(
+            startForeground = { record, handle, _, _ ->
+                if (!allowFg) return@RingNotificationCoordinator false
+                visibleNotifications[record.notificationId] = handle
+                true
+            },
+            postNotification = { record, handle, _ ->
+                visibleNotifications[record.notificationId] = handle
+                true
+            },
+            cancelNotification = { _, notifId -> visibleNotifications.remove(notifId) },
+            stopForeground = { fgStops++ },
+        )
+        val id = SessionIdentity("https://chat.krotri.app", "tok-fg-fallback")
+        val ring1 = ActiveRingRecord("ring-1", "room-1", "u1", "Alice", false, false, 60_000L, 3001, 100, id, 1L)
+        val ring2 = ActiveRingRecord("ring-2", "room-2", "u2", "Bob", false, false, 60_000L, 3002, 200, id, 1L)
+
+        assertTrue(coordinator.onRingStarted(ring1, "h1"))
+        assertNull(coordinator.foregroundRingIdOrNull())
+        assertEquals(mapOf(3001 to "h1"), visibleNotifications)
+
+        allowFg = true
+        assertTrue(coordinator.onRingStarted(ring2, "h2"))
+        assertEquals("ring-2", coordinator.foregroundRingIdOrNull())
+        assertEquals(mapOf(3001 to "h1", 3002 to "h2"), visibleNotifications)
+
+        coordinator.onRingStopped("ring-1", 3001)
+        assertEquals(0, fgStops)
+        assertEquals(mapOf(3002 to "h2"), visibleNotifications)
+
+        coordinator.onRingStopped("ring-2", 3002)
+        assertEquals(1, fgStops)
+        assertTrue(visibleNotifications.isEmpty())
+    }
+
     private open class FakePlatformPort : RingPlatformPort {
         val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()

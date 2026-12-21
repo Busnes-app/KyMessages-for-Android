@@ -1,6 +1,7 @@
 package org.kysecurity.messages.ring
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -14,6 +15,8 @@ import androidx.core.content.IntentCompat
  * Declared `exported="false"`, `directBootAware="false"`.
  */
 class RingForegroundService : Service() {
+    private var currentForegroundNotificationId: Int = 0
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -25,8 +28,18 @@ class RingForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val previousId = currentForegroundNotificationId
         startForeground(notifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+        currentForegroundNotificationId = notifId
+        if (previousId != 0 && previousId != notifId) {
+            getSystemService(NotificationManager::class.java)?.cancel(previousId)
+        }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        currentForegroundNotificationId = 0
+        super.onDestroy()
     }
 
     companion object {
