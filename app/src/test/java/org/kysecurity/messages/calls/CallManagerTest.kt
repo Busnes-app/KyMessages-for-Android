@@ -1202,4 +1202,92 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun telecomHangupBeforeJoinStartsCancelsSubsequentRingJoinAndPreventsCapture() = runBlocking {
+        val joinCalls = AtomicInteger(0)
+        val settled = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val fakeBackend = FakeBackend()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, iceServers = emptyList(), sfuAvailable = true)
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = error("expected joinCallForRing")
+
+            override fun joinCallForRing(
+                roomId: String,
+                ringId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse {
+                joinCalls.incrementAndGet()
+                return CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_should_not_join",
+                    roomId = roomId,
+                    peerId = "alice",
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 1,
+                    sfuSticky = true,
+                    iceServers = emptyList(),
+                    livekitUrl = "wss://lk.example",
+                    livekitToken = "tok",
+                    livekitRoom = roomId,
+                    peers = listOf(alicePeer()),
+                )
+            }
+
+            override fun leaveCall(roomId: String) = Unit
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { fakeBackend },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { _, _ -> },
+        )
+        try {
+            // Case 1: Telecom hang-up arrives in the gap BEFORE startOrJoinCall sets inFlightRoomId.
+            manager.leaveCallIfInRoom("room_gap_1", ringId = "ring-gap-1")
+            manager.startOrJoinCall(
+                roomId = "room_gap_1",
+                video = false,
+                ringId = "ring-gap-1",
+                isRingStillCurrent = { true },
+                onRingJoinSettled = { rid, joined -> settled += rid to joined },
+            )
+
+            // Case 2: RingController currency check flips false before startOrJoinCall acquires lock.
+            manager.startOrJoinCall(
+                roomId = "room_gap_2",
+                video = false,
+                ringId = "ring-gap-2",
+                isRingStillCurrent = { false },
+                onRingJoinSettled = { rid, joined -> settled += rid to joined },
+            )
+
+            assertEquals("no join RPC may occur after Telecom hang-up", 0, joinCalls.get())
+            assertNull("no call may become active", manager.activeCall.value)
+            assertFalse("microphone capture must never start", fakeBackend.audioPublishedBeforeBlock.get())
+            assertEquals(
+                listOf("ring-gap-1" to false, "ring-gap-2" to false),
+                settled.toList(),
+            )
+        } finally {
+            manager.close()
+        }
+    }
 }

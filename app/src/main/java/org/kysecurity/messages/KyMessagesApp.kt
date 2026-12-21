@@ -487,7 +487,7 @@ class KyMessagesApp : Application() {
                 if (roomId != null) {
                     val manager = signInController.account.value?.let { peekCallManager(it) }
                     if (manager != null) {
-                        appScope.launch { manager.leaveCallIfInRoom(roomId) }
+                        appScope.launch { manager.leaveCallIfInRoom(roomId, ringId = ringId) }
                     }
                 }
             },

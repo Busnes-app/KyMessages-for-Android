@@ -1047,6 +1047,7 @@ class MainActivity : ComponentActivity() {
                 roomId = roomId,
                 video = video,
                 ringId = ringId,
+                isRingStillCurrent = ringId?.let { rid -> { app.ringController.isRingAnswerStillCurrent(rid) } },
                 onRingJoinSettled = { settledRingId, joined ->
                     app.ringController.finishAnsweredOrEndedRing(
                         ringId = settledRingId,

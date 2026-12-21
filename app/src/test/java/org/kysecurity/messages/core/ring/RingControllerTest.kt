@@ -990,6 +990,133 @@ class RingControllerTest {
         assertFalse(store.hasPendingDeclines())
     }
 
+    @Test
+    fun `end wake during suspended startRinging compensates registration and leaves no notification`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-race-reg")
+        val registrationStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseRegistration = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+
+        val platform = object : FakePlatformPort() {
+            override suspend fun startRinging(record: ActiveRingRecord, localHandle: String): Boolean {
+                events += "startRinging:begin:${record.ringId}"
+                registrationStarted.complete(Unit)
+                releaseRegistration.await()
+                events += "startRinging:end:${record.ringId}"
+                return super.startRinging(record, localHandle)
+            }
+
+            override fun stopRinging(ringId: String, notificationId: Int, keepTelecomActive: Boolean) {
+                events += "stopRinging:$ringId"
+                super.stopRinging(ringId, notificationId, keepTelecomActive)
+            }
+        }
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = when (wakeId) {
+                validWake1 -> RingClaimResult.LiveRing("ring-susp-1", "room-susp", "u1", "Alice", false, clock.get() + 45_000L, false)
+                else -> RingClaimResult.FinalState("ring_end", "ring-susp-1", "cancelled")
+            }
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        // Start ringing (suspends inside startRinging before posting notification / returning).
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        assertTrue(registrationStarted.isCompleted)
+
+        // End wake arrives while startRinging is suspended.
+        controller.onWakeReceived(validWake2)
+        advanceTimeBy(100L)
+
+        // Now release suspended startRinging; controller must re-check state and call stopRinging again.
+        releaseRegistration.complete(Unit)
+        advanceUntilIdle()
+
+        val endIdx = events.indexOf("startRinging:end:ring-susp-1")
+        assertTrue(endIdx >= 0)
+        assertTrue(
+            events.drop(endIdx + 1).contains("stopRinging:ring-susp-1"),
+            "stopRinging must compensate after delayed startRinging completes; events=$events",
+        )
+        assertFalse(controller.hasActiveRings())
+        assertEquals(RingSlotState.ENDED, store.getSlot("ring-susp-1")?.state)
+    }
+
+    @Test
+    fun `final-state wake after answered media join preserves Telecom lookup until media ends`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-final-answered")
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = when (wakeId) {
+                validWake1 -> RingClaimResult.LiveRing("ring-ans-1", "room-ans-1", "u1", "Alice", false, clock.get() + 45_000L, false)
+                else -> RingClaimResult.FinalState("ring_end", "ring-ans-1", "answered")
+            }
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        val handle = platform.startedRings.single().second
+
+        // Answer and join media: ringing stops with keepTelecomActive = true.
+        assertNotNull(controller.onAnswerByHandle(handle))
+        assertNotNull(controller.consumePendingAnswerIfStillCurrent())
+        controller.finishAnsweredOrEndedRing("ring-ans-1", keepTelecomActive = true)
+        assertEquals("room-ans-1", controller.roomIdForRingOrAnswer("ring-ans-1"))
+        val stopsBeforeFinalWake = platform.stoppedRings.size
+
+        // Server delivers ring_end(answered) wake while media call is active.
+        controller.onWakeReceived(validWake2)
+        advanceUntilIdle()
+
+        // Telecom and room lookup must remain intact so a subsequent headset hang-up ends the media call.
+        assertEquals("room-ans-1", controller.roomIdForRingOrAnswer("ring-ans-1"))
+        assertTrue(platform.disconnectedTelecom.isEmpty())
+        assertEquals(stopsBeforeFinalWake, platform.stoppedRings.size)
+        assertTrue(platform.missedCalls.isEmpty())
+
+        // Headset hang-up resolves the room and ends Telecom cleanly.
+        controller.onAnsweredCallEnded("ring-ans-1")
+        assertNull(controller.roomIdForRingOrAnswer("ring-ans-1"))
+        assertEquals(listOf("ring-ans-1"), platform.disconnectedTelecom)
+    }
+
     private open class FakePlatformPort : RingPlatformPort {
         val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()

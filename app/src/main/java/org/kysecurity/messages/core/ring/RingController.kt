@@ -134,6 +134,7 @@ class RingController(
     private val handleToRingId = LinkedHashMap<String, String>()
     private val ringIdToHandle = LinkedHashMap<String, String>()
     private val answeredRoomByRingId = LinkedHashMap<String, AnsweredRingRef>()
+    private val answeredMediaActiveRingIds = LinkedHashSet<String>()
     private val timeoutJobs = HashMap<String, Job>()
     private var pendingAnswer: PendingAnswer? = null
     private val _pendingAnswerSeq = MutableStateFlow(0L)
@@ -241,12 +242,14 @@ class RingController(
             if (identity == null) {
                 answeredToDisconnect = answeredRoomByRingId.keys.toList()
                 answeredRoomByRingId.clear()
+                answeredMediaActiveRingIds.clear()
             } else {
                 answeredToDisconnect = answeredRoomByRingId
                     .filterValues { it.identity == identity }
                     .keys
                     .toList()
                 answeredRoomByRingId.entries.removeAll { it.value.identity == identity }
+                answeredMediaActiveRingIds.removeAll(answeredToDisconnect.toSet())
             }
         }
         _endedRingEvents.tryEmit("")
@@ -407,8 +410,11 @@ class RingController(
         val notifId = synchronized(lock) {
             val rec = activeByRingId[ringId]
             removeActiveLocked(ringId)
-            if (!keepTelecomActive) {
+            if (keepTelecomActive) {
+                answeredMediaActiveRingIds.add(ringId)
+            } else {
                 answeredRoomByRingId.remove(ringId)
+                answeredMediaActiveRingIds.remove(ringId)
             }
             if (pendingAnswer?.ringId == ringId) pendingAnswer = null
             rec?.notificationId ?: store.getSlot(ringId)?.notificationId
@@ -431,6 +437,7 @@ class RingController(
     fun onAnsweredCallEnded(ringId: String) {
         val notifId = synchronized(lock) {
             answeredRoomByRingId.remove(ringId)
+            answeredMediaActiveRingIds.remove(ringId)
             val rec = activeByRingId[ringId]
             if (rec != null) {
                 removeActiveLocked(ringId)
@@ -646,10 +653,17 @@ class RingController(
             return
         }
 
-        // Re-check fencing after side effects in case epoch bumped concurrently during addCall.
+        // Re-check fencing AND ring state after side effects in case epoch bumped or an end/decline
+        // wake removed the ring while addCall / startRinging was suspended.
         val after = currentSessionAndEpoch()
-        if (after == null || after.first != auth.identity || after.second != auth.epoch) {
-            synchronized(lock) { removeActiveLocked(live.ringId) }
+        val stillActive = synchronized(lock) { activeByRingId[live.ringId] === record }
+        val slotEnded = store.getSlot(live.ringId)?.state == RingSlotState.ENDED
+        if (after == null || after.first != auth.identity || after.second != auth.epoch || !stillActive || slotEnded) {
+            synchronized(lock) {
+                if (activeByRingId[live.ringId] === record) {
+                    removeActiveLocked(live.ringId)
+                }
+            }
             platform.stopRinging(live.ringId, slot.notificationId)
             store.markSlotEnded(live.ringId, locallyDeclined = false, nowMs = nowMs())
             store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
@@ -672,6 +686,16 @@ class RingController(
         store.deletePendingDecline(finalState.ringId)
         if (!store.hasPendingDeclines()) {
             platform.cancelPendingDeclineJob()
+        }
+        val alreadyJoinedMedia = synchronized(lock) {
+            finalState.ringId in answeredMediaActiveRingIds
+        }
+        if (alreadyJoinedMedia) {
+            // Media call has already joined: preserve answeredRoomByRingId and Telecom until
+            // onAnsweredCallEnded runs so headset/car hang-up stays wired to leaveCallIfInRoom.
+            store.markSlotEnded(finalState.ringId, locallyDeclined = false, nowMs = now)
+            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_STOPPED, now)
+            return
         }
         val activeRec = synchronized(lock) {
             val rec = activeByRingId[finalState.ringId]

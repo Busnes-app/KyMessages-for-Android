@@ -128,6 +128,7 @@ class CallManager internal constructor(
     private var renderCollectorJob: Job? = null
     private var activeRingId: String? = null
     private var activeRingEndedCallback: ((String) -> Unit)? = null
+    private val cancelledRingIds = LinkedHashSet<String>()
 
     private fun detachActiveRingLocked(): Pair<String, (String) -> Unit>? {
         val r = activeRingId
@@ -219,6 +220,7 @@ class CallManager internal constructor(
         protectIp: Boolean = false,
         audio: Boolean = true,
         ringId: String? = null,
+        isRingStillCurrent: (() -> Boolean)? = null,
         onRingJoinSettled: ((ringId: String, joined: Boolean) -> Unit)? = null,
         onRingCallEnded: ((String) -> Unit)? = null,
     ) = startOrJoinCallInternal(
@@ -227,6 +229,7 @@ class CallManager internal constructor(
         protectIp = protectIp,
         audio = audio,
         ringId = ringId,
+        isRingStillCurrent = isRingStillCurrent,
         onRingJoinSettled = onRingJoinSettled,
         onRingCallEnded = onRingCallEnded,
         requiredEpoch = null,
@@ -238,12 +241,16 @@ class CallManager internal constructor(
         protectIp: Boolean,
         audio: Boolean,
         ringId: String? = null,
+        isRingStillCurrent: (() -> Boolean)? = null,
         onRingJoinSettled: ((ringId: String, joined: Boolean) -> Unit)? = null,
         onRingCallEnded: ((String) -> Unit)? = null,
         requiredEpoch: Long?,
     ) {
         val myEpoch = synchronized(callStateLock) {
-            if (closed || (requiredEpoch != null && callEpoch.get() != requiredEpoch)) {
+            if (closed ||
+                (requiredEpoch != null && callEpoch.get() != requiredEpoch) ||
+                (ringId != null && (ringId in cancelledRingIds || isRingStillCurrent?.invoke() == false))
+            ) {
                 if (ringId != null) onRingJoinSettled?.invoke(ringId, false)
                 return
             }
@@ -251,7 +258,9 @@ class CallManager internal constructor(
         }
         var ringSettled = false
         opMutex.withLock {
-            if (closed || callEpoch.get() != myEpoch) {
+            val ringCancelled = ringId != null &&
+                (synchronized(callStateLock) { ringId in cancelledRingIds } || isRingStillCurrent?.invoke() == false)
+            if (closed || callEpoch.get() != myEpoch || ringCancelled) {
                 if (ringId != null) {
                     ringSettled = true
                     onRingJoinSettled?.invoke(ringId, false)
@@ -425,7 +434,10 @@ class CallManager internal constructor(
                 localCoord = coord
 
                 val installed = synchronized(callStateLock) {
-                    if (closed || callEpoch.get() != myEpoch) {
+                    if (closed ||
+                        callEpoch.get() != myEpoch ||
+                        (ringId != null && (ringId in cancelledRingIds || isRingStillCurrent?.invoke() == false))
+                    ) {
                         false
                     } else {
                         backend = media
@@ -520,8 +532,14 @@ class CallManager internal constructor(
         }
     }
 
-    suspend fun leaveCallIfInRoom(roomId: String) {
+    suspend fun leaveCallIfInRoom(roomId: String, ringId: String? = null) {
         val matches = synchronized(callStateLock) {
+            if (ringId != null) {
+                cancelledRingIds.add(ringId)
+                while (cancelledRingIds.size > 64) {
+                    cancelledRingIds.remove(cancelledRingIds.first())
+                }
+            }
             _activeCall.value?.roomId == roomId || inFlightRoomId.get() == roomId
         }
         if (matches) {
