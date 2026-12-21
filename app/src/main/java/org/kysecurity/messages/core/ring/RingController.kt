@@ -4,8 +4,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
@@ -120,16 +123,25 @@ class RingController(
     private val taskGenSeq = AtomicLong(0L)
     private val activeTaskGens = ConcurrentHashMap.newKeySet<Long>()
 
+    private data class AnsweredRingRef(
+        val identity: SessionIdentity,
+        val epoch: Long,
+        val roomId: String,
+    )
+
     // Active ring state in memory ONLY (never persisted to disk).
     private val activeByRingId = LinkedHashMap<String, ActiveRingRecord>()
     private val handleToRingId = LinkedHashMap<String, String>()
     private val ringIdToHandle = LinkedHashMap<String, String>()
-    private val answeredRoomByRingId = LinkedHashMap<String, Pair<SessionIdentity, String>>()
+    private val answeredRoomByRingId = LinkedHashMap<String, AnsweredRingRef>()
     private val timeoutJobs = HashMap<String, Job>()
     private var pendingAnswer: PendingAnswer? = null
     private val _pendingAnswerSeq = MutableStateFlow(0L)
     /** Monotonic counter incremented whenever a new [PendingAnswer] is queued for `MainActivity`. */
     val pendingAnswerSeq: StateFlow<Long> = _pendingAnswerSeq.asStateFlow()
+    private val _endedRingEvents = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    /** Emits a `ringId` (or `""` on epoch bump/wipe) whenever a ring ends, is declined, or is invalidated. */
+    val endedRingEvents: SharedFlow<String> = _endedRingEvents.asSharedFlow()
     private var retryTimerJob: Job? = null
 
     private val random = SecureRandom()
@@ -156,8 +168,15 @@ class RingController(
         val current = currentSessionAndEpoch() ?: return null
         activeByRingId[ringId]?.takeIf { it.identity == current.first && it.epoch == current.second }?.roomId
             ?: pendingAnswer?.takeIf { it.ringId == ringId && it.identity == current.first && it.epoch == current.second }?.roomId
-            ?: answeredRoomByRingId[ringId]?.takeIf { it.first == current.first }?.second
+            ?: answeredRoomByRingId[ringId]?.takeIf { it.identity == current.first && it.epoch == current.second }?.roomId
     }
+
+    /**
+     * Returns `true` iff [ringId] belongs to the current `(SessionIdentity, epoch)` and has not
+     * been declined, timed out, ended, or wiped. Used by `MainActivity` to guard deferred
+     * permission callbacks against starting a call after a headset/Telecom hang-up.
+     */
+    fun isRingAnswerStillCurrent(ringId: String): Boolean = roomIdForRingOrAnswer(ringId) != null
 
     fun pendingAnswerSnapshot(): PendingAnswer? = synchronized(lock) { pendingAnswer }
 
@@ -224,12 +243,13 @@ class RingController(
                 answeredRoomByRingId.clear()
             } else {
                 answeredToDisconnect = answeredRoomByRingId
-                    .filterValues { it.first == identity }
+                    .filterValues { it.identity == identity }
                     .keys
                     .toList()
-                answeredRoomByRingId.entries.removeAll { it.value.first == identity }
+                answeredRoomByRingId.entries.removeAll { it.value.identity == identity }
             }
         }
+        _endedRingEvents.tryEmit("")
         for ((ringId, notifId) in toStop) {
             platform.stopRinging(ringId, notifId)
             store.markSlotEnded(ringId, locallyDeclined = false, nowMs = nowMs())
@@ -315,6 +335,7 @@ class RingController(
                 pendingAnswer = null
             }
         }
+        _endedRingEvents.tryEmit(rec.ringId)
         platform.stopRinging(rec.ringId, rec.notificationId)
 
         // Step 5: Start immediate delivery attempt.
@@ -349,7 +370,7 @@ class RingController(
                 epoch = active.epoch,
             )
             pendingAnswer = next
-            answeredRoomByRingId[active.ringId] = active.identity to active.roomId
+            answeredRoomByRingId[active.ringId] = AnsweredRingRef(active.identity, active.epoch, active.roomId)
             next
         }
         _pendingAnswerSeq.value += 1L
@@ -398,6 +419,9 @@ class RingController(
         } else if (!keepTelecomActive) {
             platform.disconnectTelecom(ringId)
         }
+        if (!keepTelecomActive) {
+            _endedRingEvents.tryEmit(ringId)
+        }
         if (keepTelecomActive) {
             platform.markTelecomActive(ringId)
         }
@@ -414,6 +438,7 @@ class RingController(
             if (pendingAnswer?.ringId == ringId) pendingAnswer = null
             rec?.notificationId
         }
+        _endedRingEvents.tryEmit(ringId)
         if (notifId != null) {
             platform.stopRinging(ringId, notifId, keepTelecomActive = false)
         } else {
@@ -651,11 +676,13 @@ class RingController(
         val activeRec = synchronized(lock) {
             val rec = activeByRingId[finalState.ringId]
             removeActiveLocked(finalState.ringId)
+            answeredRoomByRingId.remove(finalState.ringId)
             if (pendingAnswer?.ringId == finalState.ringId) {
                 pendingAnswer = null
             }
             rec
         }
+        _endedRingEvents.tryEmit(finalState.ringId)
         val endedSlot = store.markSlotEnded(finalState.ringId, locallyDeclined = false, nowMs = now)
         val notifId = activeRec?.notificationId ?: endedSlot?.notificationId
         if (notifId != null) {
@@ -687,9 +714,11 @@ class RingController(
                 val cur = activeByRingId[record.ringId] ?: return@synchronized null
                 if (cur.identity != record.identity || cur.epoch != record.epoch) return@synchronized null
                 removeActiveLocked(record.ringId)
+                answeredRoomByRingId.remove(record.ringId)
                 if (pendingAnswer?.ringId == record.ringId) pendingAnswer = null
                 cur
             } ?: return@launch
+            _endedRingEvents.tryEmit(removed.ringId)
             val ended = store.markSlotEnded(removed.ringId, locallyDeclined = false, nowMs = nowMs())
             platform.stopRinging(removed.ringId, removed.notificationId)
             if (ended?.locallyDeclined != true) {

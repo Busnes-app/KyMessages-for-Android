@@ -110,46 +110,62 @@ class MainActivity : ComponentActivity() {
 
     private val callPermissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
-            val pending = pendingCallLaunch
-            val enableVideoAfterGrant = pendingEnableVideo
-            pendingCallLaunch = null
-            pendingEnableVideo = false
+            handleCallPermissionsResult(results)
+        }
 
-            if (pending != null) {
-                val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                if (!micGranted) {
-                    pending.ringId?.let { rid ->
-                        (application as? KyMessagesApp)?.ringController?.finishAnsweredOrEndedRing(rid)
-                    }
-                    Toast.makeText(this, getString(R.string.call_permission_mic_required), Toast.LENGTH_LONG).show()
-                    return@registerForActivityResult
-                }
-                val camGranted = results[Manifest.permission.CAMERA] == true ||
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                val wantVideo = pending.video && camGranted
-                if (pending.video && !camGranted) {
-                    Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
-                }
-                startCallWithPermissions(pending.roomId, wantVideo, pending.ringId)
-                return@registerForActivityResult
+    internal fun handleCallPermissionsResult(results: Map<String, Boolean>) {
+        val pending = pendingCallLaunch
+        val enableVideoAfterGrant = pendingEnableVideo
+        pendingCallLaunch = null
+        pendingEnableVideo = false
+
+        if (pending != null) {
+            val pendingRingId = pending.ringId
+            if (pendingRingId != null &&
+                (application as? KyMessagesApp)?.ringController?.isRingAnswerStillCurrent(pendingRingId) != true
+            ) {
+                return
             }
-            if (enableVideoAfterGrant) {
-                val camGranted = results[Manifest.permission.CAMERA] == true ||
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                if (camGranted) {
-                    val app = application as KyMessagesApp
-                    val active = app.signInController.account.value ?: return@registerForActivityResult
-                    lifecycleScope.launch {
-                        val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
-                        val mgr = app.callManagerFor(active, engine)
-                        mgr.toggleVideo()
-                    }
-                } else {
-                    Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
+            val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (!micGranted) {
+                pendingRingId?.let { rid ->
+                    (application as? KyMessagesApp)?.ringController?.finishAnsweredOrEndedRing(rid)
                 }
+                Toast.makeText(this, getString(R.string.call_permission_mic_required), Toast.LENGTH_LONG).show()
+                return
+            }
+            val camGranted = results[Manifest.permission.CAMERA] == true ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            val wantVideo = pending.video && camGranted
+            if (pending.video && !camGranted) {
+                Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
+            }
+            startCallWithPermissions(pending.roomId, wantVideo, pendingRingId)
+            return
+        }
+        if (enableVideoAfterGrant) {
+            val camGranted = results[Manifest.permission.CAMERA] == true ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            if (camGranted) {
+                val app = application as KyMessagesApp
+                val active = app.signInController.account.value ?: return
+                lifecycleScope.launch {
+                    val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+                    val mgr = app.callManagerFor(active, engine)
+                    mgr.toggleVideo()
+                }
+            } else {
+                Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    internal fun setPendingCallLaunchForTest(roomId: String, video: Boolean, ringId: String?) {
+        pendingCallLaunch = PendingCallLaunch(roomId = roomId, video = video, ringId = ringId)
+    }
+
+    internal fun hasPendingCallLaunchForTest(): Boolean = pendingCallLaunch != null
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -251,6 +267,19 @@ class MainActivity : ComponentActivity() {
         }
 
         val app = application as KyMessagesApp
+        pendingCallLaunch?.ringId?.let { restoredRingId ->
+            if (!app.ringController.isRingAnswerStillCurrent(restoredRingId)) {
+                pendingCallLaunch = null
+            }
+        }
+        lifecycleScope.launch {
+            app.ringController.endedRingEvents.collect { endedRingId ->
+                val current = pendingCallLaunch
+                if (current?.ringId != null && (endedRingId.isEmpty() || current.ringId == endedRingId)) {
+                    pendingCallLaunch = null
+                }
+            }
+        }
         if (BuildConfig.ALLOW_SCREENSHOTS &&
             intent?.getBooleanExtra("demo_mode", false) == true &&
             app.signInController.account.value == null
@@ -1003,10 +1032,16 @@ class MainActivity : ComponentActivity() {
 
     private fun startCallWithPermissions(roomId: String, video: Boolean, ringId: String? = null) {
         val app = application as KyMessagesApp
+        if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
+            return
+        }
         val active = app.signInController.account.value ?: return
         showCallScreen = true
         lifecycleScope.launch {
             val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+            if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
+                return@launch
+            }
             val mgr = app.callManagerFor(active, engine)
             mgr.startOrJoinCall(
                 roomId = roomId,

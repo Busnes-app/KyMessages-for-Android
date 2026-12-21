@@ -2,6 +2,7 @@ package org.kysecurity.messages.core.ring
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -867,7 +868,68 @@ class RingControllerTest {
         // Ending the media session clears answered lookup state and disconnects Telecom.
         controller.onAnsweredCallEnded("ring-telecom")
         assertNull(controller.roomIdForRingOrAnswer("ring-telecom"))
+        assertFalse(controller.isRingAnswerStillCurrent("ring-telecom"))
         assertEquals(listOf("ring-telecom"), platform.disconnectedTelecom)
+    }
+
+    @Test
+    fun `telecom hangup while awaiting mic permission invalidates ring currency and emits endedRingEvents`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-perm-cancel")
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-perm-1", "room-perm-1", "u1", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        val endedEvents = mutableListOf<String>()
+        val collectJob = backgroundScope.launch(dispatcher) {
+            controller.endedRingEvents.collect { endedEvents += it }
+        }
+        try {
+            controller.onWakeReceived(validWake1)
+            advanceTimeBy(100L)
+            val handle = platform.startedRings.single().second
+
+            // User answers, MainActivity consumes PendingAnswer and opens mic permission prompt.
+            assertNotNull(controller.onAnswerByHandle(handle))
+            assertNotNull(controller.consumePendingAnswerIfStillCurrent())
+            assertTrue(controller.isRingAnswerStillCurrent("ring-perm-1"))
+
+            // Headset hangs up through Telecom while the mic permission dialog is open.
+            controller.onDeclineByRingId("ring-perm-1")
+            controller.onAnsweredCallEnded("ring-perm-1")
+            advanceTimeBy(100L)
+
+            assertFalse(
+                controller.isRingAnswerStillCurrent("ring-perm-1"),
+                "ring must no longer be current after Telecom hang-up",
+            )
+            assertTrue(
+                "ring-perm-1" in endedEvents,
+                "endedRingEvents must notify MainActivity to clear pendingCallLaunch",
+            )
+        } finally {
+            collectJob.cancel()
+        }
     }
 
     @Test
