@@ -663,6 +663,9 @@ class MainActivity : ComponentActivity() {
                                 refreshJob?.cancel()
                             }
                         }
+                        var showDeviceReregisteredNotice by remember(chatEngine) {
+                            mutableStateOf(false)
+                        }
                         LaunchedEffect(chatEngine, callManager) {
                             UnreadPollScheduler.schedule(this@MainActivity)
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -677,6 +680,11 @@ class MainActivity : ComponentActivity() {
                             }
                             withContext(Dispatchers.IO) {
                                 runCatching { chatEngine.crypto.publishKeys() }
+                                val noticed = runCatching { chatEngine.crypto.reregisteredNoticePending() }
+                                    .getOrDefault(false)
+                                if (noticed) {
+                                    withContext(Dispatchers.Main) { showDeviceReregisteredNotice = true }
+                                }
                                 runCatching { callManager.ensureSocketConnected() }
                             }
                             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -872,6 +880,17 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 keyringLockedBanner = lockedBanner,
+                                deviceReregisteredBanner = if (showDeviceReregisteredNotice) {
+                                    stringResource(R.string.e2ee_device_reregistered_banner)
+                                } else {
+                                    null
+                                },
+                                onDismissDeviceReregisteredBanner = {
+                                    showDeviceReregisteredNotice = false
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        runCatching { chatEngine.crypto.dismissReregisteredNotice() }
+                                    }
+                                },
                             )
                         }
                             }
