@@ -584,6 +584,94 @@ class RingControllerTest {
     }
 
     @Test
+    fun `bump completes closeFence, clearFlow, and state transition even when onEpochBump throws`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val restored = Fx.session("tok-throw-1")
+        val server = FakeServer()
+        val appPort = FakeApp()
+        val vault = FakeVault()
+        var hookCalled = false
+
+        val lifecycle = KeyringLifecycle(
+            server = server,
+            vault = vault,
+            app = appPort,
+            restored = restored,
+            scope = CoroutineScope(dispatcher),
+            actorDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+            callbackHosts = setOf("chat.example.test"),
+            onEpochBump = {
+                hookCalled = true
+                throw IllegalStateException("simulated storage failure in onEpochBump")
+            },
+        )
+
+        lifecycle.signOut()
+        advanceUntilIdle()
+
+        assertTrue(hookCalled, "onEpochBump hook must still be invoked")
+        assertNull(lifecycle.currentRingSession().first, "ringSnapshot must be cleared despite hook failure")
+        assertTrue(lifecycle.state.value is KeyringUiState.Idle, "signOut state transition must complete")
+    }
+
+    @Test
+    fun `onEpochBump isolates storage failures so ringing still stops and notifications and jobs still cancel`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val backingStore = InMemoryRingStore()
+        var failWrites = false
+        val flakyStore = object : RingStore by backingStore {
+            override fun markSlotEnded(ringId: String, locallyDeclined: Boolean, nowMs: Long): RingSlotRow? {
+                if (failWrites) throw RuntimeException("disk full")
+                return backingStore.markSlotEnded(ringId, locallyDeclined, nowMs)
+            }
+
+            override fun deletePendingDeclinesForSession(sessionOrigin: String, sessionTokenHash: String): Int {
+                if (failWrites) throw RuntimeException("disk full")
+                return backingStore.deletePendingDeclinesForSession(sessionOrigin, sessionTokenHash)
+            }
+
+            override fun wipeAll() {
+                if (failWrites) throw RuntimeException("disk full")
+                backingStore.wipeAll()
+            }
+        }
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-flaky-1")
+        val wakePort = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-flaky", "room-9", "u2", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = flakyStore,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        assertEquals(1, platform.startedRings.size)
+
+        failWrites = true
+        controller.onEpochBump(identity, wipeAllStorage = false)
+
+        assertEquals(listOf("ring-flaky"), platform.stoppedRings)
+        assertTrue(platform.cancelledMissedCalls > 0)
+        assertTrue(platform.cancelledDeclineJobs > 0)
+        assertFalse(controller.hasActiveRings())
+    }
+
+    @Test
     fun `final-state missed-call posting is fenced against concurrent sign-out teardown`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val clock = AtomicLong(10_000L)

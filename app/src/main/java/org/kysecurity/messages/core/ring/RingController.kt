@@ -256,30 +256,36 @@ class RingController(
         }
         _endedRingEvents.tryEmit("")
         for ((ringId, notifId) in toStop) {
-            platform.stopRinging(ringId, notifId)
-            store.markSlotEnded(ringId, locallyDeclined = false, nowMs = nowMs())
+            runCatching { platform.stopRinging(ringId, notifId) }
+            runCatching { store.markSlotEnded(ringId, locallyDeclined = false, nowMs = nowMs()) }
         }
         for (ringId in answeredToDisconnect) {
-            platform.disconnectTelecom(ringId)
+            runCatching { platform.disconnectTelecom(ringId) }
         }
         synchronized(notifFence) {
-            platform.cancelMissedCalls()
+            runCatching { platform.cancelMissedCalls() }
         }
+        // Keep storage/key teardown synchronous so a subsequent sign-in cannot race with an
+        // in-flight wipeAll on Dispatchers.IO, while isolating each step with runCatching so a
+        // storage/Keystore error never blocks the remaining teardown steps.
         if (wipeAllStorage) {
-            store.wipeAll()
-            sealer.deleteKey()
-            platform.cancelPendingDeclineJob()
+            runCatching { store.wipeAll() }
+            runCatching { sealer.deleteKey() }
+            runCatching { platform.cancelPendingDeclineJob() }
         } else if (identity != null) {
-            store.deletePendingDeclinesForSession(
-                sessionOrigin = KeyringOriginPolicy.normalizeOrigin(identity.origin),
-                sessionTokenHash = RingProtocol.sha256Hex(identity.token),
-            )
-            if (!store.hasPendingDeclines()) {
-                platform.cancelPendingDeclineJob()
+            val stillHasPending = runCatching {
+                store.deletePendingDeclinesForSession(
+                    sessionOrigin = KeyringOriginPolicy.normalizeOrigin(identity.origin),
+                    sessionTokenHash = RingProtocol.sha256Hex(identity.token),
+                )
+                store.hasPendingDeclines()
+            }.getOrDefault(false)
+            if (!stillHasPending) {
+                runCatching { platform.cancelPendingDeclineJob() }
             }
         } else {
-            store.deleteAllPendingDeclines()
-            platform.cancelPendingDeclineJob()
+            runCatching { store.deleteAllPendingDeclines() }
+            runCatching { platform.cancelPendingDeclineJob() }
         }
     }
 
