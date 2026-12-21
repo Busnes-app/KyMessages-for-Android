@@ -195,7 +195,8 @@
     <string name="settings_calls">Calls</string>
     <string name="settings_calls_fullscreen_button">Allow full-screen calls</string>
     <string name="settings_calls_no_push_note">Incoming calls ring only when push is available. Without it, you\'ll see calls when you open Chat.</string>
-    <string name="settings_calls_unifiedpush_action">Install a UnifiedPush distributor</string>
+    <string name="settings_calls_unifiedpush_action">Connect UnifiedPush distributor</string>
+    <string name="settings_calls_unifiedpush_install_hint">Install a UnifiedPush distributor (see unifiedpush.org/users/distributors/) to receive call rings without Google Play Services.</string>
     <plurals name="notification_new_messages">
         <item quantity="one">%1$d new encrypted message</item>
         <item quantity="other">%1$d new encrypted messages</item>

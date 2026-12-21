@@ -187,7 +187,7 @@ interface RingStore {
 
     fun findEligibleDeclines(owner: String, activeTaskGens: Set<Long>, nowMs: Long): List<PendingDeclineRow>
 
-    fun earliestPendingDeadlineMs(nowMs: Long): Long?
+    fun earliestPendingDeadlineMs(owner: String, activeTaskGens: Set<Long>, nowMs: Long): Long?
 
     /**
      * Runs startup/wake purge pass (§5.3):

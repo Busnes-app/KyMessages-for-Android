@@ -569,24 +569,39 @@ class SqliteRingStore(context: Context) : RingStore {
             out
         }
 
-    override fun earliestPendingDeadlineMs(nowMs: Long): Long? = synchronized(dbLock) {
+    override fun earliestPendingDeadlineMs(
+        owner: String,
+        activeTaskGens: Set<Long>,
+        nowMs: Long,
+    ): Long? = synchronized(dbLock) {
         val db = helper.readableDatabase
         val candidates = mutableListOf<Long>()
         db.rawQuery(
-            "SELECT state, retry_after, lease_until, window_end FROM ring_wakes WHERE state IN (?, ?)",
+            "SELECT state, retry_after, lease_until, window_end, owner, task_gen FROM ring_wakes WHERE state IN (?, ?)",
             arrayOf(WakeState.PROCESSING.name, WakeState.RETRY.name),
         ).use { c ->
             while (c.moveToNext()) {
                 val st = WakeState.valueOf(c.getString(0))
+                val rowOwner = if (c.isNull(4)) null else c.getString(4)
+                val rowTaskGen = if (c.isNull(5)) null else c.getLong(5)
+                if (st == WakeState.PROCESSING && !isHolderGone(rowOwner, rowTaskGen, owner, activeTaskGens)) {
+                    continue
+                }
                 if (!c.isNull(1) && st == WakeState.RETRY) candidates += c.getLong(1)
                 if (!c.isNull(2) && st == WakeState.PROCESSING) candidates += c.getLong(2)
                 candidates += c.getLong(3)
             }
         }
-        db.rawQuery("SELECT deadline_at, lease_until, retry_after FROM pending_declines", null).use { c ->
+        db.rawQuery("SELECT deadline_at, lease_until, retry_after, owner, task_gen FROM pending_declines", null).use { c ->
             while (c.moveToNext()) {
+                val hasLease = !c.isNull(1)
+                val rowOwner = if (c.isNull(3)) null else c.getString(3)
+                val rowTaskGen = if (c.isNull(4)) null else c.getLong(4)
+                if (hasLease && !isHolderGone(rowOwner, rowTaskGen, owner, activeTaskGens)) {
+                    continue
+                }
                 candidates += c.getLong(0)
-                if (!c.isNull(1)) candidates += c.getLong(1)
+                if (hasLease) candidates += c.getLong(1)
                 val ra = c.getLong(2)
                 if (ra > nowMs) candidates += ra
             }

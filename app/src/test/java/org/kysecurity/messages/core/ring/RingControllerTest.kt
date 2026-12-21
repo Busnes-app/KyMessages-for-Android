@@ -863,6 +863,64 @@ class RingControllerTest {
         assertNull(controller.roomIdForRingOrAnswer("ring-telecom"))
     }
 
+    @Test
+    fun `slow in-flight decline past lease duration does not busy-loop retry timer`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-slow-decline")
+        val declineStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseDecline = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var declineCalls = 0
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-slow", "room-slow", "u1", "Alice", false, clock.get() + 60_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult {
+                declineCalls++
+                declineStarted.complete(Unit)
+                releaseDecline.await()
+                return RingDeclineResult.Done(ringId, "declined")
+            }
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        val handle = platform.startedRings.single().second
+        assertTrue(controller.onDeclineByHandle(handle))
+        advanceTimeBy(100L)
+        assertTrue(declineStarted.isCompleted)
+
+        // Advance well past LEASE_MS (15s) while decline HTTP is still in flight.
+        // Without skipping active-holder leases, advanceTimeBy would busy-loop every 1ms.
+        clock.addAndGet(20_000L)
+        advanceTimeBy(20_000L)
+        assertEquals(1, declineCalls)
+
+        // Dead-owner lease still surfaces a deadline for recovery.
+        val deadRow = store.snapshotDeclines().single()
+        assertNotNull(store.earliestPendingDeadlineMs("other-owner", emptySet(), clock.get()))
+        assertNotNull(deadRow.leaseUntilMs)
+
+        releaseDecline.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(store.hasPendingDeclines())
+    }
+
     private open class FakePlatformPort : RingPlatformPort {
         val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()

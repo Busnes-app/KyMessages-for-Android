@@ -786,7 +786,7 @@ class RingController(
     }
 
     private fun rearmRetryTimer() {
-        val nextAt = store.earliestPendingDeadlineMs(nowMs())
+        val nextAt = store.earliestPendingDeadlineMs(ownerId, activeTaskGens, nowMs())
         synchronized(lock) {
             retryTimerJob?.cancel()
             retryTimerJob = if (nextAt != null) {

@@ -367,15 +367,28 @@ class InMemoryRingStore : RingStore {
         out
     }
 
-    override fun earliestPendingDeadlineMs(nowMs: Long): Long? = synchronized(lock) {
+    override fun earliestPendingDeadlineMs(
+        owner: String,
+        activeTaskGens: Set<Long>,
+        nowMs: Long,
+    ): Long? = synchronized(lock) {
         val candidates = mutableListOf<Long>()
         for (row in wakes.values) {
             if (row.state.isTerminal) continue
+            if (row.state == WakeState.PROCESSING && !isHolderGone(row.owner, row.taskGen, owner, activeTaskGens)) {
+                // Active in-process task re-arms the timer in its own finally block.
+                continue
+            }
             candidates += row.windowEndMs
             if (row.state == WakeState.RETRY && row.retryAfterMs != null) candidates += row.retryAfterMs
             if (row.state == WakeState.PROCESSING && row.leaseUntilMs != null) candidates += row.leaseUntilMs
         }
         for (row in declines.values) {
+            if (row.leaseUntilMs != null && !isHolderGone(row.owner, row.taskGen, owner, activeTaskGens)) {
+                // Active in-process decline task re-arms the timer in its own finally block;
+                // do not spin on its lease expiry while the HTTP request is still in flight.
+                continue
+            }
             candidates += row.deadlineAtMs
             if (row.leaseUntilMs != null) candidates += row.leaseUntilMs
             if (row.retryAfterMs > nowMs) candidates += row.retryAfterMs

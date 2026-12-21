@@ -334,23 +334,23 @@ fun SettingsScreen(
                     }
                 }
                 if (needsUnifiedPush && UnifiedPush.getAckDistributor(context) == null) {
-                    OutlinedButton(
-                        onClick = {
-                            val distributor = availableDistributors.firstOrNull()
-                            if (distributor != null) {
+                    val distributor = availableDistributors.firstOrNull()
+                    if (distributor != null) {
+                        OutlinedButton(
+                            onClick = {
                                 (context.applicationContext as? org.kysecurity.messages.KyMessagesApp)
                                     ?.nativePushRegistrar
                                     ?.registerUnifiedPushDistributor(distributor)
-                            } else {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://unifiedpush.org/users/distributors/")),
-                                    )
-                                }
-                            }
-                        },
-                    ) {
-                        Text(text = stringResource(R.string.settings_calls_unifiedpush_action))
+                            },
+                        ) {
+                            Text(text = stringResource(R.string.settings_calls_unifiedpush_action))
+                        }
+                    } else {
+                        Text(
+                            text = stringResource(R.string.settings_calls_unifiedpush_install_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
