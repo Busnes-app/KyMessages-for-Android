@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import org.kysecurity.messages.core.AuthApiException
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -50,6 +51,10 @@ class CryptoEngineInteropTest {
         var failDeleteDeviceCount = 0
         var forceReserveEpoch: Long? = null
 
+        fun forgetDevice(userId: String, deviceId: String) {
+            devices[userId]?.remove(deviceId)
+        }
+
         fun clearClaimableKeys(userId: String, deviceId: String) {
             devices[userId]?.get(deviceId)?.let { sd ->
                 sd.otks.clear()
@@ -82,7 +87,7 @@ class CryptoEngineInteropTest {
                     val rec = DeviceKeyRecord(request.deviceId, dk.curve25519, dk.ed25519, dk.signature)
                     StoredDevice(userId, rec).also { userDevs[request.deviceId] = it }
                 } else {
-                    existing ?: error("Unknown device ${request.deviceId}")
+                    existing ?: throw AuthApiException(404, "Unknown device ${request.deviceId}")
                 }
                 for (k in request.oneTimeKeys) {
                     require(

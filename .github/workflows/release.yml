@@ -1,0 +1,163 @@
+name: release
+
+# Publishes signed GitHub/F-Droid APKs and Google Play AAB when a v* tag is pushed on main.
+# Kept separate from ci.yml so untrusted pull_request workflows never have access to signing keys.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: publish-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: release
+
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: tag is on main, passed CI and raises versionCode
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/main; then
+            echo "${TAG} (${sha}) is not on main." >&2
+            exit 1
+          fi
+          passed=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${sha}&branch=main&event=push&status=success" \
+            --jq '.total_count')
+          if ! [ "$passed" -ge 1 ]; then
+            echo "No successful ci.yml push run on main for ${sha}. Tag a main commit CI passed." >&2
+            exit 1
+          fi
+          version_code() {
+            git show "$1:app/build.gradle.kts" \
+              | sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p'
+          }
+          current=$(version_code HEAD) || current=
+          if ! [[ "$current" =~ ^[0-9]+$ ]]; then
+            echo "Cannot read versionCode from app/build.gradle.kts." >&2
+            exit 1
+          fi
+          while read -r tag; do
+            [ "$tag" = "$TAG" ] && continue
+            previous=$(version_code "refs/tags/${tag}") || previous=
+            if ! [[ "$previous" =~ ^[0-9]+$ ]]; then
+              echo "Cannot read versionCode at ${tag}; refusing to guess." >&2
+              exit 1
+            fi
+            if [ "$current" -le "$previous" ]; then
+              echo "versionCode ${current} does not exceed ${previous} at ${tag}." >&2
+              exit 1
+            fi
+          done < <(git tag -l 'v*')
+          echo "versionCode=${current} on main at ${sha}, CI passed"
+
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Build Android vodozemac JNI libraries
+        run: ./scripts/build-vodozemac.sh --android
+
+      - name: Production google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GOOGLE_SERVICES_JSON}" ]; then
+            echo "GOOGLE_SERVICES_JSON is not set on the 'release' environment." >&2
+            exit 1
+          fi
+          printf '%s' "${GOOGLE_SERVICES_JSON}" > app/google-services.json
+          if grep -q 'kymessages-ci-placeholder' app/google-services.json; then
+            echo "GOOGLE_SERVICES_JSON holds the CI placeholder project; push would not work." >&2
+            exit 1
+          fi
+          if ! grep -q '"package_name": *"org.kysecurity.messages"' app/google-services.json; then
+            echo "GOOGLE_SERVICES_JSON does not name package org.kysecurity.messages." >&2
+            exit 1
+          fi
+
+      - name: Decode release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KY_RELEASE_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64}" ]; then
+            echo "KY_RELEASE_KEYSTORE_B64 is not set on the 'release' environment." >&2
+            exit 1
+          fi
+          printf '%s' "${KEYSTORE_B64}" | base64 -d > "$RUNNER_TEMP/release.jks"
+          chmod 600 "$RUNNER_TEMP/release.jks"
+          echo "KY_RELEASE_STORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed Play AAB and GitHub/F-Droid APKs
+        env:
+          KY_RELEASE_STORE_PASSWORD: ${{ secrets.KY_RELEASE_STORE_PASSWORD }}
+          KY_RELEASE_KEY_ALIAS: ${{ secrets.KY_RELEASE_KEY_ALIAS }}
+          KY_RELEASE_KEY_PASSWORD: ${{ secrets.KY_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew \
+            :app:bundleKrotriPlayRelease \
+            :app:assembleKrotriGithubRelease \
+            :app:assembleKrotriFdroidRelease \
+            --no-daemon
+
+      - name: Verify release AAB and APKs (no cert fixtures)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          bundles = sorted(Path('app/build/outputs/bundle/krotriPlayRelease').glob('*.aab'))
+          apks = sorted(Path('app/build/outputs/apk').glob('*/release/*.apk'))
+          assert len(bundles) == 1, f'expected 1 Play AAB, got {bundles}'
+          assert len(apks) == 2, f'expected 2 Krotri APKs (github, fdroid), got {apks}'
+          for artifact in bundles + apks:
+              with ZipFile(artifact) as archive:
+                  fixtures = [p for p in archive.namelist() if Path(p).suffix.lower() in {'.pem', '.key', '.crt', '.p12', '.jks'}]
+                  assert not fixtures, f'{artifact} contains certificate/key fixtures: {fixtures}'
+          PY
+
+      - name: Collect release artifacts & SHA-256 checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/bundle/krotriPlayRelease/*.aab "dist/krotri-chat-${GITHUB_REF_NAME}-play.aab"
+          cp app/build/outputs/apk/krotriGithub/release/*.apk "dist/krotri-chat-${GITHUB_REF_NAME}-github.apk"
+          cp app/build/outputs/apk/krotriFdroid/release/*.apk "dist/krotri-chat-${GITHUB_REF_NAME}-krotri-fdroid.apk"
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "Krotri Chat ${GITHUB_REF_NAME}" \
+            --generate-notes

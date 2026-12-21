@@ -175,6 +175,18 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val storePath = System.getenv("KY_RELEASE_STORE_FILE")
+            if (!storePath.isNullOrBlank()) {
+                storeFile = file(storePath)
+                storePassword = System.getenv("KY_RELEASE_STORE_PASSWORD")
+                keyAlias = System.getenv("KY_RELEASE_KEY_ALIAS")
+                keyPassword = System.getenv("KY_RELEASE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         debug {
             // Screenshot capture only: ./gradlew :app:assembleKrotriPlayDebug -PallowScreenshots=true
@@ -192,6 +204,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (!System.getenv("KY_RELEASE_STORE_FILE").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
