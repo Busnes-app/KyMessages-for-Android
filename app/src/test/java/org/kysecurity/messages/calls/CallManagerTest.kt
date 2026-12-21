@@ -924,8 +924,9 @@ class CallManagerTest {
             manager.triggerKeyFailureRestartForTest("room_old")
             withTimeout(5_000L) { leaveEntered.await() }
 
-            // While recovery's server leave is still in flight, user switches to another room.
-            manager.startOrJoinCall(roomId = "room_new", video = false)
+            // While recovery's server leave is still in flight, user switches to another room
+            // with muted audio and Hide IP enabled.
+            manager.startOrJoinCall(roomId = "room_new", video = false, protectIp = true, audio = false)
             assertEquals("room_new", manager.activeCall.value?.roomId)
 
             // Now complete the delayed server leave from room_old and give recovery time to settle.
@@ -933,9 +934,95 @@ class CallManagerTest {
             delay(150L)
 
             assertEquals("newer call must remain active", "room_new", manager.activeCall.value?.roomId)
+            assertEquals("newer call audio state must stay untouched", false, manager.activeCall.value?.audio)
+            assertEquals("newer call video state must stay untouched", false, manager.activeCall.value?.video)
+            assertEquals("newer call Hide IP state must stay untouched", true, manager.activeCall.value?.protectIp)
             assertEquals(
                 "previous room must never be rejoined after user switched calls",
                 listOf("room_old", "room_new"),
+                joinedRooms.toList(),
+            )
+        } finally {
+            releaseLeave.complete(Unit)
+            manager.close()
+        }
+    }
+
+    @Test
+    fun hangingUpDuringDelayedRecoveryLeaveCancelsAutomaticRejoin() = runBlocking {
+        val joinedRooms = CopyOnWriteArrayList<String>()
+        val leaveEntered = CompletableDeferred<Unit>()
+        val releaseLeave = CompletableDeferred<Unit>()
+        val callCount = AtomicInteger(0)
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, iceServers = emptyList(), sfuAvailable = true)
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse {
+                joinedRooms += roomId
+                val num = callCount.incrementAndGet()
+                return CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_${roomId}_$num",
+                    roomId = roomId,
+                    peerId = "alice",
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = num,
+                    sfuSticky = true,
+                    iceServers = emptyList(),
+                    livekitUrl = "wss://lk.example",
+                    livekitToken = "tok_$num",
+                    livekitRoom = roomId,
+                    peers = listOf(alicePeer().copy(audio = audio, video = video, protectIp = protectIp)),
+                )
+            }
+
+            override fun leaveCall(roomId: String) {
+                if (roomId == "room_hangup") {
+                    leaveEntered.complete(Unit)
+                    runBlocking { releaseLeave.await() }
+                }
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { FakeBackend() },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { _, _ -> },
+        )
+        try {
+            manager.startOrJoinCall(roomId = "room_hangup", video = true)
+            assertEquals("room_hangup", manager.activeCall.value?.roomId)
+
+            manager.triggerKeyFailureRestartForTest("room_hangup")
+            withTimeout(5_000L) { leaveEntered.await() }
+
+            // User explicitly hangs up while recovery's server leave is still in flight.
+            val userHangup = launch(Dispatchers.Default) { manager.leaveCall() }
+            delay(50L)
+
+            // Complete the delayed server leave and wait for both hang-up and recovery to settle.
+            releaseLeave.complete(Unit)
+            withTimeout(5_000L) { userHangup.join() }
+            delay(150L)
+
+            assertNull("no call may remain active after user hung up during recovery", manager.activeCall.value)
+            assertEquals(
+                "old room must never be rejoined after user hang-up",
+                listOf("room_hangup"),
                 joinedRooms.toList(),
             )
         } finally {
