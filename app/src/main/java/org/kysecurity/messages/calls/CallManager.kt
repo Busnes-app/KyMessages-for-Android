@@ -207,6 +207,8 @@ class CallManager internal constructor(
         roomId: String,
         video: Boolean,
         protectIp: Boolean = false,
+        ringId: String? = null,
+        onRingJoinSettled: ((String) -> Unit)? = null,
     ) {
         val myEpoch = synchronized(callStateLock) {
             if (closed) return
@@ -252,13 +254,33 @@ class CallManager internal constructor(
                     // cancelled while joinCall succeeds on the server (withContext discards the
                     // response), the catch block still issues an idempotent server leaveCall.
                     joinAttemptedOnServer = true
-                    callApi.joinCall(
-                        roomId = roomId,
-                        audio = true,
-                        video = video,
-                        screenShare = false,
-                        protectIp = protectIp,
-                    )
+                    if (ringId != null) {
+                        try {
+                            callApi.joinCallForRing(
+                                roomId = roomId,
+                                ringId = ringId,
+                                audio = true,
+                                video = video,
+                                screenShare = false,
+                                protectIp = protectIp,
+                            ).also {
+                                onRingJoinSettled?.invoke(ringId)
+                            }
+                        } catch (err: org.kysecurity.messages.core.AuthApiException) {
+                            if (err.statusCode == 409 || err.statusCode == 404) {
+                                onRingJoinSettled?.invoke(ringId)
+                            }
+                            throw err
+                        }
+                    } else {
+                        callApi.joinCall(
+                            roomId = roomId,
+                            audio = true,
+                            video = video,
+                            screenShare = false,
+                            protectIp = protectIp,
+                        )
+                    }
                 }
                 if (closed || callEpoch.get() != myEpoch) {
                     withContext(NonCancellable) {

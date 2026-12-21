@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -325,13 +326,27 @@ fun SettingsScreen(
                 )
                 val isHostedOrigin = KeyringOriginPolicy.isPinnedHostedOrigin(account.origin, BuildConfig.IS_STAGING)
                 val needsUnifiedPush = !ChannelPush.hasFirebase || !isHostedOrigin
+                val availableDistributors = remember(needsUnifiedPush) {
+                    if (needsUnifiedPush) {
+                        runCatching { UnifiedPush.getDistributors(context) }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                }
                 if (needsUnifiedPush && UnifiedPush.getAckDistributor(context) == null) {
                     OutlinedButton(
                         onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://unifiedpush.org/users/distributors/")),
-                                )
+                            val distributor = availableDistributors.firstOrNull()
+                            if (distributor != null) {
+                                (context.applicationContext as? org.kysecurity.messages.KyMessagesApp)
+                                    ?.nativePushRegistrar
+                                    ?.registerUnifiedPushDistributor(distributor)
+                            } else {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://unifiedpush.org/users/distributors/")),
+                                    )
+                                }
                             }
                         },
                     ) {

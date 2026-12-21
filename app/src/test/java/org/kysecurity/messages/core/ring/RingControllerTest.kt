@@ -659,6 +659,52 @@ class RingControllerTest {
         }
     }
 
+    @Test
+    fun `telecom answer by ringId signals pendingAnswerSeq and finishAnsweredOrEndedRing clears ring without missed call`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-telecom", "room-42", "u1", "Alice", true, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        val seqBefore = controller.pendingAnswerSeq.value
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+
+        val pending = controller.onAnswerByRingId("ring-telecom")
+        assertNotNull(pending)
+        assertEquals("room-42", pending!!.roomId)
+        assertTrue(pending.video)
+        assertTrue(controller.pendingAnswerSeq.value > seqBefore)
+
+        val consumed = controller.consumePendingAnswerIfStillCurrent()
+        assertEquals(pending, consumed)
+        assertNull(controller.consumePendingAnswerIfStillCurrent())
+
+        controller.finishAnsweredOrEndedRing("ring-telecom")
+        assertEquals(listOf("ring-telecom"), platform.stoppedRings)
+        assertTrue(platform.missedCalls.isEmpty())
+    }
+
     private class FakePlatformPort : RingPlatformPort {
         val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()

@@ -1,6 +1,7 @@
 package org.kysecurity.messages
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
@@ -463,7 +464,16 @@ class KyMessagesApp : Application() {
         ringNotificationManager = RingNotificationManager(this)
         ringTelecomAdapter = RingTelecomAdapter(
             context = this,
-            onTelecomAnswer = { /* Handled via RingActivity / MainActivity */ },
+            onTelecomAnswer = { ringId ->
+                if (ringController.onAnswerByRingId(ringId) != null) {
+                    val intent = Intent(this@KyMessagesApp, MainActivity::class.java).addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    )
+                    runCatching { startActivity(intent) }
+                }
+            },
             onTelecomDecline = { ringId -> ringController.onDeclineByRingId(ringId) },
         )
         val ringApi: RingApiClient = HttpRingApiClient(authApi)
@@ -473,15 +483,18 @@ class KyMessagesApp : Application() {
             sealer = KeystoreWakeSealer(),
             platform = object : RingPlatformPort {
                 override suspend fun startRinging(record: ActiveRingRecord, localHandle: String): Boolean {
-                    val notification = ringNotificationManager.buildIncomingCallNotification(record, localHandle)
-                    val posted = ringNotificationManager.postIncomingCall(record, localHandle)
-                    if (!posted) return false
                     val telecomOk = ringTelecomAdapter.addIncomingCall(record)
-                    if (!telecomOk) {
-                        ringNotificationManager.cancelIncomingCall(record.ringId, record.notificationId)
+                    if (!telecomOk) return false
+                    val notification = ringNotificationManager.buildIncomingCallNotification(record, localHandle)
+                    // Prefer RingForegroundService.startForeground() as the single poster for
+                    // record.notificationId (null tag) to avoid duplicate notifications; fall back
+                    // to NotificationManager.notify(record.notificationId, ...) if FGS start fails.
+                    val started = RingForegroundService.start(this@KyMessagesApp, record.notificationId, notification) ||
+                        ringNotificationManager.postIncomingCall(record, localHandle)
+                    if (!started) {
+                        ringTelecomAdapter.disconnect(record.ringId)
                         return false
                     }
-                    RingForegroundService.start(this@KyMessagesApp, record.notificationId, notification)
                     return true
                 }
 
@@ -490,11 +503,11 @@ class KyMessagesApp : Application() {
                 }
 
                 override fun stopRinging(ringId: String, notificationId: Int) {
-                    ringNotificationManager.cancelIncomingCall(ringId, notificationId)
                     ringTelecomAdapter.disconnect(ringId)
                     if (!ringTelecomAdapter.hasActiveTelecomCalls()) {
                         RingForegroundService.stop(this@KyMessagesApp)
                     }
+                    ringNotificationManager.cancelIncomingCall(ringId, notificationId)
                 }
 
                 override fun postMissedCall(ringId: String, callerName: String?, roomId: String?) {

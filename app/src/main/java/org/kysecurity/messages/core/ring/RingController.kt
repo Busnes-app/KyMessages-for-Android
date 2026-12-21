@@ -4,6 +4,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
@@ -114,6 +117,9 @@ class RingController(
     private val ringIdToHandle = LinkedHashMap<String, String>()
     private val timeoutJobs = HashMap<String, Job>()
     private var pendingAnswer: PendingAnswer? = null
+    private val _pendingAnswerSeq = MutableStateFlow(0L)
+    /** Monotonic counter incremented whenever a new [PendingAnswer] is queued for `MainActivity`. */
+    val pendingAnswerSeq: StateFlow<Long> = _pendingAnswerSeq.asStateFlow()
     private var retryTimerJob: Job? = null
 
     private val random = SecureRandom()
@@ -274,16 +280,24 @@ class RingController(
     }
 
     /**
-     * Begins Answer from `RingActivity` or Core-Telecom (§5.4).
+     * Begins Answer from `RingActivity` (§5.4).
      * Holds [PendingAnswer] in memory fenced on `(SessionIdentity, epoch)`.
      */
     fun onAnswerByHandle(handle: String): PendingAnswer? {
+        val ringId = synchronized(lock) { handleToRingId[handle] } ?: return null
+        return onAnswerByRingId(ringId)
+    }
+
+    /**
+     * Begins Answer from Core-Telecom (Bluetooth / watch / car) or handle lookup (§5.4).
+     * Holds [PendingAnswer] in memory fenced on `(SessionIdentity, epoch)`.
+     */
+    fun onAnswerByRingId(ringId: String): PendingAnswer? {
         val current = currentSessionAndEpoch() ?: return null
-        return synchronized(lock) {
-            val ringId = handleToRingId[handle] ?: return null
+        val pending = synchronized(lock) {
             val active = activeByRingId[ringId] ?: return null
             if (active.identity != current.first || active.epoch != current.second) return null
-            val pending = PendingAnswer(
+            val next = PendingAnswer(
                 ringId = active.ringId,
                 roomId = active.roomId,
                 video = active.video,
@@ -291,9 +305,11 @@ class RingController(
                 identity = active.identity,
                 epoch = active.epoch,
             )
-            pendingAnswer = pending
-            pending
+            pendingAnswer = next
+            next
         }
+        _pendingAnswerSeq.value += 1L
+        return pending
     }
 
     /**

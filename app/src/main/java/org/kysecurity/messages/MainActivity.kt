@@ -89,6 +89,12 @@ class MainActivity : ComponentActivity() {
         data class Failed(val message: String?) : EngineLoadState
     }
 
+    private data class PendingCallLaunch(
+        val roomId: String,
+        val video: Boolean,
+        val ringId: String? = null,
+    )
+
     private var qrTarget = QrTarget.SIGN_IN_PAIRING
     private var scannedPairPayload by mutableStateOf<String?>(null)
     private var scannedE2eeQr by mutableStateOf<String?>(null)
@@ -99,7 +105,7 @@ class MainActivity : ComponentActivity() {
     private var notificationPermissionRequested = false
     private var inPictureInPicture by mutableStateOf(false)
     private var showCallScreen by mutableStateOf(true)
-    private var pendingCallLaunch: Pair<String, Boolean>? = null
+    private var pendingCallLaunch: PendingCallLaunch? = null
     private var pendingEnableVideo = false
 
     private val callPermissionsLauncher =
@@ -113,16 +119,19 @@ class MainActivity : ComponentActivity() {
                 val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
                     ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                 if (!micGranted) {
+                    pending.ringId?.let { rid ->
+                        (application as? KyMessagesApp)?.ringController?.finishAnsweredOrEndedRing(rid)
+                    }
                     Toast.makeText(this, getString(R.string.call_permission_mic_required), Toast.LENGTH_LONG).show()
                     return@registerForActivityResult
                 }
                 val camGranted = results[Manifest.permission.CAMERA] == true ||
                     ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                val wantVideo = pending.second && camGranted
-                if (pending.second && !camGranted) {
+                val wantVideo = pending.video && camGranted
+                if (pending.video && !camGranted) {
                     Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
                 }
-                startCallWithPermissions(pending.first, wantVideo)
+                startCallWithPermissions(pending.roomId, wantVideo, pending.ringId)
                 return@registerForActivityResult
             }
             if (enableVideoAfterGrant) {
@@ -203,9 +212,10 @@ class MainActivity : ComponentActivity() {
         }
         outState.putBoolean(STATE_NOTIFICATION_PERM_REQUESTED, notificationPermissionRequested)
         outState.putBoolean(STATE_SHOW_CALL_SCREEN, showCallScreen)
-        pendingCallLaunch?.let { (roomId, video) ->
-            outState.putString(STATE_PENDING_CALL_ROOM, roomId)
-            outState.putBoolean(STATE_PENDING_CALL_VIDEO, video)
+        pendingCallLaunch?.let { launch ->
+            outState.putString(STATE_PENDING_CALL_ROOM, launch.roomId)
+            outState.putBoolean(STATE_PENDING_CALL_VIDEO, launch.video)
+            launch.ringId?.let { outState.putString(STATE_PENDING_CALL_RING_ID, it) }
         }
         outState.putBoolean(STATE_PENDING_ENABLE_VIDEO, pendingEnableVideo)
     }
@@ -231,7 +241,11 @@ class MainActivity : ComponentActivity() {
             showCallScreen = state.getBoolean(STATE_SHOW_CALL_SCREEN, true)
             val callRoom = state.getString(STATE_PENDING_CALL_ROOM)
             if (!callRoom.isNullOrBlank()) {
-                pendingCallLaunch = callRoom to state.getBoolean(STATE_PENDING_CALL_VIDEO, false)
+                pendingCallLaunch = PendingCallLaunch(
+                    roomId = callRoom,
+                    video = state.getBoolean(STATE_PENDING_CALL_VIDEO, false),
+                    ringId = state.getString(STATE_PENDING_CALL_RING_ID),
+                )
             }
             pendingEnableVideo = state.getBoolean(STATE_PENDING_ENABLE_VIDEO, false)
         }
@@ -628,12 +642,26 @@ class MainActivity : ComponentActivity() {
                         val roomDrafts by app.roomDrafts.collectAsState()
                         val sendingRoomIds by app.sendingRoomIds.collectAsState()
                         val pendingQrVerification by app.pendingQrVerification.collectAsState()
+                        val pendingAnswerSeq by app.ringController.pendingAnswerSeq.collectAsState()
                         val visibleRoomId = if (!showSettings && destination == TopDestination.CHATS) {
                             selectedRoomId
                         } else {
                             null
                         }
                         val currentVisibleRoomId by rememberUpdatedState(visibleRoomId)
+
+                        LaunchedEffect(chatEngine, callManager, pendingAnswerSeq) {
+                            val pending = app.ringController.consumePendingAnswerIfStillCurrent()
+                                ?: return@LaunchedEffect
+                            destination = TopDestination.CHATS
+                            selectedRoomId = pending.roomId
+                            showSettings = false
+                            requestStartCall(
+                                roomId = pending.roomId,
+                                video = pending.video,
+                                ringId = pending.ringId,
+                            )
+                        }
 
                         LaunchedEffect(callError) {
                             val err = callError ?: return@LaunchedEffect
@@ -933,7 +961,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestStartCall(roomId: String, video: Boolean) {
+    private fun requestStartCall(roomId: String, video: Boolean, ringId: String? = null) {
         val needed = ArrayList<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -947,21 +975,28 @@ class MainActivity : ComponentActivity() {
             needed += Manifest.permission.CAMERA
         }
         if (needed.isNotEmpty()) {
-            pendingCallLaunch = roomId to video
+            pendingCallLaunch = PendingCallLaunch(roomId = roomId, video = video, ringId = ringId)
             callPermissionsLauncher.launch(needed.toTypedArray())
             return
         }
-        startCallWithPermissions(roomId, video)
+        startCallWithPermissions(roomId, video, ringId)
     }
 
-    private fun startCallWithPermissions(roomId: String, video: Boolean) {
+    private fun startCallWithPermissions(roomId: String, video: Boolean, ringId: String? = null) {
         val app = application as KyMessagesApp
         val active = app.signInController.account.value ?: return
         showCallScreen = true
         lifecycleScope.launch {
             val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
             val mgr = app.callManagerFor(active, engine)
-            mgr.startOrJoinCall(roomId = roomId, video = video)
+            mgr.startOrJoinCall(
+                roomId = roomId,
+                video = video,
+                ringId = ringId,
+                onRingJoinSettled = { settledRingId ->
+                    app.ringController.finishAnsweredOrEndedRing(settledRingId)
+                },
+            )
         }
     }
 
@@ -1107,6 +1142,7 @@ class MainActivity : ComponentActivity() {
         const val STATE_SHOW_CALL_SCREEN = "show_call_screen"
         const val STATE_PENDING_CALL_ROOM = "pending_call_room"
         const val STATE_PENDING_CALL_VIDEO = "pending_call_video"
+        const val STATE_PENDING_CALL_RING_ID = "pending_call_ring_id"
         const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }

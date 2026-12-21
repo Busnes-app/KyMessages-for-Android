@@ -33,11 +33,11 @@ class RingForegroundService : Service() {
         private const val EXTRA_NOTIFICATION_ID = "notif_id"
         private const val EXTRA_NOTIFICATION = "notification"
 
-        fun start(context: Context, notificationId: Int, notification: Notification) {
+        fun start(context: Context, notificationId: Int, notification: Notification): Boolean {
             val intent = Intent(context, RingForegroundService::class.java)
                 .putExtra(EXTRA_NOTIFICATION_ID, notificationId)
                 .putExtra(EXTRA_NOTIFICATION, notification)
-            runCatching { context.startForegroundService(intent) }
+            return runCatching { context.startForegroundService(intent) }.isSuccess
         }
 
         fun stop(context: Context) {

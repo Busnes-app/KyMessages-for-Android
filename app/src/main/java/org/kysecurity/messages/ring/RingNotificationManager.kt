@@ -152,11 +152,13 @@ class RingNotificationManager(private val context: Context) {
             localHandle = localHandle,
             onlyAlertOnce = onlyAlertOnce,
         )
-        nm.notify(record.ringId, record.notificationId, notification)
+        // Use a null tag so updates share the exact notification slot owned by
+        // RingForegroundService.startForeground(record.notificationId, ...) without duplicating.
+        nm.notify(record.notificationId, notification)
     }.isSuccess
 
     fun cancelIncomingCall(ringId: String, notificationId: Int) {
-        nm.cancel(ringId, notificationId)
+        nm.cancel(notificationId)
     }
 
     fun postMissedCall(ringId: String, callerName: String?, roomId: String?) {

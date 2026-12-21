@@ -99,8 +99,43 @@ class NativePushRegistrar(
                         p256dh = up.second,
                         auth = up.third,
                     )
+                } else {
+                    requestUnifiedPushEndpointIfNeeded(sessHash)
                 }
             }
+        }
+    }
+
+    /**
+     * Selects an installed UnifiedPush distributor (if none is acknowledged yet) and triggers
+     * `UnifiedPush.register(context)` whenever no fresh local registration cache exists for
+     * [sessionTokenHash]. The distributor delivers the endpoint and WebPush keys via
+     * [KyMessagesUnifiedPushService.onNewEndpoint], so raw push endpoints are never stored in prefs
+     * yet cold-start and 24 h refreshes still work across process restarts.
+     */
+    private fun requestUnifiedPushEndpointIfNeeded(sessionTokenHash: String) {
+        val cached = loadCache()
+        val now = nowMs()
+        val needsRefresh = cached == null ||
+            cached.sessionTokenHash != sessionTokenHash ||
+            cached.transport != RingProtocol.TRANSPORT_UNIFIEDPUSH ||
+            (now - cached.registeredAtMs) >= RingProtocol.REGISTRATION_REFRESH_MS
+        if (!needsRefresh) return
+
+        val ack = runCatching { UnifiedPush.getAckDistributor(context) }.getOrNull()
+        val distributor = ack ?: runCatching { UnifiedPush.getDistributors(context).firstOrNull() }.getOrNull()
+            ?: return
+        if (ack == null) {
+            runCatching { UnifiedPush.saveDistributor(context, distributor) }
+        }
+        runCatching { UnifiedPush.register(context) }
+    }
+
+    /** Saves the chosen UnifiedPush distributor and requests an endpoint immediately. */
+    fun registerUnifiedPushDistributor(distributor: String) {
+        runCatching {
+            UnifiedPush.saveDistributor(context, distributor)
+            UnifiedPush.register(context)
         }
     }
 
