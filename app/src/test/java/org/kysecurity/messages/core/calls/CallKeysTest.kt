@@ -172,7 +172,7 @@ class CallKeysTest {
                 }
             },
             onError = { errors += it },
-            retryDelayMs = 10L,
+            limits = RotationLimits(retryMs = 10L),
         )
         bobKeys = CallKeys(
             callId = "call_barrier",
@@ -185,7 +185,7 @@ class CallKeysTest {
                 }
             },
             onError = { errors += it },
-            retryDelayMs = 10L,
+            limits = RotationLimits(retryMs = 10L),
         )
 
         aliceKeys.start().join()
@@ -261,7 +261,7 @@ class CallKeysTest {
             val racedCrypto = object : CallCrypto {
                 override val deviceId: String = "DEV_ALICE_02"
                 override fun seal(userId: String, deviceId: String, key: CallKey): String {
-                    if (key.generation == 3 && userId == "carol") {
+                    if (key.generation == 33 && userId == "carol") {
                         sealGen3Entered.countDown()
                         releaseGen3.await(5, TimeUnit.SECONDS)
                     }
@@ -296,20 +296,20 @@ class CallKeysTest {
                 sink = racedFanout,
                 sendSignal = { _, _ -> },
                 onError = { fail("Unexpected CallKeys error: $it") },
-                retryDelayMs = 1L,
+                limits = RotationLimits(retryMs = 1L),
             )
             racedKeys.start().join() // gen 1
-            racedKeys.setMembers(mapOf("p_bob" to "bob", "p_carol" to "carol")).join() // gen 2
+            racedKeys.setMembers(mapOf("p_bob" to "bob", "p_carol" to "carol")).join() // gen 17
             racedKeys.onSignal("p_bob", CallKeyWire.Device("DEV_BOB_0001").toJson()).join()
             racedKeys.onSignal("p_carol", CallKeyWire.Device("DEV_CAROL_01").toJson()).join()
 
-            // Start gen-3 rotation (includes Carol); blocks while sealing to Carol.
+            // Start the gen-33 rotation (includes Carol); blocks while sealing to Carol.
             val joinDaveJob = racedKeys.setMembers(
                 mapOf("p_bob" to "bob", "p_carol" to "carol", "p_dave" to "dave"),
             )
             assertTrue("Expected gen-3 seal to begin", sealGen3Entered.await(5, TimeUnit.SECONDS))
 
-            // Concurrently release gen-3 delivery and depart Carol (gen 4 + suspendSend).
+            // Concurrently release gen-33 delivery and depart Carol (gen 49 + suspendSend).
             val departJob = launch(Dispatchers.Default) {
                 racedKeys.setMembers(mapOf("p_bob" to "bob", "p_dave" to "dave")).join()
             }
@@ -321,10 +321,10 @@ class CallKeysTest {
             assertTrue("Expected departure suspend event, got $events", suspendIdx >= 0)
             val afterSuspend = events.subList(suspendIdx + 1, events.size)
             assertTrue(
-                "Revoked generation 3 send key must never be installed after departure suspend: $events",
-                afterSuspend.none { it == "send:3" || it == "send:2" || it == "send:1" },
+                "Revoked generation 33 send key must never be installed after departure suspend: $events",
+                afterSuspend.none { it == "send:33" || it == "send:17" || it == "send:1" },
             )
-            assertEquals("Final installed generation must be post-departure gen 4", 4, activeSendGen.get())
+            assertEquals("Final installed generation must be post-departure gen 49", 49, activeSendGen.get())
             racedKeys.close()
         }
     }
@@ -371,67 +371,84 @@ class CallKeysTest {
     }
 
     @Test
-    fun nullSealRetriesAndReportsErrorWhenExhausted() = runBlocking {
-        // Case 1: seal() returns null twice then succeeds on the 3rd attempt.
+    fun sealRefusalIsRecordedWithoutErrorAndThrowsAreRetried() = runBlocking {
+        // Rotation v2 §5.2 test 3, as on web: a failed seal (a one-time-key claim) is retried
+        // three times, then recorded and reported; a device not on its user's signed list (null)
+        // gets no key and causes no error, only a recorded event.
+        fun keysWith(crypto: CallCrypto, sent: MutableList<CallKeyWire>, errors: MutableList<Throwable>, events: MutableList<CallKeyEvent>) =
+            CallKeys(
+                callId = "call_seal",
+                roomId = "room_1",
+                crypto = crypto,
+                sink = CallFrameCipher(),
+                sendSignal = { _, wire -> sent += wire },
+                onError = { errors += it },
+                limits = RotationLimits(retryMs = 5L),
+                onEvent = { events += it },
+            )
+
+        // Throws twice, then seals.
         var attempts = 0
-        val delivered = CopyOnWriteArrayList<CallKeyWire>()
+        val sent1 = CopyOnWriteArrayList<CallKeyWire>()
         val errors1 = CopyOnWriteArrayList<Throwable>()
-        val transientCrypto = object : CallCrypto {
+        val keys1 = keysWith(object : CallCrypto {
             override val deviceId: String = "DEV_ALICE_RETRY"
             override fun seal(userId: String, deviceId: String, key: CallKey): String? {
                 attempts++
-                return if (attempts < 3) null else "sealed-on-attempt-$attempts"
+                if (attempts < 3) throw IllegalStateException("no one-time key")
+                return "sealed-on-attempt-$attempts"
             }
-
             override fun open(fromUserId: String, sealed: String): CallKey = error("not used")
-        }
-        val keys1 = CallKeys(
-            callId = "call_retry_ok",
-            roomId = "room_1",
-            crypto = transientCrypto,
-            sink = CallFrameCipher(),
-            sendSignal = { _, wire -> delivered += wire },
-            onError = { errors1 += it },
-            retryDelayMs = 5L,
-        )
+        }, sent1, errors1, CopyOnWriteArrayList())
         keys1.start().join()
         keys1.setMembers(mapOf("p_bob" to "bob")).join()
         keys1.onSignal("p_bob", CallKeyWire.Device("DEV_BOB_RETRY").toJson()).join()
         assertEquals(3, attempts)
-        assertTrue(
-            "Expected sealed key delivered on 3rd attempt, got $delivered",
-            delivered.any { it is CallKeyWire.SealedKey && it.sealed == "sealed-on-attempt-3" },
-        )
+        assertTrue(sent1.any { it is CallKeyWire.SealedKey && it.sealed == "sealed-on-attempt-3" })
         assertTrue("Unexpected errors after eventual success: $errors1", errors1.isEmpty())
         keys1.close()
 
-        // Case 2: seal() always returns null -> retries 3 times then invokes onError.
-        var exhaustedAttempts = 0
+        // Always throws: three attempts, then one error and one recorded failure.
+        var thrown = 0
         val errors2 = CopyOnWriteArrayList<Throwable>()
-        val alwaysNullCrypto = object : CallCrypto {
+        val events2 = CopyOnWriteArrayList<CallKeyEvent>()
+        val keys2 = keysWith(object : CallCrypto {
             override val deviceId: String = "DEV_ALICE_FAIL"
             override fun seal(userId: String, deviceId: String, key: CallKey): String? {
-                exhaustedAttempts++
-                return null
+                thrown++
+                throw IllegalStateException("no one-time key")
             }
-
             override fun open(fromUserId: String, sealed: String): CallKey = error("not used")
-        }
-        val keys2 = CallKeys(
-            callId = "call_retry_fail",
-            roomId = "room_1",
-            crypto = alwaysNullCrypto,
-            sink = CallFrameCipher(),
-            sendSignal = { _, _ -> },
-            onError = { errors2 += it },
-            retryDelayMs = 5L,
-        )
+        }, CopyOnWriteArrayList(), errors2, events2)
         keys2.start().join()
         keys2.setMembers(mapOf("p_bob" to "bob")).join()
         keys2.onSignal("p_bob", CallKeyWire.Device("DEV_BOB_FAIL").toJson()).join()
-        assertEquals(3, exhaustedAttempts)
-        assertEquals("Expected one actionable error after exhausting null seal retries", 1, errors2.size)
+        assertEquals(3, thrown)
+        assertEquals(1, errors2.size)
+        assertEquals(listOf(CallKeyEvent.SealFailed("p_bob", keys2.currentGeneration)), events2.filterIsInstance<CallKeyEvent.SealFailed>())
         keys2.close()
+
+        // Not on the signed list: one attempt, no key, no error, recorded.
+        var refused = 0
+        val sent3 = CopyOnWriteArrayList<CallKeyWire>()
+        val errors3 = CopyOnWriteArrayList<Throwable>()
+        val events3 = CopyOnWriteArrayList<CallKeyEvent>()
+        val keys3 = keysWith(object : CallCrypto {
+            override val deviceId: String = "DEV_ALICE_NULL"
+            override fun seal(userId: String, deviceId: String, key: CallKey): String? {
+                refused++
+                return null
+            }
+            override fun open(fromUserId: String, sealed: String): CallKey = error("not used")
+        }, sent3, errors3, events3)
+        keys3.start().join()
+        keys3.setMembers(mapOf("p_bob" to "bob")).join()
+        keys3.onSignal("p_bob", CallKeyWire.Device("DEV_BOB_NULL1").toJson()).join()
+        assertEquals(1, refused)
+        assertTrue(sent3.none { it is CallKeyWire.SealedKey })
+        assertTrue("A refused seal is no error: $errors3", errors3.isEmpty())
+        assertEquals(listOf(CallKeyEvent.NoDevice("p_bob", keys3.currentGeneration)), events3.filterIsInstance<CallKeyEvent.NoDevice>())
+        keys3.close()
     }
 
     @Test
@@ -460,7 +477,7 @@ class CallKeysTest {
                 }
             },
             onError = { errors += it },
-            retryDelayMs = 10L,
+            limits = RotationLimits(retryMs = 10L),
         )
         bobKeys = CallKeys(
             callId = "call_reconnect_resync",
@@ -474,7 +491,7 @@ class CallKeysTest {
                 }
             },
             onError = { errors += it },
-            retryDelayMs = 10L,
+            limits = RotationLimits(retryMs = 10L),
         )
 
         aliceKeys.start().join()

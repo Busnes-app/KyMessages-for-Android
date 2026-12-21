@@ -207,9 +207,25 @@ class CallManager internal constructor(
         roomId: String,
         video: Boolean,
         protectIp: Boolean = false,
+        audio: Boolean = true,
+    ) = startOrJoinCallInternal(
+        roomId = roomId,
+        video = video,
+        protectIp = protectIp,
+        audio = audio,
+        requiredEpoch = null,
+    )
+
+    private suspend fun startOrJoinCallInternal(
+        roomId: String,
+        video: Boolean,
+        protectIp: Boolean,
+        audio: Boolean,
+        requiredEpoch: Long?,
     ) {
         val myEpoch = synchronized(callStateLock) {
             if (closed) return
+            if (requiredEpoch != null && callEpoch.get() != requiredEpoch) return
             callEpoch.incrementAndGet().also { inFlightRoomId.set(roomId) }
         }
         opMutex.withLock {
@@ -254,7 +270,7 @@ class CallManager internal constructor(
                     joinAttemptedOnServer = true
                     callApi.joinCall(
                         roomId = roomId,
-                        audio = true,
+                        audio = audio,
                         video = video,
                         screenShare = false,
                         protectIp = protectIp,
@@ -340,6 +356,18 @@ class CallManager internal constructor(
                             }
                         }
                     },
+                    onKeyFailure = { restart, message ->
+                        handleKeyFailure(
+                            expectedEpoch = myEpoch,
+                            failed = createdCoord,
+                            roomId = roomId,
+                            fallbackAudio = audio,
+                            fallbackVideo = video,
+                            fallbackProtectIp = protectIp,
+                            restart = restart,
+                            message = message,
+                        )
+                    },
                     parentScope = scope,
                 )
                 createdCoord = coord
@@ -381,7 +409,7 @@ class CallManager internal constructor(
 
                 coord.start(
                     joinResp = joinResp,
-                    initialMedia = InitialCallMedia(audio = true, video = video, protectIp = protectIp),
+                    initialMedia = InitialCallMedia(audio = audio, video = video, protectIp = protectIp),
                     onIdentityReady = { drainStartupBuffer(myEpoch, coord) },
                 )
                 if (closed || callEpoch.get() != myEpoch) {
@@ -432,13 +460,26 @@ class CallManager internal constructor(
     }
 
     suspend fun leaveCall() {
+        leaveCallInternal(expectedEpoch = null, expectedCoordinator = null)
+    }
+
+    private suspend fun leaveCallInternal(
+        expectedEpoch: Long?,
+        expectedCoordinator: CallSessionCoordinator?,
+    ): Long? {
         // Atomically bump callEpoch, detach any active or in-flight call, and register the
         // room's pending server-leave job BEFORE waiting on opMutex so:
         // - a stalled SFU/P2P handshake cannot block hang-up;
         // - a rapid rejoin of the same room waits for this server leave to complete first;
         // - delayed manager cleanup under opMutex is restricted to leaveEpoch so a newer call is untouched.
         var leaveHttpJob: Job? = null
-        val (leaveEpoch, _, immediateCoord, immediateMedia) = synchronized(callStateLock) {
+        val target = synchronized(callStateLock) {
+            if (expectedEpoch != null && (closed || callEpoch.get() != expectedEpoch)) {
+                return null
+            }
+            if (expectedCoordinator != null && coordinator !== expectedCoordinator) {
+                return null
+            }
             val epochNow = callEpoch.incrementAndGet()
             val room = _activeCall.value?.roomId ?: inFlightRoomId.getAndSet(null)
             val coord = coordinator
@@ -469,6 +510,7 @@ class CallManager internal constructor(
             stopForegroundService()
             CallTeardownTarget(epochNow, room, coord, media)
         }
+        val (leaveEpoch, _, immediateCoord, immediateMedia) = target
         runCatching { immediateCoord?.abortImmediately() }
         runCatching { immediateMedia?.stopCaptureImmediately() }
         leaveHttpJob?.start()
@@ -489,6 +531,7 @@ class CallManager internal constructor(
             }
         }
         finalizeJob.join()
+        return leaveEpoch
     }
 
     private suspend fun leaveCallLocked(fallbackRoomId: String? = null) = withContext(NonCancellable) {
@@ -562,6 +605,72 @@ class CallManager internal constructor(
 
     suspend fun toggleProtectIp() {
         coordinator?.toggleProtectIp()
+    }
+
+    private fun handleKeyFailure(
+        expectedEpoch: Long,
+        failed: CallSessionCoordinator?,
+        roomId: String,
+        fallbackAudio: Boolean,
+        fallbackVideo: Boolean,
+        fallbackProtectIp: Boolean,
+        restart: Boolean,
+        message: String,
+    ) {
+        // Rotation v2 §1.8 / §1.5: the coordinator already stopped media. Leave;
+        // past GEN_MAX join again (a fresh peer ID starts a fresh key state), preserving
+        // the user's current audio, video, and Hide IP privacy settings. Bind both teardown
+        // and rejoin to expectedEpoch/leaveEpoch so any user hang-up or call switch cancels
+        // automatic recovery atomically.
+        teardownScope.launch {
+            val captured = synchronized(callStateLock) {
+                if (closed || failed == null || coordinator !== failed || callEpoch.get() != expectedEpoch) {
+                    null
+                } else {
+                    val snap = _activeCall.value
+                    Triple(
+                        snap?.audio ?: fallbackAudio,
+                        snap?.video ?: fallbackVideo,
+                        snap?.protectIp ?: fallbackProtectIp,
+                    )
+                }
+            } ?: return@launch
+            val leaveEpoch = leaveCallInternal(
+                expectedEpoch = expectedEpoch,
+                expectedCoordinator = failed,
+            ) ?: return@launch
+            if (restart) {
+                startOrJoinCallInternal(
+                    roomId = roomId,
+                    video = captured.second,
+                    protectIp = captured.third,
+                    audio = captured.first,
+                    requiredEpoch = leaveEpoch,
+                )
+            } else {
+                synchronized(callStateLock) {
+                    if (!closed && callEpoch.get() == leaveEpoch) {
+                        _callError.value = message
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun triggerKeyFailureRestartForTest(roomId: String) {
+        val (currentCoord, currentEpoch) = synchronized(callStateLock) {
+            coordinator to callEpoch.get()
+        }
+        handleKeyFailure(
+            expectedEpoch = currentEpoch,
+            failed = currentCoord,
+            roomId = roomId,
+            fallbackAudio = true,
+            fallbackVideo = false,
+            fallbackProtectIp = false,
+            restart = true,
+            message = "This call used every encryption key it can. Rejoining it.",
+        )
     }
 
     internal fun dispatchSharedEventForTest(event: CallWireEvent) = dispatchSharedEvent(event)

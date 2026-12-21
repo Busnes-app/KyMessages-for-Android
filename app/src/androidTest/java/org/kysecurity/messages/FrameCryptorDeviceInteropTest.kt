@@ -41,8 +41,7 @@ class FrameCryptorDeviceInteropTest {
         )
         val egl = EglBase.create()
         val factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
-        val sendSlots = ArrayList<Int>()
-        val provider = RawCallKeyProvider(selfPeerId = "p_android") { sendSlots += it }
+        val provider = RawCallKeyProvider(selfPeerId = "p_android")
         try {
             // Checked-in E6 PR 2 vector 1 (opus audio, generation 1, key_index 1).
             val vectorCallKey = hexToBytes("00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9")
@@ -53,9 +52,16 @@ class FrameCryptorDeviceInteropTest {
 
             // Verify the exact same key bytes install cleanly into native C++ FrameCryptorKeyProvider.
             provider.setSendKey(1, vectorCallKey)
-            assertEquals(listOf(1), sendSlots)
             assertEquals(1, provider.getLatestKeyIndex("p_android"))
             assertArrayEquals(vectorCallKey, provider.exportKey("p_android", 1))
+            // Rotation v2: generation 17 overwrites the same slot; any other slot is refused.
+            val next = ByteArray(32) { (it + 1).toByte() }
+            provider.setSendKey(17, next)
+            assertEquals(1, provider.getLatestKeyIndex("p_android"))
+            assertArrayEquals(next, provider.exportKey("p_android", 1))
+            assertTrue(runCatching { provider.setSendKey(2, next) }.isFailure)
+            assertArrayEquals(next, provider.exportKey("p_android", 1))
+            provider.setSendKey(1, vectorCallKey)
 
             provider.setPeerKey("p_web", 17, vectorCallKey)
             assertEquals(1, provider.getLatestKeyIndex("p_web"))

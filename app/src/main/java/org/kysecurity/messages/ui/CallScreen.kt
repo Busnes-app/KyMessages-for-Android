@@ -62,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -189,6 +190,27 @@ fun CallScreen(
                 ) {
                     Text(
                         text = snapshot.notice,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+
+            if (snapshot.unrostered.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    val warning = unrosteredWarning(snapshot)!!
+                    val args = warning.args.toTypedArray()
+                    Text(
+                        text = if (warning.quantity == null) {
+                            stringResource(warning.id, *args)
+                        } else {
+                            pluralStringResource(warning.id, warning.quantity, *args)
+                        },
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(12.dp),
@@ -745,5 +767,24 @@ private fun formatCallDuration(totalSeconds: Long): String {
         "%d:%02d:%02d".format(hrs, mins, secs)
     } else {
         "%02d:%02d".format(mins, secs)
+    }
+}
+
+/** A string resource [id] with [args]; a plurals resource when [quantity] is set. */
+internal data class UnrosteredWarning(val id: Int, val quantity: Int?, val args: List<Any>)
+
+/**
+ * The warning for SFU connections the roster does not name, or null when there are none. On an
+ * end-to-end encrypted call they hold no key; on any other call they may receive the media, and
+ * the text says so and never claims otherwise.
+ */
+internal fun unrosteredWarning(snapshot: CallSnapshot): UnrosteredWarning? {
+    val who = snapshot.unrostered
+    if (who.isEmpty()) return null
+    val names = who.joinToString(", ")
+    return if (snapshot.encryption == CallEncryption.E2EE) {
+        UnrosteredWarning(R.string.call_unrostered, null, listOf(names))
+    } else {
+        UnrosteredWarning(R.plurals.call_unrostered_relay, who.size, listOf(names, who.size))
     }
 }

@@ -1,9 +1,6 @@
 package org.kysecurity.messages.calls
 
-import io.livekit.android.e2ee.E2EEManager
 import io.livekit.android.e2ee.KeyProvider
-import io.livekit.android.room.Room
-import livekit.org.webrtc.FrameCryptor
 import livekit.org.webrtc.FrameCryptorFactory
 import livekit.org.webrtc.FrameCryptorKeyDerivationAlgorithm
 import livekit.org.webrtc.FrameCryptorKeyProvider
@@ -20,25 +17,27 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * - `sharedKey = false` (per-participant sender keys, LiveKit identity = peer ID)
  * - `ratchetSalt = "LKFrameEncryptionKey"`
- * - `ratchetWindowSize = 0` (no ratcheting; rotation mints a new key)
+ * - `ratchetWindowSize = 0` (no ratcheting; rotation mints a new key in the same slot)
  * - `failureTolerance = -1` (drop any frame that fails authentication; never write off a key)
  * - `keyRingSize = 16`
  * - `discardFrameWhenCryptorNotReady = true` (fail closed: never emit plaintext before a key is set)
  * - `keyDerivationAlgorithm = HKDF`
  * - `keySize = 256` (AES-256-GCM)
+ *
+ * Rotation v2 (same-slot overwrite): our own key only ever sits in [SEND_SLOT]. Every sender
+ * cryptor (LiveKit's, which takes its index from [getLatestKeyIndex] when a track is published,
+ * and our P2P ones) encrypts under that slot for the whole call, so a rotation is one native
+ * `setKey` on the same index, in effect before it returns. Nothing moves a sender's key index,
+ * and nothing reaches into LiveKit's private state.
  */
 class RawCallKeyProvider(
     private val selfPeerId: String,
-    private val onSendKeyIndexChanged: (Int) -> Unit = {},
 ) : KeyProvider, CallKeySink {
 
     private val random = SecureRandom()
     private val disposed = AtomicBoolean(false)
     private val latestIndices = ConcurrentHashMap<String, Int>()
     private val knownPeers = ConcurrentHashMap.newKeySet<String>()
-
-    @Volatile
-    private var currentSendSlot: Int = 0
 
     override var enableSharedKey: Boolean = false
 
@@ -54,28 +53,28 @@ class RawCallKeyProvider(
         CallFrameFormat.KEY_BITS,
     )
 
-    fun currentSendIndex(): Int = currentSendSlot
-
+    /**
+     * Overwrites our key in [SEND_SLOT]. Refuses (throws, and `CallKeys` ends the call) any
+     * generation that maps to another slot: a code path stepping by 1 fails loudly instead of
+     * sending frames under an index the receivers' key messages do not name.
+     */
     override fun setSendKey(index: Int, rawCallKey: ByteArray) {
         if (disposed.get()) return
         require(rawCallKey.size == CallFrameFormat.KEY_BYTES) {
             "Call key must be ${CallFrameFormat.KEY_BYTES} bytes"
         }
-        val slot = Math.floorMod(index, CallFrameFormat.KEY_RING)
-        currentSendSlot = slot
-        latestIndices[selfPeerId] = slot
-        rtcKeyProvider.setKey(selfPeerId, slot, rawCallKey)
-        onSendKeyIndexChanged(slot)
+        val slot = CallFrameFormat.sendSlot(index)
+        check(rtcKeyProvider.setKey(selfPeerId, slot, rawCallKey)) { "The send key could not be set" }
     }
 
     /**
      * LiveKit's native FrameCryptor cannot erase a key or pause sending, so suspending overwrites
-     * our active send slot with a random throwaway key nobody holds (matching `sfuE2EE.ts`).
+     * our send slot with a random throwaway key nobody holds (matching `sfuE2EE.ts`).
      */
     override fun suspendSend() {
         if (disposed.get()) return
         val junk = ByteArray(CallFrameFormat.KEY_BYTES).also { random.nextBytes(it) }
-        rtcKeyProvider.setKey(selfPeerId, currentSendSlot, junk)
+        check(rtcKeyProvider.setKey(selfPeerId, SEND_SLOT, junk)) { "Sending could not be suspended" }
     }
 
     override fun setPeerKey(peerId: String, index: Int, rawCallKey: ByteArray) {
@@ -149,56 +148,12 @@ class RawCallKeyProvider(
     }
 
     override fun getLatestKeyIndex(participantId: String): Int =
-        latestIndices[participantId] ?: 0
+        if (participantId == selfPeerId) SEND_SLOT else latestIndices[participantId] ?: 0
 
     companion object {
         private const val DEFAULT_SIF_TRAILER = "LK-ROCKS"
 
-        /**
-         * Updates the `keyIndex` on all local sender [FrameCryptor]s owned by LiveKit's
-         * [E2EEManager] after a send-key rotation. `livekit-android` sets `keyIndex` only when a
-         * track is initially published, so without this update rotated generations would continue
-         * encrypting under the initial slot.
-         *
-         * Never disables encryption (`setEnabled(false)` is never called).
-         */
-        fun syncRoomLocalSendKeyIndex(room: Room, selfPeerId: String, slot: Int) {
-            val manager = room.e2eeManager ?: return
-            if (!manager.enabled) {
-                manager.enableE2EE(true)
-            }
-            val updatedDirectly = try {
-                val field = E2EEManager::class.java.getDeclaredField("frameCryptors")
-                field.isAccessible = true
-                @Suppress("UNCHECKED_CAST")
-                val map = field.get(manager) as? Map<Pair<String, Any?>, FrameCryptor>
-                if (map != null) {
-                    var anyUpdated = false
-                    for ((key, cryptor) in map) {
-                        val identityStr = key.second?.toString()
-                        // Participant.Identity inline value class boxes as Identity(value=...) or raw String.
-                        if (identityStr == selfPeerId || identityStr == "Identity(value=$selfPeerId)") {
-                            cryptor.setKeyIndex(slot)
-                            if (!cryptor.isEnabled) cryptor.setEnabled(true)
-                            anyUpdated = true
-                        }
-                    }
-                    anyUpdated
-                } else {
-                    false
-                }
-            } catch (_: Throwable) {
-                false
-            }
-            if (!updatedDirectly) {
-                // Atomic fallback: re-attach published tracks (replaces RtpSender FrameEncryptor with
-                // enabled=true and the new keyIndex from getLatestKeyIndex without ever disabling E2EE).
-                val local = room.localParticipant
-                for ((_, pub) in local.trackPublications) {
-                    val track = pub.track ?: continue
-                    runCatching { manager.addPublishedTrack(track, pub, local, room) }
-                }
-            }
-        }
+        /** Our send key's slot: generation 1's, which every later generation (+16) keeps. */
+        const val SEND_SLOT = CallFrameFormat.SEND_SLOT
     }
 }
