@@ -859,4 +859,88 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun switchingCallsDuringDelayedRecoveryLeaveCancelsAutomaticRejoin() = runBlocking {
+        val joinedRooms = CopyOnWriteArrayList<String>()
+        val leaveEntered = CompletableDeferred<Unit>()
+        val releaseLeave = CompletableDeferred<Unit>()
+        val callCount = AtomicInteger(0)
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, iceServers = emptyList(), sfuAvailable = true)
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse {
+                joinedRooms += roomId
+                val num = callCount.incrementAndGet()
+                return CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_${roomId}_$num",
+                    roomId = roomId,
+                    peerId = "alice",
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = num,
+                    sfuSticky = true,
+                    iceServers = emptyList(),
+                    livekitUrl = "wss://lk.example",
+                    livekitToken = "tok_$num",
+                    livekitRoom = roomId,
+                    peers = listOf(alicePeer().copy(audio = audio, video = video, protectIp = protectIp)),
+                )
+            }
+
+            override fun leaveCall(roomId: String) {
+                if (roomId == "room_old") {
+                    leaveEntered.complete(Unit)
+                    runBlocking { releaseLeave.await() }
+                }
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { FakeBackend() },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { _, _ -> },
+        )
+        try {
+            // Join initial room.
+            manager.startOrJoinCall(roomId = "room_old", video = true)
+            assertEquals("room_old", manager.activeCall.value?.roomId)
+
+            // Trigger automatic key-exhaustion recovery; its server leave blocks on releaseLeave.
+            manager.triggerKeyFailureRestartForTest("room_old")
+            withTimeout(5_000L) { leaveEntered.await() }
+
+            // While recovery's server leave is still in flight, user switches to another room.
+            manager.startOrJoinCall(roomId = "room_new", video = false)
+            assertEquals("room_new", manager.activeCall.value?.roomId)
+
+            // Now complete the delayed server leave from room_old and give recovery time to settle.
+            releaseLeave.complete(Unit)
+            delay(150L)
+
+            assertEquals("newer call must remain active", "room_new", manager.activeCall.value?.roomId)
+            assertEquals(
+                "previous room must never be rejoined after user switched calls",
+                listOf("room_old", "room_new"),
+                joinedRooms.toList(),
+            )
+        } finally {
+            releaseLeave.complete(Unit)
+            manager.close()
+        }
+    }
 }
