@@ -11,9 +11,12 @@ package org.kysecurity.messages.core.ring
  *
  * Each foreground start is tagged with a monotonically increasing [generation] token and the ring's
  * opaque [localHandle]. Because `Context.startForegroundService()` delivers `onStartCommand()`
- * asynchronously, `RingForegroundService` re-validates `(generation, localHandle)` via
- * [resolveForegroundDelivery] before showing any caller information and re-checks via
- * [isForegroundGenerationStillCurrent] immediately after `startForeground()` returns.
+ * asynchronously, this coordinator also tracks [lastIssuedFgGeneration] vs
+ * [lastDeliveredFgGeneration]: if the last ring ends while a `startForegroundService()` delivery is
+ * still pending, `stopForeground()` (`stopService()`) is intentionally suppressed so Android does
+ * not tear down the service before it can call `Service.startForeground()`. Instead, the queued
+ * delivery resolves as stale in [resolveForegroundDelivery], satisfies Android's foreground-service
+ * contract with a neutral caller-free placeholder, and stops itself immediately.
  */
 class RingNotificationCoordinator(
     private val startForeground: (
@@ -47,16 +50,28 @@ class RingNotificationCoordinator(
     private var foregroundRingId: String? = null
     private var currentFgGeneration: Long = 0L
     private var nextFgGeneration: Long = 1L
+    private var lastIssuedFgGeneration: Long = 0L
+    private var lastDeliveredFgGeneration: Long = 0L
+
+    private fun hasPendingStartDeliveryLocked(): Boolean =
+        lastIssuedFgGeneration > lastDeliveredFgGeneration
 
     fun onRingStarted(record: ActiveRingRecord, localHandle: String): Boolean = synchronized(lock) {
         active[record.ringId] = Entry(record, localHandle)
         val attemptForeground = (foregroundRingId == null || foregroundRingId == record.ringId)
         if (attemptForeground) {
             val gen = nextFgGeneration++
+            val prevIssued = lastIssuedFgGeneration
             foregroundRingId = record.ringId
             currentFgGeneration = gen
+            lastIssuedFgGeneration = gen
             if (startForeground(record, localHandle, gen, false, true)) {
                 return@synchronized true
+            }
+            // Synchronous startForegroundService() failure never queues onStartCommand(), so roll
+            // back lastIssuedFgGeneration so it never counts as pending.
+            if (lastIssuedFgGeneration == gen) {
+                lastIssuedFgGeneration = prevIssued
             }
             if (foregroundRingId == record.ringId && currentFgGeneration == gen) {
                 foregroundRingId = null
@@ -88,17 +103,29 @@ class RingNotificationCoordinator(
             if (foregroundRingId != null) {
                 foregroundRingId = null
                 currentFgGeneration = 0L
-                stopForeground()
+                // Never call stopService() while an earlier startForegroundService() delivery is
+                // still queued; let onStartCommand() resolve it as stale, satisfy Android's
+                // startForeground() contract with a neutral placeholder, and stopSelf(startId).
+                if (!hasPendingStartDeliveryLocked()) {
+                    stopForeground()
+                }
             }
         } else if (wasForeground) {
             val next = active.values.first()
             val gen = nextFgGeneration++
+            val prevIssued = lastIssuedFgGeneration
             foregroundRingId = next.record.ringId
             currentFgGeneration = gen
+            lastIssuedFgGeneration = gen
             if (!startForeground(next.record, next.localHandle, gen, true, false)) {
+                if (lastIssuedFgGeneration == gen) {
+                    lastIssuedFgGeneration = prevIssued
+                }
                 foregroundRingId = null
                 currentFgGeneration = 0L
-                stopForeground()
+                if (!hasPendingStartDeliveryLocked()) {
+                    stopForeground()
+                }
             }
         }
         cancelNotification(ringId, notificationId)
@@ -106,11 +133,15 @@ class RingNotificationCoordinator(
 
     /**
      * Validates an asynchronously delivered `RingForegroundService.onStartCommand` against current
-     * tracked state. Returns `null` if the start is stale (ring ended, signed out, superseded by a
-     * newer foreground ring, or delivered after process restart with empty state / null handle).
+     * tracked state and records that [generation] has reached the service. Returns `null` if the
+     * start is stale (ring ended, signed out, superseded by a newer foreground ring, or delivered
+     * after process restart with empty state / null handle).
      */
     fun resolveForegroundDelivery(generation: Long, localHandle: String?): ForegroundDelivery? =
         synchronized(lock) {
+            if (generation > lastDeliveredFgGeneration && generation <= lastIssuedFgGeneration) {
+                lastDeliveredFgGeneration = generation
+            }
             if (generation <= 0L || localHandle.isNullOrBlank()) return@synchronized null
             if (currentFgGeneration != generation) return@synchronized null
             val fgId = foregroundRingId ?: return@synchronized null
@@ -122,6 +153,17 @@ class RingNotificationCoordinator(
             )
         }
 
+    /**
+     * Records service destruction (`RingForegroundService.onDestroy()`). Only clears foreground
+     * ownership when no newer start delivery is already queued for a recreated service instance.
+     */
+    fun onForegroundServiceDestroyed() = synchronized(lock) {
+        if (!hasPendingStartDeliveryLocked()) {
+            foregroundRingId = null
+            currentFgGeneration = 0L
+        }
+    }
+
     fun isForegroundGenerationStillCurrent(generation: Long): Boolean = synchronized(lock) {
         generation > 0L &&
             currentFgGeneration == generation &&
@@ -132,6 +174,8 @@ class RingNotificationCoordinator(
     fun hasActiveForeground(): Boolean = synchronized(lock) {
         foregroundRingId != null && currentFgGeneration > 0L && active.containsKey(foregroundRingId)
     }
+
+    fun hasPendingStartDelivery(): Boolean = synchronized(lock) { hasPendingStartDeliveryLocked() }
 
     fun currentForegroundNotificationIdOrNull(): Int? = synchronized(lock) {
         foregroundRingId?.let { active[it]?.record?.notificationId }
@@ -185,12 +229,16 @@ object RingForegroundServiceLogic {
         val delivery = if (hasIntentNotification) {
             coordinator?.resolveForegroundDelivery(generation, localHandle)
         } else {
+            // Still record delivery if this generation was issued so pending-delivery accounting
+            // never gets stuck if an intent arrives without a notification payload.
+            coordinator?.resolveForegroundDelivery(generation, null)
             null
         }
 
         if (delivery == null) {
             val newerForegroundActive = coordinator?.hasActiveForeground() == true
-            val alreadyInForeground = actions.currentForegroundNotificationId != 0
+            val previousId = actions.currentForegroundNotificationId
+            val alreadyInForeground = previousId != 0
             // Android requires every startForegroundService() delivery to call startForeground()
             // before stopping; use a neutral caller-free placeholder unless a newer live ring is
             // already hosting the service's foreground notification.
@@ -201,6 +249,9 @@ object RingForegroundServiceLogic {
             if (!newerForegroundActive) {
                 runCatching { actions.stopForegroundRemove() }
                 actions.cancelNotification(stalePlaceholderNotificationId)
+                if (previousId != 0 && previousId != stalePlaceholderNotificationId) {
+                    actions.cancelNotification(previousId)
+                }
                 actions.currentForegroundNotificationId = 0
                 actions.stopSelfForStart(startId)
             }

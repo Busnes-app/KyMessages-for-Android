@@ -13,6 +13,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
+import org.kysecurity.messages.core.ring.ActiveRingRecord
 import org.kysecurity.messages.ring.RingForegroundService
 
 /**
@@ -122,6 +124,56 @@ class RingPermissionCancelInstrumentedTest {
             "neutral stale placeholder must be removed immediately",
             RingForegroundService.STALE_PLACEHOLDER_NOTIFICATION_ID in remainingIds,
         )
+        assertEquals(null, app.ringNotificationCoordinator.foregroundRingIdOrNull())
+    }
+
+    @Test
+    fun backToBackStartAndStopOnMainThreadSurvivesWithNoNotification() {
+        val app = ApplicationProvider.getApplicationContext<KyMessagesApp>()
+        val nm = app.getSystemService(NotificationManager::class.java)
+        val notifId = 6992
+        val record = ActiveRingRecord(
+            ringId = "ring-back-to-back",
+            roomId = "room-back-to-back",
+            callerUserId = "u1",
+            callerName = "Fast Cancel Caller",
+            video = false,
+            guests = false,
+            expiresAtMs = System.currentTimeMillis() + 45_000L,
+            notificationId = notifId,
+            requestCodeBase = 69920,
+            identity = SessionIdentity("https://chat.krotri.app", "tok-b2b"),
+            epoch = 1L,
+        )
+        val beforeCount = RingForegroundService.completedStartCommandsForTest.get()
+
+        // Invoke start and stop back-to-back synchronously on the main thread so onStartCommand()
+        // cannot execute in between; without pending-delivery tracking, stopService() tears down
+        // the service before startForeground() runs and Android kills the process.
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            assertTrue(app.ringNotificationCoordinator.onRingStarted(record, "handle-b2b"))
+            app.ringNotificationCoordinator.onRingStopped(record.ringId, record.notificationId)
+        }
+
+        // Wait for the queued onStartCommand() to execute stale neutral startForeground -> stopSelf.
+        val deadline = SystemClock.uptimeMillis() + 5_000L
+        while (RingForegroundService.completedStartCommandsForTest.get() <= beforeCount &&
+            SystemClock.uptimeMillis() < deadline
+        ) {
+            SystemClock.sleep(50L)
+        }
+        assertTrue(
+            "queued startForegroundService delivery must run and satisfy the FGS contract",
+            RingForegroundService.completedStartCommandsForTest.get() > beforeCount,
+        )
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        val remainingIds = nm.activeNotifications.map { it.id }.toSet()
+        assertFalse("stopped ring notification must not remain", notifId in remainingIds)
+        assertFalse(
+            "neutral stale placeholder must not remain",
+            RingForegroundService.STALE_PLACEHOLDER_NOTIFICATION_ID in remainingIds,
+        )
+        assertFalse(app.ringNotificationCoordinator.hasPendingStartDelivery())
         assertEquals(null, app.ringNotificationCoordinator.foregroundRingIdOrNull())
     }
 }

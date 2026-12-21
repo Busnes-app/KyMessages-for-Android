@@ -95,6 +95,7 @@ class RingForegroundService : Service() {
 
     override fun onDestroy() {
         currentForegroundNotificationId = 0
+        (application as? KyMessagesApp)?.ringNotificationCoordinatorOrNull()?.onForegroundServiceDestroyed()
         super.onDestroy()
     }
 
