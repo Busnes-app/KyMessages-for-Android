@@ -182,7 +182,7 @@ class RingActivity : ComponentActivity() {
     private fun beginAnswerFlow() {
         val handle = currentHandle.value ?: return finish()
         val app = application as? KyMessagesApp ?: return finish()
-        val pending = app.ringController.onAnswerByHandle(handle) ?: return finish()
+        val record = app.ringController.activeRingForHandle(handle) ?: return finish()
 
         val km = getSystemService(KeyguardManager::class.java)
         if (km?.isKeyguardLocked == true) {
@@ -191,12 +191,16 @@ class RingActivity : ComponentActivity() {
                 object : KeyguardManager.KeyguardDismissCallback() {
                     override fun onDismissSucceeded() {
                         keyguardUnlocked.value = true
-                        handOffToMainActivity()
+                        if (app.ringController.onAnswerByHandle(handle) != null) {
+                            handOffToMainActivity()
+                        } else {
+                            finish()
+                        }
                     }
 
                     override fun onDismissCancelled() {
                         // Spec §5.4: cancelled unlock keeps ringing and rotates the handle.
-                        val newHandle = app.ringController.onUnlockCancelled(pending.ringId)
+                        val newHandle = app.ringController.onUnlockCancelled(record.ringId)
                         if (newHandle != null) {
                             currentHandle.value = newHandle
                             activeRecord.value = app.ringController.activeRingForHandle(newHandle)
@@ -206,12 +210,22 @@ class RingActivity : ComponentActivity() {
                     }
 
                     override fun onDismissError() {
-                        app.ringController.onUnlockCancelled(pending.ringId)
+                        val newHandle = app.ringController.onUnlockCancelled(record.ringId)
+                        if (newHandle != null) {
+                            currentHandle.value = newHandle
+                            activeRecord.value = app.ringController.activeRingForHandle(newHandle)
+                        } else {
+                            finish()
+                        }
                     }
                 },
             )
         } else {
-            handOffToMainActivity()
+            if (app.ringController.onAnswerByHandle(handle) != null) {
+                handOffToMainActivity()
+            } else {
+                finish()
+            }
         }
     }
 

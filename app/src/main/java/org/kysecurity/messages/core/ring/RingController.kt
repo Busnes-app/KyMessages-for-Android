@@ -118,6 +118,7 @@ class RingController(
     private val activeByRingId = LinkedHashMap<String, ActiveRingRecord>()
     private val handleToRingId = LinkedHashMap<String, String>()
     private val ringIdToHandle = LinkedHashMap<String, String>()
+    private val answeredRoomByRingId = LinkedHashMap<String, Pair<SessionIdentity, String>>()
     private val timeoutJobs = HashMap<String, Job>()
     private var pendingAnswer: PendingAnswer? = null
     private val _pendingAnswerSeq = MutableStateFlow(0L)
@@ -132,6 +133,22 @@ class RingController(
         val ringId = handleToRingId[handle] ?: return null
         val rec = activeByRingId[ringId] ?: return null
         if (rec.identity != current.first || rec.epoch != current.second) null else rec
+    }
+
+    /** Returns the current local handle for an active ring belonging to the current `(SessionIdentity, epoch)`. */
+    fun handleForRingId(ringId: String): String? = synchronized(lock) {
+        val current = currentSessionAndEpoch() ?: return null
+        val rec = activeByRingId[ringId] ?: return null
+        if (rec.identity != current.first || rec.epoch != current.second) return null
+        ringIdToHandle[ringId]
+    }
+
+    /** Returns the room ID for an active ring or an answer-in-progress so Telecom disconnect can cancel an in-flight join. */
+    fun roomIdForRingOrAnswer(ringId: String): String? = synchronized(lock) {
+        val current = currentSessionAndEpoch() ?: return null
+        activeByRingId[ringId]?.takeIf { it.identity == current.first && it.epoch == current.second }?.roomId
+            ?: pendingAnswer?.takeIf { it.ringId == ringId && it.identity == current.first && it.epoch == current.second }?.roomId
+            ?: answeredRoomByRingId[ringId]?.takeIf { it.first == current.first }?.second
     }
 
     fun pendingAnswerSnapshot(): PendingAnswer? = synchronized(lock) { pendingAnswer }
@@ -192,6 +209,11 @@ class RingController(
             }
             if (identity == null || pendingAnswer?.identity == identity) {
                 pendingAnswer = null
+            }
+            if (identity == null) {
+                answeredRoomByRingId.clear()
+            } else {
+                answeredRoomByRingId.entries.removeAll { it.value.first == identity }
             }
         }
         for ((ringId, notifId) in toStop) {
@@ -271,6 +293,7 @@ class RingController(
         // Step 4: Tear down local ringing synchronously.
         synchronized(lock) {
             removeActiveLocked(rec.ringId)
+            answeredRoomByRingId.remove(rec.ringId)
             if (pendingAnswer?.ringId == rec.ringId) {
                 pendingAnswer = null
             }
@@ -309,6 +332,7 @@ class RingController(
                 epoch = active.epoch,
             )
             pendingAnswer = next
+            answeredRoomByRingId[active.ringId] = active.identity to active.roomId
             next
         }
         _pendingAnswerSeq.value += 1L
@@ -341,6 +365,7 @@ class RingController(
         val notifId = synchronized(lock) {
             val rec = activeByRingId[ringId]
             removeActiveLocked(ringId)
+            answeredRoomByRingId.remove(ringId)
             if (pendingAnswer?.ringId == ringId) pendingAnswer = null
             rec?.notificationId ?: store.getSlot(ringId)?.notificationId
         }
@@ -358,6 +383,7 @@ class RingController(
     fun onUnlockCancelled(ringId: String): String? {
         val updatedPair: Pair<ActiveRingRecord, String>? = synchronized(lock) {
             if (pendingAnswer?.ringId == ringId) pendingAnswer = null
+            answeredRoomByRingId.remove(ringId)
             val current = currentSessionAndEpoch() ?: return null
             val rec = activeByRingId[ringId] ?: return null
             if (rec.identity != current.first || rec.epoch != current.second) return null

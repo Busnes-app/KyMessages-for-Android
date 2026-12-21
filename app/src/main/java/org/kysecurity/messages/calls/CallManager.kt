@@ -453,6 +453,15 @@ class CallManager internal constructor(
         }
     }
 
+    suspend fun leaveCallIfInRoom(roomId: String) {
+        val matches = synchronized(callStateLock) {
+            _activeCall.value?.roomId == roomId || inFlightRoomId.get() == roomId
+        }
+        if (matches) {
+            leaveCall()
+        }
+    }
+
     suspend fun leaveCall() {
         // Atomically bump callEpoch, detach any active or in-flight call, and register the
         // room's pending server-leave job BEFORE waiting on opMutex so:

@@ -465,16 +465,31 @@ class KyMessagesApp : Application() {
         ringTelecomAdapter = RingTelecomAdapter(
             context = this,
             onTelecomAnswer = { ringId ->
-                if (ringController.onAnswerByRingId(ringId) != null) {
-                    val intent = Intent(this@KyMessagesApp, MainActivity::class.java).addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
-                    )
+                // Always route Telecom answers through RingActivity's keyguard dismissal gate so
+                // no PendingAnswer is queued or call joined while the device is locked (§5.4).
+                val handle = ringController.handleForRingId(ringId)
+                if (handle != null) {
+                    val intent = Intent(this@KyMessagesApp, org.kysecurity.messages.ring.RingActivity::class.java)
+                        .putExtra(RingNotificationManager.EXTRA_RING_HANDLE, handle)
+                        .putExtra(RingNotificationManager.EXTRA_AUTO_ANSWER, true)
+                        .addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                        )
                     runCatching { startActivity(intent) }
                 }
             },
-            onTelecomDecline = { ringId -> ringController.onDeclineByRingId(ringId) },
+            onTelecomDecline = { ringId ->
+                val roomId = ringController.roomIdForRingOrAnswer(ringId)
+                ringController.onDeclineByRingId(ringId)
+                if (roomId != null) {
+                    val manager = signInController.account.value?.let { peekCallManager(it) }
+                    if (manager != null) {
+                        appScope.launch { manager.leaveCallIfInRoom(roomId) }
+                    }
+                }
+            },
         )
         val ringApi: RingApiClient = HttpRingApiClient(authApi)
         nativePushRegistrar = NativePushRegistrar(context = this, ringApi = ringApi)

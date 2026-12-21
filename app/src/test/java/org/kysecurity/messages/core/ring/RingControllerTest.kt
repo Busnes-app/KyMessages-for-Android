@@ -813,6 +813,56 @@ class RingControllerTest {
         assertFalse(store.hasPendingDeclines())
     }
 
+    @Test
+    fun `handleForRingId and roomIdForRingOrAnswer track active and in-flight answered rings and clear on settlement`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-telecom-1")
+        var currentSnap: Pair<SessionIdentity, Long>? = identity to 1L
+
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-telecom", "room-telecom", "u1", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { currentSnap },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        val handle = platform.startedRings.single().second
+
+        // Before unlock/answer, Telecom can look up the handle to launch RingActivity, and no PendingAnswer exists yet.
+        assertEquals(handle, controller.handleForRingId("ring-telecom"))
+        assertNull(controller.pendingAnswerSnapshot())
+        assertEquals("room-telecom", controller.roomIdForRingOrAnswer("ring-telecom"))
+
+        // After unlock succeeds, handle answer queues PendingAnswer; consuming it keeps roomId resolvable until settled.
+        assertNotNull(controller.onAnswerByHandle(handle))
+        assertNotNull(controller.consumePendingAnswerIfStillCurrent())
+        assertNull(controller.pendingAnswerSnapshot())
+        assertEquals("room-telecom", controller.roomIdForRingOrAnswer("ring-telecom"))
+
+        // Settling the answered ring clears both active and answered lookup state.
+        controller.finishAnsweredOrEndedRing("ring-telecom")
+        assertNull(controller.handleForRingId("ring-telecom"))
+        assertNull(controller.roomIdForRingOrAnswer("ring-telecom"))
+    }
+
     private open class FakePlatformPort : RingPlatformPort {
         val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
