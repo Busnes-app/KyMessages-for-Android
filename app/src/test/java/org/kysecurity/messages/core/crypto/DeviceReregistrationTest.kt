@@ -228,4 +228,74 @@ class DeviceReregistrationTest {
             bob.close()
         }
     }
+
+    @Test
+    fun `interrupted cross-sign enlistment persists pending state and completes on next publishKeys`() {
+        val server = CryptoEngineInteropTest.FakeKeyServer()
+        val aliceStorage = InMemoryCryptoStorage()
+        val bobStorage = InMemoryCryptoStorage()
+        var failPutDeviceListOnce = false
+        val delegate = server.clientFor("alice")
+        val flakyAliceServer = object : KeyServerClient by delegate {
+            override fun putDeviceList(
+                version: Long,
+                expectedEpoch: Long,
+                epoch: Long,
+                deviceIds: List<String>,
+                signature: String,
+            ): Long {
+                if (failPutDeviceListOnce) {
+                    failPutDeviceListOnce = false
+                    throw AuthApiException(503, "Temporary failure updating device list")
+                }
+                return delegate.putDeviceList(version, expectedEpoch, epoch, deviceIds, signature)
+            }
+        }
+        val alice = CryptoEngine.open(userId = "alice", server = flakyAliceServer, storage = aliceStorage, publish = true)
+        val bob = CryptoEngine.open(userId = "bob", server = server.clientFor("bob"), storage = bobStorage, publish = true)
+        try {
+            alice.setupIdentity()
+            bob.setupIdentity()
+            assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+            val originalDeviceId = alice.deviceId
+
+            // Server forgets Alice's device; replacement upload succeeds, then putDeviceList fails once.
+            server.forgetDevice("alice", originalDeviceId)
+            failPutDeviceListOnce = true
+
+            val firstErr = assertThrows(AuthApiException::class.java) { alice.publishKeys() }
+            assertEquals(503, firstErr.statusCode)
+            assertNotEquals(originalDeviceId, alice.deviceId)
+            assertTrue(aliceStorage.load().registered, "replacement device upload already persisted")
+            assertTrue(aliceStorage.load().pendingEnlistment, "pending enlistment must remain persisted after failure")
+
+            // Retry publishKeys(): even though upload no longer 404s, pending enlistment must resume and finish.
+            alice.publishKeys()
+            assertFalse(aliceStorage.load().pendingEnlistment, "pending enlistment must clear after success")
+            assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+            val deviceIds = server.masterFor("alice")?.deviceList?.deviceIds.orEmpty()
+            assertTrue(alice.deviceId in deviceIds, "replacement deviceId must appear in signed device list after retry")
+
+            val ciphertext = alice.encryptRoomMessage(
+                roomId = "room-after-enlist-retry",
+                memberUserIds = listOf("alice", "bob"),
+                inner = RoomMessageInner("room-after-enlist-retry", "text", "hello after retry"),
+            )
+            assertTrue(ciphertext.isNotBlank())
+            bob.receiveToDevice()
+            val opened = bob.decryptRoomMessage(
+                SealedRoomMessage(
+                    id = "msg-after-enlist-retry",
+                    roomId = "room-after-enlist-retry",
+                    senderId = "alice",
+                    body = ciphertext,
+                ),
+            )
+            assertTrue(opened is DecryptedMessageResult.Decrypted)
+            assertEquals("hello after retry", (opened as DecryptedMessageResult.Decrypted).inner.body)
+        } finally {
+            alice.close()
+            bob.close()
+        }
+    }
 }

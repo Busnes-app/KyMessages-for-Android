@@ -664,9 +664,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         var showDeviceReregisteredNotice by remember(chatEngine) {
-                            mutableStateOf(
-                                runCatching { chatEngine.crypto.reregisteredNoticePending() }.getOrDefault(false),
-                            )
+                            mutableStateOf(false)
                         }
                         LaunchedEffect(chatEngine, callManager) {
                             UnreadPollScheduler.schedule(this@MainActivity)

@@ -266,17 +266,21 @@ class CryptoEngine private constructor(
                 acct.generateOneTimeKeys(max - count)
                 count = uploadWithReregister().oneTimeKeyCount
             }
-            if (reregistered) {
+            if (reregistered || snap.pendingEnlistment) {
                 val local = snap.localIdentity
                 if (local != null) {
                     val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
                     try {
                         val masterPriv = E2eeId.masterFromSeed(masterSeed)
                         crossSignAndEnlistSelf(snap, local, masterPriv)
+                        snap.pendingEnlistment = false
                         saveSnapshotLocked(snap)
                     } finally {
                         masterSeed.fill(0)
                     }
+                } else if (snap.pendingEnlistment) {
+                    snap.pendingEnlistment = false
+                    saveSnapshotLocked(snap)
                 }
             }
             count
@@ -300,6 +304,7 @@ class CryptoEngine private constructor(
         snap.registered = false
         snap.fallbackGenerated = false
         snap.reregisteredNotice = true
+        snap.pendingEnlistment = snap.localIdentity != null
         snap.accountPickle = freshAcct.pickle(pickleKey)
         snap.xwingSeedBase64 = E2eeId.encodeBase64(xw.seed)
         snap.xwingPublicBase64 = E2eeId.encodeBase64(xw.publicKey.bytes)
