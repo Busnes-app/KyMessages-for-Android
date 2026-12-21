@@ -589,24 +589,34 @@ class KyMessagesApp : Application() {
                 },
             )
         }
-        val stored = signInController.account.value
+        val inMemoryAccount = signInController.account.value
+        val stored = inMemoryAccount
             ?: sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING)
             ?: return RingAuthContext.Refused
         if (stored.authMode == AuthMode.DEMO || stored.sessionToken.isBlank()) {
             return RingAuthContext.Refused
         }
-        val classifier = KeyringClassifier(
-            fetchSettings = { origin, pin -> authApi.fetchSettings(origin, pin) },
-            memory = preferencesStore.keyringOrigins,
-            stagingEnabled = BuildConfig.IS_STAGING,
-        )
-        when (classifier.classify(stored.origin, stored.pin)) {
-            ServerMode.ORDINARY -> Unit
-            ServerMode.KEYRING -> {
-                keyringOwner.adopt(stored.copy(hostedKeyring = true))
-                return RingAuthContext.Refused
+        val alreadyClassifiedOrdinary = inMemoryAccount != null &&
+            stored.keyringClassified &&
+            !stored.hostedKeyring &&
+            !KeyringOriginPolicy.isProductionOriginBlockedInStaging(stored.origin, BuildConfig.IS_STAGING) &&
+            !KeyringOriginPolicy.isPinnedHostedOrigin(stored.origin, BuildConfig.IS_STAGING) &&
+            !preferencesStore.keyringOrigins.isKeyring(stored.origin)
+        if (!alreadyClassifiedOrdinary) {
+            val classifier = KeyringClassifier(
+                fetchSettings = { origin, pin -> authApi.fetchSettings(origin, pin) },
+                memory = preferencesStore.keyringOrigins,
+                stagingEnabled = BuildConfig.IS_STAGING,
+            )
+            when (classifier.classify(stored.origin, stored.pin)) {
+                ServerMode.ORDINARY -> Unit
+                ServerMode.KEYRING -> {
+                    keyringOwner.adopt(stored.copy(hostedKeyring = true))
+                    return RingAuthContext.Refused
+                }
+                ServerMode.DENIED -> return RingAuthContext.Refused
+                ServerMode.UNKNOWN -> return RingAuthContext.TransientUnavailable
             }
-            ServerMode.DENIED, ServerMode.UNKNOWN -> return RingAuthContext.Refused
         }
         val identity = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(stored.origin), stored.sessionToken)
         val port = object : RingWakePort {

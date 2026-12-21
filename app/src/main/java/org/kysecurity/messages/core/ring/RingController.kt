@@ -54,8 +54,11 @@ sealed class RingAuthContext {
         val onUnauthorized: (statusCode: Int, errorCode: String?, path: String) -> Unit,
     ) : RingAuthContext()
 
-    /** DENIED or UNKNOWN origin, guest, demo, or no active account: never claim, never ring. */
+    /** DENIED origin, guest, demo, or no active account: never claim, never ring. */
     data object Refused : RingAuthContext()
+
+    /** Transient classification/network failure (e.g. ServerMode.UNKNOWN): retry within window/deadline. */
+    data object TransientUnavailable : RingAuthContext()
 }
 
 /** Platform side effects owned by Android (notifications, Core-Telecom, RingActivity, JobScheduler). */
@@ -434,10 +437,16 @@ class RingController(
     }
 
     private suspend fun processWake(row: WakeRow, rawWakeId: String, taskGen: Long) {
-        val auth = resolveAuth()
-        if (auth !is RingAuthContext.Authorized) {
-            store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
-            return
+        val auth = when (val resolved = resolveAuth()) {
+            is RingAuthContext.Authorized -> resolved
+            RingAuthContext.TransientUnavailable -> {
+                scheduleWakeRetryOrIgnore(row, taskGen)
+                return
+            }
+            RingAuthContext.Refused -> {
+                store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
+                return
+            }
         }
         val claimResult = auth.port.claim(rawWakeId)
 
@@ -535,6 +544,7 @@ class RingController(
         val started = platform.startRinging(record, handle)
         if (!started) {
             synchronized(lock) { removeActiveLocked(live.ringId) }
+            store.releaseReservedSlot(live.ringId, ownerId, taskGen)
             scheduleWakeRetryOrIgnore(row, taskGen)
             return
         }
@@ -662,10 +672,38 @@ class RingController(
                     store.deletePendingDecline(row.ringId)
                     return@launch
                 }
-                val auth = resolveAuth()
-                if (auth !is RingAuthContext.Authorized) {
-                    store.deletePendingDecline(row.ringId)
-                    return@launch
+                val auth = when (val resolved = resolveAuth()) {
+                    is RingAuthContext.Authorized -> resolved
+                    RingAuthContext.TransientUnavailable -> {
+                        val leased = store.tryLeasePendingDecline(
+                            ringId = row.ringId,
+                            owner = ownerId,
+                            taskGen = gen,
+                            epoch = current.second,
+                            leaseUntilMs = now + LEASE_MS,
+                            activeTaskGens = activeTaskGens,
+                            nowMs = now,
+                        ) ?: return@launch
+                        val tNow = nowMs()
+                        val backoffSec = (1L shl leased.attempts.coerceIn(0, 4)).coerceAtMost(16L)
+                        val nextRetry = tNow + backoffSec * 1_000L
+                        if (tNow >= leased.deadlineAtMs || nextRetry >= leased.deadlineAtMs) {
+                            store.deletePendingDecline(leased.ringId)
+                        } else {
+                            store.updatePendingDeclineRetry(
+                                ringId = leased.ringId,
+                                owner = ownerId,
+                                taskGen = gen,
+                                retryAfterMs = nextRetry,
+                                attempts = leased.attempts + 1,
+                            )
+                        }
+                        return@launch
+                    }
+                    RingAuthContext.Refused -> {
+                        store.deletePendingDecline(row.ringId)
+                        return@launch
+                    }
                 }
                 val leased = store.tryLeasePendingDecline(
                     ringId = row.ringId,

@@ -705,7 +705,115 @@ class RingControllerTest {
         assertTrue(platform.missedCalls.isEmpty())
     }
 
-    private class FakePlatformPort : RingPlatformPort {
+    @Test
+    fun `startRinging failure releases reserved slot so wake retry succeeds`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        var failStartOnce = true
+        val platform = object : FakePlatformPort() {
+            override suspend fun startRinging(record: ActiveRingRecord, localHandle: String): Boolean {
+                if (failStartOnce) {
+                    failStartOnce = false
+                    return false
+                }
+                return super.startRinging(record, localHandle)
+            }
+        }
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-retry-start", "room-1", "u1", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        assertTrue(platform.startedRings.isEmpty(), "first startRinging failed")
+        assertNull(store.getSlot("ring-retry-start"), "reserved slot must be released so retry can re-reserve")
+
+        clock.addAndGet(1_500L)
+        advanceTimeBy(1_500L)
+        assertEquals(1, platform.startedRings.size, "retry must succeed and ring")
+        assertEquals(RingSlotState.RINGING, store.getSlot("ring-retry-start")?.state)
+    }
+
+    @Test
+    fun `transient auth classification failure retries both wakes and durable declines`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.selfhosted.test", "tok-1")
+        var authUnavailable = true
+        var declineDelivered = 0
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-transient-auth", "room-1", "u1", "Alice", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult {
+                declineDelivered++
+                return RingDeclineResult.Done(ringId, "declined")
+            }
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = {
+                if (authUnavailable) {
+                    RingAuthContext.TransientUnavailable
+                } else {
+                    RingAuthContext.Authorized(identity, 1L, null, false, port) { _, _, _ -> }
+                }
+            },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        // Wake during transient UNKNOWN classification must retry instead of dropping.
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        assertTrue(platform.startedRings.isEmpty())
+
+        authUnavailable = false
+        clock.addAndGet(1_500L)
+        advanceTimeBy(1_500L)
+        assertEquals(1, platform.startedRings.size, "wake must succeed once classification recovers")
+
+        // Decline during transient UNKNOWN classification must keep pending_decline row and retry.
+        authUnavailable = true
+        val handle = platform.startedRings.single().second
+        assertTrue(controller.onDeclineByHandle(handle))
+        advanceTimeBy(100L)
+        assertEquals(0, declineDelivered)
+        assertTrue(store.hasPendingDeclines(), "pending decline must survive transient classification failure")
+
+        authUnavailable = false
+        clock.addAndGet(1_500L)
+        advanceTimeBy(1_500L)
+        assertEquals(1, declineDelivered, "pending decline must deliver once classification recovers")
+        assertFalse(store.hasPendingDeclines())
+    }
+
+    private open class FakePlatformPort : RingPlatformPort {
         val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val stoppedRings = mutableListOf<String>()

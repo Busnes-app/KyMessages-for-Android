@@ -141,6 +141,9 @@ interface RingStore {
 
     fun markSlotRinging(ringId: String, owner: String, taskGen: Long): Boolean
 
+    /** Releases a `RESERVED` slot owned by `(owner, taskGen)` when `startRinging` failed so retry can re-acquire it. */
+    fun releaseReservedSlot(ringId: String, owner: String, taskGen: Long): Boolean
+
     fun markSlotEnded(ringId: String, locallyDeclined: Boolean, nowMs: Long): RingSlotRow?
 
     fun getSlot(ringId: String): RingSlotRow?

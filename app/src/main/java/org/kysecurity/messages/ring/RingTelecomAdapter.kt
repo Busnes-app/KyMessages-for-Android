@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.kysecurity.messages.R
 import org.kysecurity.messages.core.ring.ActiveRingRecord
 import java.util.concurrent.ConcurrentHashMap
 
@@ -29,7 +30,8 @@ class RingTelecomAdapter(
     private val onTelecomAnswer: (ringId: String) -> Unit,
     private val onTelecomDecline: (ringId: String) -> Unit,
 ) {
-    private val callsManager = CallsManager(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val callsManager = CallsManager(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeScopes = ConcurrentHashMap<String, ActiveTelecomCall>()
 
@@ -71,7 +73,9 @@ class RingTelecomAdapter(
                 CallAttributesCompat.CALL_TYPE_AUDIO_CALL
             }
             val attrs = CallAttributesCompat(
-                displayName = record.callerName.ifBlank { "Incoming call" },
+                // Always pass a generic display name to Telecom so system call UI, lockscreen,
+                // and connected watches/headsets never expose caller identity before unlock.
+                displayName = appContext.getString(R.string.incoming_call_generic_title),
                 address = Uri.parse("sip:krotri-call@invalid"),
                 direction = CallAttributesCompat.DIRECTION_INCOMING,
                 callType = callType,

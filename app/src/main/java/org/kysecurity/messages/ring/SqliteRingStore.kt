@@ -358,6 +358,16 @@ class SqliteRingStore(context: Context) : RingStore {
         ) == 1
     }
 
+    override fun releaseReservedSlot(ringId: String, owner: String, taskGen: Long): Boolean =
+        synchronized(dbLock) {
+            val n = helper.writableDatabase.delete(
+                "ring_slots",
+                "ring_id = ? AND state = ? AND owner = ? AND task_gen = ?",
+                arrayOf(ringId, RingSlotState.RESERVED.name, owner, taskGen.toString()),
+            )
+            n == 1
+        }
+
     override fun markSlotEnded(ringId: String, locallyDeclined: Boolean, nowMs: Long): RingSlotRow? =
         synchronized(dbLock) {
             val db = helper.writableDatabase

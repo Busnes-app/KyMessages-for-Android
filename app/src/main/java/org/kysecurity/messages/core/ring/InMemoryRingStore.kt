@@ -207,6 +207,15 @@ class InMemoryRingStore : RingStore {
         true
     }
 
+    override fun releaseReservedSlot(ringId: String, owner: String, taskGen: Long): Boolean = synchronized(lock) {
+        val existing = slots[ringId] ?: return false
+        if (existing.state != RingSlotState.RESERVED || existing.owner != owner || existing.taskGen != taskGen) {
+            return false
+        }
+        slots.remove(ringId)
+        true
+    }
+
     override fun markSlotEnded(ringId: String, locallyDeclined: Boolean, nowMs: Long): RingSlotRow? =
         synchronized(lock) {
             val existing = slots[ringId] ?: return null
