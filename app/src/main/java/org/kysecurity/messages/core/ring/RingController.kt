@@ -73,8 +73,14 @@ interface RingPlatformPort {
     /** Re-posts the active notification with fresh `FLAG_IMMUTABLE | FLAG_ONE_SHOT` PendingIntents (`setOnlyAlertOnce(true)`). */
     fun refreshRingNotification(record: ActiveRingRecord, localHandle: String)
 
-    /** Cancels notification by tag (`ringId`), disconnects Telecom scope, and stops ring service if idle. */
-    fun stopRinging(ringId: String, notificationId: Int)
+    /** Cancels notification by tag (`ringId`), stops ring service if idle, and optionally disconnects Telecom. */
+    fun stopRinging(ringId: String, notificationId: Int, keepTelecomActive: Boolean = false)
+
+    /** Marks a Telecom call active after the media call joins while incoming ringing stops. */
+    fun markTelecomActive(ringId: String) {}
+
+    /** Disconnects a Telecom call whose answered media session has ended or been wiped. */
+    fun disconnectTelecom(ringId: String) {}
 
     /** Posts a missed-call notification (named if `callerName`/`roomId` known, generic otherwise). */
     fun postMissedCall(ringId: String, callerName: String?, roomId: String?)
@@ -134,6 +140,8 @@ class RingController(
         val rec = activeByRingId[ringId] ?: return null
         if (rec.identity != current.first || rec.epoch != current.second) null else rec
     }
+
+    fun hasActiveRings(): Boolean = synchronized(lock) { activeByRingId.isNotEmpty() }
 
     /** Returns the current local handle for an active ring belonging to the current `(SessionIdentity, epoch)`. */
     fun handleForRingId(ringId: String): String? = synchronized(lock) {
@@ -200,6 +208,7 @@ class RingController(
      */
     fun onEpochBump(identity: SessionIdentity?, wipeAllStorage: Boolean = false) {
         val toStop: List<Pair<String, Int>>
+        val answeredToDisconnect: List<String>
         synchronized(lock) {
             toStop = activeByRingId.values
                 .filter { identity == null || it.identity == identity }
@@ -211,14 +220,22 @@ class RingController(
                 pendingAnswer = null
             }
             if (identity == null) {
+                answeredToDisconnect = answeredRoomByRingId.keys.toList()
                 answeredRoomByRingId.clear()
             } else {
+                answeredToDisconnect = answeredRoomByRingId
+                    .filterValues { it.first == identity }
+                    .keys
+                    .toList()
                 answeredRoomByRingId.entries.removeAll { it.value.first == identity }
             }
         }
         for ((ringId, notifId) in toStop) {
             platform.stopRinging(ringId, notifId)
             store.markSlotEnded(ringId, locallyDeclined = false, nowMs = nowMs())
+        }
+        for (ringId in answeredToDisconnect) {
+            platform.disconnectTelecom(ringId)
         }
         synchronized(notifFence) {
             platform.cancelMissedCalls()
@@ -360,18 +377,47 @@ class RingController(
         }
     }
 
-    /** Called after `calls/join` with `ring_id` succeeds or returns `409 ring_ended` / `404`. */
-    fun finishAnsweredOrEndedRing(ringId: String) {
+    /**
+     * Called after `calls/join` with `ring_id` succeeds (`keepTelecomActive = true`) or ends/fails
+     * (`keepTelecomActive = false`). When `keepTelecomActive` is true, ringing UI stops while
+     * Telecom and `answeredRoomByRingId` stay attached until [onAnsweredCallEnded] fires.
+     */
+    fun finishAnsweredOrEndedRing(ringId: String, keepTelecomActive: Boolean = false) {
         val notifId = synchronized(lock) {
             val rec = activeByRingId[ringId]
             removeActiveLocked(ringId)
-            answeredRoomByRingId.remove(ringId)
+            if (!keepTelecomActive) {
+                answeredRoomByRingId.remove(ringId)
+            }
             if (pendingAnswer?.ringId == ringId) pendingAnswer = null
             rec?.notificationId ?: store.getSlot(ringId)?.notificationId
         }
         store.markSlotEnded(ringId, locallyDeclined = false, nowMs = nowMs())
         if (notifId != null) {
-            platform.stopRinging(ringId, notifId)
+            platform.stopRinging(ringId, notifId, keepTelecomActive = keepTelecomActive)
+        } else if (!keepTelecomActive) {
+            platform.disconnectTelecom(ringId)
+        }
+        if (keepTelecomActive) {
+            platform.markTelecomActive(ringId)
+        }
+    }
+
+    /** Called when an answered media call ends (locally, remotely, or via Telecom disconnect). */
+    fun onAnsweredCallEnded(ringId: String) {
+        val notifId = synchronized(lock) {
+            answeredRoomByRingId.remove(ringId)
+            val rec = activeByRingId[ringId]
+            if (rec != null) {
+                removeActiveLocked(ringId)
+            }
+            if (pendingAnswer?.ringId == ringId) pendingAnswer = null
+            rec?.notificationId
+        }
+        if (notifId != null) {
+            platform.stopRinging(ringId, notifId, keepTelecomActive = false)
+        } else {
+            platform.disconnectTelecom(ringId)
         }
     }
 

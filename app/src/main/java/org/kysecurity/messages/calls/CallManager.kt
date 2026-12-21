@@ -126,6 +126,16 @@ class CallManager internal constructor(
     @Volatile
     private var backend: CallMediaBackend? = null
     private var renderCollectorJob: Job? = null
+    private var activeRingId: String? = null
+    private var activeRingEndedCallback: ((String) -> Unit)? = null
+
+    private fun detachActiveRingLocked(): Pair<String, (String) -> Unit>? {
+        val r = activeRingId
+        val cb = activeRingEndedCallback
+        activeRingId = null
+        activeRingEndedCallback = null
+        return if (r != null && cb != null) r to cb else null
+    }
 
     @Volatile
     private var sharedSocket: CallSocket? = null
@@ -208,14 +218,25 @@ class CallManager internal constructor(
         video: Boolean,
         protectIp: Boolean = false,
         ringId: String? = null,
-        onRingJoinSettled: ((String) -> Unit)? = null,
+        onRingJoinSettled: ((ringId: String, joined: Boolean) -> Unit)? = null,
+        onRingCallEnded: ((String) -> Unit)? = null,
     ) {
         val myEpoch = synchronized(callStateLock) {
-            if (closed) return
+            if (closed) {
+                if (ringId != null) onRingJoinSettled?.invoke(ringId, false)
+                return
+            }
             callEpoch.incrementAndGet().also { inFlightRoomId.set(roomId) }
         }
+        var ringSettled = false
         opMutex.withLock {
-            if (closed || callEpoch.get() != myEpoch) return@withLock
+            if (closed || callEpoch.get() != myEpoch) {
+                if (ringId != null) {
+                    ringSettled = true
+                    onRingJoinSettled?.invoke(ringId, false)
+                }
+                return@withLock
+            }
             _callError.value = null
             ensureSocketConnected()
 
@@ -223,14 +244,26 @@ class CallManager internal constructor(
             if (coordinator != null || backend != null) {
                 leaveCallLocked()
             }
-            if (closed || callEpoch.get() != myEpoch) return@withLock
+            if (closed || callEpoch.get() != myEpoch) {
+                if (ringId != null) {
+                    ringSettled = true
+                    onRingJoinSettled?.invoke(ringId, false)
+                }
+                return@withLock
+            }
 
             // Serialize same-room joins behind any in-flight server leaveCall() so a delayed HTTP
             // leave from the previous call can never remove the replacement call's seat.
             while (true) {
                 val pendingLeave = pendingLeaveByRoom[roomId] ?: break
                 pendingLeave.join()
-                if (closed || callEpoch.get() != myEpoch) return@withLock
+                if (closed || callEpoch.get() != myEpoch) {
+                    if (ringId != null) {
+                        ringSettled = true
+                        onRingJoinSettled?.invoke(ringId, false)
+                    }
+                    return@withLock
+                }
             }
 
             var joinAttemptedOnServer = false
@@ -255,23 +288,14 @@ class CallManager internal constructor(
                     // response), the catch block still issues an idempotent server leaveCall.
                     joinAttemptedOnServer = true
                     if (ringId != null) {
-                        try {
-                            callApi.joinCallForRing(
-                                roomId = roomId,
-                                ringId = ringId,
-                                audio = true,
-                                video = video,
-                                screenShare = false,
-                                protectIp = protectIp,
-                            ).also {
-                                onRingJoinSettled?.invoke(ringId)
-                            }
-                        } catch (err: org.kysecurity.messages.core.AuthApiException) {
-                            if (err.statusCode == 409 || err.statusCode == 404) {
-                                onRingJoinSettled?.invoke(ringId)
-                            }
-                            throw err
-                        }
+                        callApi.joinCallForRing(
+                            roomId = roomId,
+                            ringId = ringId,
+                            audio = true,
+                            video = video,
+                            screenShare = false,
+                            protectIp = protectIp,
+                        )
                     } else {
                         callApi.joinCall(
                             roomId = roomId,
@@ -373,6 +397,8 @@ class CallManager internal constructor(
                     } else {
                         backend = media
                         coordinator = coord
+                        activeRingId = ringId
+                        activeRingEndedCallback = onRingCallEnded
                         renderCollectorJob?.cancel()
                         renderCollectorJob = if (media is AndroidCallMediaBackend) {
                             scope.launch {
@@ -399,6 +425,10 @@ class CallManager internal constructor(
                         runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                     }
                     return@withLock
+                }
+                if (ringId != null) {
+                    ringSettled = true
+                    onRingJoinSettled?.invoke(ringId, true)
                 }
 
                 coord.start(
@@ -449,6 +479,10 @@ class CallManager internal constructor(
                     }
                 }
                 inFlightRoomId.compareAndSet(roomId, null)
+                if (ringId != null && !ringSettled) {
+                    ringSettled = true
+                    onRingJoinSettled?.invoke(ringId, false)
+                }
             }
         }
     }
@@ -469,6 +503,7 @@ class CallManager internal constructor(
         // - a rapid rejoin of the same room waits for this server leave to complete first;
         // - delayed manager cleanup under opMutex is restricted to leaveEpoch so a newer call is untouched.
         var leaveHttpJob: Job? = null
+        var detachedRing: Pair<String, (String) -> Unit>? = null
         val (leaveEpoch, _, immediateCoord, immediateMedia) = synchronized(callStateLock) {
             val epochNow = callEpoch.incrementAndGet()
             val room = _activeCall.value?.roomId ?: inFlightRoomId.getAndSet(null)
@@ -476,6 +511,7 @@ class CallManager internal constructor(
             val media = backend
             coordinator = null
             backend = null
+            detachedRing = detachActiveRingLocked()
             startupBufferRoomId = null
             startupBufferedEvents.clear()
             renderCollectorJob?.cancel()
@@ -502,6 +538,7 @@ class CallManager internal constructor(
         }
         runCatching { immediateCoord?.abortImmediately() }
         runCatching { immediateMedia?.stopCaptureImmediately() }
+        detachedRing?.let { (endedRingId, cb) -> runCatching { cb(endedRingId) } }
         leaveHttpJob?.start()
 
         val finalizeJob = teardownScope.launch {
@@ -523,6 +560,7 @@ class CallManager internal constructor(
     }
 
     private suspend fun leaveCallLocked(fallbackRoomId: String? = null) = withContext(NonCancellable) {
+        var detachedRing: Pair<String, (String) -> Unit>? = null
         val (activeRoomId, coord, media) = synchronized(callStateLock) {
             val room = _activeCall.value?.roomId ?: fallbackRoomId
             val c = coordinator
@@ -531,6 +569,7 @@ class CallManager internal constructor(
             renderCollectorJob?.cancel()
             renderCollectorJob = null
             backend = null
+            detachedRing = detachActiveRingLocked()
             _activeCall.value = null
             _renderState.value = null
             stopForegroundService()
@@ -539,6 +578,7 @@ class CallManager internal constructor(
         // Stop mic/camera capture and revoke keys synchronously before awaiting disposal.
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
+        detachedRing?.let { (endedRingId, cb) -> runCatching { cb(endedRingId) } }
         runCatching { coord?.dispose() }
         if (coord == null && media != null) {
             runCatching { media.close() }
@@ -550,6 +590,7 @@ class CallManager internal constructor(
     }
 
     private suspend fun cleanupEndedCallLocked() = withContext(NonCancellable) {
+        var detachedRing: Pair<String, (String) -> Unit>? = null
         val (coord, media) = synchronized(callStateLock) {
             val c = coordinator
             val m = backend
@@ -557,6 +598,7 @@ class CallManager internal constructor(
             renderCollectorJob?.cancel()
             renderCollectorJob = null
             backend = null
+            detachedRing = detachActiveRingLocked()
             _activeCall.value = null
             _renderState.value = null
             stopForegroundService()
@@ -564,6 +606,7 @@ class CallManager internal constructor(
         }
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
+        detachedRing?.let { (endedRingId, cb) -> runCatching { cb(endedRingId) } }
         runCatching { coord?.dispose() }
         if (coord == null && media != null) {
             runCatching { media.close() }
@@ -670,6 +713,7 @@ class CallManager internal constructor(
         }
         // Immediately revoke capture, keys, signalling, and in-flight work synchronously before
         // awaiting opMutex so peers cannot receive media while a transition or network call unwinds.
+        var detachedRing: Pair<String, (String) -> Unit>? = null
         val (_, activeRoomId, coord, media) = synchronized(callStateLock) {
             val epochNow = callEpoch.incrementAndGet()
             val room = _activeCall.value?.roomId ?: inFlightRoomId.getAndSet(null)
@@ -677,6 +721,7 @@ class CallManager internal constructor(
             val m = backend
             coordinator = null
             backend = null
+            detachedRing = detachActiveRingLocked()
             startupBufferRoomId = null
             startupBufferedEvents.clear()
             renderCollectorJob?.cancel()
@@ -689,6 +734,7 @@ class CallManager internal constructor(
         runCatching { sock?.close() }
         runCatching { coord?.abortImmediately() }
         runCatching { media?.stopCaptureImmediately() }
+        detachedRing?.let { (endedRingId, cb) -> runCatching { cb(endedRingId) } }
         scope.cancel()
 
         teardownScope.launch {

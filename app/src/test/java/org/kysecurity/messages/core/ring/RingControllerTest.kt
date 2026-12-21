@@ -601,8 +601,8 @@ class RingControllerTest {
         lateinit var controller: RingController
         var triggerSignOutOnStop = false
         val racingPlatform = object : RingPlatformPort by platform {
-            override fun stopRinging(ringId: String, notificationId: Int) {
-                platform.stopRinging(ringId, notificationId)
+            override fun stopRinging(ringId: String, notificationId: Int, keepTelecomActive: Boolean) {
+                platform.stopRinging(ringId, notificationId, keepTelecomActive)
                 if (triggerSignOutOnStop) {
                     triggerSignOutOnStop = false
                     // Simulate concurrent sign-out bumping epoch & clearing session right before postMissedCall.
@@ -857,10 +857,17 @@ class RingControllerTest {
         assertNull(controller.pendingAnswerSnapshot())
         assertEquals("room-telecom", controller.roomIdForRingOrAnswer("ring-telecom"))
 
-        // Settling the answered ring clears both active and answered lookup state.
-        controller.finishAnsweredOrEndedRing("ring-telecom")
+        // Settling an answered ring with keepTelecomActive keeps roomId resolvable and marks Telecom active.
+        controller.finishAnsweredOrEndedRing("ring-telecom", keepTelecomActive = true)
         assertNull(controller.handleForRingId("ring-telecom"))
+        assertEquals("room-telecom", controller.roomIdForRingOrAnswer("ring-telecom"))
+        assertEquals(listOf("ring-telecom"), platform.markedTelecomActive)
+        assertTrue(platform.disconnectedTelecom.isEmpty())
+
+        // Ending the media session clears answered lookup state and disconnects Telecom.
+        controller.onAnsweredCallEnded("ring-telecom")
         assertNull(controller.roomIdForRingOrAnswer("ring-telecom"))
+        assertEquals(listOf("ring-telecom"), platform.disconnectedTelecom)
     }
 
     @Test
@@ -925,6 +932,8 @@ class RingControllerTest {
         val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val stoppedRings = mutableListOf<String>()
+        val markedTelecomActive = mutableListOf<String>()
+        val disconnectedTelecom = mutableListOf<String>()
         val missedCalls = mutableListOf<Triple<String, String?, String?>>()
         var cancelledMissedCalls = 0
         var scheduledDeclineJobs = 0
@@ -939,8 +948,16 @@ class RingControllerTest {
             refreshedRings += record to localHandle
         }
 
-        override fun stopRinging(ringId: String, notificationId: Int) {
+        override fun stopRinging(ringId: String, notificationId: Int, keepTelecomActive: Boolean) {
             stoppedRings += ringId
+        }
+
+        override fun markTelecomActive(ringId: String) {
+            markedTelecomActive += ringId
+        }
+
+        override fun disconnectTelecom(ringId: String) {
+            disconnectedTelecom += ringId
         }
 
         override fun postMissedCall(ringId: String, callerName: String?, roomId: String?) {

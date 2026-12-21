@@ -483,6 +483,7 @@ class KyMessagesApp : Application() {
             onTelecomDecline = { ringId ->
                 val roomId = ringController.roomIdForRingOrAnswer(ringId)
                 ringController.onDeclineByRingId(ringId)
+                ringController.onAnsweredCallEnded(ringId)
                 if (roomId != null) {
                     val manager = signInController.account.value?.let { peekCallManager(it) }
                     if (manager != null) {
@@ -517,12 +518,22 @@ class KyMessagesApp : Application() {
                     ringNotificationManager.postIncomingCall(record, localHandle, onlyAlertOnce = true)
                 }
 
-                override fun stopRinging(ringId: String, notificationId: Int) {
-                    ringTelecomAdapter.disconnect(ringId)
-                    if (!ringTelecomAdapter.hasActiveTelecomCalls()) {
+                override fun stopRinging(ringId: String, notificationId: Int, keepTelecomActive: Boolean) {
+                    if (!keepTelecomActive) {
+                        ringTelecomAdapter.disconnect(ringId)
+                    }
+                    if (!ringController.hasActiveRings()) {
                         RingForegroundService.stop(this@KyMessagesApp)
                     }
                     ringNotificationManager.cancelIncomingCall(ringId, notificationId)
+                }
+
+                override fun markTelecomActive(ringId: String) {
+                    ringTelecomAdapter.setActive(ringId)
+                }
+
+                override fun disconnectTelecom(ringId: String) {
+                    ringTelecomAdapter.disconnect(ringId)
                 }
 
                 override fun postMissedCall(ringId: String, callerName: String?, roomId: String?) {

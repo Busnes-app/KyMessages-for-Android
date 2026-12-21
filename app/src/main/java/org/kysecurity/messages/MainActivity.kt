@@ -1012,8 +1012,14 @@ class MainActivity : ComponentActivity() {
                 roomId = roomId,
                 video = video,
                 ringId = ringId,
-                onRingJoinSettled = { settledRingId ->
-                    app.ringController.finishAnsweredOrEndedRing(settledRingId)
+                onRingJoinSettled = { settledRingId, joined ->
+                    app.ringController.finishAnsweredOrEndedRing(
+                        ringId = settledRingId,
+                        keepTelecomActive = joined,
+                    )
+                },
+                onRingCallEnded = { endedRingId ->
+                    app.ringController.onAnsweredCallEnded(endedRingId)
                 },
             )
         }

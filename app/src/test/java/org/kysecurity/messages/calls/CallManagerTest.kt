@@ -858,4 +858,86 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun answeredRingKeepsTelecomActiveUntilMediaEndsAndStopsCaptureOnHeadsetHangup() = runBlocking {
+        val settled = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val endedRings = CopyOnWriteArrayList<String>()
+        val leftRooms = CopyOnWriteArrayList<String>()
+        val fakeBackend = FakeBackend()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, iceServers = emptyList(), sfuAvailable = true)
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = error("expected joinCallForRing")
+
+            override fun joinCallForRing(
+                roomId: String,
+                ringId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_answered_telecom",
+                roomId = roomId,
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok_live",
+                livekitRoom = roomId,
+                peers = listOf(alicePeer()),
+            )
+
+            override fun leaveCall(roomId: String) {
+                leftRooms += roomId
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { fakeBackend },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { _, _ -> },
+        )
+        try {
+            manager.startOrJoinCall(
+                roomId = "room_headset_hangup",
+                video = false,
+                ringId = "ring-live-hangup",
+                onRingJoinSettled = { rid, joined -> settled += rid to joined },
+                onRingCallEnded = { rid -> endedRings += rid },
+            )
+
+            assertEquals(listOf("ring-live-hangup" to true), settled.toList())
+            assertTrue("Telecom must remain active while call is live", endedRings.isEmpty())
+            assertEquals("room_headset_hangup", manager.activeCall.value?.roomId)
+
+            // User hangs up via Bluetooth headset (Telecom disconnect -> leaveCallIfInRoom).
+            manager.leaveCallIfInRoom("room_headset_hangup")
+
+            assertNull("media call must end on headset hang-up", manager.activeCall.value)
+            assertTrue("microphone capture must stop immediately", fakeBackend.immediateStops.get() >= 1)
+            assertTrue("server seat must be left", "room_headset_hangup" in leftRooms)
+            assertEquals(listOf("ring-live-hangup"), endedRings.toList())
+        } finally {
+            manager.close()
+        }
+    }
 }
