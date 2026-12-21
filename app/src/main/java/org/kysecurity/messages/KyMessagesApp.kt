@@ -115,6 +115,14 @@ class KyMessagesApp : Application() {
         private set
     lateinit var ringNotificationManager: RingNotificationManager
         private set
+    lateinit var ringNotificationCoordinator: org.kysecurity.messages.core.ring.RingNotificationCoordinator
+        private set
+
+    internal fun ringNotificationCoordinatorOrNull(): org.kysecurity.messages.core.ring.RingNotificationCoordinator? =
+        if (::ringNotificationCoordinator.isInitialized) ringNotificationCoordinator else null
+
+    internal fun ringNotificationManagerOrNull(): RingNotificationManager? =
+        if (::ringNotificationManager.isInitialized) ringNotificationManager else null
     lateinit var ringTelecomAdapter: RingTelecomAdapter
         private set
     lateinit var ringController: RingController
@@ -494,15 +502,21 @@ class KyMessagesApp : Application() {
         )
         val ringApi: RingApiClient = HttpRingApiClient(authApi)
         nativePushRegistrar = NativePushRegistrar(context = this, ringApi = ringApi)
-        val ringNotificationCoordinator = org.kysecurity.messages.core.ring.RingNotificationCoordinator(
-            startForeground = { record, localHandle, onlyAlertOnce, allowFullScreen ->
+        ringNotificationCoordinator = org.kysecurity.messages.core.ring.RingNotificationCoordinator(
+            startForeground = { record, localHandle, generation, onlyAlertOnce, allowFullScreen ->
                 val notification = ringNotificationManager.buildIncomingCallNotification(
                     record = record,
                     localHandle = localHandle,
                     onlyAlertOnce = onlyAlertOnce,
                     attachFullScreen = allowFullScreen && ringNotificationManager.shouldAttachFullScreenIntent(),
                 )
-                RingForegroundService.start(this@KyMessagesApp, record.notificationId, notification)
+                RingForegroundService.start(
+                    context = this@KyMessagesApp,
+                    notificationId = record.notificationId,
+                    notification = notification,
+                    generation = generation,
+                    localHandle = localHandle,
+                )
             },
             postNotification = { record, localHandle, onlyAlertOnce ->
                 ringNotificationManager.postIncomingCall(

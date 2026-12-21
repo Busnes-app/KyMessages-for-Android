@@ -1,19 +1,23 @@
 package org.kysecurity.messages
 
 import android.Manifest
+import android.app.NotificationManager
+import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.kysecurity.messages.ring.RingForegroundService
 
 /**
- * Verifies that hanging up an incoming call via Telecom while the microphone permission prompt is
- * open invalidates `MainActivity.pendingCallLaunch`, and granting permission afterward never joins
- * the call or starts microphone capture.
+ * Device/emulator instrumented proofs for incoming-call permission fencing and late
+ * `RingForegroundService` delivery.
  */
 @RunWith(AndroidJUnit4::class)
 class RingPermissionCancelInstrumentedTest {
@@ -51,5 +55,73 @@ class RingPermissionCancelInstrumentedTest {
             val callMgr = active?.let { app.peekCallManager(it) }
             assertNull("no call may be active after Telecom hang-up before permission grant", callMgr?.activeCall?.value)
         }
+    }
+
+    @Test
+    fun openPermissionPromptRefusesCompetingRingAcrossRecreation() {
+        val app = ApplicationProvider.getApplicationContext<KyMessagesApp>()
+        app.signInController.enterDemo()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            // Outgoing call (ringId = null) holds the open permission prompt slot and survives recreation.
+            scenario.onActivity { activity ->
+                assertTrue(activity.tryAcquireCallPermissionForTest(roomId = "room-a", video = false, ringId = null))
+                assertFalse(activity.tryAcquireCallPermissionForTest(roomId = "room-b", video = true, ringId = "ring-b"))
+            }
+
+            scenario.recreate()
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+
+            scenario.onActivity { activity ->
+                assertTrue("permission prompt binding must survive activity recreation", activity.hasPendingCallLaunchForTest())
+                assertNull(activity.pendingCallLaunchRingIdForTest())
+                assertFalse(
+                    "competing ring answer must remain refused after recreation while prompt is open",
+                    activity.tryAcquireCallPermissionForTest(roomId = "room-b", video = false, ringId = "ring-b"),
+                )
+                // Denying mic permission clears the bound prompt without crashing or touching ring-b.
+                activity.handleCallPermissionsResult(mapOf(Manifest.permission.RECORD_AUDIO to false))
+                assertFalse(activity.hasPendingCallLaunchForTest())
+            }
+        }
+    }
+
+    @Test
+    fun staleRingForegroundServiceStartSatisfiesContractAndLeavesNoNotification() {
+        val app = ApplicationProvider.getApplicationContext<KyMessagesApp>()
+        val nm = app.getSystemService(NotificationManager::class.java)
+        val staleNotifId = 6991
+        val placeholder = app.ringNotificationManager.buildStaleForegroundPlaceholderNotification()
+
+        val beforeCount = RingForegroundService.completedStartCommandsForTest.get()
+        // Deliver a stale/unknown generation directly to RingForegroundService (modeling a queued
+        // startForegroundService() arriving after the ring ended, sign-out, or process restart).
+        val started = RingForegroundService.start(
+            context = app,
+            notificationId = staleNotifId,
+            notification = placeholder,
+            generation = 999_999L,
+            localHandle = "stale-handle-never-active",
+        )
+        assertTrue("startForegroundService must succeed from instrumented foreground context", started)
+
+        // Wait until onStartCommand() actually runs on the main thread and completes teardown.
+        val deadline = SystemClock.uptimeMillis() + 5_000L
+        while (RingForegroundService.completedStartCommandsForTest.get() <= beforeCount &&
+            SystemClock.uptimeMillis() < deadline
+        ) {
+            SystemClock.sleep(50L)
+        }
+        assertTrue(
+            "RingForegroundService.onStartCommand must run and finish handling the stale start",
+            RingForegroundService.completedStartCommandsForTest.get() > beforeCount,
+        )
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        val remainingIds = nm.activeNotifications.map { it.id }.toSet()
+        assertFalse("stale ring notification must never appear", staleNotifId in remainingIds)
+        assertFalse(
+            "neutral stale placeholder must be removed immediately",
+            RingForegroundService.STALE_PLACEHOLDER_NOTIFICATION_ID in remainingIds,
+        )
+        assertEquals(null, app.ringNotificationCoordinator.foregroundRingIdOrNull())
     }
 }

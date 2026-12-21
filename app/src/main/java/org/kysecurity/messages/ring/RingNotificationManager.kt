@@ -142,6 +142,22 @@ class RingNotificationManager(private val context: Context) {
         return builder.build()
     }
 
+    /**
+     * Neutral, caller-free silent notification used only when a late or post-restart
+     * `RingForegroundService.onStartCommand()` must satisfy Android's `startForeground()` contract
+     * before stopping immediately. Never includes caller names, rooms, or handles.
+     */
+    fun buildStaleForegroundPlaceholderNotification(): Notification {
+        ensureChannels()
+        return NotificationCompat.Builder(context, CHANNEL_INCOMING_CALL)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(context.getString(R.string.incoming_call_generic_title))
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+    }
+
     fun postIncomingCall(
         record: ActiveRingRecord,
         localHandle: String,

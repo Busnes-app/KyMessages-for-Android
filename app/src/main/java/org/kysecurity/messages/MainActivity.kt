@@ -89,12 +89,6 @@ class MainActivity : ComponentActivity() {
         data class Failed(val message: String?) : EngineLoadState
     }
 
-    private data class PendingCallLaunch(
-        val roomId: String,
-        val video: Boolean,
-        val ringId: String? = null,
-    )
-
     private var qrTarget = QrTarget.SIGN_IN_PAIRING
     private var scannedPairPayload by mutableStateOf<String?>(null)
     private var scannedE2eeQr by mutableStateOf<String?>(null)
@@ -106,8 +100,11 @@ class MainActivity : ComponentActivity() {
     private var inPictureInPicture by mutableStateOf(false)
     private var showCallScreen by mutableStateOf(true)
     private var pendingOpenRoomId by mutableStateOf<String?>(null)
-    private var pendingCallLaunch: PendingCallLaunch? = null
+    private val callPermissionSlot = org.kysecurity.messages.core.ring.CallPermissionSlot()
     private var pendingEnableVideo = false
+
+    private fun isRingAnswerCurrent(ringId: String): Boolean =
+        (application as? KyMessagesApp)?.ringController?.isRingAnswerStillCurrent(ringId) == true
 
     private val callPermissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
@@ -115,18 +112,12 @@ class MainActivity : ComponentActivity() {
         }
 
     internal fun handleCallPermissionsResult(results: Map<String, Boolean>) {
-        val pending = pendingCallLaunch
+        val pending = callPermissionSlot.consumeForResult(::isRingAnswerCurrent)
         val enableVideoAfterGrant = pendingEnableVideo
-        pendingCallLaunch = null
         pendingEnableVideo = false
 
         if (pending != null) {
             val pendingRingId = pending.ringId
-            if (pendingRingId != null &&
-                (application as? KyMessagesApp)?.ringController?.isRingAnswerStillCurrent(pendingRingId) != true
-            ) {
-                return
-            }
             val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (!micGranted) {
@@ -168,10 +159,28 @@ class MainActivity : ComponentActivity() {
     }
 
     internal fun setPendingCallLaunchForTest(roomId: String, video: Boolean, ringId: String?) {
-        pendingCallLaunch = PendingCallLaunch(roomId = roomId, video = video, ringId = ringId)
+        callPermissionSlot.setForTest(
+            org.kysecurity.messages.core.ring.PendingCallPermission(
+                roomId = roomId,
+                video = video,
+                ringId = ringId,
+            ),
+        )
     }
 
-    internal fun hasPendingCallLaunchForTest(): Boolean = pendingCallLaunch != null
+    internal fun tryAcquireCallPermissionForTest(roomId: String, video: Boolean, ringId: String?): Boolean =
+        callPermissionSlot.tryAcquire(
+            org.kysecurity.messages.core.ring.PendingCallPermission(
+                roomId = roomId,
+                video = video,
+                ringId = ringId,
+            ),
+            ::isRingAnswerCurrent,
+        )
+
+    internal fun hasPendingCallLaunchForTest(): Boolean = callPermissionSlot.current != null
+
+    internal fun pendingCallLaunchRingIdForTest(): String? = callPermissionSlot.current?.ringId
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -234,7 +243,7 @@ class MainActivity : ComponentActivity() {
         }
         outState.putBoolean(STATE_NOTIFICATION_PERM_REQUESTED, notificationPermissionRequested)
         outState.putBoolean(STATE_SHOW_CALL_SCREEN, showCallScreen)
-        pendingCallLaunch?.let { launch ->
+        callPermissionSlot.current?.let { launch ->
             outState.putString(STATE_PENDING_CALL_ROOM, launch.roomId)
             outState.putBoolean(STATE_PENDING_CALL_VIDEO, launch.video)
             launch.ringId?.let { outState.putString(STATE_PENDING_CALL_RING_ID, it) }
@@ -263,10 +272,13 @@ class MainActivity : ComponentActivity() {
             showCallScreen = state.getBoolean(STATE_SHOW_CALL_SCREEN, true)
             val callRoom = state.getString(STATE_PENDING_CALL_ROOM)
             if (!callRoom.isNullOrBlank()) {
-                pendingCallLaunch = PendingCallLaunch(
-                    roomId = callRoom,
-                    video = state.getBoolean(STATE_PENDING_CALL_VIDEO, false),
-                    ringId = state.getString(STATE_PENDING_CALL_RING_ID),
+                callPermissionSlot.restore(
+                    org.kysecurity.messages.core.ring.PendingCallPermission(
+                        roomId = callRoom,
+                        video = state.getBoolean(STATE_PENDING_CALL_VIDEO, false),
+                        ringId = state.getString(STATE_PENDING_CALL_RING_ID),
+                    ),
+                    ::isRingAnswerCurrent,
                 )
             }
             pendingEnableVideo = state.getBoolean(STATE_PENDING_ENABLE_VIDEO, false)
@@ -274,17 +286,9 @@ class MainActivity : ComponentActivity() {
 
         val app = application as KyMessagesApp
         consumeOpenRoomExtra(intent)
-        pendingCallLaunch?.ringId?.let { restoredRingId ->
-            if (!app.ringController.isRingAnswerStillCurrent(restoredRingId)) {
-                pendingCallLaunch = null
-            }
-        }
         lifecycleScope.launch {
             app.ringController.endedRingEvents.collect { endedRingId ->
-                val current = pendingCallLaunch
-                if (current?.ringId != null && (endedRingId.isEmpty() || current.ringId == endedRingId)) {
-                    pendingCallLaunch = null
-                }
+                callPermissionSlot.clearIfRingEnded(endedRingId)
             }
         }
         if (BuildConfig.ALLOW_SCREENSHOTS &&
@@ -687,6 +691,9 @@ class MainActivity : ComponentActivity() {
                         val currentVisibleRoomId by rememberUpdatedState(visibleRoomId)
 
                         LaunchedEffect(chatEngine, callManager, pendingAnswerSeq) {
+                            if (callPermissionSlot.hasActivePrompt(::isRingAnswerCurrent)) {
+                                return@LaunchedEffect
+                            }
                             val pending = app.ringController.consumePendingAnswerIfStillCurrent()
                                 ?: return@LaunchedEffect
                             destination = TopDestination.CHATS
@@ -1053,7 +1060,19 @@ class MainActivity : ComponentActivity() {
             needed += Manifest.permission.CAMERA
         }
         if (needed.isNotEmpty()) {
-            pendingCallLaunch = PendingCallLaunch(roomId = roomId, video = video, ringId = ringId)
+            // Refuse a competing call/ring answer while a permission prompt for another live
+            // call/ring is open so a denial can never decline the wrong ring.
+            if (!callPermissionSlot.tryAcquire(
+                    org.kysecurity.messages.core.ring.PendingCallPermission(
+                        roomId = roomId,
+                        video = video,
+                        ringId = ringId,
+                    ),
+                    ::isRingAnswerCurrent,
+                )
+            ) {
+                return
+            }
             callPermissionsLauncher.launch(needed.toTypedArray())
             return
         }
