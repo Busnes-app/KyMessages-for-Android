@@ -768,4 +768,95 @@ class CallManagerTest {
             assertTrue(bad, runCatching { socket.validateLiveKitUrl(bad, false) }.isFailure)
         }
     }
+
+    @Test
+    fun automaticKeyRestartPreservesMutedAudioAndHideIpPrivacySettings() = runBlocking {
+        data class JoinRecord(val audio: Boolean, val video: Boolean, val protectIp: Boolean)
+        val joins = CopyOnWriteArrayList<JoinRecord>()
+        val secondJoinDone = CompletableDeferred<Unit>()
+        val backends = CopyOnWriteArrayList<FakeBackend>()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, iceServers = emptyList(), sfuAvailable = true)
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse {
+                joins += JoinRecord(audio = audio, video = video, protectIp = protectIp)
+                val callNum = joins.size
+                return CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_restart_$callNum",
+                    roomId = roomId,
+                    peerId = "alice",
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = callNum,
+                    sfuSticky = true,
+                    iceServers = emptyList(),
+                    livekitUrl = "wss://lk.example",
+                    livekitToken = "tok_$callNum",
+                    livekitRoom = roomId,
+                    peers = listOf(alicePeer().copy(audio = audio, video = video, protectIp = protectIp)),
+                )
+            }
+
+            override fun leaveCall(roomId: String) = Unit
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = {
+                val started = if (backends.size == 1) secondJoinDone else null
+                FakeBackend(sfuStarted = started).also { backends += it }
+            },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { _, _ -> },
+        )
+        try {
+            // Join initially unmuted with Hide IP off.
+            manager.startOrJoinCall(roomId = "room_privacy_restart", video = false, protectIp = false)
+            assertEquals(1, joins.size)
+            assertTrue(joins[0].audio)
+            assertFalse(joins[0].protectIp)
+
+            // User mutes microphone and enables Hide IP mid-call.
+            manager.toggleAudio()
+            manager.toggleProtectIp()
+            assertEquals(false, manager.activeCall.value?.audio)
+            assertEquals(true, manager.activeCall.value?.protectIp)
+
+            // GEN_MAX triggers automatic rejoin via onKeyFailure(restart = true).
+            manager.triggerKeyFailureRestartForTest("room_privacy_restart")
+            withTimeout(5_000L) { secondJoinDone.await() }
+
+            // Wait briefly for startOrJoinCall to settle activeCall.
+            withTimeout(5_000L) {
+                while (manager.activeCall.value?.callId != "call_restart_2") {
+                    delay(10L)
+                }
+            }
+
+            assertEquals(2, joins.size)
+            assertFalse("replacement join must stay muted", joins[1].audio)
+            assertTrue("replacement join must retain Hide IP", joins[1].protectIp)
+            assertEquals(2, backends.size)
+            assertFalse(
+                "replacement media backend must start muted without reopening mic",
+                backends[1].audioPublishedBeforeBlock.get(),
+            )
+            assertEquals(false, manager.activeCall.value?.audio)
+            assertEquals(true, manager.activeCall.value?.protectIp)
+        } finally {
+            manager.close()
+        }
+    }
 }

@@ -207,6 +207,7 @@ class CallManager internal constructor(
         roomId: String,
         video: Boolean,
         protectIp: Boolean = false,
+        audio: Boolean = true,
     ) {
         val myEpoch = synchronized(callStateLock) {
             if (closed) return
@@ -254,7 +255,7 @@ class CallManager internal constructor(
                     joinAttemptedOnServer = true
                     callApi.joinCall(
                         roomId = roomId,
-                        audio = true,
+                        audio = audio,
                         video = video,
                         screenShare = false,
                         protectIp = protectIp,
@@ -341,21 +342,15 @@ class CallManager internal constructor(
                         }
                     },
                     onKeyFailure = { restart, message ->
-                        // Rotation v2 §1.8 / §1.5: the coordinator already stopped media. Leave;
-                        // past GEN_MAX join again (a fresh peer ID starts a fresh key state).
-                        val failed = createdCoord
-                        teardownScope.launch {
-                            val (current, withVideo) = synchronized(callStateLock) {
-                                (failed != null && coordinator === failed) to (_activeCall.value?.video ?: video)
-                            }
-                            if (!current) return@launch
-                            leaveCall()
-                            if (restart) {
-                                startOrJoinCall(roomId, withVideo, protectIp)
-                            } else {
-                                _callError.value = message
-                            }
-                        }
+                        handleKeyFailure(
+                            failed = createdCoord,
+                            roomId = roomId,
+                            fallbackAudio = audio,
+                            fallbackVideo = video,
+                            fallbackProtectIp = protectIp,
+                            restart = restart,
+                            message = message,
+                        )
                     },
                     parentScope = scope,
                 )
@@ -398,7 +393,7 @@ class CallManager internal constructor(
 
                 coord.start(
                     joinResp = joinResp,
-                    initialMedia = InitialCallMedia(audio = true, video = video, protectIp = protectIp),
+                    initialMedia = InitialCallMedia(audio = audio, video = video, protectIp = protectIp),
                     onIdentityReady = { drainStartupBuffer(myEpoch, coord) },
                 )
                 if (closed || callEpoch.get() != myEpoch) {
@@ -579,6 +574,58 @@ class CallManager internal constructor(
 
     suspend fun toggleProtectIp() {
         coordinator?.toggleProtectIp()
+    }
+
+    private fun handleKeyFailure(
+        failed: CallSessionCoordinator?,
+        roomId: String,
+        fallbackAudio: Boolean,
+        fallbackVideo: Boolean,
+        fallbackProtectIp: Boolean,
+        restart: Boolean,
+        message: String,
+    ) {
+        // Rotation v2 §1.8 / §1.5: the coordinator already stopped media. Leave;
+        // past GEN_MAX join again (a fresh peer ID starts a fresh key state), preserving
+        // the user's current audio, video, and Hide IP privacy settings.
+        teardownScope.launch {
+            val captured = synchronized(callStateLock) {
+                if (failed == null || coordinator !== failed) {
+                    null
+                } else {
+                    val snap = _activeCall.value
+                    Triple(
+                        snap?.audio ?: fallbackAudio,
+                        snap?.video ?: fallbackVideo,
+                        snap?.protectIp ?: fallbackProtectIp,
+                    )
+                }
+            } ?: return@launch
+            leaveCall()
+            if (restart) {
+                startOrJoinCall(
+                    roomId = roomId,
+                    video = captured.second,
+                    protectIp = captured.third,
+                    audio = captured.first,
+                )
+            } else {
+                _callError.value = message
+            }
+        }
+    }
+
+    internal fun triggerKeyFailureRestartForTest(roomId: String) {
+        val currentCoord = synchronized(callStateLock) { coordinator }
+        handleKeyFailure(
+            failed = currentCoord,
+            roomId = roomId,
+            fallbackAudio = true,
+            fallbackVideo = false,
+            fallbackProtectIp = false,
+            restart = true,
+            message = "This call used every encryption key it can. Rejoining it.",
+        )
     }
 
     internal fun dispatchSharedEventForTest(event: CallWireEvent) = dispatchSharedEvent(event)
