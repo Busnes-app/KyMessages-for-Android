@@ -218,7 +218,11 @@ class CallForegroundService : Service() {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE,
                     )
                 } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE,
+                    )
                 }
             }
 
