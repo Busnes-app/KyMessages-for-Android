@@ -186,11 +186,13 @@ class RingController(
      * from a dead process, re-enqueues eligible wakes and pending declines, and arms the retry timer.
      */
     fun onStart() {
-        val report = store.purge(ownerId, activeTaskGens, nowMs())
-        for (slot in report.abandonedSlots) {
-            platform.stopRinging(slot.ringId, slot.notificationId)
+        scope.launch(workDispatcher) {
+            val report = store.purge(ownerId, activeTaskGens, nowMs())
+            for (slot in report.abandonedSlots) {
+                platform.stopRinging(slot.ringId, slot.notificationId)
+            }
+            scanAndSchedule()
         }
-        scanAndSchedule()
     }
 
     /** Entry point for FCM (`KyFirebaseMessagingService`) and UnifiedPush (`KyMessagesUnifiedPushService`). */

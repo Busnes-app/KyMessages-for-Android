@@ -26,6 +26,9 @@ class PendingDeclineJobService : JobService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
 
+    @Volatile
+    private var hasPendingDeclinesSnapshot = true
+
     override fun onStartJob(params: JobParameters): Boolean {
         val app = applicationContext as? KyMessagesApp ?: return false
         app.ringController.onStart()
@@ -33,9 +36,13 @@ class PendingDeclineJobService : JobService() {
         monitorJob = serviceScope.launch {
             // Keep expedited job alive while unexpired pending_declines remain (bounded to <= 65s).
             val deadline = System.currentTimeMillis() + 65_000L
-            while (System.currentTimeMillis() < deadline && app.ringStore.hasPendingDeclines()) {
+            while (System.currentTimeMillis() < deadline) {
+                val remaining = app.ringStore.hasPendingDeclines()
+                hasPendingDeclinesSnapshot = remaining
+                if (!remaining) break
                 delay(1_000L)
             }
+            hasPendingDeclinesSnapshot = app.ringStore.hasPendingDeclines()
             jobFinished(params, false)
         }
         return true
@@ -43,8 +50,7 @@ class PendingDeclineJobService : JobService() {
 
     override fun onStopJob(params: JobParameters): Boolean {
         monitorJob?.cancel()
-        val app = applicationContext as? KyMessagesApp ?: return false
-        return app.ringStore.hasPendingDeclines()
+        return hasPendingDeclinesSnapshot
     }
 
     companion object {

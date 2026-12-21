@@ -6,6 +6,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.ring.NativePushRegistrationCache
@@ -36,6 +39,8 @@ class NativePushRegistrar(
 ) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val opMutex = Mutex()
+    private val generation = AtomicLong(0L)
 
     @Volatile
     private var lastAccountForTokenRefresh: StoredAccount? = null
@@ -70,37 +75,42 @@ class NativePushRegistrar(
         if (account.authMode == AuthMode.DEMO || account.sessionToken.isBlank()) return
         if (account.hostedKeyring && !isHostedReady) return
         if (!account.hostedKeyring && !account.keyringClassified) return
+        val opGen = generation.incrementAndGet()
         lastAccountForTokenRefresh = account
 
         scope.launch {
-            val sessHash = RingProtocol.sha256Hex(account.sessionToken)
-            val useFcm = channelPush.hasFirebase &&
-                KeyringOriginPolicy.isPinnedHostedOrigin(account.origin, BuildConfig.IS_STAGING) &&
-                UnifiedPush.getAckDistributor(context) == null
+            opMutex.withLock {
+                if (generation.get() != opGen || lastAccountForTokenRefresh !== account) return@withLock
+                val sessHash = RingProtocol.sha256Hex(account.sessionToken)
+                val useFcm = channelPush.hasFirebase &&
+                    KeyringOriginPolicy.isPinnedHostedOrigin(account.origin, BuildConfig.IS_STAGING) &&
+                    UnifiedPush.getAckDistributor(context) == null
 
-            if (useFcm) {
-                val fcmToken = channelPush.fetchFcmToken(context) ?: return@launch
-                registerIfNeeded(
-                    account = account,
-                    sessionTokenHash = sessHash,
-                    transport = RingProtocol.TRANSPORT_FCM,
-                    token = fcmToken,
-                    p256dh = null,
-                    auth = null,
-                )
-            } else {
-                val up = pendingUpEndpoint
-                if (up != null) {
+                if (useFcm) {
+                    val fcmToken = channelPush.fetchFcmToken(context) ?: return@withLock
+                    if (generation.get() != opGen) return@withLock
                     registerIfNeeded(
                         account = account,
                         sessionTokenHash = sessHash,
-                        transport = RingProtocol.TRANSPORT_UNIFIEDPUSH,
-                        token = up.first,
-                        p256dh = up.second,
-                        auth = up.third,
+                        transport = RingProtocol.TRANSPORT_FCM,
+                        token = fcmToken,
+                        p256dh = null,
+                        auth = null,
                     )
                 } else {
-                    requestUnifiedPushEndpointIfNeeded(sessHash)
+                    val up = pendingUpEndpoint
+                    if (up != null) {
+                        registerIfNeeded(
+                            account = account,
+                            sessionTokenHash = sessHash,
+                            transport = RingProtocol.TRANSPORT_UNIFIEDPUSH,
+                            token = up.first,
+                            p256dh = up.second,
+                            auth = up.third,
+                        )
+                    } else {
+                        requestUnifiedPushEndpointIfNeeded(sessHash)
+                    }
                 }
             }
         }
@@ -133,61 +143,78 @@ class NativePushRegistrar(
 
     /** Saves the chosen UnifiedPush distributor and requests an endpoint immediately. */
     fun registerUnifiedPushDistributor(distributor: String) {
-        runCatching {
-            UnifiedPush.saveDistributor(context, distributor)
-            UnifiedPush.register(context)
+        scope.launch {
+            opMutex.withLock {
+                runCatching {
+                    UnifiedPush.saveDistributor(context, distributor)
+                    UnifiedPush.register(context)
+                }
+            }
         }
     }
 
     fun onNewFcmToken(token: String) {
+        val opGen = generation.get()
         val account = lastAccountForTokenRefresh ?: return
         if (account.authMode == AuthMode.DEMO || account.sessionToken.isBlank()) return
         if (!channelPush.hasFirebase) return
         if (!KeyringOriginPolicy.isPinnedHostedOrigin(account.origin, BuildConfig.IS_STAGING)) return
         scope.launch {
-            registerIfNeeded(
-                account = account,
-                sessionTokenHash = RingProtocol.sha256Hex(account.sessionToken),
-                transport = RingProtocol.TRANSPORT_FCM,
-                token = token,
-                p256dh = null,
-                auth = null,
-                force = true,
-            )
+            opMutex.withLock {
+                if (generation.get() != opGen || lastAccountForTokenRefresh !== account) return@withLock
+                registerIfNeeded(
+                    account = account,
+                    sessionTokenHash = RingProtocol.sha256Hex(account.sessionToken),
+                    transport = RingProtocol.TRANSPORT_FCM,
+                    token = token,
+                    p256dh = null,
+                    auth = null,
+                    force = true,
+                )
+            }
         }
     }
 
     fun onNewUnifiedPushEndpoint(endpointUrl: String, p256dh: String, auth: String) {
-        pendingUpEndpoint = Triple(endpointUrl, p256dh, auth)
-        val account = lastAccountForTokenRefresh ?: return
-        if (account.authMode == AuthMode.DEMO || account.sessionToken.isBlank()) return
+        val opGen = generation.get()
         scope.launch {
-            registerIfNeeded(
-                account = account,
-                sessionTokenHash = RingProtocol.sha256Hex(account.sessionToken),
-                transport = RingProtocol.TRANSPORT_UNIFIEDPUSH,
-                token = endpointUrl,
-                p256dh = p256dh,
-                auth = auth,
-                force = true,
-            )
+            opMutex.withLock {
+                if (generation.get() != opGen) return@withLock
+                pendingUpEndpoint = Triple(endpointUrl, p256dh, auth)
+                val account = lastAccountForTokenRefresh ?: return@withLock
+                if (account.authMode == AuthMode.DEMO || account.sessionToken.isBlank()) return@withLock
+                registerIfNeeded(
+                    account = account,
+                    sessionTokenHash = RingProtocol.sha256Hex(account.sessionToken),
+                    transport = RingProtocol.TRANSPORT_UNIFIEDPUSH,
+                    token = endpointUrl,
+                    p256dh = p256dh,
+                    auth = auth,
+                    force = true,
+                )
+            }
         }
     }
 
     /** Sign-out and Tier 1/2 teardown (§4.2, §5.1): deletes server target, unregisters provider, clears cache. */
     fun unregisterAndClear(account: StoredAccount?, unregisterProvider: Boolean) {
+        generation.incrementAndGet()
         lastAccountForTokenRefresh = null
+        if (unregisterProvider) {
+            pendingUpEndpoint = null
+        }
         clearLocalRegistrationCache()
         scope.launch {
-            if (account != null && account.authMode != AuthMode.DEMO && account.sessionToken.isNotBlank()) {
-                runCatching { ringApi.deleteNativePush(account.origin, account.sessionToken, account.pin) }
-            }
-            if (unregisterProvider) {
-                if (channelPush.hasFirebase) {
-                    channelPush.deleteFcmToken(context)
+            opMutex.withLock {
+                if (account != null && account.authMode != AuthMode.DEMO && account.sessionToken.isNotBlank()) {
+                    runCatching { ringApi.deleteNativePush(account.origin, account.sessionToken, account.pin) }
                 }
-                runCatching { UnifiedPush.unregister(context) }
-                pendingUpEndpoint = null
+                if (unregisterProvider) {
+                    if (channelPush.hasFirebase) {
+                        channelPush.deleteFcmToken(context)
+                    }
+                    runCatching { UnifiedPush.unregister(context) }
+                }
             }
         }
     }

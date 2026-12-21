@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity() {
     private var notificationPermissionRequested = false
     private var inPictureInPicture by mutableStateOf(false)
     private var showCallScreen by mutableStateOf(true)
+    private var pendingOpenRoomId by mutableStateOf<String?>(null)
     private var pendingCallLaunch: PendingCallLaunch? = null
     private var pendingEnableVideo = false
 
@@ -267,6 +268,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val app = application as KyMessagesApp
+        consumeOpenRoomExtra(intent)
         pendingCallLaunch?.ringId?.let { restoredRingId ->
             if (!app.ringController.isRingAnswerStillCurrent(restoredRingId)) {
                 pendingCallLaunch = null
@@ -692,6 +694,14 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        LaunchedEffect(chatEngine, pendingOpenRoomId) {
+                            val openRoom = pendingOpenRoomId ?: return@LaunchedEffect
+                            pendingOpenRoomId = null
+                            destination = TopDestination.CHATS
+                            selectedRoomId = openRoom
+                            showSettings = false
+                        }
+
                         LaunchedEffect(callError) {
                             val err = callError ?: return@LaunchedEffect
                             Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
@@ -1007,6 +1017,21 @@ class MainActivity : ComponentActivity() {
                 .build()
             enterPictureInPictureMode(params)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeOpenRoomExtra(intent)
+    }
+
+    private fun consumeOpenRoomExtra(incoming: Intent?) {
+        val roomId = incoming
+            ?.getStringExtra(org.kysecurity.messages.ring.RingNotificationManager.EXTRA_OPEN_ROOM_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: return
+        incoming.removeExtra(org.kysecurity.messages.ring.RingNotificationManager.EXTRA_OPEN_ROOM_ID)
+        pendingOpenRoomId = roomId
     }
 
     private fun requestStartCall(roomId: String, video: Boolean, ringId: String? = null) {

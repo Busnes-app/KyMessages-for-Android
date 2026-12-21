@@ -242,6 +242,9 @@ class RingControllerTest {
             ownerId = "proc-2",
         )
         proc2.onStart()
+        // onStart() dispatches SQLite/Keystore purge off the calling thread onto workDispatcher.
+        assertTrue(platform2.stoppedRings.isEmpty())
+        advanceUntilIdle()
         // Mid-ring slot from proc-1 is compensated (stopped) and marked ENDED; NEVER rings again!
         assertEquals(listOf("ring-dead-proc"), platform2.stoppedRings)
         assertEquals(RingSlotState.ENDED, store.getSlot("ring-dead-proc")?.state)
