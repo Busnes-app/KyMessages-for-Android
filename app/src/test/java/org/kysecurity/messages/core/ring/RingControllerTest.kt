@@ -1386,6 +1386,7 @@ class RingControllerTest {
 
         assertTrue(coordinator.onRingStarted(ring1, "h1"))
         assertNotNull(coordinator.resolveForegroundDelivery(lastGen, "h1"))
+        coordinator.markForegroundStartHandled(lastGen)
         assertEquals(1, fgStarts)
         assertEquals(1001, fgNotifId)
         assertEquals(mapOf(1001 to "h1"), visibleNotifications)
@@ -1447,6 +1448,7 @@ class RingControllerTest {
 
         assertTrue(coordinator.onRingStarted(ring1, "h1"))
         assertNotNull(coordinator.resolveForegroundDelivery(lastGen, "h1"))
+        coordinator.markForegroundStartHandled(lastGen)
         assertTrue(coordinator.onRingStarted(ring2, "h2"))
         coordinator.onRingRefreshed(ring2, "h2-rotated")
         assertEquals(mapOf(2001 to "h1", 2002 to "h2-rotated"), visibleNotifications)
@@ -1454,6 +1456,7 @@ class RingControllerTest {
         // Ending foreground ring1 promotes ring2 silently with its latest rotated handle.
         coordinator.onRingStopped("ring-1", 2001)
         assertNotNull(coordinator.resolveForegroundDelivery(lastGen, "h2-rotated"))
+        coordinator.markForegroundStartHandled(lastGen)
         assertEquals(0, fgStops)
         assertEquals(2002, fgNotifId)
         assertEquals("ring-2", coordinator.foregroundRingIdOrNull())
@@ -1505,6 +1508,7 @@ class RingControllerTest {
         allowFg = true
         assertTrue(coordinator.onRingStarted(ring2, "h2"))
         assertNotNull(coordinator.resolveForegroundDelivery(lastGen, "h2"))
+        coordinator.markForegroundStartHandled(lastGen)
         assertEquals("ring-2", coordinator.foregroundRingIdOrNull())
         assertEquals(mapOf(3001 to "h1", 3002 to "h2"), visibleNotifications)
 
@@ -1557,6 +1561,7 @@ class RingControllerTest {
             val ring1 = ActiveRingRecord("ring-1", "room-1", "u1", "Alice", false, false, 60_000L, 4001, 100, id, 1L)
             assertTrue(coordinator.onRingStarted(ring1, "h1"))
             assertNotNull(coordinator.resolveForegroundDelivery(lastGen, "h1"))
+            coordinator.markForegroundStartHandled(lastGen)
 
             val refreshThread = Thread { coordinator.onRingRefreshed(ring1, "h1-rotated") }
             val stopStarted = java.util.concurrent.CountDownLatch(1)
@@ -1616,6 +1621,7 @@ class RingControllerTest {
             val ring1 = ActiveRingRecord("ring-1", "room-1", "u1", "Alice", false, false, 60_000L, 4002, 100, id, 1L)
             assertTrue(coordinator.onRingStarted(ring1, "h1"))
             assertNotNull(coordinator.resolveForegroundDelivery(lastGen, "h1"))
+            coordinator.markForegroundStartHandled(lastGen)
 
             val stopThread = Thread { coordinator.onRingStopped("ring-1", 4002) }
             val refreshStarted = java.util.concurrent.CountDownLatch(1)
@@ -1659,6 +1665,7 @@ class RingControllerTest {
                 visibleNotifications[record.notificationId] = handle
                 // Synchronous delivery model: mark generation delivered once start completes.
                 coordinator.resolveForegroundDelivery(gen, handle)
+                coordinator.markForegroundStartHandled(gen)
                 true
             },
             postNotification = { record, handle, _ ->
@@ -1725,6 +1732,7 @@ class RingControllerTest {
                     serviceRunning.set(true)
                     visibleNotifications[record.notificationId] = handle
                     coordinator.resolveForegroundDelivery(gen, handle)
+                    coordinator.markForegroundStartHandled(gen)
                     true
                 },
                 postNotification = { record, handle, onlyAlertOnce ->
@@ -1822,6 +1830,7 @@ class RingControllerTest {
                     serviceRunning.set(true)
                     visibleNotifications[record.notificationId] = handle
                     coordinator.resolveForegroundDelivery(gen, handle)
+                    coordinator.markForegroundStartHandled(gen)
                     true
                 },
                 postNotification = { record, handle, _ ->
@@ -2254,6 +2263,7 @@ class RingControllerTest {
         assertTrue(coordinator.onRingStarted(ring2, "h-p2"))
         val (_, gen2, handle2) = queuedStarts.last()
         assertNotNull(coordinator.resolveForegroundDelivery(gen2, handle2))
+        coordinator.markForegroundStartHandled(gen2)
         assertFalse(coordinator.hasPendingStartDelivery())
 
         coordinator.onRingStopped("ring-p2", 6202)
@@ -2341,6 +2351,117 @@ class RingControllerTest {
         assertTrue(4199 in cancelled, "neutral placeholder 4199 must be cancelled when live ring takes over")
         assertTrue(stoppedStartIds.isEmpty())
         assertFalse(coordinator.hasPendingStartDelivery())
+    }
+
+    @Test
+    fun `onRingStopped invoked inside startForegroundLive suppresses stopService and post-check stops cleanly`() {
+        val queuedStarts = mutableListOf<Triple<Int, Long, String>>()
+        var stopServiceCalls = 0
+        val coordinator = RingNotificationCoordinator(
+            startForeground = { record, handle, gen, _, _ ->
+                queuedStarts += Triple(record.notificationId, gen, handle)
+                true
+            },
+            postNotification = { _, _, _ -> true },
+            cancelNotification = { _, _ -> },
+            stopForeground = { stopServiceCalls++ },
+        )
+        val id = SessionIdentity("https://chat.krotri.app", "tok-stop-in-live")
+        val ring1 = ActiveRingRecord("ring-in-live", "room-1", "u1", "Alice", false, false, 60_000L, 6401, 100, id, 1L)
+
+        assertTrue(coordinator.onRingStarted(ring1, "h-in-live"))
+        val (_, gen1, handle1) = queuedStarts.single()
+
+        var stopFgRemoveCalls = 0
+        val cancelledIds = mutableListOf<Int>()
+        val stoppedStartIds = mutableListOf<Int>()
+        val actions = object : RingForegroundServiceLogic.ServiceActions {
+            override var currentForegroundNotificationId: Int = 0
+            override fun startForegroundLive(notificationId: Int, delivery: RingNotificationCoordinator.ForegroundDelivery) {
+                // Ring ends while startForeground() is executing (after resolveForegroundDelivery).
+                coordinator.onRingStopped("ring-in-live", 6401)
+            }
+            override fun startForegroundNeutralPlaceholder() = Unit
+            override fun stopForegroundRemove() { stopFgRemoveCalls++ }
+            override fun cancelNotification(notificationId: Int) { cancelledIds += notificationId }
+            override fun stopSelfForStart(startId: Int) { stoppedStartIds += startId }
+        }
+
+        RingForegroundServiceLogic.handleStartCommand(
+            coordinator = coordinator,
+            generation = gen1,
+            localHandle = handle1,
+            hasIntentNotification = true,
+            startId = 61,
+            stalePlaceholderNotificationId = 4199,
+            actions = actions,
+        )
+
+        assertEquals(0, stopServiceCalls, "stopService must not run while startForegroundLive is in progress")
+        assertEquals(1, stopFgRemoveCalls)
+        assertEquals(listOf(6401), cancelledIds)
+        assertEquals(listOf(61), stoppedStartIds)
+        assertEquals(0, actions.currentForegroundNotificationId)
+        assertFalse(coordinator.hasPendingStartDelivery())
+        assertNull(coordinator.foregroundRingIdOrNull())
+    }
+
+    @Test
+    fun `onRingStopped invoked inside startForegroundNeutralPlaceholder suppresses stopService and stops cleanly`() {
+        val queuedStarts = mutableListOf<Triple<Int, Long, String>>()
+        var stopServiceCalls = 0
+        val coordinator = RingNotificationCoordinator(
+            startForeground = { record, handle, gen, _, _ ->
+                queuedStarts += Triple(record.notificationId, gen, handle)
+                true
+            },
+            postNotification = { _, _, _ -> true },
+            cancelNotification = { _, _ -> },
+            stopForeground = { stopServiceCalls++ },
+        )
+        val id = SessionIdentity("https://chat.krotri.app", "tok-stop-in-placeholder")
+        val ring1 = ActiveRingRecord("ring-ph-1", "room-1", "u1", "Alice", false, false, 60_000L, 6501, 100, id, 1L)
+
+        // Single active foreground generation (gen 1), delivered without a notification payload
+        // so the service takes the neutral placeholder path while gen 1 is still the latest
+        // issued generation.
+        assertTrue(coordinator.onRingStarted(ring1, "h-ph-1"))
+        val (_, gen1, handle1) = queuedStarts.single()
+
+        var stopFgRemoveCalls = 0
+        val cancelledIds = mutableListOf<Int>()
+        val stoppedStartIds = mutableListOf<Int>()
+        val actions = object : RingForegroundServiceLogic.ServiceActions {
+            override var currentForegroundNotificationId: Int = 0
+            override fun startForegroundLive(notificationId: Int, delivery: RingNotificationCoordinator.ForegroundDelivery) {
+                error("missing intent notification must take neutral placeholder path")
+            }
+            override fun startForegroundNeutralPlaceholder() {
+                // Ring 1 ends while gen 1's neutral placeholder startForeground() is executing.
+                coordinator.onRingStopped("ring-ph-1", 6501)
+            }
+            override fun stopForegroundRemove() { stopFgRemoveCalls++ }
+            override fun cancelNotification(notificationId: Int) { cancelledIds += notificationId }
+            override fun stopSelfForStart(startId: Int) { stoppedStartIds += startId }
+        }
+
+        RingForegroundServiceLogic.handleStartCommand(
+            coordinator = coordinator,
+            generation = gen1,
+            localHandle = handle1,
+            hasIntentNotification = false,
+            startId = 71,
+            stalePlaceholderNotificationId = 4199,
+            actions = actions,
+        )
+
+        assertEquals(0, stopServiceCalls, "stopService must not run while placeholder startForeground is in progress")
+        assertEquals(1, stopFgRemoveCalls)
+        assertTrue(4199 in cancelledIds)
+        assertEquals(listOf(71), stoppedStartIds)
+        assertEquals(0, actions.currentForegroundNotificationId)
+        assertFalse(coordinator.hasPendingStartDelivery())
+        assertNull(coordinator.foregroundRingIdOrNull())
     }
 
     private open class FakePlatformPort : RingPlatformPort {
