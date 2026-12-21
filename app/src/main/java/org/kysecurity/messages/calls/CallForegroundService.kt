@@ -293,7 +293,7 @@ class CallForegroundService : Service() {
             .setContentText(getString(R.string.call_foreground_notification))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setContentIntent(pending)
             .build()
