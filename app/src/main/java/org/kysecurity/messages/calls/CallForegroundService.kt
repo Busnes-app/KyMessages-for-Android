@@ -18,37 +18,234 @@ import org.kysecurity.messages.MainActivity
 import org.kysecurity.messages.R
 
 /**
+ * Coordinates `CallForegroundService` start/stop requests with pending delivery tracking.
+ *
+ * Because `Context.startForegroundService()` delivers `onStartCommand()` asynchronously, calling
+ * `Context.stopService()` before the service has completed `Service.startForeground()` causes
+ * Android to kill the process with `ForegroundServiceDidNotStartInTimeException`. This controller
+ * suppresses `stopService()` whenever a start generation has not yet completed its
+ * `startForeground()` attempt; the queued delivery then observes that the generation is no longer
+ * active, satisfies Android's foreground-service contract, and stops itself cleanly.
+ */
+internal class CallForegroundServiceController {
+    private val lock = Any()
+    private var activeGeneration: Long = 0L
+    private var lastIssuedGeneration: Long = 0L
+    private var lastHandledGeneration: Long = 0L
+
+    fun requestStart(
+        cameraActive: Boolean,
+        dispatchStart: (generation: Long, cameraActive: Boolean) -> Boolean,
+    ): Boolean = synchronized(lock) {
+        val prevIssued = lastIssuedGeneration
+        val prevActive = activeGeneration
+        val gen = prevIssued + 1L
+        lastIssuedGeneration = gen
+        activeGeneration = gen
+        val started = runCatching { dispatchStart(gen, cameraActive) }.getOrDefault(false)
+        if (!started) {
+            lastIssuedGeneration = prevIssued
+            activeGeneration = prevActive
+        }
+        started
+    }
+
+    fun requestStop(dispatchStop: () -> Unit) = synchronized(lock) {
+        activeGeneration = 0L
+        if (!hasPendingStartDeliveryLocked()) {
+            runCatching { dispatchStop() }
+        }
+    }
+
+    fun isGenerationCurrent(generation: Long): Boolean = synchronized(lock) {
+        generation > 0L && activeGeneration == generation
+    }
+
+    fun hasActiveCall(): Boolean = synchronized(lock) {
+        activeGeneration != 0L
+    }
+
+    fun hasPendingStartDelivery(): Boolean = synchronized(lock) {
+        hasPendingStartDeliveryLocked()
+    }
+
+    /**
+     * Marks [generation] as having completed its `Service.startForeground()` attempt (live,
+     * fallback, or thrown). Callers must invoke this ONLY after `startForeground()` returns.
+     */
+    fun markGenerationHandled(generation: Long) = synchronized(lock) {
+        if (generation > lastHandledGeneration && generation <= lastIssuedGeneration) {
+            lastHandledGeneration = generation
+        }
+    }
+
+    fun onStartFailed(generation: Long) = synchronized(lock) {
+        if (activeGeneration == generation) {
+            activeGeneration = 0L
+        }
+    }
+
+    fun onServiceDestroyed() = synchronized(lock) {
+        if (!hasPendingStartDeliveryLocked()) {
+            activeGeneration = 0L
+        }
+    }
+
+    private fun hasPendingStartDeliveryLocked(): Boolean =
+        lastHandledGeneration < lastIssuedGeneration
+}
+
+/**
+ * Pure-Kotlin state machine for `CallForegroundService.onStartCommand` so pending stops,
+ * permission revocations, `SecurityException` fallbacks, and process restarts can be verified
+ * directly in JVM unit tests as well as on Android.
+ */
+internal object CallForegroundServiceLogic {
+    interface ServiceActions {
+        var isForeground: Boolean
+        fun computeForegroundType(cameraActive: Boolean): Int
+        fun startForegroundWithType(fgsType: Int)
+        fun startForegroundFallback()
+        fun stopForegroundRemove()
+        fun stopSelfForStart(startId: Int)
+    }
+
+    fun handleStartCommand(
+        controller: CallForegroundServiceController,
+        generation: Long,
+        cameraActive: Boolean,
+        isStopAction: Boolean,
+        startId: Int,
+        actions: ServiceActions,
+    ) {
+        val isActive = !isStopAction && controller.isGenerationCurrent(generation)
+        if (!isActive) {
+            if (!actions.isForeground) {
+                if (runCatching { actions.startForegroundFallback() }.isSuccess) {
+                    actions.isForeground = true
+                }
+            }
+            controller.markGenerationHandled(generation)
+            if (!controller.hasActiveCall()) {
+                runCatching { actions.stopForegroundRemove() }
+                actions.isForeground = false
+                actions.stopSelfForStart(startId)
+            }
+            return
+        }
+
+        val fgsType = actions.computeForegroundType(cameraActive)
+        val liveStarted = if (fgsType != 0) {
+            try {
+                actions.startForegroundWithType(fgsType)
+                true
+            } catch (_: SecurityException) {
+                false
+            } catch (_: RuntimeException) {
+                false
+            }
+        } else {
+            false
+        }
+
+        if (!liveStarted) {
+            if (!actions.isForeground) {
+                if (runCatching { actions.startForegroundFallback() }.isSuccess) {
+                    actions.isForeground = true
+                }
+            }
+            controller.markGenerationHandled(generation)
+            controller.onStartFailed(generation)
+            if (!controller.hasActiveCall()) {
+                runCatching { actions.stopForegroundRemove() }
+                actions.isForeground = false
+                actions.stopSelfForStart(startId)
+            }
+            return
+        }
+
+        actions.isForeground = true
+        controller.markGenerationHandled(generation)
+
+        // Re-check after startForeground() returns in case stop() raced while it was executing.
+        if (!controller.isGenerationCurrent(generation)) {
+            if (!controller.hasActiveCall()) {
+                runCatching { actions.stopForegroundRemove() }
+                actions.isForeground = false
+                actions.stopSelfForStart(startId)
+            }
+        }
+    }
+}
+
+/**
  * Unexported foreground service keeping audio/video capture alive while a call is active.
  * Displays strictly zero-sensitive notification text (`VISIBILITY_PRIVATE`, no room or caller
  * names, no message content).
  */
 class CallForegroundService : Service() {
 
+    private var isForegroundActive: Boolean = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        val isStopAction = intent?.action == ACTION_STOP
+        val generation = intent?.getLongExtra(EXTRA_GENERATION, 0L) ?: 0L
         val includeCamera = intent?.getBooleanExtra(EXTRA_CAMERA_ACTIVE, false) == true
         ensureChannel()
         val notification = buildNotification()
-        val fgsType = computeForegroundType(includeCamera)
-        try {
-            if (fgsType != 0) {
+
+        val actions = object : CallForegroundServiceLogic.ServiceActions {
+            override var isForeground: Boolean
+                get() = isForegroundActive
+                set(value) {
+                    isForegroundActive = value
+                }
+
+            override fun computeForegroundType(cameraActive: Boolean): Int =
+                this@CallForegroundService.computeForegroundType(cameraActive)
+
+            override fun startForegroundWithType(fgsType: Int) {
                 startForeground(NOTIFICATION_ID, notification, fgsType)
-            } else {
-                // Cannot legally start a microphone/camera FGS without runtime permission yet; stop cleanly.
-                stopSelf()
-                return START_NOT_STICKY
             }
-        } catch (_: SecurityException) {
-            stopSelf()
-            return START_NOT_STICKY
+
+            override fun startForegroundFallback() {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE,
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            }
+
+            override fun stopForegroundRemove() {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+
+            override fun stopSelfForStart(startId: Int) {
+                stopSelf(startId)
+            }
         }
+
+        CallForegroundServiceLogic.handleStartCommand(
+            controller = controller,
+            generation = generation,
+            cameraActive = includeCamera,
+            isStopAction = isStopAction,
+            startId = startId,
+            actions = actions,
+        )
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        isForegroundActive = false
+        controller.onServiceDestroyed()
+        super.onDestroy()
     }
 
     private fun computeForegroundType(includeCamera: Boolean): Int {
@@ -96,7 +293,7 @@ class CallForegroundService : Service() {
             .setContentText(getString(R.string.call_foreground_notification))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setContentIntent(pending)
             .build()
@@ -108,6 +305,9 @@ class CallForegroundService : Service() {
         private const val ACTION_START = "org.kysecurity.messages.calls.START"
         private const val ACTION_STOP = "org.kysecurity.messages.calls.STOP"
         private const val EXTRA_CAMERA_ACTIVE = "camera_active"
+        private const val EXTRA_GENERATION = "generation"
+
+        private val controller = CallForegroundServiceController()
 
         fun start(context: Context, cameraActive: Boolean) {
             val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -115,24 +315,30 @@ class CallForegroundService : Service() {
             val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
             if (!hasMic && !(cameraActive && hasCam)) return
-            val intent = Intent(context, CallForegroundService::class.java).apply {
-                action = ACTION_START
-                putExtra(EXTRA_CAMERA_ACTIVE, cameraActive)
-            }
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
+            controller.requestStart(cameraActive) { generation, cam ->
+                val intent = Intent(context, CallForegroundService::class.java).apply {
+                    action = ACTION_START
+                    putExtra(EXTRA_CAMERA_ACTIVE, cam)
+                    putExtra(EXTRA_GENERATION, generation)
                 }
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(intent)
+                    } else {
+                        context.startService(intent)
+                    }
+                    true
+                }.getOrDefault(false)
             }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, CallForegroundService::class.java).apply {
-                action = ACTION_STOP
+            controller.requestStop {
+                val intent = Intent(context, CallForegroundService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                runCatching { context.stopService(intent) }
             }
-            runCatching { context.stopService(intent) }
         }
     }
 }
