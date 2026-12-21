@@ -240,7 +240,7 @@ class HttpRingApiClient(
         } catch (_: DeniedOriginException) {
             return RingClaimResult.DeniedOrigin
         } catch (e: AuthApiException) {
-            return classifyClaimHttpFailure(e.statusCode, e.message)
+            return classifyClaimHttpFailure(e.statusCode, e.errorCode)
         } catch (_: Exception) {
             return RingClaimResult.TransientError(0)
         }
@@ -272,7 +272,7 @@ class HttpRingApiClient(
             return RingDeclineResult.DeniedOrigin
         } catch (e: AuthApiException) {
             return when (e.statusCode) {
-                401 -> RingDeclineResult.Unauthorized(401, null)
+                401 -> RingDeclineResult.Unauthorized(401, e.errorCode)
                 429, in 500..599 -> RingDeclineResult.TransientError(e.statusCode)
                 else -> RingDeclineResult.PermanentFailure(e.statusCode)
             }
@@ -327,8 +327,8 @@ class HttpRingApiClient(
         return RingClaimResult.FinalState(kind = kind, ringId = ringId, state = state)
     }
 
-    private fun classifyClaimHttpFailure(statusCode: Int, message: String?): RingClaimResult = when (statusCode) {
-        401 -> RingClaimResult.Unauthorized(401, message)
+    private fun classifyClaimHttpFailure(statusCode: Int, errorCode: String?): RingClaimResult = when (statusCode) {
+        401 -> RingClaimResult.Unauthorized(401, errorCode)
         404 -> RingClaimResult.NotFound
         429, in 500..599 -> RingClaimResult.TransientError(statusCode)
         else -> RingClaimResult.TransientError(statusCode)

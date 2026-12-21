@@ -131,7 +131,12 @@ class MainActivity : ComponentActivity() {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (!micGranted) {
                 pendingRingId?.let { rid ->
-                    (application as? KyMessagesApp)?.ringController?.finishAnsweredOrEndedRing(rid)
+                    val controller = (application as? KyMessagesApp)?.ringController
+                    // Send a durable decline so the caller and other devices do not keep ringing
+                    // until expiry; fall back to local teardown if the ring is no longer active.
+                    if (controller != null && !controller.onDeclineByRingId(rid)) {
+                        controller.finishAnsweredOrEndedRing(rid)
+                    }
                 }
                 Toast.makeText(this, getString(R.string.call_permission_mic_required), Toast.LENGTH_LONG).show()
                 return

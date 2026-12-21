@@ -778,6 +778,38 @@ class RingControllerTest {
     }
 
     @Test
+    fun `HttpRingApiClient preserves error code on 401 for claimWake and declineRing`() {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            val body = """{"code":"session_expired","error":"session expired"}""".toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(401, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val origin = "http://127.0.0.1:${server.address.port}"
+            val api = HttpRingApiClient(
+                org.kysecurity.messages.core.AuthApi(
+                    tls = org.kysecurity.messages.core.Tls { _, _ -> },
+                    allowLoopbackHttp = true,
+                ),
+            )
+            assertEquals(
+                RingClaimResult.Unauthorized(401, "session_expired"),
+                api.claimWake(origin, "tok-expired", validWake1),
+            )
+            assertEquals(
+                RingDeclineResult.Unauthorized(401, "session_expired"),
+                api.declineRing(origin, "tok-expired", "ring-1"),
+            )
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun `final-state missed-call posting is fenced against concurrent sign-out teardown`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val clock = AtomicLong(10_000L)
