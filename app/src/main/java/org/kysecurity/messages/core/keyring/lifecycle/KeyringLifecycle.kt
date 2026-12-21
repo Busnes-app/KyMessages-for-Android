@@ -879,10 +879,12 @@ class KeyringLifecycle(
         ringSnapshot = session to epoch
         closeFence()
         clearFlow()
-        // Spec §5.4: EVERY epoch bump stops ringing synchronously BEFORE bump completes.
-        // Run after closeFence/clearFlow and isolate with runCatching so a storage or platform
-        // error in the hook can never abort bump or leave fence/flow/state half-applied.
-        runCatching { onEpochBump?.invoke(bumpedIdentity) }
+        // Spec §5.4: EVERY hosted epoch bump stops ringing synchronously BEFORE bump completes.
+        // Only invoke when a hosted identity existed; passing null would mean "all identities"
+        // in RingController.onEpochBump and tear down an unrelated ordinary/self-hosted session.
+        if (bumpedIdentity != null) {
+            runCatching { onEpochBump?.invoke(bumpedIdentity) }
+        }
         val reason = settle ?: return
         if (!_state.value.inProgress()) return
         val origin = lastOrigin()?.let { KeyringOriginPolicy.normalizeOrigin(it) }

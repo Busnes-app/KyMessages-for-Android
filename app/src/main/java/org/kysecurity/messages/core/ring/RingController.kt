@@ -695,12 +695,16 @@ class RingController(
         if (!store.hasPendingDeclines()) {
             platform.cancelPendingDeclineJob()
         }
-        val alreadyJoinedMedia = synchronized(lock) {
-            finalState.ringId in answeredMediaActiveRingIds
+        val preserveLocalAnswer = synchronized(lock) {
+            finalState.ringId in answeredMediaActiveRingIds ||
+                (
+                    finalState.state == "answered" &&
+                        (pendingAnswer?.ringId == finalState.ringId || finalState.ringId in answeredRoomByRingId)
+                )
         }
-        if (alreadyJoinedMedia) {
-            // Media call has already joined: preserve answeredRoomByRingId and Telecom until
-            // onAnsweredCallEnded runs so headset/car hang-up stays wired to leaveCallIfInRoom.
+        if (preserveLocalAnswer) {
+            // This device is already joining or has joined the call: preserve pendingAnswer,
+            // answeredRoomByRingId, and Telecom until onAnsweredCallEnded / local cancel runs.
             store.markSlotEnded(finalState.ringId, locallyDeclined = false, nowMs = now)
             store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_STOPPED, now)
             return

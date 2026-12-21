@@ -672,6 +672,112 @@ class RingControllerTest {
     }
 
     @Test
+    fun `answered ring_end arriving while local answer is in flight preserves pendingAnswer and Telecom`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-ans-inflight")
+
+        val wakePort = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = when (wakeId) {
+                validWake1 -> RingClaimResult.LiveRing("ring-ans-1", "room-42", "u2", "Bob", false, clock.get() + 45_000L, false)
+                else -> RingClaimResult.FinalState("ring_end", "ring-ans-1", "answered")
+            }
+
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) { _, _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        val handle = platform.startedRings.single().second
+
+        // User taps Answer (pendingAnswer + answeredRoomByRingId set), BEFORE media joins.
+        assertNotNull(controller.onAnswerByHandle(handle))
+        assertTrue(controller.isRingAnswerStillCurrent("ring-ans-1"))
+
+        // Server sends ring_end state="answered" while MainActivity/permission/CallManager join is in flight.
+        controller.onWakeReceived(validWake2)
+        advanceTimeBy(100L)
+
+        // Local answer state & Telecom MUST stay intact so CallManager finishes joining.
+        assertTrue(controller.isRingAnswerStillCurrent("ring-ans-1"))
+        assertEquals("room-42", controller.roomIdForRingOrAnswer("ring-ans-1"))
+        assertTrue(platform.disconnectedTelecom.isEmpty())
+        assertTrue(platform.stoppedRings.isEmpty())
+        assertNotNull(controller.consumePendingAnswerIfStillCurrent())
+    }
+
+    @Test
+    fun `hosted lifecycle bump with no hosted identity does not tear down unrelated ordinary session rings`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val platform = FakePlatformPort()
+        val ordinaryIdentity = SessionIdentity("https://selfhosted.example", "tok-ordinary-1")
+        var hookInvocations = 0
+
+        val wakePort = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-ord-1", "room-ord", "u3", "Carol", false, clock.get() + 45_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+
+        val controller = RingController(
+            store = store,
+            sealer = sealer,
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(ordinaryIdentity, 1L, null, false, wakePort) { _, _, _ -> } },
+            currentSessionAndEpoch = { ordinaryIdentity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+
+        // Hosted lifecycle has NEVER held a hosted session (restored = null).
+        val lifecycle = KeyringLifecycle(
+            server = FakeServer(),
+            vault = FakeVault(),
+            app = FakeApp(),
+            restored = null,
+            scope = CoroutineScope(dispatcher),
+            actorDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+            callbackHosts = setOf("chat.example.test"),
+            onEpochBump = { id ->
+                hookInvocations++
+                if (id != null) controller.onEpochBump(id)
+            },
+        )
+
+        controller.onWakeReceived(validWake1)
+        advanceTimeBy(100L)
+        assertTrue(controller.hasActiveRings())
+
+        // Trigger a hosted lifecycle bump while no hosted identity exists (e.g. policy change / reset).
+        lifecycle.changeDeviceLockPolicy {}
+        advanceTimeBy(100L)
+
+        assertEquals(0, hookInvocations, "bump() with no hosted identity must not invoke onEpochBump")
+        assertTrue(controller.hasActiveRings(), "ordinary session active ring must remain untouched")
+        assertTrue(platform.stoppedRings.isEmpty())
+    }
+
+    @Test
     fun `final-state missed-call posting is fenced against concurrent sign-out teardown`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val clock = AtomicLong(10_000L)

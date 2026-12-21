@@ -660,9 +660,11 @@ class KyMessagesApp : Application() {
             port = port,
             onUnauthorized = { status, _, _ ->
                 if (status == 401) {
+                    // Invariant 6: a mid-session 401 does not sign out ordinary/self-hosted sessions.
+                    // Stop any active ring for this identity fail-closed without unregistering
+                    // FCM/UnifiedPush (full push teardown runs on clearSession).
                     ordinaryRingEpoch.incrementAndGet()
-                    ringController.onEpochBump(identity, wipeAllStorage = true)
-                    nativePushRegistrar.unregisterAndClear(stored, unregisterProvider = true)
+                    ringController.onEpochBump(identity, wipeAllStorage = false)
                 }
             },
         )
@@ -686,7 +688,7 @@ class KyMessagesApp : Application() {
             callbackHosts = callbackHosts,
             sessionPaths = SESSION_PATHS,
             onEpochBump = { identity ->
-                if (::ringController.isInitialized) {
+                if (identity != null && ::ringController.isInitialized) {
                     ringController.onEpochBump(identity)
                 }
             },
