@@ -98,7 +98,7 @@
             android:name=".calls.CallForegroundService"
             android:directBootAware="false"
             android:exported="false"
-            android:foregroundServiceType="phoneCall|microphone|camera" />
+            android:foregroundServiceType="phoneCall|microphone|camera|shortService" />
 
         <activity
             android:name=".ring.RingActivity"
