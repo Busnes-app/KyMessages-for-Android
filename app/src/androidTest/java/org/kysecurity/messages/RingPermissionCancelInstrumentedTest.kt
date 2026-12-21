@@ -41,15 +41,27 @@ class RingPermissionCancelInstrumentedTest {
             app.ringController.onAnsweredCallEnded(ringId)
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
-            // Granting microphone permission afterward must not join or start any call.
+            // Granting microphone permission afterward must not join or start any call, and while
+            // the dialog is still open the slot stays occupied (marked cancelled) so a competing
+            // ring cannot claim it until the callback arrives.
             scenario.onActivity { activity ->
-                assertFalse(
-                    "pendingCallLaunch must be invalidated as soon as the ring ends",
+                assertTrue(
+                    "slot must stay occupied until the open permission dialog returns",
                     activity.hasPendingCallLaunchForTest(),
                 )
-                // Also exercise the synchronous currency guard even if a stale pending launch remained.
-                activity.setPendingCallLaunchForTest(roomId = roomId, video = false, ringId = ringId)
+                assertTrue(
+                    "pendingCallLaunch must be marked cancelled as soon as the ring ends",
+                    activity.isPendingCallLaunchCancelledForTest(),
+                )
+                assertFalse(
+                    "competing ring must not acquire slot before cancelled dialog returns",
+                    activity.tryAcquireCallPermissionForTest(roomId = "room-competing", video = false, ringId = "ring-competing"),
+                )
                 activity.handleCallPermissionsResult(mapOf(Manifest.permission.RECORD_AUDIO to true))
+                assertFalse(
+                    "slot must be released once the cancelled dialog callback returns",
+                    activity.hasPendingCallLaunchForTest(),
+                )
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 

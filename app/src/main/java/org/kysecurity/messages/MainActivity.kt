@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity() {
     private var showCallScreen by mutableStateOf(true)
     private var pendingOpenRoomId by mutableStateOf<String?>(null)
     private val callPermissionSlot = org.kysecurity.messages.core.ring.CallPermissionSlot()
+    private var permissionPromptClosedSeq by mutableIntStateOf(0)
     private var pendingEnableVideo = false
 
     private fun isRingAnswerCurrent(ringId: String): Boolean =
@@ -113,6 +114,7 @@ class MainActivity : ComponentActivity() {
 
     internal fun handleCallPermissionsResult(results: Map<String, Boolean>) {
         val pending = callPermissionSlot.consumeForResult(::isRingAnswerCurrent)
+        permissionPromptClosedSeq++
         val enableVideoAfterGrant = pendingEnableVideo
         pendingEnableVideo = false
 
@@ -175,10 +177,11 @@ class MainActivity : ComponentActivity() {
                 video = video,
                 ringId = ringId,
             ),
-            ::isRingAnswerCurrent,
         )
 
     internal fun hasPendingCallLaunchForTest(): Boolean = callPermissionSlot.current != null
+
+    internal fun isPendingCallLaunchCancelledForTest(): Boolean = callPermissionSlot.current?.cancelled == true
 
     internal fun pendingCallLaunchRingIdForTest(): String? = callPermissionSlot.current?.ringId
 
@@ -247,6 +250,7 @@ class MainActivity : ComponentActivity() {
             outState.putString(STATE_PENDING_CALL_ROOM, launch.roomId)
             outState.putBoolean(STATE_PENDING_CALL_VIDEO, launch.video)
             launch.ringId?.let { outState.putString(STATE_PENDING_CALL_RING_ID, it) }
+            outState.putBoolean(STATE_PENDING_CALL_CANCELLED, launch.cancelled)
         }
         outState.putBoolean(STATE_PENDING_ENABLE_VIDEO, pendingEnableVideo)
     }
@@ -277,6 +281,7 @@ class MainActivity : ComponentActivity() {
                         roomId = callRoom,
                         video = state.getBoolean(STATE_PENDING_CALL_VIDEO, false),
                         ringId = state.getString(STATE_PENDING_CALL_RING_ID),
+                        cancelled = state.getBoolean(STATE_PENDING_CALL_CANCELLED, false),
                     ),
                     ::isRingAnswerCurrent,
                 )
@@ -288,7 +293,7 @@ class MainActivity : ComponentActivity() {
         consumeOpenRoomExtra(intent)
         lifecycleScope.launch {
             app.ringController.endedRingEvents.collect { endedRingId ->
-                callPermissionSlot.clearIfRingEnded(endedRingId)
+                callPermissionSlot.markRingEnded(endedRingId)
             }
         }
         if (BuildConfig.ALLOW_SCREENSHOTS &&
@@ -690,8 +695,8 @@ class MainActivity : ComponentActivity() {
                         }
                         val currentVisibleRoomId by rememberUpdatedState(visibleRoomId)
 
-                        LaunchedEffect(chatEngine, callManager, pendingAnswerSeq) {
-                            if (callPermissionSlot.hasActivePrompt(::isRingAnswerCurrent)) {
+                        LaunchedEffect(chatEngine, callManager, pendingAnswerSeq, permissionPromptClosedSeq) {
+                            if (callPermissionSlot.hasActivePrompt()) {
                                 return@LaunchedEffect
                             }
                             val pending = app.ringController.consumePendingAnswerIfStillCurrent()
@@ -1060,20 +1065,24 @@ class MainActivity : ComponentActivity() {
             needed += Manifest.permission.CAMERA
         }
         if (needed.isNotEmpty()) {
-            // Refuse a competing call/ring answer while a permission prompt for another live
-            // call/ring is open so a denial can never decline the wrong ring.
+            // Keep the slot occupied while any permission dialog is open so a competing ring
+            // cannot claim the slot and receive the open dialog's result.
             if (!callPermissionSlot.tryAcquire(
                     org.kysecurity.messages.core.ring.PendingCallPermission(
                         roomId = roomId,
                         video = video,
                         ringId = ringId,
                     ),
-                    ::isRingAnswerCurrent,
                 )
             ) {
                 return
             }
-            callPermissionsLauncher.launch(needed.toTypedArray())
+            try {
+                callPermissionsLauncher.launch(needed.toTypedArray())
+            } catch (_: Throwable) {
+                callPermissionSlot.releaseOnLaunchFailure()
+                permissionPromptClosedSeq++
+            }
             return
         }
         startCallWithPermissions(roomId, video, ringId)
@@ -1253,6 +1262,7 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_CALL_ROOM = "pending_call_room"
         const val STATE_PENDING_CALL_VIDEO = "pending_call_video"
         const val STATE_PENDING_CALL_RING_ID = "pending_call_ring_id"
+        const val STATE_PENDING_CALL_CANCELLED = "pending_call_cancelled"
         const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }

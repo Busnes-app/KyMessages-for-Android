@@ -2152,19 +2152,9 @@ class RingControllerTest {
         val slot = CallPermissionSlot()
 
         // Ring A claims the open permission prompt.
-        assertTrue(
-            slot.tryAcquire(
-                PendingCallPermission(roomId = "room-a", video = false, ringId = "ring-a"),
-                isRingCurrent = { it in activeRings },
-            ),
-        )
+        assertTrue(slot.tryAcquire(PendingCallPermission(roomId = "room-a", video = false, ringId = "ring-a")))
         // Ring B tries to answer while Ring A's prompt is still open -> refused; Ring A stays bound.
-        assertFalse(
-            slot.tryAcquire(
-                PendingCallPermission(roomId = "room-b", video = true, ringId = "ring-b"),
-                isRingCurrent = { it in activeRings },
-            ),
-        )
+        assertFalse(slot.tryAcquire(PendingCallPermission(roomId = "room-b", video = true, ringId = "ring-b")))
         assertEquals("ring-a", slot.current?.ringId)
 
         // Simulate activity re-creation (save + restore Bundle values).
@@ -2174,12 +2164,7 @@ class RingControllerTest {
         assertEquals("ring-a", recreatedSlot.current?.ringId)
 
         // Competing Ring B answer after re-creation is still refused while Ring A's prompt is open.
-        assertFalse(
-            recreatedSlot.tryAcquire(
-                PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b"),
-                isRingCurrent = { it in activeRings },
-            ),
-        )
+        assertFalse(recreatedSlot.tryAcquire(PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b")))
 
         // User denies microphone permission -> only Ring A is consumed and declined; Ring B stays active.
         val deniedLaunch = recreatedSlot.consumeForResult(isRingCurrent = { it in activeRings })
@@ -2189,13 +2174,94 @@ class RingControllerTest {
         assertTrue("ring-b" in activeRings, "denying Ring A's prompt must never affect Ring B")
 
         // After Ring A's prompt settles, Ring B can now claim the slot cleanly.
-        assertTrue(
-            recreatedSlot.tryAcquire(
-                PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b"),
-                isRingCurrent = { it in activeRings },
-            ),
-        )
+        assertTrue(recreatedSlot.tryAcquire(PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b")))
         assertEquals("ring-b", recreatedSlot.current?.ringId)
+    }
+
+    @Test
+    fun `CallPermissionSlot keeps slot occupied when Ring A ends while dialog is open so A denial leaves B untouched`() {
+        val activeRings = mutableSetOf("ring-a", "ring-b")
+        val slot = CallPermissionSlot()
+
+        assertTrue(slot.tryAcquire(PendingCallPermission(roomId = "room-a", video = false, ringId = "ring-a")))
+        // Ring A ends while its permission dialog is still on screen.
+        activeRings.remove("ring-a")
+        slot.markRingEnded("ring-a")
+
+        // Slot stays occupied (marked cancelled) so Ring B cannot claim it before A's callback.
+        assertTrue(slot.hasActivePrompt())
+        assertTrue(slot.current?.cancelled == true)
+        assertFalse(slot.tryAcquire(PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b")))
+
+        // A's denial arrives -> consumeForResult frees the slot and returns null (B untouched).
+        assertNull(slot.consumeForResult(isRingCurrent = { it in activeRings }))
+        assertFalse(slot.hasActivePrompt())
+        assertTrue("ring-b" in activeRings)
+
+        // Now Ring B can acquire the slot and be answered cleanly.
+        assertTrue(slot.tryAcquire(PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b")))
+        assertEquals("ring-b", slot.current?.ringId)
+    }
+
+    @Test
+    fun `CallPermissionSlot keeps slot occupied when Ring A ends while dialog is open so A approval does not start B`() {
+        val activeRings = mutableSetOf("ring-a", "ring-b")
+        val slot = CallPermissionSlot()
+
+        assertTrue(slot.tryAcquire(PendingCallPermission(roomId = "room-a", video = false, ringId = "ring-a")))
+        activeRings.remove("ring-a")
+        slot.markRingEnded("ring-a")
+
+        assertFalse(slot.tryAcquire(PendingCallPermission(roomId = "room-b", video = true, ringId = "ring-b")))
+        // A's approval arrives -> returns null (neither A nor B starts from A's prompt) and frees slot.
+        assertNull(slot.consumeForResult(isRingCurrent = { it in activeRings }))
+        assertFalse(slot.hasActivePrompt())
+        assertTrue("ring-b" in activeRings)
+        assertTrue(slot.tryAcquire(PendingCallPermission(roomId = "room-b", video = true, ringId = "ring-b")))
+    }
+
+    @Test
+    fun `CallPermissionSlot preserves cancelled occupancy across activity recreation`() {
+        val activeRings = mutableSetOf("ring-a", "ring-b")
+        val slot = CallPermissionSlot()
+
+        assertTrue(slot.tryAcquire(PendingCallPermission(roomId = "room-a", video = false, ringId = "ring-a")))
+        // Ring A ends before recreation (either before save or while process/activity recreates).
+        activeRings.remove("ring-a")
+        val savedBeforeEndedEvent = slot.current
+        val recreated = CallPermissionSlot()
+        recreated.restore(savedBeforeEndedEvent, isRingCurrent = { it in activeRings })
+
+        // Restored slot MUST stay occupied and marked cancelled until A's dialog callback arrives.
+        assertTrue(recreated.hasActivePrompt())
+        assertTrue(recreated.current?.cancelled == true)
+        assertFalse(recreated.tryAcquire(PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b")))
+
+        // Also check restoring an already-cancelled saved entry.
+        val recreated2 = CallPermissionSlot()
+        recreated2.restore(recreated.current, isRingCurrent = { true })
+        assertTrue(recreated2.hasActivePrompt())
+        assertTrue(recreated2.current?.cancelled == true)
+        assertFalse(recreated2.tryAcquire(PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b")))
+
+        // A's callback arrives -> consumes and frees slot, returning null; then B can acquire.
+        assertNull(recreated2.consumeForResult(isRingCurrent = { it in activeRings }))
+        assertFalse(recreated2.hasActivePrompt())
+        assertTrue(recreated2.tryAcquire(PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b")))
+    }
+
+    @Test
+    fun `CallPermissionSlot releaseOnLaunchFailure frees slot immediately`() {
+        val slot = CallPermissionSlot()
+        assertTrue(slot.tryAcquire(PendingCallPermission(roomId = "room-a", video = false, ringId = "ring-a")))
+        assertTrue(slot.hasActivePrompt())
+
+        slot.releaseOnLaunchFailure()
+        assertFalse(slot.hasActivePrompt())
+        assertNull(slot.current)
+
+        assertTrue(slot.tryAcquire(PendingCallPermission(roomId = "room-b", video = false, ringId = "ring-b")))
+        assertEquals("ring-b", slot.current?.ringId)
     }
 
     @Test
