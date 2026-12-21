@@ -176,6 +176,11 @@ data class CallSnapshot(
     val encryption: CallEncryption,
     val consent: CallConsent?,
     val tiles: List<CallParticipantTile>,
+    /**
+     * SFU participants the call roster does not name (rotation v2 Q4): the server let someone
+     * into the media room who is not in the call. Shown as a warning; never trusted.
+     */
+    val unrostered: List<String> = emptyList(),
 ) {
     val guestNames: List<String>
         get() = tiles.filter { it.isGuest && !it.isLocal }.map { it.displayName.ifBlank { it.userId } }

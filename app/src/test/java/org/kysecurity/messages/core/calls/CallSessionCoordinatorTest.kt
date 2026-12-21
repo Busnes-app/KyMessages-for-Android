@@ -58,6 +58,11 @@ class CallSessionCoordinatorTest {
         var tracksActivatedAfterStop = 0
         var sfuCancelled = 0
         val revokedP2PPeers = CopyOnWriteArrayList<String>()
+        var sfuParticipants: ((Set<String>) -> Unit)? = null
+
+        override fun setSfuParticipantsListener(listener: ((Set<String>) -> Unit)?) {
+            sfuParticipants = listener
+        }
         var throwOnNextP2PSignal: Throwable? = null
         var throwOnNextReconcileP2P: Throwable? = null
         var sfuBlock: CompletableDeferred<Unit>? = null
@@ -333,6 +338,120 @@ class CallSessionCoordinatorTest {
         assertNull("Member-only SFU must not ask for consent", latest?.consent)
         assertEquals(CallEncryption.E2EE, latest?.encryption)
         assertTrue(latest?.protectIp == true)
+        coord.dispose()
+    }
+
+    @Test
+    fun anSfuParticipantWhoIsNotOnTheRosterIsFlagged() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        var latest: CallSnapshot? = null
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = true,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = { latest = it },
+        )
+        coord.start(
+            CallJoinResponse(
+                callWsPath = null,
+                callId = "call_unrostered",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = "wss://rtc.example.com",
+                livekitToken = "tok",
+                livekitRoom = "lk_1",
+                peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
+            ),
+            InitialCallMedia(audio = true, video = false),
+        )
+        media.sfuParticipants!!.invoke(setOf("alice", "bob"))
+        assertEquals(emptyList<String>(), latest?.unrostered)
+        // Someone the roster does not name is connected to the call's media server (§6 Q4).
+        media.sfuParticipants!!.invoke(setOf("alice", "bob", "mallory"))
+        assertEquals(listOf("mallory"), latest?.unrostered)
+        media.sfuParticipants!!.invoke(setOf("alice", "bob"))
+        assertEquals(emptyList<String>(), latest?.unrostered)
+        coord.dispose()
+    }
+
+    @Test
+    fun aSendKeyThatCannotBeSetEndsTheCallAndHandsItBack() = runBlocking {
+        val media = RecordingMediaBackend()
+        val transport = FakeTransport()
+        val failures = CopyOnWriteArrayList<Pair<Boolean, String>>()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { transport },
+            onChange = {},
+            onKeyFailure = { restart, message -> failures += restart to message },
+        )
+        val peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol"))
+        coord.start(
+            CallJoinResponse(
+                callWsPath = null,
+                callId = "call_key_fatal",
+                roomId = "room_1",
+                peerId = "alice",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                iceServers = emptyList(),
+                livekitUrl = null,
+                livekitToken = null,
+                livekitRoom = null,
+                peers = peers,
+            ),
+            InitialCallMedia(audio = true, video = false),
+        )
+        var armed = false
+        var sendKey: ByteArray? = null
+        media.attachedFanout!!.attach(object : CallKeySink {
+            override fun setSendKey(index: Int, rawCallKey: ByteArray) {
+                check(!armed) { "the send key could not be set" }
+                sendKey = rawCallKey
+            }
+            override fun suspendSend() = Unit
+            override fun setPeerKey(peerId: String, index: Int, rawCallKey: ByteArray) = Unit
+            override fun dropPeer(peerId: String) = Unit
+        })
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (sendKey == null && System.currentTimeMillis() < deadline) delay(10)
+        assertNotNull(sendKey)
+        armed = true
+        coord.handleCallState(
+            CallState(
+                active = true,
+                ended = false,
+                callId = "call_key_fatal",
+                roomId = "room_1",
+                mode = CallMode.P2P_MESH,
+                epoch = 1,
+                sfuSticky = false,
+                sfuAvailable = false,
+                livekitUrl = null,
+                peers = peers.take(2),
+            ),
+        )
+        val end = System.currentTimeMillis() + 5_000L
+        while (failures.isEmpty() && System.currentTimeMillis() < end) delay(10)
+        assertEquals(1, failures.size)
+        assertFalse("a key failure is not a GEN_MAX restart", failures.single().first)
+        assertTrue(failures.single().second.contains("the send key could not be set"))
+        assertTrue("media stops at once", media.immediateStops >= 1)
         coord.dispose()
     }
 

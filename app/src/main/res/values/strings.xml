@@ -150,6 +150,12 @@
     <string name="call_mode_direct">Direct</string>
     <string name="call_mode_relay">Relay</string>
     <string name="call_consent_title">Continue without end-to-end encryption?</string>
+    <string name="call_unrostered">Someone who is not in this call is connected to its media server: %1$s</string>
+    <!-- Not end-to-end encrypted: the connection may receive the media. Never claim it cannot read it. -->
+    <plurals name="call_unrostered_relay">
+        <item quantity="one">Someone not in this call is connected to the relay: %1$s. This call is not end-to-end encrypted, so they may receive its audio and video.</item>
+        <item quantity="other">%2$d people not in this call are connected to the relay: %1$s. This call is not end-to-end encrypted, so they may receive its audio and video.</item>
+    </plurals>
     <string name="call_consent_relay_detail">%1$s joined as a guest. Guests cannot be end-to-end encrypted yet, so on the relay server everyone\'s audio and video are encrypted in transit only, and the server could read them. Nothing goes to the relay until you choose. The server decides who counts as a guest: if this is a colleague, leave the call.</string>
     <string name="call_consent_guests_detail">%1$s joined as a guest. Guests\' audio and video are encrypted in transit only, so the server could read them. The server decides who counts as a guest: if this is a colleague, leave the call.</string>
     <string name="call_consent_continue">Continue without end-to-end encryption</string>

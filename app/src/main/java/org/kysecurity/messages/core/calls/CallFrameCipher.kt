@@ -32,6 +32,23 @@ object CallFrameFormat {
     const val TAG_BYTES = 16
     const val KEPT_KEYS = 4
 
+    /**
+     * Rotation v2: our own key's slot. Generation 1's, which every later generation (+16) keeps,
+     * so a sender's key index never moves.
+     */
+    const val SEND_SLOT = 1
+
+    /**
+     * The slot for send generation [generation]. Throws for any other slot than [SEND_SLOT]: a
+     * code path stepping by 1 fails loudly instead of sending frames under an index the
+     * receivers' key messages do not name (rotation v2 §1.7, §5.1 test 3).
+     */
+    fun sendSlot(generation: Int): Int {
+        val slot = Math.floorMod(generation, KEY_RING)
+        check(slot == SEND_SLOT) { "Send key generation $generation is not in slot $SEND_SLOT" }
+        return slot
+    }
+
     private val SALT_BYTES = FRAME_SALT.toByteArray(Charsets.UTF_8)
     private val INFO_BYTES = ByteArray(128) // 128 zero bytes, matching LiveKit HKDF derivation
     private val random = SecureRandom()

@@ -14,12 +14,15 @@ import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
+import io.livekit.android.room.participant.LocalParticipant
+import io.livekit.android.e2ee.E2EEState
 import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.TrackPublication
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +77,7 @@ import org.kysecurity.messages.core.calls.CallPeer
 import org.kysecurity.messages.core.calls.CallSignalKind
 import org.kysecurity.messages.core.calls.CallSocket
 import org.kysecurity.messages.core.calls.KeyFanout
+import org.kysecurity.messages.core.calls.ReceiveTrackStates
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
@@ -133,8 +137,33 @@ class AndroidCallMediaBackend(
     @Volatile
     private var sfuKeyProvider: RawCallKeyProvider? = null
     private var sfuFanout: KeyFanout? = null
-    private var sfuSelfPeerId: String = ""
     private var sfuOnDisconnected: ((String) -> Unit)? = null
+
+    // Rotation v2: receive key state for stall recovery, and the SFU room's identities (Q4).
+    @Volatile
+    private var receiveKeyListener: ((String, String, Boolean) -> Unit)? = null
+    @Volatile
+    private var sfuParticipantsListener: ((Set<String>) -> Unit)? = null
+
+    override fun setReceiveKeyListener(listener: ((peerId: String, trackId: String, failing: Boolean) -> Unit)?) {
+        receiveKeyListener = listener
+    }
+
+    // Each remote track's receive state; a track that stops or goes stops counting (§5.7). SFU
+    // tracks are "sfu:<publication sid>", P2P ones "p2p:<receiver id>".
+    private val receiveTracks = ReceiveTrackStates { peer, track, failing -> receiveKeyListener?.invoke(peer, track, failing) }
+
+    private fun sfuTrackId(publication: TrackPublication) = "sfu:${publication.sid}"
+    private fun p2pTrackId(receiver: RtpReceiver) = "p2p:" + receiver.id().ifBlank { "receiver-${System.identityHashCode(receiver)}" }
+
+    override fun setSfuParticipantsListener(listener: ((Set<String>) -> Unit)?) {
+        sfuParticipantsListener = listener
+    }
+
+    private fun reportSfuParticipants(room: Room?) {
+        val ids = room?.remoteParticipants?.values?.mapNotNull { it.identity?.value }?.toSet() ?: emptySet()
+        runCatching { sfuParticipantsListener?.invoke(ids) }
+    }
 
     // --- P2P state ---
     private var peerFactory: PeerConnectionFactory? = null
@@ -267,14 +296,9 @@ class AndroidCallMediaBackend(
                 sfuVideoVersion = mediaVersion
             }
 
-            var roomRef: Room? = null
-            val kp = if (e2ee) {
-                RawCallKeyProvider(selfPeerId = myPeerId) { newSlot ->
-                    roomRef?.let { r -> RawCallKeyProvider.syncRoomLocalSendKeyIndex(r, myPeerId, newSlot) }
-                }
-            } else {
-                null
-            }
+            // Every LiveKit sender cryptor takes RawCallKeyProvider.SEND_SLOT when its track is
+            // published, and rotation overwrites that slot: nothing moves a key index later.
+            val kp = if (e2ee) RawCallKeyProvider(selfPeerId = myPeerId) else null
             val roomOptions = RoomOptions(
                 adaptiveStream = false,
                 dynacast = true,
@@ -288,7 +312,6 @@ class AndroidCallMediaBackend(
                 eglBase = eglBase,
             )
             val createdRoom = LiveKit.create(appContext, roomOptions, overrides)
-            roomRef = createdRoom
             if (stopped.get()) {
                 runCatching { createdRoom.disconnect() }
                 runCatching { createdRoom.release() }
@@ -335,7 +358,6 @@ class AndroidCallMediaBackend(
                 sfuRoomConnected = true
                 sfuKeyProvider = keyProvider
                 sfuFanout = keyFanout
-                sfuSelfPeerId = myPeerId
                 sfuOnDisconnected = onDisconnected
                 swappedIn = true
                 if (prevKp != null) {
@@ -346,27 +368,57 @@ class AndroidCallMediaBackend(
                     runCatching { prevRoom.release() }
                 }
                 prevKp?.dispose()
+                reportSfuParticipants(activeRoom)
 
                 sfuEventsJob = scope.launch {
                     activeRoom.events.collect { event ->
                         if (stopped.get()) return@collect
                         when (event) {
-                            is RoomEvent.TrackSubscribed,
-                            is RoomEvent.TrackUnsubscribed,
-                            is RoomEvent.ParticipantDisconnected,
-                            is RoomEvent.TrackMuted,
-                            is RoomEvent.TrackUnmuted,
-                            -> syncSfuRenderTracks(activeRoom)
-                            is RoomEvent.TrackPublished -> {
-                                if (keyProvider != null) {
-                                    RawCallKeyProvider.syncRoomLocalSendKeyIndex(
-                                        room = activeRoom,
-                                        selfPeerId = myPeerId,
-                                        slot = keyProvider.currentSendIndex(),
-                                    )
+                            is RoomEvent.ParticipantConnected -> reportSfuParticipants(activeRoom)
+                            is RoomEvent.ParticipantDisconnected -> {
+                                event.participant.identity?.value?.let { id -> receiveTracks.peerGone(id) { it.startsWith("sfu:") } }
+                                reportSfuParticipants(activeRoom)
+                                syncSfuRenderTracks(activeRoom)
+                            }
+                            is RoomEvent.TrackE2EEStateEvent -> {
+                                // A remote sender's frames that fail to open, or have no key yet,
+                                // drive stall recovery; OK again ends it (rotation v2 §1.2).
+                                val who = event.participant
+                                val id = who.identity?.value
+                                if (who !is LocalParticipant && id != null) {
+                                    val failing = when (event.state) {
+                                        E2EEState.DECRYPTION_FAILED, E2EEState.MISSING_KEY -> true
+                                        E2EEState.OK -> false
+                                        else -> null
+                                    }
+                                    if (failing != null) receiveTracks.state(id, sfuTrackId(event.publication), failing)
+                                }
+                            }
+                            is RoomEvent.TrackSubscribed -> syncSfuRenderTracks(activeRoom)
+                            // A track that stops or goes no longer counts towards a stall (§5.7).
+                            is RoomEvent.TrackUnsubscribed -> {
+                                event.participant.identity?.value?.let { receiveTracks.gone(it, sfuTrackId(event.publications)) }
+                                syncSfuRenderTracks(activeRoom)
+                            }
+                            is RoomEvent.TrackUnpublished -> {
+                                if (event.participant !is LocalParticipant) {
+                                    event.participant.identity?.value?.let { receiveTracks.gone(it, sfuTrackId(event.publication)) }
                                 }
                                 syncSfuRenderTracks(activeRoom)
                             }
+                            is RoomEvent.TrackMuted -> {
+                                if (event.participant !is LocalParticipant) {
+                                    event.participant.identity?.value?.let { receiveTracks.paused(it, sfuTrackId(event.publication)) }
+                                }
+                                syncSfuRenderTracks(activeRoom)
+                            }
+                            is RoomEvent.TrackUnmuted -> {
+                                if (event.participant !is LocalParticipant) {
+                                    event.participant.identity?.value?.let { receiveTracks.resumed(it, sfuTrackId(event.publication)) }
+                                }
+                                syncSfuRenderTracks(activeRoom)
+                            }
+                            is RoomEvent.TrackPublished -> syncSfuRenderTracks(activeRoom)
                             is RoomEvent.Disconnected -> {
                                 var notifyCallback: ((String) -> Unit)? = null
                                 mediaMutex.withLock {
@@ -427,13 +479,6 @@ class AndroidCallMediaBackend(
                     if (sfuRoom === activeRoom) disconnectSfuLocked()
                     return@withLock
                 }
-                keyProvider?.let { kp ->
-                    RawCallKeyProvider.syncRoomLocalSendKeyIndex(
-                        room = activeRoom,
-                        selfPeerId = myPeerId,
-                        slot = kp.currentSendIndex(),
-                    )
-                }
                 syncSfuRenderTracks(activeRoom)
                 applyAudioRoute(speakerphoneEnabled)
             }
@@ -483,6 +528,8 @@ class AndroidCallMediaBackend(
         }
         val r = sfuRoom
         sfuRoom = null
+        reportSfuParticipants(null)
+        receiveTracks.allGone { it.startsWith("sfu:") }
         runCatching { r?.disconnect() }
         runCatching { r?.release() }
         kp?.dispose()
@@ -772,19 +819,7 @@ class AndroidCallMediaBackend(
                 .createPeerConnectionFactory()
         }
         if (keyFanout != null && p2pKeyProvider == null) {
-            val kp = RawCallKeyProvider(selfPeerId = myPeerId) { newSlot ->
-                for (link in p2pLinks.values) {
-                    if (link.framed) {
-                        synchronized(link.cryptorLock) {
-                            if (!link.disposed) {
-                                for (fc in link.senderCryptors.values) {
-                                    runCatching { fc.setKeyIndex(newSlot) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            val kp = RawCallKeyProvider(selfPeerId = myPeerId)
             p2pKeyProvider = kp
             p2pFanout = keyFanout
             keyFanout.attach(kp)
@@ -1035,6 +1070,11 @@ class AndroidCallMediaBackend(
                 override fun onDataChannel(dc: DataChannel?) = Unit
                 override fun onRenegotiationNeeded() = Unit
                 override fun onAddTrack(r: RtpReceiver?, streams: Array<out MediaStream>?) = Unit
+
+                // A remote track that ended no longer counts towards a stall (§5.7).
+                override fun onRemoveTrack(receiver: RtpReceiver?) {
+                    if (receiver != null) runCatching { receiveTracks.gone(peerId, p2pTrackId(receiver)) }
+                }
             },
         ) ?: error("Could not create PeerConnection for $peerId")
 
@@ -1088,11 +1128,13 @@ class AndroidCallMediaBackend(
                         FrameCryptorAlgorithm.AES_GCM,
                         kp.rtcKeyProvider,
                     ) ?: error("Failed to create sender FrameCryptor")
-                    fc.setKeyIndex(kp.currentSendIndex())
+                    // Same-slot rotation: set once, never moved.
+                    fc.setKeyIndex(RawCallKeyProvider.SEND_SLOT)
                     fc.setEnabled(true)
                     link.senderCryptors[senderKey] = fc
                 }
                 val receiverKey = receiver.id().ifBlank { "receiver-${System.identityHashCode(receiver)}" }
+                val trackId = p2pTrackId(receiver)
                 if (receiverKey !in link.receiverCryptors) {
                     val fc = FrameCryptorFactory.createFrameCryptorForRtpReceiver(
                         factory,
@@ -1101,6 +1143,18 @@ class AndroidCallMediaBackend(
                         FrameCryptorAlgorithm.AES_GCM,
                         kp.rtcKeyProvider,
                     ) ?: error("Failed to create receiver FrameCryptor")
+                    val peer = link.peerId
+                    fc.setObserver { _, state ->
+                        // Rotation v2 §1.2: frames that do not open drive stall recovery.
+                        val failing = when (state) {
+                            FrameCryptor.FrameCryptionState.DECRYPTIONFAILED,
+                            FrameCryptor.FrameCryptionState.MISSINGKEY,
+                            -> true
+                            FrameCryptor.FrameCryptionState.OK -> false
+                            else -> null
+                        }
+                        if (failing != null) receiveTracks.state(peer, trackId, failing)
+                    }
                     fc.setEnabled(true)
                     link.receiverCryptors[receiverKey] = fc
                 }
@@ -1159,7 +1213,12 @@ class AndroidCallMediaBackend(
         synchronized(link.cryptorLock) {
             link.disposed = true
             for (fc in link.senderCryptors.values) runCatching { fc.dispose() }
-            for (fc in link.receiverCryptors.values) runCatching { fc.dispose() }
+            for (fc in link.receiverCryptors.values) {
+                runCatching { fc.setObserver(null) }
+                runCatching { fc.dispose() }
+            }
+            // A closed link's tracks no longer count towards a stall.
+            receiveTracks.peerGone(link.peerId) { it.startsWith("p2p:") }
             link.senderCryptors.clear()
             link.receiverCryptors.clear()
         }
@@ -1408,9 +1467,6 @@ class AndroidCallMediaBackend(
                 } else {
                     runCatching { room.localParticipant.setMicrophoneEnabled(false) }
                 }
-                sfuKeyProvider?.let { kp ->
-                    RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
-                }
             } else if (enabled) {
                 if (p2pAudioTrack == null) {
                     peerFactory?.let { factory ->
@@ -1488,9 +1544,6 @@ class AndroidCallMediaBackend(
             }
             if (!p2pStaged) {
                 p2pVideoEnabled = enabled
-            }
-            sfuKeyProvider?.let { kp ->
-                RawCallKeyProvider.syncRoomLocalSendKeyIndex(room, sfuSelfPeerId, kp.currentSendIndex())
             }
             syncSfuRenderTracks(room)
             // When disabling video during an SFU↔P2P handoff, also disable the P2P track and

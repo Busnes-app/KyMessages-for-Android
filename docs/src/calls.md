@@ -13,6 +13,9 @@ KyMessages for Android supports end-to-end encrypted 1:1 and group voice and vid
 - Member-only calls encrypt media frames end-to-end using LiveKit `FrameCryptor` AES-256-GCM (`HKDF-SHA256`, `LKFrameEncryptionKey`, 16-slot ring, `discardFrameWhenCryptorNotReady = true`).
 - Raw 32-byte per-peer call keys are exchanged via `kymessages.call_key.v3` (post-quantum X-Wing sealing inside Olm).
 - `CallKeys` enforces a departure barrier: when any participant leaves, the app mints and distributes fresh sender keys before resuming media encryption.
+- Every join and departure rotates each sender's key (call key rotation v2). A sender's key always occupies one slot of the ring and is overwritten in place: generations advance by 16, keys for every participant go out together, and newer clients acknowledge each key so the sender can resend it. Receivers accept only newer keys within a budget that joins, departures and their own recovery requests earn, and a receiver whose media stops opening asks the sender for its current key again, backing off from 5 to 40 seconds. Older clients in the same call keep working.
+- If the app cannot set its own call key, the call ends rather than sending media under a stale key.
+- When the call runs through the media server, anyone connected to it who is not on the call's roster is named in a warning on the call screen. If the call is not end-to-end encrypted, the warning says they may receive its audio and video.
 - Legacy `kymessages.call_key.v2` clients are refused loudly with a visible incompatibility notice and never silently downgraded.
 
 ## Guest calls and protection indicators
