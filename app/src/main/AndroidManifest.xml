@@ -94,6 +94,6 @@
         <service
             android:name=".calls.CallForegroundService"
             android:exported="false"
-            android:foregroundServiceType="microphone|camera" />
+            android:foregroundServiceType="microphone|camera|shortService" />
     </application>
 </manifest>
