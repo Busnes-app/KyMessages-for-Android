@@ -1503,6 +1503,377 @@ class RingControllerTest {
         assertTrue(visibleNotifications.isEmpty())
     }
 
+    @Test
+    fun `RingNotificationCoordinator serializes ring teardown against concurrent refresh with barriers`() {
+        // Case A: refresh holds coordinator lock at a barrier while teardown arrives on another thread.
+        run {
+            val visibleNotifications = java.util.Collections.synchronizedMap(mutableMapOf<Int, String>())
+            val fgNotifId = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+            val serviceRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+            val inRefreshPost = java.util.concurrent.CountDownLatch(1)
+            val releaseRefreshPost = java.util.concurrent.CountDownLatch(1)
+            val coordinator = RingNotificationCoordinator(
+                startForeground = { record, handle, _, _ ->
+                    fgNotifId.get()?.takeIf { it != record.notificationId }?.let { visibleNotifications.remove(it) }
+                    fgNotifId.set(record.notificationId)
+                    serviceRunning.set(true)
+                    visibleNotifications[record.notificationId] = handle
+                    true
+                },
+                postNotification = { record, handle, onlyAlertOnce ->
+                    if (onlyAlertOnce) {
+                        inRefreshPost.countDown()
+                        assertTrue(releaseRefreshPost.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    visibleNotifications[record.notificationId] = handle
+                    true
+                },
+                cancelNotification = { _, notifId ->
+                    if (fgNotifId.get() != notifId) visibleNotifications.remove(notifId)
+                },
+                stopForeground = {
+                    fgNotifId.getAndSet(null)?.let { visibleNotifications.remove(it) }
+                    serviceRunning.set(false)
+                },
+            )
+            val id = SessionIdentity("https://chat.krotri.app", "tok-race-ref-a")
+            val ring1 = ActiveRingRecord("ring-1", "room-1", "u1", "Alice", false, false, 60_000L, 4001, 100, id, 1L)
+            assertTrue(coordinator.onRingStarted(ring1, "h1"))
+
+            val refreshThread = Thread { coordinator.onRingRefreshed(ring1, "h1-rotated") }
+            val stopStarted = java.util.concurrent.CountDownLatch(1)
+            val stopThread = Thread {
+                stopStarted.countDown()
+                coordinator.onRingStopped("ring-1", 4001)
+            }
+            refreshThread.start()
+            assertTrue(inRefreshPost.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            stopThread.start()
+            assertTrue(stopStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            awaitBlocked(stopThread)
+            releaseRefreshPost.countDown()
+            refreshThread.join(5_000L)
+            stopThread.join(5_000L)
+            assertFalse(refreshThread.isAlive)
+            assertFalse(stopThread.isAlive)
+            assertFalse(serviceRunning.get())
+            assertNull(fgNotifId.get())
+            assertTrue(visibleNotifications.isEmpty())
+        }
+
+        // Case B: teardown holds coordinator lock at a barrier while refresh arrives on another thread;
+        // once teardown finishes, refresh sees the ring is no longer tracked and must not post.
+        run {
+            val visibleNotifications = java.util.Collections.synchronizedMap(mutableMapOf<Int, String>())
+            val fgNotifId = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+            val serviceRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+            val inStop = java.util.concurrent.CountDownLatch(1)
+            val releaseStop = java.util.concurrent.CountDownLatch(1)
+            val coordinator = RingNotificationCoordinator(
+                startForeground = { record, handle, _, _ ->
+                    fgNotifId.get()?.takeIf { it != record.notificationId }?.let { visibleNotifications.remove(it) }
+                    fgNotifId.set(record.notificationId)
+                    serviceRunning.set(true)
+                    visibleNotifications[record.notificationId] = handle
+                    true
+                },
+                postNotification = { record, handle, _ ->
+                    visibleNotifications[record.notificationId] = handle
+                    true
+                },
+                cancelNotification = { _, notifId ->
+                    if (fgNotifId.get() != notifId) visibleNotifications.remove(notifId)
+                },
+                stopForeground = {
+                    inStop.countDown()
+                    assertTrue(releaseStop.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    fgNotifId.getAndSet(null)?.let { visibleNotifications.remove(it) }
+                    serviceRunning.set(false)
+                },
+            )
+            val id = SessionIdentity("https://chat.krotri.app", "tok-race-ref-b")
+            val ring1 = ActiveRingRecord("ring-1", "room-1", "u1", "Alice", false, false, 60_000L, 4002, 100, id, 1L)
+            assertTrue(coordinator.onRingStarted(ring1, "h1"))
+
+            val stopThread = Thread { coordinator.onRingStopped("ring-1", 4002) }
+            val refreshStarted = java.util.concurrent.CountDownLatch(1)
+            val refreshThread = Thread {
+                refreshStarted.countDown()
+                coordinator.onRingRefreshed(ring1, "h1-stale")
+            }
+            stopThread.start()
+            assertTrue(inStop.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            refreshThread.start()
+            assertTrue(refreshStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            awaitBlocked(refreshThread)
+            releaseStop.countDown()
+            stopThread.join(5_000L)
+            refreshThread.join(5_000L)
+            assertFalse(stopThread.isAlive)
+            assertFalse(refreshThread.isAlive)
+            assertFalse(serviceRunning.get())
+            assertNull(fgNotifId.get())
+            assertTrue(visibleNotifications.isEmpty())
+        }
+    }
+
+    @Test
+    fun `RingNotificationCoordinator serializes last-ring teardown against concurrent foreground promotion`() {
+        val visibleNotifications = java.util.Collections.synchronizedMap(mutableMapOf<Int, String>())
+        val fgNotifId = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+        val serviceRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+        val inPromotion = java.util.concurrent.CountDownLatch(1)
+        val releasePromotion = java.util.concurrent.CountDownLatch(1)
+
+        val coordinator = RingNotificationCoordinator(
+            startForeground = { record, handle, onlyAlertOnce, _ ->
+                if (onlyAlertOnce) {
+                    inPromotion.countDown()
+                    assertTrue(releasePromotion.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                }
+                fgNotifId.get()?.takeIf { it != record.notificationId }?.let { visibleNotifications.remove(it) }
+                fgNotifId.set(record.notificationId)
+                serviceRunning.set(true)
+                visibleNotifications[record.notificationId] = handle
+                true
+            },
+            postNotification = { record, handle, _ ->
+                visibleNotifications[record.notificationId] = handle
+                true
+            },
+            cancelNotification = { _, notifId ->
+                if (fgNotifId.get() != notifId) visibleNotifications.remove(notifId)
+            },
+            stopForeground = {
+                fgNotifId.getAndSet(null)?.let { visibleNotifications.remove(it) }
+                serviceRunning.set(false)
+            },
+        )
+        val id = SessionIdentity("https://chat.krotri.app", "tok-race-promo")
+        val ring1 = ActiveRingRecord("ring-1", "room-1", "u1", "Alice", false, false, 60_000L, 5001, 100, id, 1L)
+        val ring2 = ActiveRingRecord("ring-2", "room-2", "u2", "Bob", false, false, 60_000L, 5002, 200, id, 1L)
+        assertTrue(coordinator.onRingStarted(ring1, "h1"))
+        assertTrue(coordinator.onRingStarted(ring2, "h2"))
+
+        val stopRing1Thread = Thread { coordinator.onRingStopped("ring-1", 5001) }
+        val stopRing2Started = java.util.concurrent.CountDownLatch(1)
+        val stopRing2Thread = Thread {
+            stopRing2Started.countDown()
+            coordinator.onRingStopped("ring-2", 5002)
+        }
+        stopRing1Thread.start()
+        assertTrue(inPromotion.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        stopRing2Thread.start()
+        assertTrue(stopRing2Started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        awaitBlocked(stopRing2Thread)
+        releasePromotion.countDown()
+        stopRing1Thread.join(5_000L)
+        stopRing2Thread.join(5_000L)
+        assertFalse(stopRing1Thread.isAlive)
+        assertFalse(stopRing2Thread.isAlive)
+        assertFalse(serviceRunning.get())
+        assertNull(fgNotifId.get())
+        assertNull(coordinator.foregroundRingIdOrNull())
+        assertTrue(visibleNotifications.isEmpty())
+    }
+
+    @Test
+    fun `sign-out epoch bump during concurrent refresh or promotion leaves no service and no notifications`() = runTest {
+        // Scenario 1: sign-out (onEpochBump) races an in-flight unlock-cancelled notification refresh.
+        run {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val clock = AtomicLong(10_000L)
+            val store = InMemoryRingStore()
+            val sealer = FakeWakeSealer()
+            val identity = SessionIdentity("https://chat.krotri.app", "tok-signout-refresh")
+            var currentSnap: Pair<SessionIdentity, Long>? = identity to 1L
+
+            val visibleNotifications = java.util.Collections.synchronizedMap(mutableMapOf<Int, String>())
+            val fgNotifId = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+            val serviceRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+            val inRefresh = java.util.concurrent.CountDownLatch(1)
+            val releaseRefresh = java.util.concurrent.CountDownLatch(1)
+            val coordinator = RingNotificationCoordinator(
+                startForeground = { record, handle, _, _ ->
+                    fgNotifId.get()?.takeIf { it != record.notificationId }?.let { visibleNotifications.remove(it) }
+                    fgNotifId.set(record.notificationId)
+                    serviceRunning.set(true)
+                    visibleNotifications[record.notificationId] = handle
+                    true
+                },
+                postNotification = { record, handle, onlyAlertOnce ->
+                    if (onlyAlertOnce) {
+                        inRefresh.countDown()
+                        assertTrue(releaseRefresh.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    visibleNotifications[record.notificationId] = handle
+                    true
+                },
+                cancelNotification = { _, notifId ->
+                    if (fgNotifId.get() != notifId) visibleNotifications.remove(notifId)
+                },
+                stopForeground = {
+                    fgNotifId.getAndSet(null)?.let { visibleNotifications.remove(it) }
+                    serviceRunning.set(false)
+                },
+            )
+            val port = object : RingWakePort {
+                override suspend fun claim(wakeId: String) =
+                    RingClaimResult.LiveRing("ring-so-1", "room-1", "u1", "Alice", false, clock.get() + 45_000L, false)
+                override suspend fun decline(ringId: String) = RingDeclineResult.Done(ringId, "declined")
+            }
+            val controller = RingController(
+                store = store,
+                sealer = sealer,
+                platform = object : FakePlatformPort() {
+                    override suspend fun startRinging(record: ActiveRingRecord, localHandle: String) =
+                        coordinator.onRingStarted(record, localHandle)
+                    override fun refreshRingNotification(record: ActiveRingRecord, localHandle: String) =
+                        coordinator.onRingRefreshed(record, localHandle)
+                    override fun stopRinging(ringId: String, notificationId: Int, keepTelecomActive: Boolean) =
+                        coordinator.onRingStopped(ringId, notificationId)
+                },
+                resolveAuth = {
+                    currentSnap?.let { (id, ep) ->
+                        RingAuthContext.Authorized(id, ep, null, false, port) { _, _, _ -> }
+                    } ?: RingAuthContext.Refused
+                },
+                currentSessionAndEpoch = { currentSnap },
+                scope = backgroundScope,
+                workDispatcher = dispatcher,
+                nowMs = { clock.get() },
+            )
+            controller.onWakeReceived(validWake1)
+            advanceTimeBy(100L)
+            assertNotNull(controller.handleForRingId("ring-so-1"))
+            assertTrue(serviceRunning.get())
+
+            val refreshThread = Thread { controller.onUnlockCancelled("ring-so-1") }
+            val signOutStarted = java.util.concurrent.CountDownLatch(1)
+            val signOutThread = Thread {
+                signOutStarted.countDown()
+                currentSnap = null
+                controller.onEpochBump(identity, wipeAllStorage = true)
+            }
+            refreshThread.start()
+            assertTrue(inRefresh.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            signOutThread.start()
+            assertTrue(signOutStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            awaitBlocked(signOutThread)
+            releaseRefresh.countDown()
+            refreshThread.join(5_000L)
+            signOutThread.join(5_000L)
+            assertFalse(refreshThread.isAlive)
+            assertFalse(signOutThread.isAlive)
+            assertFalse(serviceRunning.get())
+            assertNull(fgNotifId.get())
+            assertTrue(visibleNotifications.isEmpty())
+        }
+
+        // Scenario 2: sign-out (onEpochBump) races an in-flight foreground promotion of a second ring.
+        run {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val clock = AtomicLong(10_000L)
+            val store = InMemoryRingStore()
+            val sealer = FakeWakeSealer()
+            val identity = SessionIdentity("https://chat.krotri.app", "tok-signout-promo")
+            var currentSnap: Pair<SessionIdentity, Long>? = identity to 1L
+
+            val visibleNotifications = java.util.Collections.synchronizedMap(mutableMapOf<Int, String>())
+            val fgNotifId = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+            val serviceRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+            val inPromotion = java.util.concurrent.CountDownLatch(1)
+            val releasePromotion = java.util.concurrent.CountDownLatch(1)
+            val coordinator = RingNotificationCoordinator(
+                startForeground = { record, handle, onlyAlertOnce, _ ->
+                    if (onlyAlertOnce) {
+                        inPromotion.countDown()
+                        assertTrue(releasePromotion.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    fgNotifId.get()?.takeIf { it != record.notificationId }?.let { visibleNotifications.remove(it) }
+                    fgNotifId.set(record.notificationId)
+                    serviceRunning.set(true)
+                    visibleNotifications[record.notificationId] = handle
+                    true
+                },
+                postNotification = { record, handle, _ ->
+                    visibleNotifications[record.notificationId] = handle
+                    true
+                },
+                cancelNotification = { _, notifId ->
+                    if (fgNotifId.get() != notifId) visibleNotifications.remove(notifId)
+                },
+                stopForeground = {
+                    fgNotifId.getAndSet(null)?.let { visibleNotifications.remove(it) }
+                    serviceRunning.set(false)
+                },
+            )
+            val port = object : RingWakePort {
+                override suspend fun claim(wakeId: String) = when (wakeId) {
+                    validWake1 -> RingClaimResult.LiveRing("ring-so-a", "room-a", "u1", "Alice", false, clock.get() + 45_000L, false)
+                    else -> RingClaimResult.LiveRing("ring-so-b", "room-b", "u2", "Bob", false, clock.get() + 45_000L, false)
+                }
+                override suspend fun decline(ringId: String) = RingDeclineResult.Done(ringId, "declined")
+            }
+            val controller = RingController(
+                store = store,
+                sealer = sealer,
+                platform = object : FakePlatformPort() {
+                    override suspend fun startRinging(record: ActiveRingRecord, localHandle: String) =
+                        coordinator.onRingStarted(record, localHandle)
+                    override fun refreshRingNotification(record: ActiveRingRecord, localHandle: String) =
+                        coordinator.onRingRefreshed(record, localHandle)
+                    override fun stopRinging(ringId: String, notificationId: Int, keepTelecomActive: Boolean) =
+                        coordinator.onRingStopped(ringId, notificationId)
+                },
+                resolveAuth = {
+                    currentSnap?.let { (id, ep) ->
+                        RingAuthContext.Authorized(id, ep, null, false, port) { _, _, _ -> }
+                    } ?: RingAuthContext.Refused
+                },
+                currentSessionAndEpoch = { currentSnap },
+                scope = backgroundScope,
+                workDispatcher = dispatcher,
+                nowMs = { clock.get() },
+            )
+            controller.onWakeReceived(validWake1)
+            controller.onWakeReceived(validWake2)
+            advanceTimeBy(100L)
+            assertEquals(2, visibleNotifications.size)
+            assertTrue(serviceRunning.get())
+
+            val declineAThread = Thread { controller.onDeclineByRingId("ring-so-a") }
+            val signOutStarted = java.util.concurrent.CountDownLatch(1)
+            val signOutThread = Thread {
+                signOutStarted.countDown()
+                currentSnap = null
+                controller.onEpochBump(identity, wipeAllStorage = true)
+            }
+            declineAThread.start()
+            assertTrue(inPromotion.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            signOutThread.start()
+            assertTrue(signOutStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            awaitBlocked(signOutThread)
+            releasePromotion.countDown()
+            declineAThread.join(5_000L)
+            signOutThread.join(5_000L)
+            assertFalse(declineAThread.isAlive)
+            assertFalse(signOutThread.isAlive)
+            assertFalse(serviceRunning.get())
+            assertNull(fgNotifId.get())
+            assertNull(coordinator.foregroundRingIdOrNull())
+            assertTrue(visibleNotifications.isEmpty())
+        }
+    }
+
+    private fun awaitBlocked(thread: Thread) {
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        while (thread.state != Thread.State.BLOCKED && thread.isAlive && System.nanoTime() < deadline) {
+            Thread.onSpinWait()
+        }
+        assertEquals(Thread.State.BLOCKED, thread.state, "expected worker thread to contend on coordinator lock")
+    }
+
     private open class FakePlatformPort : RingPlatformPort {
         val startedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
         val refreshedRings = mutableListOf<Pair<ActiveRingRecord, String>>()
