@@ -685,5 +685,21 @@ class ReleaseVerifyHostileFixturesTest(unittest.TestCase):
             self.assertIn('duplicate ZIP entries', str(cm.exception))
 
 
+class KyMessagesToolchainPinTest(unittest.TestCase):
+    def test_release_workflow_and_script_pin_rust_and_ndk(self):
+        wf = (REPO_ROOT / '.github' / 'workflows' / 'release.yml').read_text(encoding='utf-8')
+        self.assertIn("toolchain: '1.99.0'", wf)
+        self.assertIn("RUST_VERSION: '1.99.0'", wf)
+        self.assertIn("NDK_VERSION: '27.3.13750724'", wf)
+        self.assertIn('Pkg.Revision = ${NDK_VERSION}', wf)
+        self.assertIn('echo "ANDROID_NDK_HOME=${ndk_dir}" >> "$GITHUB_ENV"', wf)
+        self.assertIn("KY_REQUIRE_PINNED_TOOLCHAIN: '1'", wf)
+
+        script = (REPO_ROOT / 'scripts' / 'build-vodozemac.sh').read_text(encoding='utf-8')
+        self.assertIn('PINNED_RUST_VERSION="1.99.0"', script)
+        self.assertIn('PINNED_NDK_VERSION="27.3.13750724"', script)
+        self.assertIn('Pkg.Revision = ${PINNED_NDK_VERSION}', script)
+
+
 if __name__ == '__main__':
     unittest.main()
