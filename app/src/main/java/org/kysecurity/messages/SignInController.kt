@@ -75,7 +75,7 @@ class SignInController(
     private val saveSession: (StoredAccount) -> Unit,
     private val clearSession: () -> Unit,
     private val clearDemoState: () -> Unit = {},
-    private val enqueueServerLogout: ((origin: String, pin: String?, token: String) -> Unit)? = null,
+    private val enqueueServerLogout: ((origin: String, pin: String?, token: String) -> Boolean)? = null,
     private val onOrdinaryPaused: (StoredAccount) -> Unit = {},
     private val wipeOrdinaryLocalStores: (StoredAccount) -> Unit = {},
     private val onBeforeAccountChange: (previous: StoredAccount?, next: StoredAccount?) -> Unit = { _, _ -> },
@@ -142,10 +142,18 @@ class SignInController(
     /** Restored-session checks run one at a time. */
     private val validation = Mutex()
     private val stateLock = Any()
+    /**
+     * Single lifecycle persistence lock serializing `(sessionId, accessEpoch)` verification,
+     * `SessionStore` writes, and `sessionOwner` publication for every ordinary pause, resume,
+     * metadata update, sign-out, and sign-in commit. Never held across network calls or teardown.
+     */
+    private val sessionPersistenceLock = Any()
     private var ordinaryConfirmJob: Job? = null
     private var ordinaryProbeJob: Job? = null
     private var pausePersistRetryJob: Job? = null
     private var ordinaryConfirmAttempt = 0
+
+    internal var beforeOrdinarySessionSaveLockForTest: (() -> Unit)? = null
 
     init {
         authApi.onAuthenticatedRejection = { rejection ->
@@ -242,12 +250,20 @@ class SignInController(
     /** Retries persisting an in-memory pause when storage was previously full. */
     fun retryPendingPausePersistence() {
         val snap = sessionOwner.snapshot.value
-        val acct = snap.account ?: return
+        val sid = snap.sessionId ?: return
         if (!snap.pausePersistPending || snap.access != AccessState.PAUSED) return
+        val pauseEpoch = snap.accessEpoch
         scope.launch(ioDispatcher) {
-            if (saveSessionChecked(acct)) {
-                clearPausePersistPending(acct.sessionId)
-                sessionOwner.markPausePersisted(acct.sessionId)
+            synchronized(sessionPersistenceLock) {
+                val cur = sessionOwner.snapshot.value
+                val acct = cur.account ?: return@synchronized
+                if (cur.sessionId != sid || cur.accessEpoch != pauseEpoch || !cur.pausePersistPending || cur.access != AccessState.PAUSED) {
+                    return@synchronized
+                }
+                if (saveSessionChecked(acct)) {
+                    clearPausePersistPending(acct.sessionId)
+                    sessionOwner.markPausePersisted(acct.sessionId)
+                }
             }
         }
     }
@@ -310,17 +326,14 @@ class SignInController(
             ServerMode.ORDINARY -> {
                 sessionOwner.setServerModeNotice(sessionId, noticed = false)
                 if (!current.keyringClassified) {
-                    current = current.copy(keyringClassified = true)
-                    if (sessionOwner.isRequestEpochCurrent(sessionId, startEpoch)) {
-                        // Best-effort persistence of the confirmed mode flag; if full disk prevents
-                        // saving, the session still opens for this run and re-checks on next start.
-                        saveSessionChecked(current)
-                        sessionOwner.updateAccountInPlace(
-                            sessionId = sessionId,
-                            promoteToActiveIfClassifying = !current.reauthRequired && current.pendingRevocationEndpoint.isNullOrBlank(),
-                        ) { it.copy(keyringClassified = true) }
-                        _account.value = sessionOwner.snapshot.value.account
-                    }
+                    commitOrdinarySessionUpdateIfCurrent(
+                        sessionId = sessionId,
+                        startAccessEpoch = startEpoch,
+                        allowResumeFromPaused = false,
+                        clearPendingRevocation = false,
+                        promoteToActiveIfClassifying = true,
+                        requireSaveSuccess = false,
+                    ) { it.copy(keyringClassified = true) }
                 }
             }
             ServerMode.UNKNOWN -> Unit
@@ -351,38 +364,31 @@ class SignInController(
             if (profile.id.isBlank() || (current.userId.isNotBlank() && profile.id != current.userId)) {
                 return
             }
-            // Request-epoch fence (Security P2): an answer started before a pause can NEVER end it.
+            // Request-epoch fence (Security P2): an answer started before a pause can NEVER end it
+            // or overwrite a pause on disk. Check, save, and state publication run atomically under
+            // sessionPersistenceLock inside commitOrdinarySessionUpdateIfCurrent.
             if (!sessionOwner.isRequestEpochCurrent(sessionId, meStartEpoch)) return
-            val latest = sessionOwner.snapshot.value.account ?: return
-            val refreshed = latest.copy(
-                userId = profile.id,
-                username = profile.username,
-                displayName = profile.displayName,
-                role = profile.role,
-                orgId = profile.orgId,
-                reauthRequired = false,
-                pendingRevocationEndpoint = null,
-            )
-            if (sessionOwner.snapshot.value.access == AccessState.PAUSED) {
-                if (saveSessionChecked(refreshed)) {
-                    clearPausePersistPending(sessionId)
-                    val resumedSnap = sessionOwner.publishResumedIfCurrent(sessionId, meStartEpoch, refreshed)
-                    if (resumedSnap != null) {
-                        _account.value = resumedSnap.account
-                        _error.value = null
-                    }
-                }
-            } else {
-                if (refreshed != latest) {
-                    // Best-effort profile metadata refresh; failure leaves the previous persisted
-                    // session intact on disk without affecting auth state.
-                    saveSessionChecked(refreshed)
-                }
-                val updated = sessionOwner.updateAccountInPlace(sessionId) { refreshed }
-                if (updated != null) {
-                    _account.value = updated.account
-                    _error.value = null
-                }
+            beforeOrdinarySessionSaveLockForTest?.invoke()
+            val committed = commitOrdinarySessionUpdateIfCurrent(
+                sessionId = sessionId,
+                startAccessEpoch = meStartEpoch,
+                allowResumeFromPaused = true,
+                clearPendingRevocation = false,
+                promoteToActiveIfClassifying = false,
+                requireSaveSuccess = true,
+            ) { latest ->
+                latest.copy(
+                    userId = profile.id,
+                    username = profile.username,
+                    displayName = profile.displayName,
+                    role = profile.role,
+                    orgId = profile.orgId,
+                    reauthRequired = false,
+                    pendingRevocationEndpoint = null,
+                )
+            }
+            if (committed != null && committed.access == AccessState.ACTIVE) {
+                synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
             }
         } catch (e: AuthApiException) {
             if (!sessionOwner.isRequestEpochCurrent(sessionId, meStartEpoch)) return
@@ -471,44 +477,108 @@ class SignInController(
         }
     }
 
+    /**
+     * Single serialized function through which every ordinary session pause goes. Checks
+     * `(sessionId, sameSession)`, persists `reauthRequired = true` (+ optional revocation marker),
+     * and publishes [AccessState.PAUSED] atomically under [sessionPersistenceLock] so an outdated
+     * `/api/auth/me` save can never overwrite a pause on disk. Teardown runs strictly outside locks.
+     */
     private fun pauseOrdinaryAccount(
         sessionId: String,
         account: StoredAccount,
         pendingRevocationFrom: String?,
+        errorMessage: String = PAUSED_REAUTH_REASON,
     ): org.kysecurity.messages.core.session.SessionSnapshot? {
-        val currentSnap = sessionOwner.snapshot.value
-        val live = currentSnap.account ?: return null
-        if (currentSnap.sessionId != sessionId || !sameSession(live, account)) return null
-        val mergedPending = live.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
-            ?: pendingRevocationFrom?.let(::normalizePath)
-        val alreadyPausedWithSamePending =
-            currentSnap.access == AccessState.PAUSED && live.pendingRevocationEndpoint == mergedPending
-        if (alreadyPausedWithSamePending) {
-            return currentSnap
+        val (published, saved, updatedAccount) = synchronized(sessionPersistenceLock) {
+            val currentSnap = sessionOwner.snapshot.value
+            val live = currentSnap.account ?: return null
+            if (currentSnap.sessionId != sessionId || !sameSession(live, account)) return null
+            val mergedPending = live.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
+                ?: pendingRevocationFrom?.let(::normalizePath)
+            val alreadyPausedWithSamePending =
+                currentSnap.access == AccessState.PAUSED && live.pendingRevocationEndpoint == mergedPending
+            if (alreadyPausedWithSamePending) {
+                if (_error.value != errorMessage) _error.value = errorMessage
+                return currentSnap
+            }
+            val updated = live.copy(
+                reauthRequired = true,
+                pendingRevocationEndpoint = mergedPending,
+            )
+            // Persist BEFORE publishing PAUSED; if disk is full, still pause in memory and retry persistence.
+            val persistedOk = saveSessionChecked(updated)
+            if (!persistedOk) {
+                markPausePersistPending(sessionId)
+            } else {
+                clearPausePersistPending(sessionId)
+            }
+            val nextSnap = sessionOwner.publishPaused(
+                sessionId = sessionId,
+                updatedAccount = updated,
+                pausePersistPending = !persistedOk,
+            ) ?: return null
+            _account.value = nextSnap.account
+            _error.value = errorMessage
+            Triple(nextSnap, persistedOk, updated)
         }
-        val updated = live.copy(
-            reauthRequired = true,
-            pendingRevocationEndpoint = mergedPending,
-        )
-        // Persist BEFORE publishing PAUSED; if disk is full, still pause in memory and retry persistence.
-        val saved = saveSessionChecked(updated)
-        if (!saved) {
-            markPausePersistPending(sessionId)
-        } else {
-            clearPausePersistPending(sessionId)
-        }
-        val published = sessionOwner.publishPaused(
-            sessionId = sessionId,
-            updatedAccount = updated,
-            pausePersistPending = !saved,
-        ) ?: return null
-        _account.value = published.account
-        _error.value = PAUSED_REAUTH_REASON
-        onOrdinaryPaused(updated)
+        onOrdinaryPaused(updatedAccount)
         if (!saved) {
             schedulePausePersistRetry(sessionId, published.accessEpoch)
         }
         return published
+    }
+
+    /**
+     * Single serialized function through which every ordinary resume, profile metadata save, and
+     * initial mode-classification save goes. Checks `(sessionId, startAccessEpoch)` and pending
+     * revocation state, persists to `SessionStore`, and publishes the updated snapshot atomically
+     * under [sessionPersistenceLock], refusing any outdated save before it reaches `SessionStore`.
+     */
+    private fun commitOrdinarySessionUpdateIfCurrent(
+        sessionId: String,
+        startAccessEpoch: Long,
+        allowResumeFromPaused: Boolean,
+        clearPendingRevocation: Boolean,
+        promoteToActiveIfClassifying: Boolean,
+        requireSaveSuccess: Boolean,
+        transform: (StoredAccount) -> StoredAccount,
+    ): org.kysecurity.messages.core.session.SessionSnapshot? = synchronized(sessionPersistenceLock) {
+        if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return@synchronized null
+        val snap = sessionOwner.snapshot.value
+        val latest = snap.account ?: return@synchronized null
+        if (snap.access == AccessState.WIPING || snap.access == AccessState.NONE || snap.access == AccessState.STORAGE_ERROR) {
+            return@synchronized null
+        }
+        if (snap.access == AccessState.PAUSED) {
+            if (!allowResumeFromPaused) return@synchronized null
+            if (!clearPendingRevocation && !latest.pendingRevocationEndpoint.isNullOrBlank()) {
+                return@synchronized null
+            }
+            val resumed = transform(latest)
+            if (!saveSessionChecked(resumed)) return@synchronized null
+            clearPausePersistPending(sessionId)
+            val published = sessionOwner.publishResumedIfCurrent(sessionId, startAccessEpoch, resumed)
+                ?: return@synchronized null
+            _account.value = published.account
+            _error.value = null
+            return@synchronized published
+        }
+        val updated = transform(latest)
+        if (updated != latest) {
+            val saved = saveSessionChecked(updated)
+            if (requireSaveSuccess && !saved) return@synchronized null
+        }
+        val published = sessionOwner.updateAccountInPlace(
+            sessionId = sessionId,
+            promoteToActiveIfClassifying = promoteToActiveIfClassifying &&
+                !updated.reauthRequired &&
+                updated.pendingRevocationEndpoint.isNullOrBlank(),
+        ) { updated } ?: return@synchronized null
+        _account.value = published.account
+        if (published.access == AccessState.ACTIVE) {
+            _error.value = null
+        }
+        published
     }
 
     private fun schedulePausePersistRetry(sessionId: String, pauseEpoch: Long) {
@@ -517,16 +587,21 @@ class SignInController(
             pausePersistRetryJob = scope.launch(ioDispatcher) {
                 for (delayMs in confirmationBackoffMs) {
                     delay(jitteredDelay(delayMs))
-                    val snap = sessionOwner.snapshot.value
-                    val acct = snap.account ?: return@launch
-                    if (snap.sessionId != sessionId || snap.accessEpoch != pauseEpoch || !snap.pausePersistPending) {
-                        return@launch
+                    val done = synchronized(sessionPersistenceLock) {
+                        val snap = sessionOwner.snapshot.value
+                        val acct = snap.account ?: return@synchronized true
+                        if (snap.sessionId != sessionId || snap.accessEpoch != pauseEpoch || !snap.pausePersistPending || snap.access != AccessState.PAUSED) {
+                            return@synchronized true
+                        }
+                        if (saveSessionChecked(acct)) {
+                            clearPausePersistPending(sessionId)
+                            sessionOwner.markPausePersisted(sessionId)
+                            true
+                        } else {
+                            false
+                        }
                     }
-                    if (saveSessionChecked(acct)) {
-                        clearPausePersistPending(sessionId)
-                        sessionOwner.markPausePersisted(sessionId)
-                        return@launch
-                    }
+                    if (done) return@launch
                 }
             }
         }
@@ -675,26 +750,29 @@ class SignInController(
                 return false
             }
             if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return false
-            val cur = sessionOwner.snapshot.value.account ?: return false
-            if (!sameSession(cur, account)) return false
-            val resumed = cur.copy(
-                userId = profile.id,
-                username = profile.username,
-                displayName = profile.displayName,
-                role = profile.role,
-                orgId = profile.orgId,
-                reauthRequired = false,
-                pendingRevocationEndpoint = null,
-            )
-            // Persist BEFORE publishing ACTIVE.
-            if (!saveSessionChecked(resumed)) return false
-            clearPausePersistPending(sessionId)
-            val published = sessionOwner.publishResumedIfCurrent(sessionId, startAccessEpoch, resumed)
-                ?: return false
-            synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
-            _account.value = published.account
-            _error.value = null
-            true
+            beforeOrdinarySessionSaveLockForTest?.invoke()
+            val published = commitOrdinarySessionUpdateIfCurrent(
+                sessionId = sessionId,
+                startAccessEpoch = startAccessEpoch,
+                allowResumeFromPaused = true,
+                clearPendingRevocation = true,
+                promoteToActiveIfClassifying = false,
+                requireSaveSuccess = true,
+            ) { cur ->
+                cur.copy(
+                    userId = profile.id,
+                    username = profile.username,
+                    displayName = profile.displayName,
+                    role = profile.role,
+                    orgId = profile.orgId,
+                    reauthRequired = false,
+                    pendingRevocationEndpoint = null,
+                )
+            } ?: return false
+            if (published.access == AccessState.ACTIVE) {
+                synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+            }
+            published.access == AccessState.ACTIVE
         } catch (e: AuthApiException) {
             if (e.classification is ClassifiedAuthResponse.Revoked &&
                 sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)
@@ -993,26 +1071,42 @@ class SignInController(
             return
         }
         if (previous == null) hosted?.signOut()
-        onBeforeAccountChange(previous, null)
         if (previous?.authMode == AuthMode.DEMO) {
+            onBeforeAccountChange(previous, null)
             clearDemoState()
             sessionOwner.finishToNone(previous.sessionId)
             _account.value = null
             return
         }
-        if (previous != null) {
-            clearPausePersistPending(previous.sessionId)
-            runCatching { clearSessionIfMatches(previous.sessionId) }
-            sessionOwner.finishToNone(previous.sessionId)
-        } else {
-            runCatching { clearSession() }
-            sessionOwner.finishToNone(null)
-        }
-        _account.value = null
         if (previous != null && previous.sessionToken.isNotEmpty()) {
             val enqueuer = enqueueServerLogout
             if (enqueuer != null) {
-                enqueuer(previous.origin, previous.pin, previous.sessionToken)
+                val queued = enqueuer(previous.origin, previous.pin, previous.sessionToken)
+                if (!queued) {
+                    // Queue is full: do NOT drop the token or clear the local session until either
+                    // direct server logout succeeds or the token is durably queued. Pause local
+                    // access in the meantime so no content stays open.
+                    pauseOrdinaryAccount(
+                        sessionId = previous.sessionId,
+                        account = previous,
+                        pendingRevocationFrom = null,
+                        errorMessage = SIGN_OUT_PENDING_REASON,
+                    )
+                    scope.launch(ioDispatcher) {
+                        val outcome = runCatching {
+                            authApi.logoutAttempt(previous.origin, previous.sessionToken, previous.pin)
+                        }.getOrDefault(org.kysecurity.messages.core.LogoutAttemptOutcome.RETRY)
+                        val serverEnded = outcome == org.kysecurity.messages.core.LogoutAttemptOutcome.CONFIRMED ||
+                            outcome == org.kysecurity.messages.core.LogoutAttemptOutcome.EXPLICITLY_ENDED
+                        val queuedOnRetry = serverEnded || enqueuer(previous.origin, previous.pin, previous.sessionToken)
+                        if (queuedOnRetry) {
+                            completeOrdinarySignOutLocally(previous)
+                        } else {
+                            _error.value = SIGN_OUT_PENDING_REASON
+                        }
+                    }
+                    return
+                }
             } else {
                 scope.launch(ioDispatcher) {
                     runCatching {
@@ -1020,6 +1114,24 @@ class SignInController(
                     }
                 }
             }
+        }
+        completeOrdinarySignOutLocally(previous)
+    }
+
+    private fun completeOrdinarySignOutLocally(previous: StoredAccount?) {
+        onBeforeAccountChange(previous, null)
+        synchronized(sessionPersistenceLock) {
+            if (previous != null) {
+                if (sessionOwner.snapshot.value.sessionId != previous.sessionId) return
+                clearPausePersistPending(previous.sessionId)
+                runCatching { clearSessionIfMatches(previous.sessionId) }
+                sessionOwner.finishToNone(previous.sessionId)
+            } else {
+                runCatching { clearSession() }
+                sessionOwner.finishToNone(null)
+            }
+            _account.value = null
+            _error.value = null
         }
     }
 
@@ -1105,10 +1217,12 @@ class SignInController(
         }
         onBeforeAccountChange(previous, stored)
         // Persist BEFORE publishing to the owner/UI so observers never read stale disk state.
-        saveSession(stored)
-        val nextAccess = if (stored.keyringClassified) AccessState.ACTIVE else AccessState.CLASSIFYING
-        sessionOwner.publishSession(stored, nextAccess)
-        _account.value = stored
+        synchronized(sessionPersistenceLock) {
+            saveSession(stored)
+            val nextAccess = if (stored.keyringClassified) AccessState.ACTIVE else AccessState.CLASSIFYING
+            sessionOwner.publishSession(stored, nextAccess)
+            _account.value = stored
+        }
     }
 
     private fun sameSession(a: StoredAccount?, b: StoredAccount?): Boolean {
@@ -1136,6 +1250,7 @@ class SignInController(
 
     companion object {
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
+        const val SIGN_OUT_PENDING_REASON = "Could not finish signing out with the server yet. Please try again when connected."
         private const val PATH_SUITE_APPS = "/api/v1/suite/apps"
         private const val PATH_ME = "/api/auth/me"
         val DEFAULT_SESSION_PATHS = setOf(

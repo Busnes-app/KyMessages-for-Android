@@ -380,7 +380,10 @@ class OrdinaryAccountLifecycleAndDraftScopeTest {
                 loadSession = { persisted },
                 saveSession = { persisted = it },
                 clearSession = { persisted = null },
-                enqueueServerLogout = { _, _, tok -> queuedLogouts += tok },
+                enqueueServerLogout = { _, _, tok ->
+                    queuedLogouts += tok
+                    true
+                },
                 wipeOrdinaryLocalStores = { wipeCalls.incrementAndGet() },
                 advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
                 ioDispatcher = dispatcher,

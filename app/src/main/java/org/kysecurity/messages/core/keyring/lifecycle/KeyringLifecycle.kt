@@ -285,6 +285,11 @@ class KeyringLifecycle(
             Event.Refresh -> refresh()
             is Event.Profile -> profileFetched(event)
             Event.SignOut -> signOutNow()
+            is Event.DirectSignOutConfirmed -> {
+                if (event.epoch == epoch && session?.identity == event.identity) {
+                    completeLocalSignOutWipe(alreadyHandledServerLogout = true)
+                }
+            }
             is Event.Adopt -> {
                 bump(settle = null)
                 setState(KeyringUiState.Idle)
@@ -1052,10 +1057,46 @@ class KeyringLifecycle(
     }
 
     /**
-     * Explicit sign-out: always cancels everything in flight (a replacement sign-in included),
-     * wipes session, vault, and local stores BEFORE publishing Idle, then queues server logout.
+     * Explicit sign-out: always cancels everything in flight (a replacement sign-in included).
+     * When a durable logout queue is present, enqueues the server logout BEFORE clearing local
+     * state; if the queue is full, pauses local access immediately, attempts a direct server
+     * logout, and keeps sign-out pending until either direct logout succeeds or a queue slot opens.
      */
     private fun signOutNow() {
+        val live = session
+        if (live != null) {
+            when (app.enqueueServerLogoutResult(live.origin, live.pin, live.token)) {
+                HostedAppPort.LogoutEnqueueResult.QUEUED -> {
+                    completeLocalSignOutWipe(alreadyHandledServerLogout = true)
+                    return
+                }
+                HostedAppPort.LogoutEnqueueResult.QUEUE_FULL -> {
+                    // Queue is full: do NOT drop the token or wipe SessionStore until server
+                    // logout succeeds or the token is durably queued. Pause local access at once.
+                    val paused = pauseSession(live.identity, pendingRevocationFrom = null) ?: live
+                    val ep = epoch
+                    setState(locked(SIGN_OUT_PENDING_REASON, paused.origin, allowRetry = true))
+                    scope.launch(workDispatcher) {
+                        val directOk = try {
+                            server.logout(live.origin, live.token, live.pin)
+                            true
+                        } catch (x: Exception) {
+                            if (x is CancellationException) throw x
+                            false
+                        }
+                        if (directOk || app.enqueueServerLogoutResult(live.origin, live.pin, live.token) == HostedAppPort.LogoutEnqueueResult.QUEUED) {
+                            post(Event.DirectSignOutConfirmed(ep, live.identity))
+                        }
+                    }
+                    return
+                }
+                HostedAppPort.LogoutEnqueueResult.UNSUPPORTED -> Unit
+            }
+        }
+        completeLocalSignOutWipe(alreadyHandledServerLogout = false)
+    }
+
+    private fun completeLocalSignOutWipe(alreadyHandledServerLogout: Boolean) {
         val live = session
         val accounts = listOfNotNull(live ?: lastSession, verifying).distinctBy { KeyringOriginPolicy.normalizeOrigin(it.origin) to it.profile.id }
         cancelBackgroundChecks()
@@ -1074,12 +1115,14 @@ class KeyringLifecycle(
         refreshCached()
         accounts.forEach { app.wipeLocalStoresVerified(it) }
         setState(KeyringUiState.Idle)
-        if (live != null) logout(live)
+        if (live != null && !alreadyHandledServerLogout) {
+            scope.launch(workDispatcher) { runCatching { server.logout(live.origin, live.token, live.pin) } }
+        }
     }
 
     /** Queues durable server logout when supported by the app port, else fires best-effort logout. */
     private fun logout(s: HostedSession) {
-        if (app.enqueueServerLogout(s.origin, s.pin, s.token)) return
+        if (app.enqueueServerLogoutResult(s.origin, s.pin, s.token) == HostedAppPort.LogoutEnqueueResult.QUEUED) return
         scope.launch(workDispatcher) { runCatching { server.logout(s.origin, s.token, s.pin) } }
     }
 
@@ -1115,6 +1158,28 @@ class KeyringLifecycle(
         // Never resume or update for an unreadable or mismatched user profile.
         if (e.profile.id.isBlank() || e.profile.id != s.profile.id) return
         if (applied == Severity.PAUSED) {
+            val pending = pendingRevocationEndpoint
+            if (pending != null) {
+                // One rule everywhere: with a pending revocation marker, a valid /api/auth/me
+                // (started in the current epoch) never clears the marker or resumes directly; it
+                // triggers the second confirmation probe. Only when that also confirms valid (not
+                // revoked) does the session resume and drop the marker.
+                val updatedProfile = s.copy(
+                    profile = e.profile,
+                    keyringState = e.profile.keyringState ?: s.keyringState,
+                )
+                session = updatedProfile
+                lastSession = updatedProfile
+                ringSnapshot = updatedProfile to epoch
+                val confirmEndpoint = if (normalizePath(pending) == ConfirmEndpoint.SUITE_APPS.path) {
+                    ConfirmEndpoint.ME
+                } else {
+                    ConfirmEndpoint.SUITE_APPS
+                }
+                confirmationAttempt = 0
+                launchConfirmation(updatedProfile, confirmEndpoint, delayMs = 0L)
+                return
+            }
             cancelBackgroundChecks()
             applied = Severity.NONE
             pendingRevocationEndpoint = null
@@ -1408,6 +1473,7 @@ class KeyringLifecycle(
         data object Refresh : Event()
         class Profile(val epoch: Long, val identity: SessionIdentity, val profile: KeyringProfile) : Event()
         data object SignOut : Event()
+        class DirectSignOutConfirmed(val epoch: Long, val identity: SessionIdentity) : Event()
         class Adopt(val session: HostedSession) : Event()
         class Policy(val apply: () -> Unit) : Event()
         data object Reset : Event()
@@ -1425,6 +1491,7 @@ class KeyringLifecycle(
         const val HOSTED_STORAGE_NAMESPACE = "hosted"
         const val REAUTH_REQUIRED_ERROR_CODE = "reauth_required"
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
+        const val SIGN_OUT_PENDING_REASON = "Could not finish signing out with the server yet. Please try again when connected."
         const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."
         const val LEGACY_KEY_LOCKED_REASON =
             "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."

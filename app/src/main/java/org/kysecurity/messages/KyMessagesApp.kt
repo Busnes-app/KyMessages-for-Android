@@ -388,14 +388,16 @@ class KyMessagesApp : Application() {
                     ?: draftStore.getOrPutAttachmentRef(accountScope, attKey) { UUID.randomUUID().toString() }
                     ?: UUID.randomUUID().toString()
                 draftStore.putAttachmentRef(accountScope, attKey, ref)
-                val (displayName, resolvedMime) = runCatching { resolveDisplayMeta(uri) }
-                    .getOrElse { "attachment" to "application/octet-stream" }
+                val initialDisplayName = existingDraftAtt
+                    ?.takeIf { it.uriString == uriString && it.displayName.isNotBlank() }
+                    ?.displayName
+                    ?: "attachment"
                 val draftNow = draftStore.draftsFor(accountScope)[roomId] ?: RoomComposerDraft()
                 draftStore.update(accountScope, roomId) {
                     draftNow.copy(
                         pendingAttachment = PendingRoomAttachment(
                             uriString = uriString,
-                            displayName = displayName,
+                            displayName = initialDisplayName,
                             replyToId = replyToId,
                             idempotencyKey = ref,
                         ),
@@ -403,6 +405,18 @@ class KyMessagesApp : Application() {
                 }
                 _sendingRoomIds.update { it + roomId }
                 appScope.async {
+                    val (displayName, resolvedMime) = runCatching { resolveDisplayMeta(uri) }
+                        .getOrElse { initialDisplayName to "application/octet-stream" }
+                    synchronized(this@KyMessagesApp) {
+                        draftStore.update(accountScope, roomId) { draft ->
+                            val pending = draft?.pendingAttachment
+                            if (pending != null && pending.idempotencyKey == ref && pending.displayName != displayName) {
+                                draft.copy(pendingAttachment = pending.copy(displayName = displayName))
+                            } else {
+                                draft
+                            }
+                        }
+                    }
                     val uploadCap = minOf(
                         AttachmentCipher.maxPlaintextBytes(),
                         ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES,
@@ -1273,8 +1287,20 @@ class KyMessagesApp : Application() {
 
         override fun enqueueServerLogout(origin: String, pin: String?, token: String): Boolean {
             if (!::pendingLogoutQueue.isInitialized) return false
-            pendingLogoutQueue.enqueue(origin, pin, token)
-            return true
+            return pendingLogoutQueue.enqueue(origin, pin, token)
+        }
+
+        override fun enqueueServerLogoutResult(
+            origin: String,
+            pin: String?,
+            token: String,
+        ): HostedAppPort.LogoutEnqueueResult {
+            if (!::pendingLogoutQueue.isInitialized) return HostedAppPort.LogoutEnqueueResult.UNSUPPORTED
+            return if (pendingLogoutQueue.enqueue(origin, pin, token)) {
+                HostedAppPort.LogoutEnqueueResult.QUEUED
+            } else {
+                HostedAppPort.LogoutEnqueueResult.QUEUE_FULL
+            }
         }
     }
 

@@ -71,6 +71,8 @@ class SessionLifecycleEndToEndTest {
     private var roomsHandler: ((com.sun.net.httpserver.HttpExchange) -> Unit)? = null
     @Volatile
     private var pairVerifyHandler: ((com.sun.net.httpserver.HttpExchange) -> Unit)? = null
+    @Volatile
+    private var logoutHandler: ((com.sun.net.httpserver.HttpExchange) -> Unit)? = null
 
     @Before
     fun setUp() {
@@ -97,6 +99,9 @@ class SessionLifecycleEndToEndTest {
                 200,
                 """{"paired":true,"session_token":"tok-new","device_name":"Phone"}""",
             )
+        }
+        server.createContext("/api/auth/logout") { ex ->
+            logoutHandler?.invoke(ex) ?: respondJson(ex, 200, """{"ok":true}""")
         }
         server.start()
         origin = "http://127.0.0.1:${server.address.port}"
@@ -542,6 +547,365 @@ class SessionLifecycleEndToEndTest {
             runCurrent()
             assertEquals("WS upgrade + distinct HTTP endpoint confirms wipe", 1, wiped.get())
             assertEquals(AccessState.NONE, owner.snapshot.value.access)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun hostedProfileRefreshWithPendingRevocationMarkerTriggersSecondProbeBeforeResumingOrWiping() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        fun createReadyHostedLifecycle(lcScope: CoroutineScope): Triple<FakeServer, FakeVault, Pair<FakeApp, KeyringLifecycle>> {
+            val server = FakeServer()
+            val vault = FakeVault()
+            val app = FakeApp()
+            val restored = HostedSession(
+                origin = "https://chat.krotri.test",
+                pin = null,
+                token = "tok-hosted-pending",
+                profile = KeyringProfile("u-h1", "alice", "Alice", "user", "org-1", "ready"),
+                deviceName = "Phone",
+                account = org.kysecurity.messages.core.keyring.lifecycle.Fx.account,
+                keyringState = "ready",
+                sessionId = "sid-h-pending",
+                storageNamespace = "",
+            )
+            server.profileResult = restored.profile
+            vault.seed(
+                org.kysecurity.messages.core.keyring.lifecycle.Fx.scope,
+                org.kysecurity.messages.core.keyring.lifecycle.Fx.subkey,
+            )
+            app.persisted = restored
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = app,
+                restored = restored,
+                scope = lcScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf("chat.krotri.test"),
+                confirmationBackoffMs = listOf(5_000L),
+                jitterFactor = { 1.0 },
+            )
+            lc.unlock()
+            return Triple(server, vault, app to lc)
+        }
+
+        // Case 1: /rooms says revoked -> refresh gets 200 /me -> second endpoint doesn't answer
+        // (TRANSIENT_ERROR) -> MUST stay paused with pendingRevocationEndpoint intact & retry.
+        run {
+            val lcScope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val (server, vault, pair) = createReadyHostedLifecycle(lcScope)
+                val (app, lc) = pair
+                runCurrent()
+                assertTrue(lc.state.value is KeyringUiState.Ready)
+
+                server.check = SessionCheck.TRANSIENT_ERROR
+                lc.onRejection("https://chat.krotri.test", "tok-hosted-pending", 401, "session_revoked", "/api/v1/rooms")
+                runCurrent()
+                assertTrue(lc.state.value is KeyringUiState.Locked)
+                assertEquals("/api/v1/rooms", app.persisted?.pendingRevocationEndpoint)
+                val checksBeforeRefresh = server.checkCalls
+
+                // refreshProfile gets 200 from /me -> triggers second probe (/api/v1/suite/apps), still TRANSIENT_ERROR.
+                lc.refreshProfile()
+                runCurrent()
+                assertTrue("must trigger second probe", server.checkCalls > checksBeforeRefresh)
+                assertTrue("must stay Locked when second endpoint doesn't answer", lc.state.value is KeyringUiState.Locked)
+                assertEquals("/api/v1/rooms", app.persisted?.pendingRevocationEndpoint)
+                assertNotNull(vault.active)
+                assertTrue(app.wipedStores.isEmpty())
+            } finally {
+                lcScope.cancel()
+            }
+        }
+
+        // Case 2: /rooms says revoked -> refresh gets 200 /me -> second endpoint says REVOKED -> full wipe!
+        run {
+            val lcScope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val (server, vault, pair) = createReadyHostedLifecycle(lcScope)
+                val (app, lc) = pair
+                runCurrent()
+
+                server.check = SessionCheck.TRANSIENT_ERROR
+                lc.onRejection("https://chat.krotri.test", "tok-hosted-pending", 401, "session_revoked", "/api/v1/rooms")
+                runCurrent()
+                assertTrue(lc.state.value is KeyringUiState.Locked)
+                assertEquals("/api/v1/rooms", app.persisted?.pendingRevocationEndpoint)
+
+                // Now second endpoint confirms REVOKED when triggered by /me refresh -> full wipe!
+                server.check = SessionCheck.REVOKED
+                lc.refreshProfile()
+                runCurrent()
+                assertEquals(KeyringUiState.Idle, lc.state.value)
+                assertNull(app.persisted)
+                assertNull(vault.active)
+                assertEquals(listOf("u-h1"), app.wipedStores)
+            } finally {
+                lcScope.cancel()
+            }
+        }
+
+        // Case 3: /rooms says revoked -> refresh gets 200 /me -> second endpoint says VALID -> resumes & clears marker!
+        run {
+            val lcScope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val (server, vault, pair) = createReadyHostedLifecycle(lcScope)
+                val (app, lc) = pair
+                runCurrent()
+
+                server.check = SessionCheck.TRANSIENT_ERROR
+                lc.onRejection("https://chat.krotri.test", "tok-hosted-pending", 401, "session_revoked", "/api/v1/rooms")
+                runCurrent()
+                assertTrue(lc.state.value is KeyringUiState.Locked)
+                assertEquals("/api/v1/rooms", app.persisted?.pendingRevocationEndpoint)
+
+                server.check = SessionCheck.VALID
+                lc.refreshProfile()
+                runCurrent()
+                assertTrue("resumes to Ready only after second endpoint confirms VALID", lc.state.value is KeyringUiState.Ready)
+                assertNull("marker cleared after second endpoint confirms VALID", app.persisted?.pendingRevocationEndpoint)
+                assertFalse(app.persisted!!.reauthRequired)
+                assertNotNull(vault.active)
+                assertTrue(app.wipedStores.isEmpty())
+            } finally {
+                lcScope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun signInWithUnknownServerModeStaysUnclassifiedOfflineAndAdoptsKeyringWhenSettingsReturn() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val sessionFile = File(tempDir, org.kysecurity.messages.storage.SessionStore.FILENAME)
+            val store = org.kysecurity.messages.storage.SessionStore(
+                file = sessionFile,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            var currentMode = ServerMode.UNKNOWN
+            val adopted = CopyOnWriteArrayList<StoredAccount>()
+            val hostedOwner = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) {}
+                override fun signOut() {}
+                override fun adopt(account: StoredAccount) {
+                    adopted += account
+                }
+            }
+
+            // 1. Sign in while /api/settings is unreachable (ServerMode.UNKNOWN).
+            val firstController = SignInController(
+                authApi = api,
+                loadSession = { null },
+                saveSession = { store.save(it) },
+                clearSession = { store.clear() },
+                hosted = hostedOwner,
+                advertisesKeyring = { _, _ -> currentMode },
+                ioDispatcher = dispatcher,
+                scope = scope,
+            )
+            firstController.pairDevice(
+                PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"),
+                deviceName = "Phone",
+            )
+            advanceUntilIdle()
+            val signedIn = firstController.account.value
+            assertNotNull(signedIn)
+            assertFalse("unknown mode must stay unclassified at sign-in", signedIn!!.keyringClassified)
+            assertEquals(AccessState.CLASSIFYING, firstController.sessionOwner.snapshot.value.access)
+
+            // 2. Restart offline -> loadResult MUST NOT backfill unknown mode into confirmed ordinary!
+            val reloaded = store.loadResult(deriveLegacyOrdinaryConfirmed = { true }) as org.kysecurity.messages.storage.SessionLoadResult.Loaded
+            assertFalse("unknown mode must NOT be promoted to confirmed ordinary on restart", reloaded.account.keyringClassified)
+            assertFalse(reloaded.migrated)
+
+            val restartedController = SignInController(
+                authApi = api,
+                loadSession = { reloaded.account },
+                saveSession = { store.save(it) },
+                clearSession = { store.clear() },
+                hosted = hostedOwner,
+                advertisesKeyring = { _, _ -> currentMode },
+                ioDispatcher = dispatcher,
+                scope = scope,
+            )
+            advanceUntilIdle()
+            assertFalse(restartedController.account.value!!.keyringClassified)
+            assertEquals("stays CLASSIFYING offline, never opening ordinary stores", AccessState.CLASSIFYING, restartedController.sessionOwner.snapshot.value.access)
+            assertTrue(adopted.isEmpty())
+
+            // 3. Server settings recover and advertise KEYRING -> hands off to hosted lifecycle!
+            currentMode = ServerMode.KEYRING
+            restartedController.validateRestoredSession()
+            advanceUntilIdle()
+            assertEquals(1, adopted.size)
+            assertTrue(adopted.single().hostedKeyring)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun staleValidMeHeldBetweenEpochCheckAndSaveNeverOverwritesPauseOnDisk() {
+        // Security P2 latch test: hold /api/auth/me right after passing the outer epoch check and
+        // before acquiring sessionPersistenceLock, pause the session (saving reauthRequired=true),
+        // release the latch, and confirm reloading from SessionStore on disk stays paused!
+        val sessionFile = File(tempDir, org.kysecurity.messages.storage.SessionStore.FILENAME)
+        val store = org.kysecurity.messages.storage.SessionStore(
+            file = sessionFile,
+            sealBytes = { p, _ -> p },
+            openBytes = { s, _ -> s },
+        )
+        val initial = ordinaryAccount(userId = "u-1", token = "tok-race", sessionId = "sid-race-1")
+        assertTrue(store.saveChecked(initial))
+
+        val heldBeforeSaveLock = CountDownLatch(1)
+        val releaseHeldThread = CountDownLatch(1)
+        val staleAttemptFinished = CountDownLatch(1)
+        val meCallCount = AtomicInteger(0)
+
+        meHandler = { ex ->
+            meCallCount.incrementAndGet()
+            respondJson(
+                ex,
+                200,
+                """{"authenticated":true,"user":{"id":"u-1","username":"alice","display_name":"Alice Updated","role":"user"}}""",
+            )
+        }
+        suiteAppsHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable"}""") }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val owner = AccountSessionOwner()
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { initial },
+                saveSession = { store.save(it) },
+                saveSessionChecked = { store.saveChecked(it) },
+                clearSession = { store.clear() },
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = Dispatchers.IO,
+                scope = ioScope,
+                sessionOwner = owner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            // Arm the latch so the next /me validation blocks right between outer epoch check and lock/save.
+            controller.beforeOrdinarySessionSaveLockForTest = {
+                heldBeforeSaveLock.countDown()
+                releaseHeldThread.await(5, TimeUnit.SECONDS)
+                staleAttemptFinished.countDown()
+            }
+            controller.validateRestoredSession()
+            assertTrue("validation thread reached pre-save-lock latch", heldBeforeSaveLock.await(5, TimeUnit.SECONDS))
+
+            // While /me is held between outer epoch check and save, /rooms reports session_revoked -> pauses & persists!
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-race").first)
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+            assertEquals("/api/v1/rooms", owner.snapshot.value.pendingRevocationEndpoint)
+
+            // Release the stale /me thread; its save MUST be refused inside sessionPersistenceLock!
+            releaseHeldThread.countDown()
+            assertTrue(staleAttemptFinished.await(5, TimeUnit.SECONDS))
+            // Synchronize by acquiring a clean load after validateNow exits.
+            val reloaded = store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded
+            assertTrue("reloaded session on disk MUST still have reauthRequired=true", reloaded.account.reauthRequired)
+            assertEquals("/api/v1/rooms", reloaded.account.pendingRevocationEndpoint)
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+        } finally {
+            releaseHeldThread.countDown()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun fullLogoutQueueLimitTwoKeepsThirdSessionSignOutPendingUntilServerLogoutSucceeds() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val sessionFile = File(tempDir, org.kysecurity.messages.storage.SessionStore.FILENAME)
+            val store = org.kysecurity.messages.storage.SessionStore(
+                file = sessionFile,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val queueStorage = object : org.kysecurity.messages.storage.PendingLogoutStorage {
+                private var entries: List<org.kysecurity.messages.storage.PendingLogoutEntry> = emptyList()
+                override fun loadAll() = entries
+                override fun saveAll(entries: List<org.kysecurity.messages.storage.PendingLogoutEntry>) {
+                    this.entries = entries.toList()
+                }
+            }
+            var serverLogoutAvailable = false
+            logoutHandler = { ex ->
+                if (serverLogoutAvailable) {
+                    respondJson(ex, 200, """{"ok":true}""")
+                } else {
+                    respondJson(ex, 503, """{"code":"unavailable"}""")
+                }
+            }
+            val queue = org.kysecurity.messages.core.PendingLogoutQueue(
+                storage = queueStorage,
+                sendLogout = { org.kysecurity.messages.core.LogoutAttemptOutcome.RETRY },
+                scope = scope,
+                dispatcher = dispatcher,
+                backoffMs = listOf(60_000L),
+                maxEntries = 2,
+                jitterFactor = { 1.0 },
+            )
+            // Fill queue to limit 2 with failing logouts.
+            assertTrue(queue.enqueue(origin, null, "tok-queued-1"))
+            assertTrue(queue.enqueue(origin, null, "tok-queued-2"))
+            runCurrent()
+            assertEquals(listOf("tok-queued-1", "tok-queued-2"), queueStorage.loadAll().map { it.token })
+
+            // Third session is live; user signs out while queue is full AND server logout fails (503).
+            val third = ordinaryAccount(userId = "u-3", token = "tok-third-3", sessionId = "sid-third-3")
+            assertTrue(store.saveChecked(third))
+            val owner = AccountSessionOwner()
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { third },
+                saveSession = { store.save(it) },
+                saveSessionChecked = { store.saveChecked(it) },
+                clearSession = { store.clear() },
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                enqueueServerLogout = { o, p, t -> queue.enqueue(o, p, t) },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                sessionOwner = owner,
+            )
+            runCurrent()
+
+            controller.signOut()
+            runCurrent()
+            // Queue did NOT evict tok-queued-1 or tok-queued-2, AND third session stayed pending (not dropped!).
+            assertEquals(listOf("tok-queued-1", "tok-queued-2"), queueStorage.loadAll().map { it.token })
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+            assertEquals("tok-third-3", controller.account.value?.sessionToken)
+            assertEquals(SignInController.SIGN_OUT_PENDING_REASON, controller.error.value)
+            val diskWhilePending = store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded
+            assertEquals("tok-third-3", diskWhilePending.account.sessionToken)
+
+            // Once server logout recovers (200), retrying signOut succeeds directly and clears local session!
+            serverLogoutAvailable = true
+            controller.signOut()
+            runCurrent()
+            assertNull("third session cleared once server logout succeeded", controller.account.value)
+            assertEquals(AccessState.NONE, owner.snapshot.value.access)
+            assertTrue(store.peekResult() is org.kysecurity.messages.storage.SessionLoadResult.Empty)
+            assertEquals("existing queued tokens still intact", listOf("tok-queued-1", "tok-queued-2"), queueStorage.loadAll().map { it.token })
         } finally {
             scope.cancel()
         }

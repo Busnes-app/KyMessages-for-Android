@@ -161,12 +161,26 @@ interface HostedAppPort {
         true
     }.getOrDefault(false)
 
+    /** Result of attempting to durably queue a server logout before clearing local state. */
+    enum class LogoutEnqueueResult {
+        QUEUED,
+        QUEUE_FULL,
+        UNSUPPORTED,
+    }
+
     /**
-     * Queues a sealed server-logout retry after local sign-out has already wiped local data.
-     * Return `true` if the app took ownership of retrying the server logout; return `false` to
-     * fall back to [KeyringServer.logout].
+     * Queues a sealed server-logout retry. Return `true` if the app took ownership of retrying the
+     * server logout; return `false` to fall back to [KeyringServer.logout].
      */
     fun enqueueServerLogout(origin: String, pin: String?, token: String): Boolean = false
+
+    /**
+     * Tri-state logout enqueue: distinguishes durable [LogoutEnqueueResult.QUEUED] from a full
+     * queue ([LogoutEnqueueResult.QUEUE_FULL], where sign-out must stay pending) and apps/fakes
+     * without a queue ([LogoutEnqueueResult.UNSUPPORTED]).
+     */
+    fun enqueueServerLogoutResult(origin: String, pin: String?, token: String): LogoutEnqueueResult =
+        if (enqueueServerLogout(origin, pin, token)) LogoutEnqueueResult.QUEUED else LogoutEnqueueResult.UNSUPPORTED
 }
 
 sealed class SubkeyLoadStart {

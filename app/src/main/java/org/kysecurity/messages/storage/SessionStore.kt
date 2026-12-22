@@ -83,8 +83,10 @@ class SessionStore(
      * session in the same namespace is never overwritten or deleted.
      */
     @Synchronized
-    fun peekResult(): SessionLoadResult {
-        if (!file.exists()) return SessionLoadResult.Empty
+    fun peekResult(): SessionLoadResult = peekInternal().first
+
+    private fun peekInternal(): Pair<SessionLoadResult, Boolean> {
+        if (!file.exists()) return SessionLoadResult.Empty to false
         return try {
             val sealed = AtomicFile(file).readFully()
             val raw = openBytes(sealed, AAD)
@@ -94,7 +96,21 @@ class SessionStore(
                 raw.fill(0)
             }
             val mode = AuthMode.valueOf(json.getString("authMode"))
-            if (mode == AuthMode.DEMO) return SessionLoadResult.Empty
+            if (mode == AuthMode.DEMO) return SessionLoadResult.Empty to false
+            val sessionId = json.optString("sessionId", "").trim()
+            val hasExplicitServerMode = json.has("serverMode")
+            val explicitServerMode = json.optString("serverMode", "").trim().lowercase()
+            val hostedKeyring = when (explicitServerMode) {
+                SERVER_MODE_HOSTED -> true
+                SERVER_MODE_ORDINARY, SERVER_MODE_UNKNOWN -> false
+                else -> json.optBoolean("hostedKeyring", false)
+            }
+            val keyringClassified = when (explicitServerMode) {
+                SERVER_MODE_ORDINARY -> true
+                SERVER_MODE_UNKNOWN, SERVER_MODE_HOSTED -> false
+                else -> json.optBoolean("keyringClassified", false)
+            }
+            val isLegacyPreUpdateFile = !hasExplicitServerMode && sessionId.isBlank()
             SessionLoadResult.Loaded(
                 account = StoredAccount(
                     origin = json.getString("origin"),
@@ -107,24 +123,24 @@ class SessionStore(
                     orgId = json.optString("orgId", ""),
                     sessionToken = json.optString("sessionToken", ""),
                     deviceName = json.optString("deviceName", "Android"),
-                    hostedKeyring = json.optBoolean("hostedKeyring", false),
+                    hostedKeyring = hostedKeyring,
                     keyringUnverifiedBuild = json.optBoolean("keyringUnverifiedBuild", false),
                     keyringIssuer = json.optString("keyringIssuer", ""),
                     keyringOrgId = json.optString("keyringOrgId", ""),
                     keyringSubject = json.optString("keyringSubject", ""),
                     keyringClientId = json.optString("keyringClientId", ""),
                     keyringState = json.optString("keyringState", ""),
-                    keyringClassified = json.optBoolean("keyringClassified", false),
+                    keyringClassified = keyringClassified,
                     reauthRequired = json.optBoolean("reauthRequired", false),
                     pendingRevocationEndpoint = json.optString("pendingRevocationEndpoint", "").ifBlank { null },
-                    sessionId = json.optString("sessionId", "").trim(),
+                    sessionId = sessionId,
                     storageNamespace = json.optString("storageNamespace", "").trim(),
                 ),
                 migrated = false,
                 persisted = true,
-            )
+            ) to isLegacyPreUpdateFile
         } catch (t: Throwable) {
-            SessionLoadResult.Unreadable(file, t)
+            SessionLoadResult.Unreadable(file, t) to false
         }
     }
 
@@ -134,21 +150,28 @@ class SessionStore(
      * - Absent file → [SessionLoadResult.Empty].
      * - Corrupt or undecryptable file → [SessionLoadResult.Unreadable] (never treated as signed out
      *   and never deletes local stores).
-     * - Legacy session missing [StoredAccount.sessionId] or [StoredAccount.keyringClassified] →
-     *   mints a fresh `sessionId`, derives confirmed mode via [deriveLegacyOrdinaryConfirmed], keeps
-     *   its existing [StoredAccount.storageNamespace] (`""`), and persists before returning; if
-     *   saving fails, nothing is deleted and [SessionLoadResult.Loaded.persisted] is `false`.
+     * - Legacy pre-update file (missing both `sessionId` and explicit `serverMode`) → mints a fresh
+     *   `sessionId`, derives confirmed mode via [deriveLegacyOrdinaryConfirmed], keeps its existing
+     *   [StoredAccount.storageNamespace] (`""`), and persists before returning; if saving fails,
+     *   nothing is deleted and [SessionLoadResult.Loaded.persisted] is `false`.
+     * - Post-update file with `serverMode == "unknown"` keeps `keyringClassified == false` across
+     *   restarts and is never promoted to confirmed ordinary without a real server settings answer.
      */
     @Synchronized
     fun loadResult(
         deriveLegacyOrdinaryConfirmed: (StoredAccount) -> Boolean = { true },
     ): SessionLoadResult {
-        val peeked = peekResult()
+        val (peeked, isLegacyPreUpdateFile) = peekInternal()
         if (peeked !is SessionLoadResult.Loaded) return peeked
         val parsed = peeked.account
 
         val needsSessionId = parsed.sessionId.isBlank()
-        val needsModeBackfill = !parsed.hostedKeyring && !parsed.keyringClassified && deriveLegacyOrdinaryConfirmed(parsed)
+        // Only backfill ordinary mode for legacy pre-update files that had no sessionId/serverMode.
+        // A post-update sign-in saved with unknown server mode MUST stay unclassified until verified.
+        val needsModeBackfill = isLegacyPreUpdateFile &&
+            !parsed.hostedKeyring &&
+            !parsed.keyringClassified &&
+            deriveLegacyOrdinaryConfirmed(parsed)
         if (!needsSessionId && !needsModeBackfill) {
             return SessionLoadResult.Loaded(parsed, migrated = false, persisted = true)
         }
@@ -179,6 +202,11 @@ class SessionStore(
         } else {
             account
         }
+        val serverMode = when {
+            effective.hostedKeyring -> SERVER_MODE_HOSTED
+            effective.keyringClassified -> SERVER_MODE_ORDINARY
+            else -> SERVER_MODE_UNKNOWN
+        }
         val json = JSONObject()
             .put("origin", effective.origin)
             .put("pin", effective.pin ?: "")
@@ -198,6 +226,7 @@ class SessionStore(
             .put("keyringClientId", effective.keyringClientId)
             .put("keyringState", effective.keyringState)
             .put("keyringClassified", effective.keyringClassified)
+            .put("serverMode", serverMode)
             .put("reauthRequired", effective.reauthRequired)
             .put("pendingRevocationEndpoint", effective.pendingRevocationEndpoint ?: "")
             .put("sessionId", effective.sessionId)
@@ -294,6 +323,9 @@ class SessionStore(
     companion object {
         const val FILENAME = "kymessages_session.sealed"
         const val HOSTED_STORAGE_NAMESPACE = "hosted"
+        private const val SERVER_MODE_HOSTED = "hosted"
+        private const val SERVER_MODE_ORDINARY = "ordinary"
+        private const val SERVER_MODE_UNKNOWN = "unknown"
         private const val KEY_ALIAS = "org.kysecurity.messages.session.v1"
         private val AAD = "org.kysecurity.messages/session/v1".toByteArray(StandardCharsets.UTF_8)
     }

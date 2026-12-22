@@ -33,12 +33,20 @@ class PendingLogoutQueue(
     private val lock = Any()
     private var flushJob: Job? = null
 
-    fun enqueue(origin: String, pin: String?, token: String) {
+    /**
+     * Durably queues a server logout for `(origin, token)`.
+     *
+     * Returns `true` iff the token was merged or persisted into the queue (or was blank). Returns
+     * `false` without silently evicting any existing unconfirmed entry when the queue is full at
+     * [maxEntries] or if durable storage fails, so callers keep sign-out pending instead of
+     * dropping the token.
+     */
+    fun enqueue(origin: String, pin: String?, token: String): Boolean {
         val normOrigin = KeyringOriginPolicy.normalizeOrigin(origin)
-        if (normOrigin.isBlank() || token.isBlank()) return
+        if (normOrigin.isBlank() || token.isBlank()) return true
         val now = clockMs()
         var hitLimitSize: Int? = null
-        synchronized(lock) {
+        val accepted: Boolean = synchronized(lock) {
             val existing = storage.loadAll()
                 .filter { now - it.queuedAtMs < maxAgeMs }
             val prior = existing.firstOrNull { sameSession(it, normOrigin, token) }
@@ -50,21 +58,24 @@ class PendingLogoutQueue(
                 firstPlainAuthErrorAtMs = prior?.firstPlainAuthErrorAtMs,
             )
             val withoutSame = existing.filterNot { sameSession(it, normOrigin, token) }
-            val next = if (withoutSame.size >= maxEntries) {
+            if (prior == null && withoutSame.size >= maxEntries) {
                 hitLimitSize = withoutSame.size + 1
                 // Keep all currently queued tokens rather than silently evicting an unconfirmed logout.
-                if (prior != null) {
-                    withoutSame + merged
-                } else {
-                    withoutSame
+                if (existing.size != storage.loadAll().size) {
+                    runCatching { storage.saveAll(existing) }
                 }
+                false
             } else {
-                withoutSame + merged
+                val next = withoutSame + merged
+                runCatching {
+                    storage.saveAll(next)
+                    true
+                }.getOrDefault(false)
             }
-            storage.saveAll(next)
         }
         hitLimitSize?.let(onLimitReached)
         flush(resetBackoff = true)
+        return accepted
     }
 
     fun flush(resetBackoff: Boolean = false) {

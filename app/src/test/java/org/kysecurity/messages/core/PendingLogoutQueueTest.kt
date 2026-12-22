@@ -163,19 +163,19 @@ class PendingLogoutQueueTest {
                 onLimitReached = { limitAlerts += it },
             )
 
-            queue.enqueue("https://chat.example.test/", null, "tok-1")
-            queue.enqueue("https://chat.example.test", "sha256/pin", "tok-1")
+            assertTrue(queue.enqueue("https://chat.example.test/", null, "tok-1"))
+            assertTrue(queue.enqueue("https://chat.example.test", "sha256/pin", "tok-1"))
             runCurrent()
             assertEquals("same origin+token merges into one entry", 1, storage.loadAll().size)
             assertEquals("sha256/pin", storage.loadAll().single().pin)
 
-            queue.enqueue("https://chat.example.test", null, "tok-2")
+            assertTrue(queue.enqueue("https://chat.example.test", null, "tok-2"))
             runCurrent()
             assertEquals(2, storage.loadAll().size)
             assertTrue(limitAlerts.isEmpty())
 
-            // Third distinct token hits limit: logs explicitly and does not silently evict tok-1.
-            queue.enqueue("https://chat.example.test", null, "tok-3")
+            // Third distinct token hits limit: returns false, logs explicitly, and does not evict tok-1.
+            assertTrue(!queue.enqueue("https://chat.example.test", null, "tok-3"))
             runCurrent()
             assertEquals(listOf(3), limitAlerts)
             assertEquals(listOf("tok-1", "tok-2"), storage.loadAll().map { it.token })
