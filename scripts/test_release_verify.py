@@ -26,7 +26,7 @@ SCRIPT_PATH = REPO_ROOT / 'scripts' / 'release_verify.py'
 CONFIG_PATH = REPO_ROOT / 'scripts' / 'release_config.json'
 
 # Reference SHA-256 of the byte-identical shared scripts/release_verify.py across all Android repos.
-EXPECTED_RELEASE_VERIFY_SHA256 = '16660a0ad6cb8f3dd58ba60db13fc20bbca087c2062d2c9597922a30346576ac'
+EXPECTED_RELEASE_VERIFY_SHA256 = '9e306bc7f6b4ec500587683350e7e094148566cd54b143013e9075c9fa46f493'
 
 CONFIG = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
 TAG = 'v0.1.2'

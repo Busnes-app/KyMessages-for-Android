@@ -346,8 +346,19 @@ def validate_canonical_zip(
     return names
 
 
-def check_zip_common(path: Path, expected_so, allowed_top_levels=None):
-    names = validate_canonical_zip(path)
+def check_zip_common(
+    path: Path,
+    expected_so,
+    allowed_top_levels=None,
+    *,
+    max_entry_bytes: int = MAX_ENTRY_UNCOMPRESSED_BYTES,
+    max_total_bytes: int = MAX_TOTAL_UNCOMPRESSED_BYTES,
+):
+    names = validate_canonical_zip(
+        path,
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+    )
     presigned = sorted(n for n in names if SIG_ENTRY_RE.match(n))
     if presigned:
         raise SystemExit(f'{path} already contains signature entries before signing: {presigned}')
@@ -416,6 +427,8 @@ def verify_unsigned_dist(
 
     seen_variants = set()
     expected_variants = set()
+    max_entry_bytes = int(config.get('max_entry_uncompressed_bytes', MAX_ENTRY_UNCOMPRESSED_BYTES))
+    max_total_bytes = int(config.get('max_total_uncompressed_bytes', MAX_TOTAL_UNCOMPRESSED_BYTES))
 
     for spec in artifacts:
         kind = spec['kind']
@@ -427,7 +440,12 @@ def verify_unsigned_dist(
         expected_variants.add((app_id, expected_brand, expected_channel))
 
         if kind == 'apk':
-            check_zip_common(path, expected_so=spec['expected_so'])
+            check_zip_common(
+                path,
+                expected_so=spec['expected_so'],
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+            )
             badging = subprocess.check_output([aapt2, 'dump', 'badging', str(path)], text=True)
             m = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging, re.M)
             if not m:
@@ -452,6 +470,8 @@ def verify_unsigned_dist(
                 path,
                 expected_so=spec['expected_so'],
                 allowed_top_levels=spec.get('allowed_top_levels', ['BundleConfig.pb', 'BUNDLE-METADATA', 'base']),
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
             )
             manifest_xml = subprocess.check_output(
                 ['java', '-jar', bundletool_jar, 'dump', 'manifest', '--bundle', str(path)],
