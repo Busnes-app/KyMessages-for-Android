@@ -4,6 +4,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CRATE="$ROOT/native/kymessages-crypto"
 MODE="${1:---host}"
+PINNED_RUST_VERSION="1.99.0"
+PINNED_NDK_VERSION="27.3.13750724"
+
+verify_pinned_rustc() {
+  if [[ "${KY_REQUIRE_PINNED_TOOLCHAIN:-0}" == "1" ]]; then
+    local actual_rustc
+    actual_rustc="$(cd "$CRATE" && rustc --version)"
+    case "$actual_rustc" in
+      "rustc ${PINNED_RUST_VERSION} "*) ;;
+      *)
+        echo "Expected rustc ${PINNED_RUST_VERSION}, got: ${actual_rustc}" >&2
+        exit 1
+        ;;
+    esac
+  fi
+}
 
 build_host() {
   local out="$ROOT/app/build/vodozemac-host"
@@ -33,8 +49,22 @@ find_ndk() {
 }
 
 build_android() {
+  verify_pinned_rustc
   local ndk
-  ndk="$(find_ndk)"
+  if [[ "${KY_REQUIRE_PINNED_TOOLCHAIN:-0}" == "1" ]]; then
+    if [[ -z "${ANDROID_NDK_HOME:-}" || ! -f "${ANDROID_NDK_HOME}/source.properties" ]]; then
+      echo "ANDROID_NDK_HOME must point to pinned NDK ${PINNED_NDK_VERSION} with source.properties" >&2
+      exit 1
+    fi
+    if ! grep -qx "Pkg.Revision = ${PINNED_NDK_VERSION}" "${ANDROID_NDK_HOME}/source.properties"; then
+      echo "Unexpected NDK revision in ${ANDROID_NDK_HOME}/source.properties (expected ${PINNED_NDK_VERSION})" >&2
+      cat "${ANDROID_NDK_HOME}/source.properties" >&2
+      exit 1
+    fi
+    ndk="$ANDROID_NDK_HOME"
+  else
+    ndk="$(find_ndk)"
+  fi
   local host_tag="linux-x86_64"
   local prebuilt="$ndk/toolchains/llvm/prebuilt/$host_tag/bin"
   if [[ ! -d "$prebuilt" ]]; then
