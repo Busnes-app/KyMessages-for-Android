@@ -745,7 +745,7 @@ class KeyringLockGateInstrumentedTest {
     )
 
     @Test
-    fun forgedCallbackIntentNeitherForegroundsTheAppNorKillsARealSignIn() = runBlocking {
+    fun forgedCallbackIntentNeitherForegroundsTheAppNorKillsARealSignIn(): Unit = runBlocking {
         val port = RecordingPort()
         val vault = KeyringSubkeyStore(app, requireDeviceLockProvider = { false })
         vault.wipe()
@@ -814,7 +814,7 @@ class KeyringLockGateInstrumentedTest {
         val done = app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
         assertEquals(KeyringUiState.Ready(2), done)
         assertEquals("tok-native-gate", port.persisted?.token)
-        vault.wipe()
+        assertTrue(vault.wipe())
     }
 
     @Test
