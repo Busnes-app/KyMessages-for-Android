@@ -1336,8 +1336,26 @@ class KyMessagesApp : Application() {
         }
 
         override fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean {
-            if (!::wipeJournal.isInitialized) return true
             val nsKey = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace)
+            val vaultClean = synchronized(sessionOwner.persistenceLock) {
+                org.kysecurity.messages.core.session.StartupSessionLoader.drainPendingVaultWipe(
+                    isVaultWipePending = { vaultWipePendingInMemory.get() || preferencesStore.isVaultWipePending() },
+                    wipeHostedVaultVerified = { wipeHostedVaultDirectly() },
+                    clearVaultWipePending = {
+                        val cleared = preferencesStore.clearVaultWipePending()
+                        if (cleared) vaultWipePendingInMemory.set(false)
+                        cleared
+                    },
+                )
+            }
+            if (!vaultClean) {
+                sessionOwner.publishStorageError(
+                    reason = KeyringLifecycle.STORAGE_ERROR_REASON,
+                    sealedAccount = nsKey,
+                )
+                return false
+            }
+            if (!::wipeJournal.isInitialized) return true
             val clean = WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
                 journal = wipeJournal,
                 key = nsKey,

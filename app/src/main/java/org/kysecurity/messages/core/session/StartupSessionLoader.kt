@@ -83,6 +83,17 @@ object StartupSessionLoader {
         return cleared
     }
 
+    /** Drains a pending vault-only wipe; returns `true` iff none was pending or wipe + marker clear both succeeded. */
+    fun drainPendingVaultWipe(
+        isVaultWipePending: () -> Boolean,
+        wipeHostedVaultVerified: () -> Boolean,
+        clearVaultWipePending: () -> Boolean,
+    ): Boolean {
+        if (!isVaultWipePending()) return true
+        val vaultCleared = runCatching { wipeHostedVaultVerified() }.getOrDefault(false)
+        return vaultCleared && runCatching { clearVaultWipePending() }.getOrDefault(false)
+    }
+
     fun loadAfterJournalDrain(
         sessionOwner: AccountSessionOwner,
         wipeJournal: WipeJournal,
@@ -122,24 +133,14 @@ object StartupSessionLoader {
         val remaining = (drain as WipeDrainResult.Completed).remainingCommitted
         sessionOwner.setUnverifiedWipeSealedAccount(remaining.firstOrNull()?.namespaceKey)
 
-        // Retry any pending vault-only wipe (e.g., failed vault.wipe() on policy change or
-        // scope mismatch/invalidation) without touching chat/crypto stores or session files.
-        if (isVaultWipePending()) {
-            val vaultCleared = runCatching { wipeHostedVaultVerified() }.getOrDefault(false)
-            val markerCleared = if (vaultCleared) {
-                runCatching { clearVaultWipePending() }.getOrDefault(false)
-            } else {
-                false
-            }
-            if (!vaultCleared || !markerCleared) {
-                val sealedNs = sessionOwner.snapshot.value.unverifiedWipeSealedAccount
-                    ?: AccountNamespaceKey.of("", "", "")
-                sessionOwner.publishStorageError(
-                    reason = UNVERIFIED_WIPE_REASON,
-                    sealedAccount = sealedNs,
-                )
-                return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, sealedNs)
-            }
+        if (!drainPendingVaultWipe(isVaultWipePending, wipeHostedVaultVerified, clearVaultWipePending)) {
+            val sealedNs = sessionOwner.snapshot.value.unverifiedWipeSealedAccount
+                ?: AccountNamespaceKey.of("", "", "")
+            sessionOwner.publishStorageError(
+                reason = UNVERIFIED_WIPE_REASON,
+                sealedAccount = sealedNs,
+            )
+            return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, sealedNs)
         }
 
         return when (val loaded = loadSessionResult()) {

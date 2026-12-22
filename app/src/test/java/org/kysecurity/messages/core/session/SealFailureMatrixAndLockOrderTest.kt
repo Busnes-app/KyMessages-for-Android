@@ -2562,4 +2562,111 @@ class SealFailureMatrixAndLockOrderTest {
             testScope.cancel()
         }
     }
+
+    @Test
+    fun failedPolicyVaultWipeWithoutSessionDrainsBeforeSignInAndPreservesNewKeyAcrossRestart() = runTest {
+        val dir = File(tempDir, "policy-wipe-no-session").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val oldKey = ByteArray(32) { 0x11 }
+            val newKey = ByteArray(32) { 0x22 }
+            val vaultPending = AtomicBoolean(false)
+            val server = FakeServer()
+            val vault = FakeVault().apply {
+                seed(subkey = oldKey)
+                wipeFails = true
+            }
+            val app = object : FakeApp() {
+                override fun markVaultWipePending(): Boolean {
+                    vaultPending.set(true)
+                    return true
+                }
+
+                override fun publishStorageError(session: HostedSession, reason: String) {
+                    owner.publishStorageError(
+                        reason = reason,
+                        sealedAccount = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace),
+                    )
+                }
+
+                override fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean {
+                    val nsKey = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace)
+                    val ok = StartupSessionLoader.drainPendingVaultWipe(
+                        isVaultWipePending = { vaultPending.get() },
+                        wipeHostedVaultVerified = { vault.wipe() },
+                        clearVaultWipePending = { vaultPending.set(false); true },
+                    )
+                    if (!ok) owner.publishStorageError(reason = KeyringLifecycle.STORAGE_ERROR_REASON, sealedAccount = nsKey)
+                    return ok
+                }
+            }
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = app,
+                restored = null,
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+            )
+            fun req(isRetry: Boolean = false) = SignInRequest(
+                origin = Fx.ORIGIN,
+                advert = Fx.advert,
+                preflight = AppLinkPreflightResult.Verified,
+                browsers = BrowserSelection.Direct(Fx.chrome),
+                isRetry = isRetry,
+                launcher = { _, _ -> true },
+            )
+
+            // 1. Policy wipe fails with no active session -> marker set.
+            lc.changeDeviceLockPolicy { }
+            advanceUntilIdle()
+            assertTrue(vaultPending.get())
+
+            // 2. Sign-in while old vault still cannot be wiped -> stays locked with STORAGE_ERROR.
+            assertTrue(lc.beginSignIn(req()))
+            advanceUntilIdle()
+            assertTrue(lc.deliverCallback(server.callback(newKey)).await())
+            advanceUntilIdle()
+            assertEquals(KeyringLifecycle.STORAGE_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+            assertEquals(0, app.verifyCalls)
+
+            // 3. Vault wipe succeeds -> sign-in drains old vault, clears marker, seals new key.
+            vault.wipeFails = false
+            assertTrue(lc.beginSignIn(req(isRetry = true)))
+            advanceUntilIdle()
+            assertTrue(lc.deliverCallback(server.callback(newKey)).await())
+            advanceUntilIdle()
+            assertTrue(lc.state.value is KeyringUiState.Ready)
+            assertFalse("marker cleared before sealing new key", vaultPending.get())
+            assertTrue(vault.activeSubkey()!!.contentEquals(newKey))
+            assertTrue(env.sessionStore.saveChecked(app.persisted!!.toStoredAccount()))
+
+            // 4. Restart: new key is still cached and NOT wiped.
+            val reloaded = StartupSessionLoader.loadAfterJournalDrain(
+                sessionOwner = AccountSessionOwner(),
+                wipeJournal = env.journal,
+                clearSessionIfMatches = { env.sessionStore.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = { StoredSessionCheck.Absent },
+                loadSessionResult = { env.sessionStore.loadResult() },
+                restorableForBuild = { it },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+                isVaultWipePending = { vaultPending.get() },
+                wipeHostedVaultVerified = { vault.wipe() },
+                clearVaultWipePending = { vaultPending.set(false); true },
+            )
+            assertTrue(reloaded is StartupAccountLoadResult.Restored)
+            assertTrue("new key survives restart intact", vault.hasCachedSubkey())
+            assertTrue(vault.activeSubkey()!!.contentEquals(newKey))
+        } finally {
+            testScope.cancel()
+        }
+    }
 }
