@@ -65,8 +65,13 @@ interface HostedSessionOwner {
     fun signOut()
     fun triggerSessionCheck() {}
 
-    /** A hosted session obtained another way (QR pairing). */
+    /** A hosted session obtained another way (QR pairing or mode flip). */
     fun adopt(account: StoredAccount)
+
+    /** Adopts [account] only if [canCommit] still holds when handed to the hosted lifecycle. */
+    fun adopt(account: StoredAccount, canCommit: () -> Boolean) {
+        if (canCommit()) adopt(account)
+    }
 }
 
 /**
@@ -163,10 +168,12 @@ class SignInController(
     private val stateLock = Any()
     /**
      * Single lifecycle persistence lock serializing `(sessionId, accessEpoch)` verification,
-     * `SessionStore` writes, and `sessionOwner` publication for every ordinary pause, resume,
-     * metadata update, sign-out, and sign-in commit. Never held across network calls or teardown.
+     * `SessionStore` writes, journal wipes, and `sessionOwner` publication for every ordinary
+     * pause, resume, metadata update, sign-out, and sign-in commit. Never held across network
+     * calls or teardown. Shared with [AccountSessionOwner.persistenceLock] so journal drains and
+     * replacement sign-ins cannot interleave.
      */
-    private val sessionPersistenceLock = Any()
+    private val sessionPersistenceLock: Any get() = sessionOwner.persistenceLock
     private var ordinaryConfirmJob: Job? = null
     private var ordinaryProbeJob: Job? = null
     private var pausePersistRetryJob: Job? = null
@@ -383,15 +390,22 @@ class SignInController(
         val detectedMode = advertisesKeyring(current.origin, current.pin)
         when (detectedMode) {
             ServerMode.KEYRING -> {
+                // Reject stale adoption if the session was signed out or replaced while `/api/settings` was in flight.
+                val stillCurrent: () -> Boolean = { sessionOwner.isRequestEpochCurrent(sessionId, startEpoch) }
+                if (!stillCurrent()) return
                 // Fail closed (owner decision, 10 Dec 2026): hand over to the hosted lifecycle
                 // and close any ordinary engine; ordinary stores stay locked on disk (not deleted).
                 synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+                if (!stillCurrent()) return
                 onOrdinaryPaused(current)
                 if (hosted != null) {
+                    if (!stillCurrent()) return
                     onBeforeAccountChange(current, current.copy(hostedKeyring = true))
-                    hosted.adopt(current.copy(hostedKeyring = true))
+                    hosted.adopt(current.copy(hostedKeyring = true), canCommit = stillCurrent)
                 } else {
-                    sessionOwner.setServerModeNotice(sessionId, noticed = true)
+                    if (stillCurrent()) {
+                        sessionOwner.setServerModeNotice(sessionId, noticed = true)
+                    }
                 }
                 return
             }
@@ -1445,7 +1459,7 @@ class SignInController(
         return tryCompleteOrdinarySignOutLocalRemoval(account.sessionId)
     }
 
-    private fun commitSession(session: SignedInSession) {
+    private suspend fun commitSession(session: SignedInSession) {
         // A new sign-in must NEVER overwrite an unfinished SIGNING_OUT session: run the exact same
         // sign-out end check first, and refuse the new sign-in if the old session cannot finish.
         val currentSnap = sessionOwner.snapshot.value
@@ -1485,84 +1499,87 @@ class SignInController(
         val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val namespace = if (hostedKeyring) SessionStore.HOSTED_STORAGE_NAMESPACE else ""
         val namespaceKey = AccountNamespaceKey.of(session.origin, session.user.id, namespace)
-        // If an earlier confirmed wipe for this exact namespace failed verification, finish & verify it
-        // before opening stores for the same user; other accounts are never blocked.
-        val journal = wipeJournal
-        if (journal != null) {
-            val clean = WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
-                journal = journal,
-                key = namespaceKey,
-                wipeStoresVerified = { entry ->
-                    wipeOrdinaryLocalStoresVerified(
-                        StoredAccount(
-                            origin = entry.origin,
-                            pin = null,
-                            authMode = AuthMode.SESSION,
-                            userId = entry.userId,
-                            username = "",
-                            displayName = "",
-                            role = "",
-                            orgId = "",
-                            sessionToken = "",
-                            deviceName = "",
-                            hostedKeyring = entry.hostedKeyring,
-                            sessionId = entry.sessionId,
-                            storageNamespace = entry.storageNamespace,
-                        ),
-                    )
-                },
-                inspectStoredSession = inspectStoredSession,
-                clearSessionIfMatches = clearSessionIfMatches,
-                loadFallbackPendingWipes = loadFallbackPendingWipes,
-                clearFallbackPendingWipe = clearWipePersistPending,
-            )
-            if (!clean) {
-                sessionOwner.publishStorageError(
-                    reason = "Previous local data cleanup for this account could not be completed. Unlock your device, free space, and tap Retry.",
-                    sealedAccount = namespaceKey,
+        sessionOwner.transitionMutex.withLock {
+            // If an earlier confirmed wipe for this exact namespace failed verification, finish & verify it
+            // before opening stores for the same user; other accounts are never blocked.
+            val journal = wipeJournal
+            if (journal != null) {
+                val clean = WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
+                    journal = journal,
+                    key = namespaceKey,
+                    wipeStoresVerified = { entry ->
+                        wipeOrdinaryLocalStoresVerified(
+                            StoredAccount(
+                                origin = entry.origin,
+                                pin = null,
+                                authMode = AuthMode.SESSION,
+                                userId = entry.userId,
+                                username = "",
+                                displayName = "",
+                                role = "",
+                                orgId = "",
+                                sessionToken = "",
+                                deviceName = "",
+                                hostedKeyring = entry.hostedKeyring,
+                                sessionId = entry.sessionId,
+                                storageNamespace = entry.storageNamespace,
+                            ),
+                        )
+                    },
+                    inspectStoredSession = inspectStoredSession,
+                    clearSessionIfMatches = clearSessionIfMatches,
+                    loadFallbackPendingWipes = loadFallbackPendingWipes,
+                    clearFallbackPendingWipe = clearWipePersistPending,
+                    persistenceLock = sessionPersistenceLock,
                 )
-                throw IllegalStateException("Previous local data cleanup for this account is still pending. Unlock your device and try again.")
+                if (!clean) {
+                    sessionOwner.publishStorageError(
+                        reason = "Previous local data cleanup for this account could not be completed. Unlock your device, free space, and tap Retry.",
+                        sealedAccount = namespaceKey,
+                    )
+                    throw IllegalStateException("Previous local data cleanup for this account is still pending. Unlock your device and try again.")
+                }
             }
-        }
-        // Always mint a fresh sessionId — never reuse an old session ID.
-        val stored = StoredAccount(
-            origin = session.origin,
-            pin = session.pin,
-            authMode = if (session.paired) AuthMode.PAIRED_DEVICE else AuthMode.SESSION,
-            userId = session.user.id,
-            username = session.user.username,
-            displayName = session.user.displayName,
-            role = session.user.role,
-            orgId = session.user.orgId,
-            sessionToken = session.sessionToken,
-            deviceName = session.deviceName,
-            hostedKeyring = hostedKeyring,
-            keyringUnverifiedBuild = unverifiedBuild,
-            keyringState = if (unverifiedBuild) "locked" else session.user.keyringState.orEmpty(),
-            keyringClassified = mode != ServerMode.UNKNOWN,
-            reauthRequired = false,
-            pendingRevocationEndpoint = null,
-            sessionId = mintSessionId(),
-            storageNamespace = namespace,
-        )
-        _pendingMfa.value = null
-        _awaitingSsoPair.value = false
-        val previous = synchronized(stateLock) {
-            cancelOrdinaryBackgroundLocked()
-            _account.value
-        }
-        if (hostedKeyring && hosted != null) {
+            // Always mint a fresh sessionId — never reuse an old session ID.
+            val stored = StoredAccount(
+                origin = session.origin,
+                pin = session.pin,
+                authMode = if (session.paired) AuthMode.PAIRED_DEVICE else AuthMode.SESSION,
+                userId = session.user.id,
+                username = session.user.username,
+                displayName = session.user.displayName,
+                role = session.user.role,
+                orgId = session.user.orgId,
+                sessionToken = session.sessionToken,
+                deviceName = session.deviceName,
+                hostedKeyring = hostedKeyring,
+                keyringUnverifiedBuild = unverifiedBuild,
+                keyringState = if (unverifiedBuild) "locked" else session.user.keyringState.orEmpty(),
+                keyringClassified = mode != ServerMode.UNKNOWN,
+                reauthRequired = false,
+                pendingRevocationEndpoint = null,
+                sessionId = mintSessionId(),
+                storageNamespace = namespace,
+            )
+            _pendingMfa.value = null
+            _awaitingSsoPair.value = false
+            val previous = synchronized(stateLock) {
+                cancelOrdinaryBackgroundLocked()
+                _account.value
+            }
+            if (hostedKeyring && hosted != null) {
+                onBeforeAccountChange(previous, stored)
+                hosted.adopt(stored)
+                return@withLock
+            }
             onBeforeAccountChange(previous, stored)
-            hosted.adopt(stored)
-            return
-        }
-        onBeforeAccountChange(previous, stored)
-        // Persist BEFORE publishing to the owner/UI so observers never read stale disk state.
-        synchronized(sessionPersistenceLock) {
-            saveSession(stored)
-            val nextAccess = if (stored.keyringClassified) AccessState.ACTIVE else AccessState.CLASSIFYING
-            sessionOwner.publishSession(stored, nextAccess)
-            _account.value = stored
+            // Persist BEFORE publishing to the owner/UI so observers never read stale disk state.
+            synchronized(sessionPersistenceLock) {
+                saveSession(stored)
+                val nextAccess = if (stored.keyringClassified) AccessState.ACTIVE else AccessState.CLASSIFYING
+                sessionOwner.publishSession(stored, nextAccess)
+                _account.value = stored
+            }
         }
     }
 

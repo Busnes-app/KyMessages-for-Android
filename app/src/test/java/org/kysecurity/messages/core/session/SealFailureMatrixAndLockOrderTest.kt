@@ -2,11 +2,15 @@ package org.kysecurity.messages.core.session
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -14,16 +18,20 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import org.kysecurity.messages.HostedSessionOwner
 import org.kysecurity.messages.SignInController
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.AuthenticatedRejection
 import org.kysecurity.messages.core.LogoutAttemptOutcome
 import org.kysecurity.messages.core.PendingLogoutQueue
 import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.keyring.AuthResponseClassifier
+import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SavedSessionState
 import org.kysecurity.messages.core.keyring.lifecycle.ConfirmEndpoint
@@ -37,6 +45,7 @@ import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringProfile
 import org.kysecurity.messages.core.keyring.lifecycle.SessionCheck
 import org.kysecurity.messages.keyring.ServerMode
+import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.KeystoreKeyMissingException
@@ -51,8 +60,11 @@ import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.withLock
 
 /**
@@ -1327,5 +1339,415 @@ class SealFailureMatrixAndLockOrderTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun hostedSignOutStopsBeforeQueueingOrSendingLogoutWhenAllDurableSealsFailAndRetriesOnceSealSucceeds() = runTest {
+        val sess = hostedSession("sid-host-seal-fail")
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val server = FakeServer().apply { profileResult = sess.profile }
+            val vault = FakeVault().apply { seed(Fx.scope, Fx.subkey) }
+            val baseApp = FakeApp().apply { persisted = sess }
+            var allowSeal = false
+            val enqueueCalls = AtomicInteger(0)
+            val storageErrors = AtomicInteger(0)
+
+            val port = object : HostedAppPort by baseApp {
+                override fun persistSessionChecked(session: HostedSession): Boolean {
+                    if (!allowSeal) return false
+                    baseApp.persisted = session
+                    return true
+                }
+
+                override fun markSigningOutPersistPending(sessionId: String): Boolean = allowSeal
+                override fun destroySessionKey(): Boolean = allowSeal
+                override fun publishStorageError(session: HostedSession, reason: String) {
+                    storageErrors.incrementAndGet()
+                }
+
+                override fun enqueueServerLogoutResult(
+                    origin: String,
+                    pin: String?,
+                    token: String,
+                ): HostedAppPort.LogoutEnqueueResult {
+                    enqueueCalls.incrementAndGet()
+                    return HostedAppPort.LogoutEnqueueResult.QUEUED
+                }
+            }
+
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = port,
+                restored = sess,
+                scope = scope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf("chat.example.test"),
+            )
+            lc.unlock()
+            advanceUntilIdle()
+            assertTrue(lc.state.value is KeyringUiState.Ready)
+
+            // All three seal methods fail: must stay locked in SIGNING_OUT and NOT queue or send logout.
+            lc.signOut()
+            advanceUntilIdle()
+            assertTrue(lc.state.value is KeyringUiState.Locked)
+            assertEquals(KeyringLifecycle.SIGNING_OUT_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+            assertEquals("storage error must be published when all seals fail", 1, storageErrors.get())
+            assertEquals("must NOT enqueue server logout when all durable seals fail", 0, enqueueCalls.get())
+            assertEquals("must NOT send direct server logout when all durable seals fail", 0, server.logouts.size)
+
+            // Once a durable seal succeeds, retrying sign-out queues logout and completes the wipe.
+            allowSeal = true
+            lc.unlock()
+            advanceUntilIdle()
+            assertEquals(1, enqueueCalls.get())
+            assertEquals(KeyringUiState.Idle, lc.state.value)
+            assertNull(baseApp.persisted)
+            assertFalse(vault.hasCachedSubkey())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun staleHostedAdoptionIsRejectedAfterSignOutAndAfterDirectLifecycleGuard() = runBlocking {
+        val dir = File(tempDir, "stale-adoption").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+        val ordinaryAcct = ordinaryAccount("sid-ordinary-adopt")
+        assertTrue(env.sessionStore.saveChecked(ordinaryAcct))
+
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val modeCheckStarted = CountDownLatch(1)
+            val releaseModeCheck = CountDownLatch(1)
+            val server = FakeServer()
+            val vault = FakeVault()
+            val hostedApp = FakeApp()
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = hostedApp,
+                restored = null,
+                scope = scope,
+                actorDispatcher = Dispatchers.Default.limitedParallelism(1),
+                workDispatcher = Dispatchers.IO,
+                callbackHosts = setOf("chat.example.test"),
+            )
+            val hostedOwner = object : HostedSessionOwner {
+                override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                override fun signOut() = lc.signOut()
+                override fun adopt(account: StoredAccount) = adopt(account) { true }
+                override fun adopt(account: StoredAccount, canCommit: () -> Boolean) {
+                    if (!canCommit()) return
+                    lc.adoptSession(account.toHostedSession(), canCommit = canCommit)
+                }
+            }
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { (env.sessionStore.loadResult() as? SessionLoadResult.Loaded)?.account },
+                saveSession = { acct -> assertTrue(env.sessionStore.saveChecked(acct)) },
+                clearSession = { env.sessionStore.clear() },
+                enqueueServerLogout = { _, _, _ -> true },
+                hosted = hostedOwner,
+                advertisesKeyring = { _, _ ->
+                    modeCheckStarted.countDown()
+                    assertTrue(releaseModeCheck.await(5, TimeUnit.SECONDS))
+                    ServerMode.KEYRING
+                },
+                sessionOwner = owner,
+                saveSessionChecked = { acct -> env.sessionStore.saveChecked(acct) },
+                clearSessionIfMatches = { sid -> env.sessionStore.clearIfSessionMatches(sid) },
+                scope = scope,
+                ioDispatcher = Dispatchers.IO,
+            )
+
+            // Wait until the startup mode check is in flight.
+            assertTrue("mode check must start", modeCheckStarted.await(5, TimeUnit.SECONDS))
+
+            // Sign out and clear the ordinary session while the mode check is still in flight.
+            controller.signOut()
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (owner.snapshot.value.access != AccessState.NONE && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L)
+            }
+            assertNull("saved session must be absent after sign-out", (env.sessionStore.peekResult() as? SessionLoadResult.Loaded))
+            assertNull("live account must be null after sign-out", controller.account.value)
+            assertEquals(AccessState.NONE, owner.snapshot.value.access)
+
+            // Release the stale mode check returning KEYRING: adoption MUST be rejected.
+            releaseModeCheck.countDown()
+            controller.joinActiveValidationsForTest()
+            // Barrier event through KeyringLifecycle's serial actor so any queued Adopt would have run.
+            lc.deliverCallback("https://chat.example.test/auth/native/callback?state=barrier").await()
+
+            assertNull("stale adoption must not re-persist session", hostedApp.persisted)
+            assertNull("stale adoption must not restore saved ordinary session", (env.sessionStore.peekResult() as? SessionLoadResult.Loaded))
+            assertNull("live controller account must remain absent", controller.account.value)
+            assertNull("sessionOwner account must remain absent", owner.snapshot.value.account)
+            assertEquals(KeyringUiState.Idle, lc.state.value)
+
+            // Direct lifecycle guard check: Event.Adopt with stale canCommit() == false is also ignored.
+            lc.adoptSession(hostedSession("sid-direct-stale"), canCommit = { false })
+            lc.deliverCallback("https://chat.example.test/auth/native/callback?state=nope").await()
+            assertNull("direct stale adoptSession must not persist session", hostedApp.persisted)
+            assertEquals(KeyringUiState.Idle, lc.state.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun startupDrainOfOlderHostedWipePreservesCurrentHostedAccountsVaultSubkey() {
+        val dir = File(tempDir, "preserve-other-hosted-vault").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+
+        val accountB = StoredAccount(
+            origin = "https://chat.example.test",
+            pin = null,
+            authMode = AuthMode.SESSION,
+            userId = "user-b",
+            username = "bob",
+            displayName = "Bob",
+            role = "member",
+            orgId = "org-b",
+            sessionToken = "tok-b",
+            deviceName = "Pixel",
+            hostedKeyring = true,
+            keyringIssuer = "https://id.example.test",
+            keyringOrgId = "org-b",
+            keyringSubject = "sub-b",
+            keyringClientId = "kymessages",
+            sessionId = "sid-b",
+            storageNamespace = "hosted",
+            sessionState = SavedSessionState.ACTIVE,
+        )
+        assertTrue(env.sessionStore.saveChecked(accountB))
+
+        // Shared hosted vault holds Account B's cached subkey.
+        val scopeB = KeyringSubkeyScope(
+            issuer = "https://id.example.test",
+            orgId = "org-b",
+            userId = "sub-b",
+            clientId = "kymessages",
+            keyringVersion = "1",
+            keyVersion = 1,
+        )
+        val subkeyB = ByteArray(32) { (it + 7).toByte() }
+        val vault = FakeVault().apply { seed(scopeB, subkeyB) }
+
+        // Pending committed wipe for older hosted Account A.
+        val entryA = WipeJournalEntry(
+            sessionId = "sid-a",
+            origin = "https://chat.example.test",
+            userId = "user-a",
+            storageNamespace = "hosted",
+            hostedKeyring = true,
+            stage = WipeStage.INTENDED,
+            reason = "hosted_wipe",
+            createdAtMs = 1L,
+            confirmed = true,
+            keyringSubject = "sub-a",
+            keyringOrgId = "org-a",
+        )
+        assertTrue(env.journal.recordIntended(entryA))
+        assertTrue(env.journal.promoteToCommitted("sid-a"))
+
+        val wipedNamespaces = mutableListOf<AccountNamespaceKey>()
+        val result = StartupSessionLoader.loadAfterJournalDrain(
+            sessionOwner = owner,
+            wipeJournal = env.journal,
+            clearSessionIfMatches = { sid -> env.sessionStore.clearIfSessionMatches(sid) },
+            wipeStoresVerified = { entry ->
+                val stored = when (val p = env.sessionStore.peekResult()) {
+                    SessionLoadResult.Empty -> StoredSessionCheck.Absent
+                    is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+                    is SessionLoadResult.Loaded -> StoredSessionCheck.Present(
+                        sessionId = p.account.sessionId,
+                        namespaceKey = AccountNamespaceKey.of(p.account),
+                        hostedKeyring = p.account.hostedKeyring,
+                        keyringSubject = p.account.keyringSubject.ifBlank { null },
+                        keyringOrgId = p.account.keyringOrgId.ifBlank { null },
+                    )
+                }
+                if (WipeJournalExecutor.shouldWipeHostedVault(entry, stored)) {
+                    vault.wipe()
+                }
+                wipedNamespaces.add(entry.namespaceKey)
+                true
+            },
+            inspectStoredSession = {
+                when (val p = env.sessionStore.peekResult()) {
+                    SessionLoadResult.Empty -> StoredSessionCheck.Absent
+                    is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+                    is SessionLoadResult.Loaded -> StoredSessionCheck.Present(
+                        sessionId = p.account.sessionId,
+                        namespaceKey = AccountNamespaceKey.of(p.account),
+                        hostedKeyring = p.account.hostedKeyring,
+                        keyringSubject = p.account.keyringSubject.ifBlank { null },
+                        keyringOrgId = p.account.keyringOrgId.ifBlank { null },
+                    )
+                }
+            },
+            loadSessionResult = { env.sessionStore.loadResult() },
+            restorableForBuild = { it },
+            isPausePersistPending = { false },
+            isSigningOutPersistPending = { false },
+        )
+
+        assertTrue("Account B must be restored", result is StartupAccountLoadResult.Restored)
+        assertEquals("sid-b", (result as StartupAccountLoadResult.Restored).account.sessionId)
+        assertEquals(listOf(entryA.namespaceKey), wipedNamespaces)
+        assertTrue("Account A's wipe entry must be removed", env.journal.committedEntries().isEmpty())
+        assertTrue("Account B's cached subkey in the shared vault MUST be preserved", vault.hasCachedSubkey())
+    }
+
+    @Test
+    fun journalWipeSkipsStoreDeletionAndPreservesReplacementSessionWhenClearFails() {
+        val dir = File(tempDir, "wipe-skips-replacement").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+
+        val oldAccount = ordinaryAccount("sid-old")
+        val replacementAccount = oldAccount.copy(sessionId = "sid-new", sessionToken = "tok-new")
+        assertTrue(env.sessionStore.saveChecked(oldAccount))
+
+        val entry = WipeJournalEntry(
+            sessionId = "sid-old",
+            origin = oldAccount.origin,
+            userId = oldAccount.userId,
+            storageNamespace = oldAccount.storageNamespace,
+            hostedKeyring = false,
+            stage = WipeStage.INTENDED,
+            reason = "confirmed_revocation",
+            createdAtMs = 1L,
+            confirmed = true,
+        )
+        assertTrue(env.journal.recordIntended(entry))
+        assertTrue(env.journal.promoteToCommitted("sid-old"))
+
+        val wipeCalls = AtomicInteger(0)
+        val drain = WipeJournalExecutor.drainOnStartup(
+            journal = env.journal,
+            clearSessionIfMatches = { sid -> env.sessionStore.clearIfSessionMatches(sid) },
+            wipeStoresVerified = {
+                wipeCalls.incrementAndGet()
+                true
+            },
+            inspectStoredSession = {
+                when (val p = env.sessionStore.peekResult()) {
+                    SessionLoadResult.Empty -> StoredSessionCheck.Absent
+                    is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+                    is SessionLoadResult.Loaded -> StoredSessionCheck.Present(
+                        sessionId = p.account.sessionId,
+                        namespaceKey = AccountNamespaceKey.of(p.account),
+                    )
+                }
+            },
+            afterInspectForTest = {
+                // Simulate a replacement session saved right after inspection!
+                assertTrue(env.sessionStore.saveChecked(replacementAccount))
+            },
+        )
+
+        assertTrue(drain is WipeDrainResult.Completed)
+        assertTrue((drain as WipeDrainResult.Completed).remainingCommitted.isEmpty())
+        assertEquals(
+            "wipeStoresVerified MUST NOT run when clearSessionIfMatches fails because a replacement session is present",
+            0,
+            wipeCalls.get(),
+        )
+        val loaded = env.sessionStore.peekResult() as SessionLoadResult.Loaded
+        assertEquals("sid-new", loaded.account.sessionId)
+        assertTrue(env.journal.committedEntries().isEmpty())
+    }
+
+    @Test
+    fun replacementSignInSerializesWithJournalWipeUnderSharedLocks() = runBlocking {
+        val dir = File(tempDir, "serialize-replacement-wipe").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+
+        val oldAccount = ordinaryAccount("sid-old-serial")
+        val replacementAccount = oldAccount.copy(sessionId = "sid-new-serial", sessionToken = "tok-new")
+        assertTrue(env.sessionStore.saveChecked(oldAccount))
+        owner.publishSession(oldAccount, AccessState.ACTIVE)
+
+        val entry = WipeJournalEntry(
+            sessionId = "sid-old-serial",
+            origin = oldAccount.origin,
+            userId = oldAccount.userId,
+            storageNamespace = oldAccount.storageNamespace,
+            hostedKeyring = false,
+            stage = WipeStage.INTENDED,
+            reason = "confirmed_revocation",
+            createdAtMs = 1L,
+            confirmed = true,
+        )
+
+        val wipePausedAfterInspect = CompletableDeferred<Unit>()
+        val resumeWipe = CompletableDeferred<Unit>()
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var replacementStoresIntact = false
+
+        val wipeJob = launch(Dispatchers.Default) {
+            WipeJournalExecutor.executeJournaledWipe(
+                owner = owner,
+                journal = env.journal,
+                entry = entry,
+                teardownOutsideGate = {},
+                clearSessionIfMatches = { sid -> env.sessionStore.clearIfSessionMatches(sid) },
+                wipeStoresVerified = {
+                    events.add("wipe-stores-old")
+                    true
+                },
+                inspectStoredSession = {
+                    when (val p = env.sessionStore.peekResult()) {
+                        SessionLoadResult.Empty -> StoredSessionCheck.Absent
+                        is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+                        is SessionLoadResult.Loaded -> StoredSessionCheck.Present(
+                            sessionId = p.account.sessionId,
+                            namespaceKey = AccountNamespaceKey.of(p.account),
+                        )
+                    }
+                },
+                afterInspectForTest = {
+                    wipePausedAfterInspect.complete(Unit)
+                    runBlocking { resumeWipe.await() }
+                },
+            )
+        }
+
+        wipePausedAfterInspect.await()
+
+        // Concurrent replacement sign-in attempts to commit under the same transitionMutex + persistenceLock.
+        val signInJob = launch(Dispatchers.Default) {
+            owner.transitionMutex.withLock {
+                synchronized(owner.persistenceLock) {
+                    events.add("commit-replacement")
+                    assertTrue(env.sessionStore.saveChecked(replacementAccount))
+                    owner.publishSession(replacementAccount, AccessState.ACTIVE)
+                    replacementStoresIntact = true
+                }
+            }
+        }
+
+        // Give signInJob a brief chance to block on transitionMutex (it must not interleave!).
+        kotlinx.coroutines.yield()
+        assertFalse("replacement sign-in must wait for the in-flight journal wipe", replacementStoresIntact)
+
+        resumeWipe.complete(Unit)
+        wipeJob.join()
+        signInJob.join()
+
+        assertEquals(listOf("wipe-stores-old", "commit-replacement"), events)
+        assertTrue(replacementStoresIntact)
+        val persisted = env.sessionStore.peekResult() as SessionLoadResult.Loaded
+        assertEquals("sid-new-serial", persisted.account.sessionId)
+        assertEquals("sid-new-serial", owner.snapshot.value.sessionId)
     }
 }

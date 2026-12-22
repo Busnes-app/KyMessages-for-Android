@@ -76,6 +76,9 @@ class KeyringSubkeyStore(
 
     override fun hasCachedSubkey(): Boolean = layout.readActive() != null
 
+    override fun activeScope(): KeyringSubkeyScope? =
+        layout.readActive()?.let { (_, metaBytes, _) -> runCatching { parseScope(metaBytes) }.getOrNull() }
+
     internal fun activeSubkeyFileForTest(): File? =
         layout.activeOwner()?.let { File(dir, "${SubkeyFileLayout.PREFIX}$it.bin") }
 

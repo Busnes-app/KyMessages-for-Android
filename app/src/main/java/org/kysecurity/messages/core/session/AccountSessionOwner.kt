@@ -178,6 +178,9 @@ class AccountSessionOwner {
     /** Level 1 outer suspending lock serializing multi-step lifecycle transitions. */
     val transitionMutex = Mutex()
 
+    /** Level 2 synchronous persistence lock serializing session writes, clears, and journal wipes. */
+    val persistenceLock = Any()
+
     /** Level 3 short synchronous monitor protecting snapshot transitions and epoch checks. */
     private val gateLock = Any()
 

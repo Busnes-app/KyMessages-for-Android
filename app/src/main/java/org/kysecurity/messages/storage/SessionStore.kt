@@ -441,6 +441,10 @@ class PreferencesStore(context: Context) {
             .put("hostedKeyring", entry.hostedKeyring)
             .put("reason", entry.reason)
             .put("createdAtMs", entry.createdAtMs)
+            .apply {
+                if (!entry.keyringSubject.isNullOrBlank()) put("keyringSubject", entry.keyringSubject)
+                if (!entry.keyringOrgId.isNullOrBlank()) put("keyringOrgId", entry.keyringOrgId)
+            }
             .toString()
         return prefs.edit().putString("$KEY_WIPE_PENDING_PREFIX${entry.sessionId}", encoded).commit()
     }
@@ -462,6 +466,8 @@ class PreferencesStore(context: Context) {
                     reason = obj.optString("reason", "fallback_wipe"),
                     createdAtMs = obj.optLong("createdAtMs", 0L),
                     confirmed = true,
+                    keyringSubject = obj.optString("keyringSubject", "").ifBlank { null },
+                    keyringOrgId = obj.optString("keyringOrgId", "").ifBlank { null },
                 )
             }.getOrNull() ?: continue
             out.add(parsed)

@@ -208,7 +208,6 @@ class PendingLogoutQueue(
                     continue
                 }
                 is FlushRead.Entries -> {
-                    val loopNow = clockMs()
                     // Prioritize non-plain-401 entries and newest sign-outs first so fresh logouts
                     // are delivered ahead of long-lived plain-401 entries once the server recovers.
                     val ordered = synchronized(lock) {

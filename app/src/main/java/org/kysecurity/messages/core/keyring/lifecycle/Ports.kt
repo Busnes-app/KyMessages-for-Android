@@ -265,6 +265,9 @@ interface SubkeyVault {
     /** Startup crash recovery: keeps the active save, deletes every other artifact. */
     fun reconcile()
     fun hasCachedSubkey(): Boolean
+
+    /** Returns the scope metadata of the currently cached subkey, or `null` if none is cached. */
+    fun activeScope(): KeyringSubkeyScope? = null
     fun beginLoad(account: KeyringAccount): SubkeyLoadStart
     fun beginSeal(scope: KeyringSubkeyScope): SubkeySealRequest
 

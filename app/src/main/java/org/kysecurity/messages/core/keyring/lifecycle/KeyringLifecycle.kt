@@ -219,8 +219,11 @@ class KeyringLifecycle(
     /** Explicit sign-out: Tier 1 locally, then a best-effort server logout. */
     fun signOut() = post(Event.SignOut)
 
-    /** A hosted session that arrived some other way (QR pairing): locked until re-auth. */
-    fun adoptSession(session: HostedSession) = post(Event.Adopt(session))
+    /** A hosted session that arrived some other way (QR pairing or mode flip): locked until re-auth. */
+    fun adoptSession(
+        session: HostedSession,
+        canCommit: () -> Boolean = { true },
+    ) = post(Event.Adopt(session, canCommit))
 
     /** D1 toggle: [apply] stores the new policy, then the old cache is wiped. */
     fun changeDeviceLockPolicy(apply: () -> Unit) = post(Event.Policy(apply))
@@ -320,10 +323,14 @@ class KeyringLifecycle(
             is Event.Adopt -> {
                 if (applied == Severity.SIGNING_OUT) {
                     signOutNow()
+                } else if (!event.canCommit()) {
+                    // Stale adoption from a mode check that started before sign-out or replacement.
                 } else {
                     bump(settle = null)
                     setState(KeyringUiState.Idle)
-                    commitSession(event.session)
+                    if (event.canCommit()) {
+                        commitSession(event.session)
+                    }
                 }
             }
             is Event.Policy -> {
@@ -1125,7 +1132,11 @@ class KeyringLifecycle(
         } else {
             true
         }
-        val storesWiped = runCatching { app.wipeLocalStoresVerified(last) }.getOrDefault(false)
+        val storesWiped = if (sessionCleared) {
+            runCatching { app.wipeLocalStoresVerified(last) }.getOrDefault(false)
+        } else {
+            false
+        }
         val journalRemoved = if (sessionCleared && storesWiped) {
             if (last.sessionId.isNotBlank()) {
                 runCatching { app.removeWipeJournalEntry(last.sessionId) }.getOrDefault(false)
@@ -1195,11 +1206,13 @@ class KeyringLifecycle(
         pendingRevocationEndpoint = null
         session = signingOut
         lastSession = signingOut
-        if (sealOutcome is SealOutcome.Failed) {
-            app.publishStorageError(signingOut, STORAGE_ERROR_REASON)
-        }
         if (!wasSigningOut) {
             bump(settle = null, clearSessionSnapshot = false)
+        }
+        if (sealOutcome is SealOutcome.Failed) {
+            setState(signingOutLocked(signingOut.origin))
+            app.publishStorageError(signingOut, STORAGE_ERROR_REASON)
+            return
         }
 
         val alreadySettled = live.sessionId.isNotBlank() && signOutServerSettledForId == live.sessionId
@@ -1753,7 +1766,10 @@ class KeyringLifecycle(
         data object SignOut : Event()
         class DirectSignOutConfirmed(val epoch: Long, val identity: SessionIdentity) : Event()
         class SignOutRetryTick(val epoch: Long) : Event()
-        class Adopt(val session: HostedSession) : Event()
+        class Adopt(
+            val session: HostedSession,
+            val canCommit: () -> Boolean = { true },
+        ) : Event()
         class Policy(val apply: () -> Unit) : Event()
         data object Reset : Event()
         class Dropped(val epoch: Long, val cleanup: () -> Unit) : Event()

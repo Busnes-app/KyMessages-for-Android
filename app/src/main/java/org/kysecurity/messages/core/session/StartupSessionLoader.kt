@@ -83,6 +83,7 @@ object StartupSessionLoader {
             inspectStoredSession = inspectStoredSession,
             loadFallbackPendingWipes = loadFallbackPendingWipes,
             clearFallbackPendingWipe = clearFallbackPendingWipe,
+            persistenceLock = sessionOwner.persistenceLock,
         )
         if (drain is WipeDrainResult.JournalUnreadable) {
             sessionOwner.publishStorageError(
