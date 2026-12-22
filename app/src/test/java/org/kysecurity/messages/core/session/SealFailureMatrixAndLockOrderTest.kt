@@ -2151,4 +2151,71 @@ class SealFailureMatrixAndLockOrderTest {
             testScope.cancel()
         }
     }
+
+    @Test
+    fun supersededProfileRefreshAuthenticatedFalseDoesNotRePauseAfterNewerRefreshResumes() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val firstRefreshStarted = CompletableDeferred<Unit>()
+            val releaseFirstRefresh = CompletableDeferred<Unit>()
+            val profileCallNum = AtomicInteger(0)
+            val server = object : FakeServer() {
+                override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+                    return if (profileCallNum.incrementAndGet() == 1) {
+                        firstRefreshStarted.complete(Unit)
+                        releaseFirstRefresh.await()
+                        val unauth = AuthResponseClassifier.verifyMe200(
+                            contentType = "application/json",
+                            body = """{"authenticated":false}""",
+                        )!!
+                        throw org.kysecurity.messages.core.keyring.lifecycle.KeyringServerException(
+                            statusCode = 401,
+                            message = "unauthenticated",
+                            verifiedRejection = unauth,
+                        )
+                    } else {
+                        Fx.profile
+                    }
+                }
+            }
+            val vault = FakeVault().apply { seed() }
+            val app = FakeApp()
+            val restoredPaused = Fx.session("tok-refresh-race").copy(
+                sessionId = "sid-refresh-race",
+                reauthRequired = true,
+                sessionState = SavedSessionState.PAUSED,
+            )
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = app,
+                restored = restoredPaused,
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+            )
+
+            // Init starts refresh #1 (paused), which stalls on releaseFirstRefresh.
+            testScheduler.runCurrent()
+            firstRefreshStarted.await()
+
+            // Newer refresh #2 starts and succeeds -> resumes to Ready!
+            lc.refreshProfile()
+            advanceUntilIdle()
+            assertTrue("expected Ready after newer refresh succeeded, got ${lc.state.value}", lc.state.value is KeyringUiState.Ready)
+
+            // Now release the superseded refresh #1 returning authenticated:false -> must NOT re-pause!
+            releaseFirstRefresh.complete(Unit)
+            advanceUntilIdle()
+            assertTrue(
+                "superseded authenticated:false from an older refresh must not re-pause Ready session, got ${lc.state.value}",
+                lc.state.value is KeyringUiState.Ready,
+            )
+            assertFalse(app.persisted?.reauthRequired ?: true)
+        } finally {
+            testScope.cancel()
+        }
+    }
 }

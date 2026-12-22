@@ -137,6 +137,7 @@ class KeyringLifecycle(
     private var signOutRetryJob: Job? = null
     private var signOutRetryAttempt = 0
     private var signOutServerSettledForId: String? = null
+    private var refreshGeneration = 0L
 
     init {
         scope.launch(actorDispatcher) {
@@ -911,6 +912,7 @@ class KeyringLifecycle(
                 }
             }
             is ClassifiedAuthResponse.Pause -> {
+                if (e.refreshGeneration != null && e.refreshGeneration != refreshGeneration) return
                 val paused = pauseSession(e.identity, pendingRevocationFrom = null, pauseReason = classified.code) ?: return
                 if (classified.code == null && pendingRevocationEndpoint == null && probing.add(e.identity)) {
                     launchProbe(paused, confirmEndpointFor(triggerPath), resourceOnly = false)
@@ -1235,6 +1237,7 @@ class KeyringLifecycle(
         signOutRetryJob?.cancel()
         signOutRetryJob = null
         probing.clear()
+        refreshGeneration++
     }
 
     /**
@@ -1445,13 +1448,14 @@ class KeyringLifecycle(
         val s = session ?: return
         if (applied >= Severity.SIGNING_OUT) return
         val ep = epoch
+        val gen = ++refreshGeneration
         scope.launch(workDispatcher) {
             val profile = try {
                 server.profile(s.origin, s.token, s.pin)
             } catch (x: KeyringServerException) {
                 val verified = x.verifiedRejection
                 if (verified != null) {
-                    post(Event.Rejected(s.identity, verified, ConfirmEndpoint.ME.path))
+                    post(Event.Rejected(s.identity, verified, ConfirmEndpoint.ME.path, refreshGeneration = gen))
                 }
                 return@launch
             } catch (x: Exception) {
@@ -1809,7 +1813,12 @@ class KeyringLifecycle(
         class Opened(val epoch: Long, val session: HostedSession, val result: SubkeyOpenResult) : Event()
         class UnlockVerified(val epoch: Long, val outcome: VerifyOutcome, val fence: WriteFence) : Event()
         class Failed(val epoch: Long, val locked: KeyringUiState, val cleanup: () -> Unit = {}) : Event()
-        class Rejected(val identity: SessionIdentity, val rejection: VerifiedAuthRejection, val path: String) : Event()
+        class Rejected(
+            val identity: SessionIdentity,
+            val rejection: VerifiedAuthRejection,
+            val path: String,
+            val refreshGeneration: Long? = null,
+        ) : Event()
         class Probed(
             val epoch: Long,
             val identity: SessionIdentity,
