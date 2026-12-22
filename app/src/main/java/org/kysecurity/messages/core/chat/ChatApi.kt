@@ -269,7 +269,7 @@ class HttpChatServerClient(
     }
 
     override fun markRead(roomId: String, lastReadSeq: Long) {
-        val body = JSONObject().put("last_read_seq", lastReadSeq).toString()
+        val body = JSONObject().put("seq", lastReadSeq).toString()
         callExpectOk("POST", "/api/v1/rooms/${enc(roomId)}/read", body)
     }
 
