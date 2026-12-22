@@ -17,8 +17,12 @@ enum class SealIntent {
  * BEFORE mutating live state and MUST branch on this sealed result.
  */
 sealed interface SealOutcome {
-    /** Primary durable store (`SessionStore`, `WipeJournal`, or verified session removal) succeeded. */
-    data object SealedPrimary : SealOutcome
+    /**
+     * Primary durable store (`SessionStore`, `WipeJournal`, or verified session removal) succeeded.
+     * [fallbackMarkerLeft] is `true` if clearing an earlier fallback marker failed; callers must
+     * keep retry/startup cleanup armed so the leftover marker is cleared on the next recovery.
+     */
+    data class SealedPrimary(val fallbackMarkerLeft: Boolean = false) : SealOutcome
 
     /** Primary disk write failed, but the tiny SharedPreferences fallback marker committed durably. */
     data object SealedFallback : SealOutcome
@@ -55,14 +59,14 @@ object SessionSeal {
     fun sealBeforeChange(
         intent: SealIntent,
         persistPrimary: () -> Boolean,
-        clearFallbackMarker: () -> Unit = {},
+        clearFallbackMarker: () -> Boolean = { true },
         persistFallbackMarker: () -> Boolean,
         destroySessionKey: () -> Boolean,
     ): SealOutcome {
         val primaryOk = runCatching { persistPrimary() }.getOrDefault(false)
         if (primaryOk) {
-            runCatching { clearFallbackMarker() }
-            return SealOutcome.SealedPrimary
+            val markerCleared = runCatching { clearFallbackMarker() }.getOrDefault(false)
+            return SealOutcome.SealedPrimary(fallbackMarkerLeft = !markerCleared)
         }
         val fallbackOk = runCatching { persistFallbackMarker() }.getOrDefault(false)
         if (fallbackOk) {

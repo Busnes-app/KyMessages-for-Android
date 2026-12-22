@@ -40,7 +40,7 @@ data class StoredAccount(
     val keyringSubject: String = "",
     val keyringClientId: String = "",
     val keyringState: String = "",
-    /** Set once the server's settings confirmed ordinary mode; persisted so offline restart keeps cached chats open. */
+    /** Informational record that this server previously confirmed ordinary mode; restored ordinary sessions still start unclassified in memory until re-checked (10 Dec 2026 owner decision). */
     val keyringClassified: Boolean = false,
     /** Set when the session paused on a definite auth answer; keeps keys and local stores sealed on disk. */
     val reauthRequired: Boolean = false,
@@ -401,11 +401,9 @@ class PreferencesStore(context: Context) {
     fun isPausePersistPending(sessionId: String): Boolean =
         sessionId.isNotBlank() && prefs.getBoolean("$KEY_PAUSE_PENDING_PREFIX$sessionId", false)
 
-    fun clearPausePersistPending(sessionId: String) {
-        if (sessionId.isNotBlank()) {
-            prefs.edit().remove("$KEY_PAUSE_PENDING_PREFIX$sessionId").commit()
-        }
-    }
+    @CheckResult
+    fun clearPausePersistPending(sessionId: String): Boolean =
+        if (sessionId.isBlank()) true else prefs.edit().remove("$KEY_PAUSE_PENDING_PREFIX$sessionId").commit()
 
     /** Tiny fallback marker set when full storage prevents persisting `signing_out` to [SessionStore]. */
     @CheckResult
@@ -415,11 +413,9 @@ class PreferencesStore(context: Context) {
     fun isSigningOutPersistPending(sessionId: String): Boolean =
         sessionId.isNotBlank() && prefs.getBoolean("$KEY_SIGNING_OUT_PENDING_PREFIX$sessionId", false)
 
-    fun clearSigningOutPersistPending(sessionId: String) {
-        if (sessionId.isNotBlank()) {
-            prefs.edit().remove("$KEY_SIGNING_OUT_PENDING_PREFIX$sessionId").commit()
-        }
-    }
+    @CheckResult
+    fun clearSigningOutPersistPending(sessionId: String): Boolean =
+        if (sessionId.isBlank()) true else prefs.edit().remove("$KEY_SIGNING_OUT_PENDING_PREFIX$sessionId").commit()
 
     /** Tiny fallback marker set when clearing a denied-origin session from [SessionStore] fails. */
     @CheckResult
@@ -429,11 +425,9 @@ class PreferencesStore(context: Context) {
     fun isDeniedPersistPending(sessionId: String): Boolean =
         sessionId.isNotBlank() && prefs.getBoolean("$KEY_DENIED_PENDING_PREFIX$sessionId", false)
 
-    fun clearDeniedPersistPending(sessionId: String) {
-        if (sessionId.isNotBlank()) {
-            prefs.edit().remove("$KEY_DENIED_PENDING_PREFIX$sessionId").commit()
-        }
-    }
+    @CheckResult
+    fun clearDeniedPersistPending(sessionId: String): Boolean =
+        if (sessionId.isBlank()) true else prefs.edit().remove("$KEY_DENIED_PENDING_PREFIX$sessionId").commit()
 
     /** Tiny fallback marker set when committing a wipe to `WipeJournal` fails on disk. */
     @CheckResult
@@ -467,6 +461,7 @@ class PreferencesStore(context: Context) {
                     stage = WipeStage.COMMITTED,
                     reason = obj.optString("reason", "fallback_wipe"),
                     createdAtMs = obj.optLong("createdAtMs", 0L),
+                    confirmed = true,
                 )
             }.getOrNull() ?: continue
             out.add(parsed)

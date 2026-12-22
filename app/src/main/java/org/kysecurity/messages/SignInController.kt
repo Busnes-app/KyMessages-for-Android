@@ -111,11 +111,11 @@ class SignInController(
         runCatching { wipeOrdinaryLocalStores(acct); true }.getOrDefault(false)
     },
     private val markPausePersistPending: (String) -> Boolean = { false },
-    private val clearPausePersistPending: (String) -> Unit = {},
+    private val clearPausePersistPending: (String) -> Boolean = { true },
     private val markSigningOutPersistPending: (String) -> Boolean = { false },
-    private val clearSigningOutPersistPending: (String) -> Unit = {},
+    private val clearSigningOutPersistPending: (String) -> Boolean = { true },
     private val markDeniedPersistPending: (String) -> Boolean = { false },
-    private val clearDeniedPersistPending: (String) -> Unit = {},
+    private val clearDeniedPersistPending: (String) -> Boolean = { true },
     private val markWipePersistPending: (WipeJournalEntry) -> Boolean = { false },
     private val clearWipePersistPending: (String) -> Boolean = { true },
     private val loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
@@ -124,13 +124,20 @@ class SignInController(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val mintSessionId: () -> String = { UUID.randomUUID().toString() },
 ) {
-    // Offline start: keep last confirmed mode (keyringClassified) from SessionStore so an offline
-    // restart opens cached ordinary chats; a stored pause always wins over cached chats.
+    // Owner decision (10 Dec 2026, "Yes, fail closed"): every restored ordinary session starts
+    // unclassified in memory (no ordinary engine, no ordinary stores opened) until this start's
+    // /api/settings check succeeds, whatever was stored on disk. Stored PAUSED / SIGNING_OUT
+    // states still win immediately.
     private val initialRestored: StoredAccount? = loadSession()?.let { acct ->
-        if (acct.authMode != AuthMode.DEMO && acct.sessionId.isBlank()) {
+        val withSid = if (acct.authMode != AuthMode.DEMO && acct.sessionId.isBlank()) {
             acct.copy(sessionId = mintSessionId())
         } else {
             acct
+        }
+        if (withSid.authMode != AuthMode.DEMO && !withSid.hostedKeyring) {
+            withSid.copy(keyringClassified = false)
+        } else {
+            withSid
         }
     }
     private val _account = MutableStateFlow(initialRestored)
@@ -193,8 +200,6 @@ class SignInController(
                 restored.sessionState == SavedSessionState.PAUSED ||
                     restored.reauthRequired ||
                     !restored.pendingRevocationEndpoint.isNullOrBlank() -> AccessState.PAUSED
-                restored.hostedKeyring -> AccessState.CLASSIFYING
-                restored.keyringClassified -> AccessState.ACTIVE
                 else -> AccessState.CLASSIFYING
             }
             sessionOwner.publishSession(restored, initialAccess)
@@ -324,8 +329,7 @@ class SignInController(
                 if (cur.sessionId != sid || cur.accessEpoch != pauseEpoch || !cur.pausePersistPending || cur.access != AccessState.PAUSED) {
                     return@synchronized
                 }
-                if (saveSessionChecked(acct)) {
-                    clearPausePersistPending(acct.sessionId)
+                if (saveSessionChecked(acct) && clearPausePersistPending(acct.sessionId)) {
                     sessionOwner.markPausePersisted(acct.sessionId)
                 }
             }
@@ -376,23 +380,20 @@ class SignInController(
         }
 
         var current = restored
-        when (advertisesKeyring(current.origin, current.pin)) {
+        val detectedMode = advertisesKeyring(current.origin, current.pin)
+        when (detectedMode) {
             ServerMode.KEYRING -> {
-                if (current.keyringClassified) {
-                    // Mode change never deletes or hides confirmed ordinary chats: keep the last
-                    // confirmed mode and surface a non-blocking banner with a Sign in button.
-                    sessionOwner.setServerModeNotice(sessionId, noticed = true)
+                // Fail closed (owner decision, 10 Dec 2026): hand over to the hosted lifecycle
+                // and close any ordinary engine; ordinary stores stay locked on disk (not deleted).
+                synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+                onOrdinaryPaused(current)
+                if (hosted != null) {
+                    onBeforeAccountChange(current, current.copy(hostedKeyring = true))
+                    hosted.adopt(current.copy(hostedKeyring = true))
                 } else {
-                    // Unclassified first-time session on a keyring origin: hand off to hosted
-                    // lifecycle in its own namespace without deleting any ordinary stores.
-                    if (hosted != null) {
-                        onBeforeAccountChange(current, current.copy(hostedKeyring = true))
-                        hosted.adopt(current.copy(hostedKeyring = true))
-                    } else {
-                        sessionOwner.setServerModeNotice(sessionId, noticed = true)
-                    }
-                    return
+                    sessionOwner.setServerModeNotice(sessionId, noticed = true)
                 }
+                return
             }
             ServerMode.DENIED -> {
                 if (!sessionOwner.isRequestEpochCurrent(sessionId, startEpoch)) return
@@ -408,23 +409,19 @@ class SignInController(
                         persistFallbackMarker = { markDeniedPersistPending(sessionId) },
                         destroySessionKey = destroySessionKey,
                     )
-                    when (sealOutcome) {
-                        SealOutcome.SealedPrimary -> {
-                            clearPausePersistPending(sessionId)
-                            clearSigningOutPersistPending(sessionId)
-                            sessionOwner.finishToNone(sessionId)
-                            _account.value = null
-                        }
-                        SealOutcome.SealedFallback,
-                        SealOutcome.SealedByKeyDestruction,
-                        SealOutcome.Failed,
-                        -> {
-                            sessionOwner.publishStorageError(
-                                reason = DENIED_ORIGIN_CLEANUP_REASON,
-                                sealedAccount = AccountNamespaceKey.of(restored),
-                                onlyIfSessionMatches = sessionId,
-                            )
-                        }
+                    val fullyCleared = sealOutcome is SealOutcome.SealedPrimary &&
+                        !sealOutcome.fallbackMarkerLeft &&
+                        clearPausePersistPending(sessionId) &&
+                        clearSigningOutPersistPending(sessionId)
+                    if (fullyCleared) {
+                        sessionOwner.finishToNone(sessionId)
+                        _account.value = null
+                    } else {
+                        sessionOwner.publishStorageError(
+                            reason = DENIED_ORIGIN_CLEANUP_REASON,
+                            sealedAccount = AccountNamespaceKey.of(restored),
+                            onlyIfSessionMatches = sessionId,
+                        )
                     }
                 }
                 return
@@ -478,7 +475,7 @@ class SignInController(
             val committed = commitOrdinarySessionUpdateIfCurrent(
                 sessionId = sessionId,
                 startAccessEpoch = meStartEpoch,
-                allowResumeFromPaused = true,
+                allowResumeFromPaused = detectedMode == ServerMode.ORDINARY || current.keyringClassified,
                 clearPendingRevocation = false,
                 promoteToActiveIfClassifying = false,
                 requireSaveSuccess = true,
@@ -489,6 +486,7 @@ class SignInController(
                     displayName = profile.displayName,
                     role = profile.role,
                     orgId = profile.orgId,
+                    keyringClassified = latest.keyringClassified || detectedMode == ServerMode.ORDINARY,
                     reauthRequired = false,
                     pendingRevocationEndpoint = null,
                     sessionState = SavedSessionState.ACTIVE,
@@ -628,7 +626,7 @@ class SignInController(
                 persistFallbackMarker = { markPausePersistPending(sessionId) },
                 destroySessionKey = destroySessionKey,
             )
-            val persistedOk = sealOutcome is SealOutcome.SealedPrimary
+            val persistedOk = sealOutcome is SealOutcome.SealedPrimary && !sealOutcome.fallbackMarkerLeft
             val nextSnap = if (sealOutcome is SealOutcome.Failed) {
                 sessionOwner.publishStorageError(
                     reason = PAUSE_SEAL_FAILED_REASON,
@@ -687,7 +685,7 @@ class SignInController(
             }
             val resumed = transform(latest)
             if (!saveSessionChecked(resumed)) return@synchronized null
-            clearPausePersistPending(sessionId)
+            if (!clearPausePersistPending(sessionId)) return@synchronized null
             val published = sessionOwner.publishResumedIfCurrent(sessionId, startAccessEpoch, resumed)
                 ?: return@synchronized null
             _account.value = published.account
@@ -971,6 +969,7 @@ class SignInController(
                 stage = WipeStage.INTENDED,
                 reason = "confirmed_revocation",
                 createdAtMs = nowMs(),
+                confirmed = true,
             )
             val wipeDone = WipeJournalExecutor.executeJournaledWipe(
                 owner = sessionOwner,
@@ -979,8 +978,7 @@ class SignInController(
                 teardownOutsideGate = teardown,
                 clearSessionIfMatches = { sid ->
                     val cleared = clearSessionIfMatches(sid)
-                    if (cleared) clearPausePersistPending(sid)
-                    cleared
+                    cleared && clearPausePersistPending(sid) && clearSigningOutPersistPending(sid)
                 },
                 wipeStoresVerified = { wipeOrdinaryLocalStoresVerified(account) },
                 inspectStoredSession = inspectStoredSession,
@@ -994,37 +992,42 @@ class SignInController(
         } else {
             sessionOwner.transitionMutex.withLock {
                 if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return@withLock
+                // Seal durably BEFORE teardown even when no WipeJournal is configured.
+                val preSeal = SessionSeal.sealBeforeChange(
+                    intent = SealIntent.WIPE,
+                    persistPrimary = { clearSessionIfMatches(sessionId) },
+                    clearFallbackMarker = { clearWipePersistPending(sessionId) },
+                    persistFallbackMarker = {
+                        markWipePersistPending(
+                            WipeJournalEntry(
+                                sessionId = sessionId,
+                                origin = account.origin,
+                                userId = account.userId,
+                                storageNamespace = account.storageNamespace,
+                                hostedKeyring = false,
+                                stage = WipeStage.COMMITTED,
+                                reason = "confirmed_revocation",
+                                createdAtMs = nowMs(),
+                                confirmed = true,
+                            ),
+                        )
+                    },
+                    destroySessionKey = destroySessionKey,
+                )
                 if (sessionOwner.beginWiping(sessionId) == null) return@withLock
                 teardown()
-                val sessionCleared = runCatching { clearSessionIfMatches(sessionId) }.getOrDefault(false)
+                val sessionCleared = preSeal is SealOutcome.SealedPrimary ||
+                    runCatching { clearSessionIfMatches(sessionId) }.getOrDefault(false)
                 val storesWiped = runCatching { wipeOrdinaryLocalStoresVerified(account) }.getOrDefault(false)
-                if (sessionCleared && storesWiped) {
-                    clearPausePersistPending(sessionId)
+                val markersCleared = if (sessionCleared && storesWiped) {
+                    clearPausePersistPending(sessionId) && clearSigningOutPersistPending(sessionId)
+                } else {
+                    false
+                }
+                if (sessionCleared && storesWiped && markersCleared) {
                     sessionOwner.finishToNone(sessionId)
                     _account.value = null
                 } else {
-                    val sealOutcome = SessionSeal.sealBeforeChange(
-                        intent = SealIntent.WIPE,
-                        persistPrimary = { false },
-                        persistFallbackMarker = {
-                            markWipePersistPending(
-                                WipeJournalEntry(
-                                    sessionId = sessionId,
-                                    origin = account.origin,
-                                    userId = account.userId,
-                                    storageNamespace = account.storageNamespace,
-                                    hostedKeyring = false,
-                                    stage = WipeStage.COMMITTED,
-                                    reason = "confirmed_revocation",
-                                    createdAtMs = nowMs(),
-                                ),
-                            )
-                        },
-                        destroySessionKey = destroySessionKey,
-                    )
-                    if (sealOutcome is SealOutcome.Failed) {
-                        // Still sealed in STORAGE_ERROR below.
-                    }
                     sessionOwner.publishStorageError(
                         reason = "Could not verify local data cleanup. Unlock your device and tap Retry.",
                         sealedAccount = AccountNamespaceKey.of(account),
@@ -1311,7 +1314,7 @@ class SignInController(
                 persistFallbackMarker = { markSigningOutPersistPending(updated.sessionId) },
                 destroySessionKey = destroySessionKey,
             )
-            val saved = sealOutcome is SealOutcome.SealedPrimary
+            val saved = sealOutcome is SealOutcome.SealedPrimary && !sealOutcome.fallbackMarkerLeft
             val published = sessionOwner.publishSigningOut(
                 sessionId = updated.sessionId,
                 updatedAccount = updated,
@@ -1335,12 +1338,15 @@ class SignInController(
                 return@synchronized false
             }
             val cleared = runCatching { clearSessionIfMatches(sessionId) }.getOrDefault(false)
-            if (!cleared) {
+            val markersCleared = if (cleared) {
+                clearPausePersistPending(sessionId) && clearSigningOutPersistPending(sessionId)
+            } else {
+                false
+            }
+            if (!cleared || !markersCleared) {
                 _error.value = SIGN_OUT_PENDING_REASON
                 return@synchronized false
             }
-            clearPausePersistPending(sessionId)
-            clearSigningOutPersistPending(sessionId)
             synchronized(stateLock) {
                 settledServerLogoutSessions.remove(sessionId)
                 ordinarySignOutJob?.cancel()
@@ -1408,8 +1414,7 @@ class SignInController(
                 val live = sessionOwner.snapshot.value
                 val liveAcct = live.account
                 if (live.sessionId == account.sessionId && live.access == AccessState.SIGNING_OUT && liveAcct != null) {
-                    if (saveSessionChecked(liveAcct)) {
-                        clearSigningOutPersistPending(account.sessionId)
+                    if (saveSessionChecked(liveAcct) && clearSigningOutPersistPending(account.sessionId)) {
                         sessionOwner.markSigningOutPersisted(account.sessionId)
                     }
                 }

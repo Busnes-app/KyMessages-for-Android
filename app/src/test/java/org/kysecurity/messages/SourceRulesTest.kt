@@ -277,8 +277,11 @@ class SourceRulesTest {
             "clearSessionChecked",
             "destroySessionKey",
             "markPausePersistPending",
+            "clearPausePersistPending",
             "markSigningOutPersistPending",
+            "clearSigningOutPersistPending",
             "markDeniedPersistPending",
+            "clearDeniedPersistPending",
             "markWipePersistPending",
             "clearWipePersistPending",
             "recordIntended",
@@ -305,6 +308,7 @@ class SourceRulesTest {
         val bareLogoutPattern = Regex("""^\s*(?:server|authApi|api\(\))\.logout\s*\(""")
         val bareRunCatchingPattern = Regex("""^\s*runCatching\s*\{[^}]*\b(?:$methodAlt|logout)\s*\([^}]*\}\s*$""")
         val forEachDiscardingPattern = Regex("""\.forEach\s*\{[^}]*\b(?:$methodAlt|logout)\s*\(""")
+        val assignedProtectivePattern = Regex("""^\s*va[lr]\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*.*\b(?:$methodAlt|logout)\s*\(""")
 
         val violations = mutableListOf<String>()
         for (file in sources) {
@@ -330,6 +334,35 @@ class SourceRulesTest {
                 if (forEachDiscardingPattern.containsMatchIn(line)) {
                     violations += "${file.name}:$lineNo forEach discards result: $trimmed"
                     return@forEachIndexed
+                }
+                // Assigning a protective result to `_name` or a variable that is never read counts as ignored.
+                val assignedMatch = assignedProtectivePattern.find(line)
+                if (assignedMatch != null && !trimmed.contains("acceptUnclearedMarker(")) {
+                    val varName = assignedMatch.groupValues[1]
+                    if (varName.startsWith("_")) {
+                        violations += "${file.name}:$lineNo protective result assigned to ignored variable '$varName': $trimmed"
+                        return@forEachIndexed
+                    }
+                    // Scan forward within the enclosing block (bounded by brace depth returning below 0)
+                    // to verify `varName` is actually read after its declaration.
+                    var braceDepth = 0
+                    val varWord = Regex("""\b${Regex.escape(varName)}\b""")
+                    var readAfter = false
+                    for (j in (idx + 1) until cleanedLines.size) {
+                        val candidate = cleanedLines[j]
+                        if (varWord.containsMatchIn(candidate)) {
+                            readAfter = true
+                            break
+                        }
+                        for (ch in candidate) {
+                            if (ch == '{') braceDepth++ else if (ch == '}') braceDepth--
+                        }
+                        if (braceDepth < 0) break
+                    }
+                    if (!readAfter) {
+                        violations += "${file.name}:$lineNo protective result assigned to unread variable '$varName': $trimmed"
+                        return@forEachIndexed
+                    }
                 }
                 if (bareStatementPattern.containsMatchIn(line) || bareLogoutPattern.containsMatchIn(line)) {
                     // Check if this line is the value of a multi-line expression (=, ->, &&, ||,

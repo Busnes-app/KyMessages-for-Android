@@ -522,36 +522,29 @@ class SignInControllerTest {
         settingsKeyring = true
         assertEquals(1, start(api, account("tok-a", hosted = false)).second.adopted.size)
 
-        // The server now says "not keyring": for a previously confirmed ordinary session, the
-        // remembered keyring origin surfaces a non-blocking server-mode notice without deleting
-        // or hiding ordinary chats; for a new unclassified session it still hands off to hosted.
+        // The server now says "not keyring": the remembered origin wins even for a previously
+        // classified ordinary session (once keyring, always keyring).
         settingsKeyring = false
-        val (classifiedCtrl, classifiedOwner) = start(api, account("tok-b", hosted = false).copy(keyringClassified = true))
-        assertTrue(classifiedCtrl.sessionOwner.snapshot.value.serverModeNotice)
-        assertTrue(classifiedOwner.adopted.isEmpty())
-        val (_, unclassifiedOwner) = start(api, account("tok-c", hosted = false))
-        assertEquals("a downgrade is ignored for unclassified sign-in: still keyring", 1, unclassifiedOwner.adopted.size)
+        val (_, owner) = start(api, account("tok-b", hosted = false).copy(keyringClassified = true))
+        assertEquals("a downgrade is ignored: still keyring", 1, owner.adopted.size)
     }
 
     @Test
-    fun anOrdinarySessionShowsServerModeNoticeWithoutHidingOrDeletingWhenServerLaterRequiresKeyring() {
+    fun anOrdinarySessionIsRelockedWhenTheServerLaterRequiresKeyring() {
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
         settingsKeyring = false
         val (first, firstOwner) = start(api, account("tok-a", hosted = false))
         assertTrue(first.account.value!!.keyringClassified)
         assertTrue(firstOwner.adopted.isEmpty())
 
-        // Next start: the same confirmed ordinary session, but /api/settings now advertises keyring.
-        // Mode change never deletes or hides ordinary chats: keeps ACTIVE and shows notice banner.
+        // Next start: the same classified session, but the server now advertises keyring mode.
         settingsKeyring = true
-        val (second, owner) = start(api, first.account.value!!)
-        assertTrue("confirmed ordinary stays active", second.sessionOwner.snapshot.value.isActive)
-        assertTrue("non-blocking mode notice shown", second.sessionOwner.snapshot.value.serverModeNotice)
-        assertTrue("does not destructively adopt confirmed ordinary", owner.adopted.isEmpty())
+        val (_, owner) = start(api, first.account.value!!)
+        assertTrue("re-checked at start and handed to the lifecycle", owner.adopted.single().hostedKeyring)
     }
 
     @Test
-    fun aRestoredConfirmedOrdinarySessionOpensImmediatelyOfflineWhileSettingsAreSlow() {
+    fun aRestoredClassifiedSessionOpensNothingUntilThisStartsCheckSucceeds() {
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
         settingsKeyring = false
         settingsEntered = CountDownLatch(1)
@@ -560,7 +553,7 @@ class SignInControllerTest {
         try {
             val controller = SignInController(
                 authApi = api,
-                loadSession = { account("tok-a", hosted = false).copy(keyringClassified = true, sessionId = "sid-offline-1") },
+                loadSession = { account("tok-a", hosted = false).copy(keyringClassified = true) },
                 saveSession = {},
                 clearSession = {},
                 hosted = RecordingOwner(),
@@ -568,23 +561,27 @@ class SignInControllerTest {
                 ioDispatcher = Dispatchers.IO,
                 scope = ioScope,
             )
-            assertTrue("confirmed ordinary opens cached chats immediately", controller.account.value!!.keyringClassified)
-            assertTrue("sessionOwner is immediately ACTIVE offline", controller.sessionOwner.snapshot.value.isActive)
+            assertFalse("the stored flag is not trusted before this start's check", controller.account.value!!.keyringClassified)
+            assertFalse("sessionOwner stays closed in CLASSIFYING until checked", controller.sessionOwner.snapshot.value.isActive)
             assertTrue(settingsEntered!!.await(5, TimeUnit.SECONDS))
+            assertFalse("still closed while the check is slow", controller.account.value!!.keyringClassified)
             settingsRelease!!.countDown()
-            assertTrue(controller.account.value!!.keyringClassified)
+            val deadline = System.currentTimeMillis() + 5_000
+            while (controller.account.value?.keyringClassified != true && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            assertTrue("open once the check succeeds", controller.account.value!!.keyringClassified)
+            assertTrue(controller.sessionOwner.snapshot.value.isActive)
         } finally {
             ioScope.cancel()
         }
     }
 
     @Test
-    fun aRestoredConfirmedOrdinarySessionStaysOpenOfflineWhenSettingsAreDown() {
+    fun aRestoredClassifiedSessionStaysClosedWhenSettingsAreDown() {
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
         settingsDown = true
-        val (controller, owner) = start(api, account("tok-a", hosted = false).copy(keyringClassified = true, sessionId = "sid-offline-2"))
-        assertTrue("offline restart keeps confirmed ordinary open", controller.account.value!!.keyringClassified)
-        assertTrue(controller.sessionOwner.snapshot.value.isActive)
+        val (controller, owner) = start(api, account("tok-a", hosted = false).copy(keyringClassified = true))
+        assertFalse(controller.account.value!!.keyringClassified)
+        assertFalse(controller.sessionOwner.snapshot.value.isActive)
         assertTrue(owner.adopted.isEmpty())
     }
 
@@ -882,10 +879,10 @@ class SignInControllerTest {
             while (controller.account.value?.keyringClassified != true && System.nanoTime() < deadline) Thread.sleep(10)
             assertTrue(controller.account.value!!.keyringClassified)
 
-            release[1].countDown() // the next answer: "keyring" -> surfaces serverModeNotice without wiping
-            while (!controller.sessionOwner.snapshot.value.serverModeNotice && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) Thread.sleep(10)
-            assertTrue("the keyring answer surfaces the non-blocking mode notice", controller.sessionOwner.snapshot.value.serverModeNotice)
-            assertTrue("confirmed ordinary session is never destructively adopted", owner.adopted.isEmpty())
+            release[1].countDown() // the next answer: "keyring"
+            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) Thread.sleep(10)
+            assertEquals("the keyring answer takes the session to the lifecycle", 1, owner.adopted.size)
+            assertTrue(owner.adopted.single().hostedKeyring)
         } finally {
             ioScope.cancel()
         }

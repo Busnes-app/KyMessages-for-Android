@@ -1054,7 +1054,7 @@ class KeyringLifecycle(
                 intent = SealIntent.PAUSE,
                 persistPrimary = { app.persistSessionChecked(updated) },
                 clearFallbackMarker = {
-                    if (updated.sessionId.isNotBlank()) app.clearPausePersistPending(updated.sessionId)
+                    updated.sessionId.isBlank() || app.clearPausePersistPending(updated.sessionId)
                 },
                 persistFallbackMarker = {
                     updated.sessionId.isNotBlank() && app.markPausePersistPending(updated.sessionId)
@@ -1062,7 +1062,7 @@ class KeyringLifecycle(
                 destroySessionKey = { app.destroySessionKey() },
             )
         } else {
-            SealOutcome.SealedPrimary
+            SealOutcome.SealedPrimary(fallbackMarkerLeft = false)
         }
         val lockedState = if (sealOutcome is SealOutcome.Failed) {
             app.publishStorageError(updated, STORAGE_ERROR_REASON)
@@ -1095,14 +1095,13 @@ class KeyringLifecycle(
             intent = SealIntent.WIPE,
             persistPrimary = { app.recordWipeCommitted(last) },
             clearFallbackMarker = {
-                if (last.sessionId.isNotBlank()) {
-                    val _cleared = app.clearWipePersistPending(last.sessionId)
-                }
+                last.sessionId.isBlank() || app.clearWipePersistPending(last.sessionId)
             },
             persistFallbackMarker = { app.markWipePersistPending(last) },
             destroySessionKey = { app.destroySessionKey() },
         )
         val journalCommitted = sealOutcome is SealOutcome.SealedPrimary
+        val markerLeftAtSeal = (sealOutcome as? SealOutcome.SealedPrimary)?.fallbackMarkerLeft == true
         bump(
             settle = if (clearingLive) null else "Your previous session ended. Sign in again.",
             clearSessionSnapshot = false,
@@ -1137,11 +1136,12 @@ class KeyringLifecycle(
             false
         }
         val fallbackCleared = if (sessionCleared && storesWiped && journalRemoved && last.sessionId.isNotBlank()) {
-            app.clearPausePersistPending(last.sessionId)
-            app.clearSigningOutPersistPending(last.sessionId)
-            runCatching { app.clearWipePersistPending(last.sessionId) }.getOrDefault(false)
+            val pauseCleared = runCatching { app.clearPausePersistPending(last.sessionId) }.getOrDefault(false)
+            val signOutCleared = runCatching { app.clearSigningOutPersistPending(last.sessionId) }.getOrDefault(false)
+            val wipeCleared = runCatching { app.clearWipePersistPending(last.sessionId) }.getOrDefault(false)
+            pauseCleared && signOutCleared && wipeCleared
         } else {
-            sessionCleared && storesWiped && journalRemoved
+            sessionCleared && storesWiped && journalRemoved && !markerLeftAtSeal
         }
         if (sessionCleared && storesWiped && journalRemoved && fallbackCleared) {
             if (clearingLive) {
@@ -1187,11 +1187,17 @@ class KeyringLifecycle(
             sessionState = SavedSessionState.SIGNING_OUT,
             reauthRequired = true,
         )
+        // Seal SIGNING_OUT durably BEFORE queueing server logout, tearing down, or wiping stores
+        // so process death right after queueing can never reopen the old active session on restart.
+        val sealOutcome = persistSigningOutOrMarkPending(signingOut)
         applied = Severity.SIGNING_OUT
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
         session = signingOut
         lastSession = signingOut
+        if (sealOutcome is SealOutcome.Failed) {
+            app.publishStorageError(signingOut, STORAGE_ERROR_REASON)
+        }
         if (!wasSigningOut) {
             bump(settle = null, clearSessionSnapshot = false)
         }
@@ -1211,10 +1217,6 @@ class KeyringLifecycle(
                 completeLocalSignOutWipe(alreadyHandledServerLogout = false)
             }
             HostedAppPort.LogoutEnqueueResult.QUEUE_FULL -> {
-                val sealOutcome = persistSigningOutOrMarkPending(signingOut)
-                if (sealOutcome is SealOutcome.Failed) {
-                    app.publishStorageError(signingOut, STORAGE_ERROR_REASON)
-                }
                 setState(signingOutLocked(signingOut.origin))
                 val ep = epoch
                 signOutRetryJob = scope.launch(workDispatcher) {
@@ -1245,7 +1247,7 @@ class KeyringLifecycle(
             intent = SealIntent.SIGNING_OUT,
             persistPrimary = { app.persistSessionChecked(signingOut) },
             clearFallbackMarker = {
-                if (signingOut.sessionId.isNotBlank()) app.clearSigningOutPersistPending(signingOut.sessionId)
+                signingOut.sessionId.isBlank() || app.clearSigningOutPersistPending(signingOut.sessionId)
             },
             persistFallbackMarker = {
                 signingOut.sessionId.isNotBlank() && app.markSigningOutPersistPending(signingOut.sessionId)
@@ -1265,9 +1267,7 @@ class KeyringLifecycle(
                 intent = SealIntent.WIPE,
                 persistPrimary = { app.recordWipeCommitted(acct) },
                 clearFallbackMarker = {
-                    if (acct.sessionId.isNotBlank()) {
-                        val _cleared = app.clearWipePersistPending(acct.sessionId)
-                    }
+                    acct.sessionId.isBlank() || app.clearWipePersistPending(acct.sessionId)
                 },
                 persistFallbackMarker = { app.markWipePersistPending(acct) },
                 destroySessionKey = { app.destroySessionKey() },
@@ -1306,9 +1306,16 @@ class KeyringLifecycle(
             false
         }
         val allFallbacksCleared = if (allStoresWiped && allJournalRemoved) {
-            accounts.all { acct ->
+            val wipeCleared = accounts.all { acct ->
                 acct.sessionId.isBlank() || runCatching { app.clearWipePersistPending(acct.sessionId) }.getOrDefault(false)
             }
+            val liveMarkersCleared = if (live != null && live.sessionId.isNotBlank()) {
+                runCatching { app.clearPausePersistPending(live.sessionId) }.getOrDefault(false) &&
+                    runCatching { app.clearSigningOutPersistPending(live.sessionId) }.getOrDefault(false)
+            } else {
+                true
+            }
+            wipeCleared && liveMarkersCleared
         } else {
             false
         }
@@ -1320,8 +1327,6 @@ class KeyringLifecycle(
             return
         }
         if (live != null && live.sessionId.isNotBlank()) {
-            app.clearPausePersistPending(live.sessionId)
-            app.clearSigningOutPersistPending(live.sessionId)
             if (signOutServerSettledForId == live.sessionId) signOutServerSettledForId = null
         }
         signOutRetryAttempt = 0

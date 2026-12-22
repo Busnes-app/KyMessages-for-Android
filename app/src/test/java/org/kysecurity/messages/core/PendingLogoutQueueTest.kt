@@ -33,7 +33,7 @@ class PendingLogoutQueueTest {
     @Test
     fun retriesWithGrowingJitteredBackoffUntilServerConfirmsAndClearsEntry() = runTest {
         val storage = MemoryStorage()
-        var nowMs = 1_700_000_000_000L
+        val baseNow = 1_700_000_000_000L
         var calls = 0
         val callTimes = mutableListOf<Long>()
         val jitterFactors = ArrayDeque(listOf(0.8, 1.2))
@@ -49,7 +49,7 @@ class PendingLogoutQueueTest {
                 },
                 scope = queueScope,
                 dispatcher = dispatcher,
-                clockMs = { nowMs },
+                clockMs = { baseNow + testScheduler.currentTime },
                 backoffMs = listOf(1_000L, 2_000L, 4_000L),
                 jitterFactor = { jitterFactors.removeFirstOrNull() ?: 1.0 },
             )
@@ -85,62 +85,139 @@ class PendingLogoutQueueTest {
     }
 
     @Test
-    fun plain401IsNotDroppedOnFirstTryDuringOutageAndDropsOnlyAfterWindowOrExplicitCode() = runTest {
+    fun plain401NeverDropsEarlyBacksOffToSixHoursAndLegacyFieldLoadsCleanly() = runTest {
         val storage = MemoryStorage()
-        var nowMs = 1_700_000_000_000L
+        val baseNow = 1_700_000_000_000L
         var nextOutcome = LogoutAttemptOutcome.PLAIN_AUTH_REJECTED
+        var attempts = 0
+        // Legacy entry persisted by an earlier version with firstPlainAuthErrorAtMs set must load cleanly.
+        storage.saveAll(
+            listOf(
+                PendingLogoutEntry(
+                    origin = "https://chat.example.test",
+                    pin = null,
+                    token = "tok-plain-401",
+                    queuedAtMs = baseNow,
+                    firstPlainAuthErrorAtMs = baseNow - 7L * 24 * 60 * 60 * 1000,
+                ),
+            ),
+        )
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queueScope = CoroutineScope(dispatcher + SupervisorJob())
         try {
             val queue = PendingLogoutQueue(
                 storage = storage,
-                sendLogout = { nextOutcome },
+                sendLogout = {
+                    attempts++
+                    nextOutcome
+                },
                 scope = queueScope,
                 dispatcher = dispatcher,
-                clockMs = { nowMs },
-                backoffMs = listOf(1_000L),
-                plainAuthConfirmWindowMs = 60_000L,
+                clockMs = { baseNow + testScheduler.currentTime },
+                backoffMs = listOf(1_000L, 60L * 60 * 1000),
+                plainAuthBackoffMs = listOf(1_000L, 6L * 60 * 60 * 1000),
                 jitterFactor = { 1.0 },
             )
 
-            queue.enqueue("https://chat.example.test", null, "tok-plain-401")
+            queue.flush()
             runCurrent()
-            assertEquals(1, storage.loadAll().size)
-            assertEquals(nowMs, storage.loadAll().single().firstPlainAuthErrorAtMs)
+            assertEquals(1, attempts)
+            assertEquals("never dropped on plain 401 even with old legacy timestamp", 1, storage.loadAll().size)
 
-            // An intervening 5xx/RETRY clears firstPlainAuthErrorAtMs because an outage is active.
-            nextOutcome = LogoutAttemptOutcome.RETRY
-            nowMs += 30_000L
+            // 1s later -> second plain 401 -> backs off 6 hours!
             advanceTimeBy(1_000L)
             runCurrent()
-            assertEquals(1, storage.loadAll().size)
-            assertNull(storage.loadAll().single().firstPlainAuthErrorAtMs)
-
-            // Plain 401 again starts a fresh confirmation window.
-            nextOutcome = LogoutAttemptOutcome.PLAIN_AUTH_REJECTED
-            nowMs += 1_000L
-            advanceTimeBy(1_000L)
-            runCurrent()
-            val windowStart = storage.loadAll().single().firstPlainAuthErrorAtMs
-            assertNotNull(windowStart)
-
-            // Before window elapses -> still kept.
-            nowMs = windowStart!! + 59_999L
-            advanceTimeBy(1_000L)
-            runCurrent()
+            assertEquals(2, attempts)
             assertEquals(1, storage.loadAll().size)
 
-            // Once confirmation window elapses -> dropped.
-            nowMs = windowStart + 60_000L
-            advanceTimeBy(1_000L)
+            // 5h 59m later -> still waiting, not noisy, still kept!
+            advanceTimeBy(6L * 60 * 60 * 1000 - 1_000L)
             runCurrent()
-            assertTrue(storage.loadAll().isEmpty())
+            assertEquals(2, attempts)
+            assertEquals(1, storage.loadAll().size)
 
-            // Explicit session_revoked/expired drops immediately on first try.
+            // At 6h -> retried; once server answers EXPLICITLY_ENDED, entry is removed!
             nextOutcome = LogoutAttemptOutcome.EXPLICITLY_ENDED
-            queue.enqueue("https://chat.example.test", null, "tok-revoked")
+            advanceTimeBy(1_000L)
             runCurrent()
+            assertEquals(3, attempts)
             assertTrue(storage.loadAll().isEmpty())
+        } finally {
+            queueScope.cancel()
+        }
+    }
+
+    @Test
+    fun sixtyFourPlain401EntriesNeverBlockOrDelayNewSignOutAndNewEntryDeliversFirst() = runTest {
+        val storage = MemoryStorage()
+        val baseNow = 1_700_000_000_000L
+        val oldTokens = (1..64).map { "tok-old-plain401-$it" }
+        storage.saveAll(
+            oldTokens.mapIndexed { idx, tok ->
+                PendingLogoutEntry("https://chat.example.test", null, tok, baseNow + idx)
+            },
+        )
+        var serverUp = false
+        val deliveredOrder = mutableListOf<String>()
+        val newSignOutAttempts = mutableListOf<Long>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queueScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val queue = PendingLogoutQueue(
+                storage = storage,
+                sendLogout = { entry ->
+                    if (entry.token == "tok-new-signout") {
+                        newSignOutAttempts += testScheduler.currentTime
+                        if (serverUp) {
+                            deliveredOrder += entry.token
+                            LogoutAttemptOutcome.CONFIRMED
+                        } else {
+                            LogoutAttemptOutcome.RETRY
+                        }
+                    } else {
+                        if (serverUp) {
+                            deliveredOrder += entry.token
+                        }
+                        LogoutAttemptOutcome.PLAIN_AUTH_REJECTED
+                    }
+                },
+                scope = queueScope,
+                dispatcher = dispatcher,
+                clockMs = { baseNow + testScheduler.currentTime },
+                jitterFactor = { 1.0 },
+            )
+
+            // Push all 64 old plain-401 entries all the way to their 6-hour backoff step.
+            queue.flush()
+            runCurrent()
+            for (step in PendingLogoutQueue.DEFAULT_PLAIN_AUTH_BACKOFF_MS.dropLast(1)) {
+                advanceTimeBy(step)
+                runCurrent()
+            }
+            assertEquals(64, storage.loadAll().size)
+
+            // Now all 64 old entries are sleeping for 6 hours. Enqueue a brand-new sign-out while
+            // the server is down -> accepted immediately (queue cap 512) and tried right away!
+            val accepted = queue.enqueue("https://chat.example.test", null, "tok-new-signout")
+            assertTrue("65th entry accepted without being blocked by 64 plain-401 entries", accepted)
+            val enqueueTime = testScheduler.currentTime
+            runCurrent()
+            assertEquals("new sign-out tried immediately", listOf(enqueueTime), newSignOutAttempts)
+
+            // 1 second later (NOT 6 hours!), new sign-out retries at its own 1s step!
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(listOf(enqueueTime, enqueueTime + 1_000L), newSignOutAttempts)
+
+            // Server recovers; flush(resetBackoff = true) simulates regained network -> new sign-out
+            // is delivered FIRST ahead of the 64 old plain-401 entries!
+            serverUp = true
+            queue.flush(resetBackoff = true)
+            runCurrent()
+            assertTrue(deliveredOrder.isNotEmpty())
+            assertEquals("new sign-out delivered FIRST", "tok-new-signout", deliveredOrder.first())
+            assertTrue("new sign-out removed once confirmed", storage.loadAll().none { it.token == "tok-new-signout" })
+            assertEquals("64 plain-401 entries remain without silent drop", 64, storage.loadAll().size)
         } finally {
             queueScope.cancel()
         }

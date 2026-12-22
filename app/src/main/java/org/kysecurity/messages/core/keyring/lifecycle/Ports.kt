@@ -152,12 +152,12 @@ interface HostedAppPort {
     /** Fallback marker when full storage prevents persisting `paused` to `SessionStore`. */
     fun markPausePersistPending(sessionId: String): Boolean = false
 
-    fun clearPausePersistPending(sessionId: String) {}
+    fun clearPausePersistPending(sessionId: String): Boolean = true
 
     /** Fallback marker when full storage prevents persisting `signing_out` to `SessionStore`. */
     fun markSigningOutPersistPending(sessionId: String): Boolean = false
 
-    fun clearSigningOutPersistPending(sessionId: String) {}
+    fun clearSigningOutPersistPending(sessionId: String): Boolean = true
 
     /** Fallback marker when committing a wipe to `WipeJournal` fails on disk. */
     fun markWipePersistPending(session: HostedSession): Boolean = false

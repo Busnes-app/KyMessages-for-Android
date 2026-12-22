@@ -745,6 +745,7 @@ class KyMessagesApp : Application() {
         val restoredForInstall = (startupLoad as? org.kysecurity.messages.core.session.StartupAccountLoadResult.Restored)?.account
         install(vault, restoredForInstall)
         registerDeviceUnlockRecoveryReceiver()
+        registerNetworkRecoveryCallback()
         ringController.onStart()
         val restored = signInController.account.value
         if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring &&
@@ -813,6 +814,8 @@ class KyMessagesApp : Application() {
             restorableForBuild = { acct -> acct.restorableFor(BuildConfig.IS_STAGING) },
             isPausePersistPending = { sid -> preferencesStore.isPausePersistPending(sid) },
             isSigningOutPersistPending = { sid -> preferencesStore.isSigningOutPersistPending(sid) },
+            clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
+            clearSigningOutPersistPending = { sid -> preferencesStore.clearSigningOutPersistPending(sid) },
             isDeniedPersistPending = { sid -> preferencesStore.isDeniedPersistPending(sid) },
             clearDeniedPersistPending = { sid -> preferencesStore.clearDeniedPersistPending(sid) },
             loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
@@ -855,6 +858,24 @@ class KyMessagesApp : Application() {
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(receiver, filter)
+        }
+    }
+
+    private fun registerNetworkRecoveryCallback() {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        runCatching {
+            cm.registerDefaultNetworkCallback(
+                object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) {
+                        if (::pendingLogoutQueue.isInitialized) {
+                            pendingLogoutQueue.flush(resetBackoff = true)
+                        }
+                        if (::signInController.isInitialized) {
+                            signInController.retryPendingSignOut()
+                        }
+                    }
+                },
+            )
         }
     }
 
@@ -1199,16 +1220,14 @@ class KyMessagesApp : Application() {
         override fun markPausePersistPending(sessionId: String): Boolean =
             preferencesStore.markPausePersistPending(sessionId)
 
-        override fun clearPausePersistPending(sessionId: String) {
+        override fun clearPausePersistPending(sessionId: String): Boolean =
             preferencesStore.clearPausePersistPending(sessionId)
-        }
 
         override fun markSigningOutPersistPending(sessionId: String): Boolean =
             preferencesStore.markSigningOutPersistPending(sessionId)
 
-        override fun clearSigningOutPersistPending(sessionId: String) {
+        override fun clearSigningOutPersistPending(sessionId: String): Boolean =
             preferencesStore.clearSigningOutPersistPending(sessionId)
-        }
 
         override fun markWipePersistPending(session: HostedSession): Boolean =
             preferencesStore.markWipePersistPending(
@@ -1221,6 +1240,7 @@ class KyMessagesApp : Application() {
                     stage = WipeStage.COMMITTED,
                     reason = "hosted_wipe",
                     createdAtMs = System.currentTimeMillis(),
+                    confirmed = true,
                 ),
             )
 
@@ -1250,6 +1270,7 @@ class KyMessagesApp : Application() {
                 stage = WipeStage.INTENDED,
                 reason = "hosted_wipe",
                 createdAtMs = System.currentTimeMillis(),
+                confirmed = true,
             )
             return wipeJournal.recordIntended(entry) && wipeJournal.promoteToCommitted(session.sessionId)
         }
@@ -1483,6 +1504,7 @@ class KyMessagesApp : Application() {
             live.userId == account.userId &&
             live.sessionToken == account.sessionToken &&
             live.keyringClassified &&
+            !preferencesStore.keyringOrigins.isKeyring(live.origin) &&
             !live.reauthRequired &&
             live.pendingRevocationEndpoint.isNullOrBlank()
     }

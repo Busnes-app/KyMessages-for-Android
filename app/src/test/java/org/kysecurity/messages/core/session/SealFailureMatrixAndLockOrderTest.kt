@@ -130,8 +130,11 @@ class SealFailureMatrixAndLockOrderTest {
         var failSessionDelete = false
         var failKeyDestroy = false
         var failPauseMarker = false
+        var failClearPauseMarker = false
         var failSignOutMarker = false
+        var failClearSignOutMarker = false
         var failDeniedMarker = false
+        var failClearDeniedMarker = false
         var failWipeMarker = false
         var failJournalWrite = false
         var failJournalRemove = false
@@ -183,13 +186,13 @@ class SealFailureMatrixAndLockOrderTest {
         fun destroySessionKey(): Boolean = sessionStore.destroySessionKey()
 
         fun markPause(sid: String): Boolean = if (failPauseMarker) false else { pauseMarkers += sid; true }
-        fun clearPause(sid: String) { pauseMarkers -= sid }
+        fun clearPause(sid: String): Boolean = if (failClearPauseMarker) false else { pauseMarkers -= sid; true }
 
         fun markSignOut(sid: String): Boolean = if (failSignOutMarker) false else { signOutMarkers += sid; true }
-        fun clearSignOut(sid: String) { signOutMarkers -= sid }
+        fun clearSignOut(sid: String): Boolean = if (failClearSignOutMarker) false else { signOutMarkers -= sid; true }
 
         fun markDenied(sid: String): Boolean = if (failDeniedMarker) false else { deniedMarkers += sid; true }
-        fun clearDenied(sid: String) { deniedMarkers -= sid }
+        fun clearDenied(sid: String): Boolean = if (failClearDeniedMarker) false else { deniedMarkers -= sid; true }
 
         fun markWipe(entry: WipeJournalEntry): Boolean =
             if (failWipeMarker) false else { wipeMarkers[entry.sessionId] = entry; true }
@@ -221,11 +224,17 @@ class SealFailureMatrixAndLockOrderTest {
             val prevStoreFail = failStoreWipe
             val prevRemoveFail = failJournalRemove
             val prevWriteFail = failJournalWrite
+            val prevClearPause = failClearPauseMarker
+            val prevClearSignOut = failClearSignOutMarker
+            val prevClearDenied = failClearDeniedMarker
             if (allowCleanupOnRestart) {
                 failSessionDelete = false
                 failStoreWipe = false
                 failJournalRemove = false
                 failJournalWrite = false
+                failClearPauseMarker = false
+                failClearSignOutMarker = false
+                failClearDeniedMarker = false
             }
             return try {
                 StartupSessionLoader.loadAfterJournalDrain(
@@ -238,6 +247,8 @@ class SealFailureMatrixAndLockOrderTest {
                     restorableForBuild = { it },
                     isPausePersistPending = { it in pauseMarkers },
                     isSigningOutPersistPending = { it in signOutMarkers },
+                    clearPausePersistPending = ::clearPause,
+                    clearSigningOutPersistPending = ::clearSignOut,
                     isDeniedPersistPending = { it in deniedMarkers },
                     clearDeniedPersistPending = ::clearDenied,
                     loadFallbackPendingWipes = { wipeMarkers.values.toList() },
@@ -248,6 +259,9 @@ class SealFailureMatrixAndLockOrderTest {
                 failStoreWipe = prevStoreFail
                 failJournalRemove = prevRemoveFail
                 failJournalWrite = prevWriteFail
+                failClearPauseMarker = prevClearPause
+                failClearSignOutMarker = prevClearSignOut
+                failClearDeniedMarker = prevClearDenied
             }
         }
     }
@@ -650,10 +664,10 @@ class SealFailureMatrixAndLockOrderTest {
                         env.clearSessionIfMatches(sessionId)
 
                     override fun markPausePersistPending(sessionId: String): Boolean = env.markPause(sessionId)
-                    override fun clearPausePersistPending(sessionId: String) = env.clearPause(sessionId)
+                    override fun clearPausePersistPending(sessionId: String): Boolean = env.clearPause(sessionId)
 
                     override fun markSigningOutPersistPending(sessionId: String): Boolean = env.markSignOut(sessionId)
-                    override fun clearSigningOutPersistPending(sessionId: String) = env.clearSignOut(sessionId)
+                    override fun clearSigningOutPersistPending(sessionId: String): Boolean = env.clearSignOut(sessionId)
 
                     override fun markWipePersistPending(session: HostedSession): Boolean =
                         env.markWipe(
@@ -892,6 +906,424 @@ class SealFailureMatrixAndLockOrderTest {
                 "MAX_TOKEN_AGE_MS must exceed 365-day MaxSingleTenantSessionTTL",
                 PendingLogoutQueue.MAX_TOKEN_AGE_MS > 365L * dayMs,
             )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Leftover fallback marker recovery across restart (wipe, sign-out, pause)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun leftoverFallbackMarkerClearedOnRestartAndAllowsNewSignInForWipeSignOutAndPause() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            // A. Wipe: clearing wipe_pending marker fails once -> wipe stays incomplete, marker remains;
+            // restart finishes wipe, clears marker, and a new sign-in for the same namespace succeeds!
+            val wipeDir = File(tempDir, "leftover-wipe").apply { mkdirs() }
+            val wipeEnv = FaultablePersistence(wipeDir)
+            val wipeAcct = ordinaryAccount("sid-leftover-wipe")
+            assertTrue(wipeEnv.sessionStore.saveChecked(wipeAcct))
+            val wipeEntry = WipeJournalEntry(
+                sessionId = wipeAcct.sessionId,
+                origin = wipeAcct.origin,
+                userId = wipeAcct.userId,
+                storageNamespace = wipeAcct.storageNamespace,
+                hostedKeyring = false,
+                stage = WipeStage.INTENDED,
+                reason = "confirmed_revocation",
+                createdAtMs = 1_000L,
+            )
+            assertTrue(wipeEnv.markWipe(wipeEntry.copy(stage = WipeStage.COMMITTED)))
+            val wipeOwner = AccountSessionOwner()
+            wipeOwner.publishSession(wipeAcct, AccessState.ACTIVE)
+            wipeEnv.failJournalRemove = true // clearWipePersistPending fails once!
+            val firstWipeOk = WipeJournalExecutor.executeJournaledWipe(
+                owner = wipeOwner,
+                journal = wipeEnv.journal,
+                entry = wipeEntry,
+                teardownOutsideGate = {},
+                clearSessionIfMatches = wipeEnv::clearSessionIfMatches,
+                wipeStoresVerified = { e -> wipeEnv.wipeStoresVerified(e.origin, e.userId, e.storageNamespace) },
+                inspectStoredSession = wipeEnv::inspectStored,
+                markWipePersistPending = wipeEnv::markWipe,
+                clearWipePersistPending = wipeEnv::clearWipe,
+                destroySessionKey = wipeEnv::destroySessionKey,
+            )
+            assertFalse("leftover wipe marker keeps wipe incomplete", firstWipeOk)
+            assertTrue("wipe marker remains until cleared", wipeAcct.sessionId in wipeEnv.wipeMarkers)
+
+            // Restart with storage healthy -> drains wipe, clears marker, and namespace is clean for new sign-in!
+            val afterWipeRestart = wipeEnv.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = true)
+            assertEquals(StartupAccountLoadResult.Empty, afterWipeRestart)
+            assertTrue("leftover wipe marker cleared on restart", wipeEnv.wipeMarkers.isEmpty())
+            assertTrue(
+                WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
+                    journal = wipeEnv.journal,
+                    key = AccountNamespaceKey.of(wipeAcct),
+                    wipeStoresVerified = { true },
+                    inspectStoredSession = wipeEnv::inspectStored,
+                    clearSessionIfMatches = wipeEnv::clearSessionIfMatches,
+                    loadFallbackPendingWipes = { wipeEnv.wipeMarkers.values.toList() },
+                    clearFallbackPendingWipe = wipeEnv::clearWipe,
+                ),
+            )
+            val newSignInAfterWipe = wipeAcct.copy(sessionId = "sid-new-after-wipe", sessionToken = "tok-new")
+            assertTrue(wipeEnv.sessionStore.saveChecked(newSignInAfterWipe))
+            val restoredNew = wipeEnv.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = true)
+            assertTrue(restoredNew is StartupAccountLoadResult.Restored)
+            assertEquals(SavedSessionState.ACTIVE, (restoredNew as StartupAccountLoadResult.Restored).account.sessionState)
+
+            // B. Sign-out: clearing signing_out_pending marker fails once when SIGNING_OUT persists ->
+            // stays signingOutPersistPending; restart clears redundant marker, finishes sign-out, and allows new sign-in!
+            val soDir = File(tempDir, "leftover-signout").apply { mkdirs() }
+            val soEnv = FaultablePersistence(soDir)
+            val soAcct = ordinaryAccount("sid-leftover-so")
+            assertTrue(soEnv.sessionStore.saveChecked(soAcct))
+            assertTrue(soEnv.markSignOut(soAcct.sessionId))
+            soEnv.failClearSignOutMarker = true
+            val apiSo = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val soOwner = AccountSessionOwner()
+            val soController = SignInController(
+                authApi = apiSo,
+                loadSession = { soAcct },
+                saveSession = { if (!soEnv.saveSessionChecked(it)) throw java.io.IOException("disk full") },
+                saveSessionChecked = soEnv::saveSessionChecked,
+                clearSession = { soEnv.sessionStore.clear() },
+                clearSessionIfMatches = soEnv::clearSessionIfMatches,
+                enqueueServerLogout = { _, _, _ -> true },
+                markSigningOutPersistPending = soEnv::markSignOut,
+                clearSigningOutPersistPending = soEnv::clearSignOut,
+                markPausePersistPending = soEnv::markPause,
+                clearPausePersistPending = soEnv::clearPause,
+                destroySessionKey = soEnv::destroySessionKey,
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                sessionOwner = soOwner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            soController.signOut()
+            assertEquals("stays SIGNING_OUT while marker clear fails", AccessState.SIGNING_OUT, soOwner.snapshot.value.access)
+            assertTrue(soAcct.sessionId in soEnv.signOutMarkers)
+
+            // Restart with storage healthy -> redundant marker clears, sign-out completes cleanly!
+            soEnv.failClearSignOutMarker = false
+            val soRestarted = soEnv.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = true)
+            assertTrue(soRestarted is StartupAccountLoadResult.Empty || soRestarted is StartupAccountLoadResult.Restored)
+            if (soRestarted is StartupAccountLoadResult.Restored) {
+                assertEquals(SavedSessionState.SIGNING_OUT, soRestarted.account.sessionState)
+                assertFalse("redundant sign-out marker cleared on startup", soAcct.sessionId in soEnv.signOutMarkers)
+                val recoveredOwner = AccountSessionOwner()
+                SignInController(
+                    authApi = apiSo,
+                    loadSession = { soRestarted.account },
+                    saveSession = { soEnv.saveSessionChecked(it) },
+                    saveSessionChecked = soEnv::saveSessionChecked,
+                    clearSession = { soEnv.sessionStore.clear() },
+                    clearSessionIfMatches = soEnv::clearSessionIfMatches,
+                    enqueueServerLogout = { _, _, _ -> true },
+                    clearSigningOutPersistPending = soEnv::clearSignOut,
+                    clearPausePersistPending = soEnv::clearPause,
+                    advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = recoveredOwner,
+                )
+                advanceUntilIdle()
+                assertEquals(AccessState.NONE, recoveredOwner.snapshot.value.access)
+            }
+            val newAfterSo = soAcct.copy(sessionId = "sid-new-after-so", sessionToken = "tok-new-so")
+            assertTrue(soEnv.sessionStore.saveChecked(newAfterSo))
+            val reopenedAfterSo = soEnv.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = true) as StartupAccountLoadResult.Restored
+            assertEquals(SavedSessionState.ACTIVE, reopenedAfterSo.account.sessionState)
+
+            // C. Pause: clearing pause_pending marker fails once when PAUSED persists ->
+            // stays pausePersistPending; restart clears redundant marker and resume works cleanly!
+            val pauseDir = File(tempDir, "leftover-pause").apply { mkdirs() }
+            val pauseEnv = FaultablePersistence(pauseDir)
+            val pauseAcct = ordinaryAccount("sid-leftover-pause")
+            assertTrue(pauseEnv.sessionStore.saveChecked(pauseAcct))
+            assertTrue(pauseEnv.markPause(pauseAcct.sessionId))
+            pauseEnv.failClearPauseMarker = true
+            roomsStatus = 401
+            roomsBody = """{"code":"session_expired","error":"Session expired"}"""
+            val apiPause = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val pauseOwner = AccountSessionOwner()
+            SignInController(
+                authApi = apiPause,
+                loadSession = { pauseAcct },
+                saveSession = { pauseEnv.saveSessionChecked(it) },
+                saveSessionChecked = pauseEnv::saveSessionChecked,
+                clearSession = { pauseEnv.sessionStore.clear() },
+                clearSessionIfMatches = pauseEnv::clearSessionIfMatches,
+                markPausePersistPending = pauseEnv::markPause,
+                clearPausePersistPending = pauseEnv::clearPause,
+                destroySessionKey = pauseEnv::destroySessionKey,
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                sessionOwner = pauseOwner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            assertEquals(401, apiPause.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", pauseAcct.sessionToken).first)
+            assertEquals(AccessState.PAUSED, pauseOwner.snapshot.value.access)
+            assertTrue("pausePersistPending stays armed when marker clear fails", pauseOwner.snapshot.value.pausePersistPending)
+            assertTrue(pauseAcct.sessionId in pauseEnv.pauseMarkers)
+
+            // Restart with storage healthy -> restores PAUSED AND clears the redundant pause marker!
+            pauseEnv.failClearPauseMarker = false
+            val pauseRestarted = pauseEnv.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = true) as StartupAccountLoadResult.Restored
+            assertEquals(SavedSessionState.PAUSED, pauseRestarted.account.sessionState)
+            assertFalse("redundant pause marker cleared on restart", pauseAcct.sessionId in pauseEnv.pauseMarkers)
+            // Valid /api/auth/me now resumes cleanly to ACTIVE without staying locked out!
+            meStatus = 200
+            val resumeOwner = AccountSessionOwner()
+            SignInController(
+                authApi = apiPause,
+                loadSession = { pauseRestarted.account },
+                saveSession = { pauseEnv.saveSessionChecked(it) },
+                saveSessionChecked = pauseEnv::saveSessionChecked,
+                clearSession = { pauseEnv.sessionStore.clear() },
+                clearSessionIfMatches = pauseEnv::clearSessionIfMatches,
+                clearPausePersistPending = pauseEnv::clearPause,
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                sessionOwner = resumeOwner,
+            )
+            advanceUntilIdle()
+            assertEquals(AccessState.ACTIVE, resumeOwner.snapshot.value.access)
+            val reopenedActive = pauseEnv.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = true) as StartupAccountLoadResult.Restored
+            assertEquals(SavedSessionState.ACTIVE, reopenedActive.account.sessionState)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Crash-before-action durability tests (INTENDED confirmed wipe,
+    //    failed legacy migration save, hosted sign-out crash after queue accept)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun crashAtConfirmedIntendedWipeResolvesOnRestartWhileUnconfirmedIntendedDoesNotWipe() {
+        val dir = File(tempDir, "intended-crash").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val acct = ordinaryAccount("sid-intended-confirmed")
+        assertTrue(env.sessionStore.saveChecked(acct))
+
+        // 1. Plain unconfirmed INTENDED entry -> dropped cleanly on startup without deleting stores or session!
+        assertTrue(
+            env.journal.recordIntended(
+                WipeJournalEntry(
+                    sessionId = acct.sessionId,
+                    origin = acct.origin,
+                    userId = acct.userId,
+                    storageNamespace = acct.storageNamespace,
+                    hostedKeyring = false,
+                    stage = WipeStage.INTENDED,
+                    reason = "unconfirmed_draft",
+                    createdAtMs = 1_000L,
+                    confirmed = false,
+                ),
+            ),
+        )
+        val unconfirmedRestart = env.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = true)
+        assertTrue("unconfirmed INTENDED must not delete session", unconfirmedRestart is StartupAccountLoadResult.Restored)
+        assertTrue("unconfirmed INTENDED must not wipe stores", env.wipedNamespaces.isEmpty())
+        assertTrue(env.sessionFile.exists())
+
+        // 2. Confirmed INTENDED entry (process death BEFORE promoteToCommitted / teardown):
+        // offline restart MUST resolve the wipe, delete session + stores, and NEVER restore!
+        assertTrue(
+            env.journal.recordIntended(
+                WipeJournalEntry(
+                    sessionId = acct.sessionId,
+                    origin = acct.origin,
+                    userId = acct.userId,
+                    storageNamespace = acct.storageNamespace,
+                    hostedKeyring = false,
+                    stage = WipeStage.INTENDED,
+                    reason = "confirmed_revocation",
+                    createdAtMs = 2_000L,
+                    confirmed = true,
+                ),
+            ),
+        )
+        val confirmedRestart = env.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = true)
+        assertEquals("confirmed INTENDED resolved to Empty on restart", StartupAccountLoadResult.Empty, confirmedRestart)
+        assertFalse("revoked session file deleted", env.sessionFile.exists())
+        assertTrue("revoked account stores wiped", env.wipedNamespaces.isNotEmpty())
+        assertTrue("journal drained cleanly", env.journal.committedEntries().isEmpty())
+    }
+
+    @Test
+    fun failedLegacyMigrationSaveSealsStartupAndNeverDropsWipeJournalAsStale() {
+        val dir = File(tempDir, "legacy-migration-fail").apply { mkdirs() }
+        val sessionFile = File(dir, SessionStore.FILENAME)
+        val journalFile = File(dir, WipeJournal.FILENAME)
+        // Legacy pre-update session file with NO sessionId on disk.
+        sessionFile.writeText(
+            """{"origin":"$origin","authMode":"SESSION","userId":"u-1","username":"alice","displayName":"Alice","role":"user","sessionToken":"tok-legacy","hostedKeyring":false}""",
+        )
+        var failMigrationWrite = true
+        val store = SessionStore(
+            file = sessionFile,
+            sealBytes = { p, _ ->
+                if (failMigrationWrite) throw java.io.IOException("disk full") else p
+            },
+            openBytes = { s, _ -> s },
+            mintSessionId = { "sid-migrated-1" },
+        )
+        val journal = WipeJournal(journalFile)
+        val owner = AccountSessionOwner()
+        val inspect: () -> StoredSessionCheck = {
+            when (val peeked = store.peekResult()) {
+                SessionLoadResult.Empty -> StoredSessionCheck.Absent
+                is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+                is SessionLoadResult.Loaded -> StoredSessionCheck.Present(peeked.account.sessionId, AccountNamespaceKey.of(peeked.account))
+            }
+        }
+
+        // 1. Migration write fails -> startup stays sealed in STORAGE_ERROR (MigrationSaveFailed), NEVER publishes!
+        val firstLoad = StartupSessionLoader.loadAfterJournalDrain(
+            sessionOwner = owner,
+            wipeJournal = journal,
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            wipeStoresVerified = { true },
+            inspectStoredSession = inspect,
+            loadSessionResult = { store.loadResult() },
+            restorableForBuild = { it },
+            isPausePersistPending = { false },
+            isSigningOutPersistPending = { false },
+        )
+        assertTrue("failed migration save MUST return MigrationSaveFailed", firstLoad is StartupAccountLoadResult.MigrationSaveFailed)
+        assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+
+        // 2. Even if a confirmed wipe entry exists in WipeJournal while the blank-ID legacy file is on disk,
+        // blank saved sessionId is NEVER treated as a newer replacement session (wipe entry is NOT dropped)!
+        assertTrue(
+            journal.recordIntended(
+                WipeJournalEntry(
+                    sessionId = "sid-migrated-1",
+                    origin = origin,
+                    userId = "u-1",
+                    storageNamespace = "",
+                    hostedKeyring = false,
+                    stage = WipeStage.COMMITTED,
+                    reason = "confirmed_revocation",
+                    createdAtMs = 1_000L,
+                    confirmed = true,
+                ),
+            ),
+        )
+        assertTrue(journal.promoteToCommitted("sid-migrated-1"))
+        val wipeCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val restartWithBlankId = StartupSessionLoader.loadAfterJournalDrain(
+            sessionOwner = AccountSessionOwner(),
+            wipeJournal = journal,
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            wipeStoresVerified = { wipeCalls.incrementAndGet(); true },
+            inspectStoredSession = inspect,
+            loadSessionResult = { store.loadResult() },
+            restorableForBuild = { it },
+            isPausePersistPending = { false },
+            isSigningOutPersistPending = { false },
+        )
+        assertTrue("session stays sealed with UnverifiedWipe", restartWithBlankId is StartupAccountLoadResult.UnverifiedWipe)
+        assertEquals("wipe journal entry MUST NOT be dropped as stale", 1, journal.committedEntries().size)
+        assertEquals("no stores deleted while legacy session ID is unresolved", 0, wipeCalls.get())
+
+        // 3. Once disk space returns and migration save succeeds -> sessionId matches, wipe completes & verifies!
+        failMigrationWrite = false
+        val migrated = store.loadResult() as SessionLoadResult.Loaded
+        assertTrue(migrated.persisted)
+        assertEquals("sid-migrated-1", migrated.account.sessionId)
+        val finalRestart = StartupSessionLoader.loadAfterJournalDrain(
+            sessionOwner = AccountSessionOwner(),
+            wipeJournal = journal,
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            wipeStoresVerified = { wipeCalls.incrementAndGet(); true },
+            inspectStoredSession = inspect,
+            loadSessionResult = { store.loadResult() },
+            restorableForBuild = { it },
+            isPausePersistPending = { false },
+            isSigningOutPersistPending = { false },
+        )
+        assertEquals(StartupAccountLoadResult.Empty, finalRestart)
+        assertEquals(1, wipeCalls.get())
+        assertTrue(journal.committedEntries().isEmpty())
+    }
+
+    @Test
+    fun hostedSignOutSealsSigningOutBeforeQueueingLogoutSoCrashAfterQueueAcceptNeverReopensActive() = runTest {
+        val dir = File(tempDir, "hosted-so-crash-after-queue").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val sess = hostedSession("sid-host-crash-queue")
+        assertTrue(env.sessionStore.saveChecked(sess.toStoredAccount()))
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val server = FakeServer().apply { profileResult = sess.profile }
+            val vault = FakeVault().apply { seed(Fx.scope, Fx.subkey) }
+            val baseApp = FakeApp().apply { persisted = sess }
+            var stateOnDiskAtEnqueue: SavedSessionState? = null
+            val crashAfterQueue = RuntimeException("simulated process death immediately after queue accept")
+
+            val port = object : HostedAppPort by baseApp {
+                override fun persistSessionChecked(session: HostedSession): Boolean =
+                    env.saveSessionChecked(session.toStoredAccount())
+
+                override fun markSigningOutPersistPending(sessionId: String): Boolean = env.markSignOut(sessionId)
+                override fun clearSigningOutPersistPending(sessionId: String): Boolean = env.clearSignOut(sessionId)
+                override fun destroySessionKey(): Boolean = env.destroySessionKey()
+
+                override fun enqueueServerLogoutResult(
+                    origin: String,
+                    pin: String?,
+                    token: String,
+                ): HostedAppPort.LogoutEnqueueResult {
+                    // Inspect disk AT THE EXACT MOMENT the logout queue accepts!
+                    stateOnDiskAtEnqueue = (env.sessionStore.peekResult() as? SessionLoadResult.Loaded)?.account?.sessionState
+                    // Simulate immediate process death before completeLocalSignOutWipe can run.
+                    throw crashAfterQueue
+                }
+            }
+
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = port,
+                restored = sess,
+                scope = scope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf("chat.example.test"),
+            )
+            lc.unlock()
+            advanceUntilIdle()
+            assertTrue(lc.state.value is KeyringUiState.Ready)
+
+            lc.signOut()
+            runCatching { testScheduler.runCurrent() }
+
+            assertEquals(
+                "SIGNING_OUT MUST already be durably saved BEFORE logout is queued",
+                SavedSessionState.SIGNING_OUT,
+                stateOnDiskAtEnqueue,
+            )
+
+            // Offline restart after the crash right after queueing -> restores SIGNING_OUT, NEVER ACTIVE!
+            val restarted = env.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = false)
+            assertRestartNeverOpensActive("hosted sign-out crash after queue accept", restarted)
+            assertTrue(restarted is StartupAccountLoadResult.Restored)
+            assertEquals(SavedSessionState.SIGNING_OUT, (restarted as StartupAccountLoadResult.Restored).account.sessionState)
         } finally {
             scope.cancel()
         }

@@ -32,6 +32,12 @@ sealed interface StartupAccountLoadResult {
         val reason: String,
         val sealedAccount: AccountNamespaceKey,
     ) : StartupAccountLoadResult
+
+    /** A legacy session file could not durably save its newly minted session ID; stays sealed until retry succeeds. */
+    data class MigrationSaveFailed(
+        val reason: String,
+        val sealedAccount: AccountNamespaceKey,
+    ) : StartupAccountLoadResult
 }
 
 /**
@@ -48,6 +54,8 @@ object StartupSessionLoader {
         "Could not read saved session. Unlock your device and tap Retry, or Sign in again."
     const val UNVERIFIED_WIPE_REASON =
         "Could not verify local data cleanup. Unlock your device and tap Retry."
+    const val SESSION_MIGRATION_FAILED_REASON =
+        "Could not save migrated session ID to storage. Free space or unlock your device and tap Retry."
     const val REJECTED_FOR_BUILD_REASON =
         "A session for another server environment is saved on this device and cannot be opened in this build."
 
@@ -61,8 +69,10 @@ object StartupSessionLoader {
         restorableForBuild: (StoredAccount) -> StoredAccount?,
         isPausePersistPending: (String) -> Boolean,
         isSigningOutPersistPending: (String) -> Boolean,
+        clearPausePersistPending: (String) -> Boolean = { true },
+        clearSigningOutPersistPending: (String) -> Boolean = { true },
         isDeniedPersistPending: (String) -> Boolean = { false },
-        clearDeniedPersistPending: (String) -> Unit = {},
+        clearDeniedPersistPending: (String) -> Boolean = { true },
         loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
         clearFallbackPendingWipe: (String) -> Boolean = { true },
     ): StartupAccountLoadResult {
@@ -106,10 +116,18 @@ object StartupSessionLoader {
                     )
                     return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, nsKey)
                 }
+                // Never publish an account whose minted session ID failed to persist durably on disk.
+                if (!loaded.persisted || restorable.sessionId.isBlank()) {
+                    sessionOwner.publishStorageError(
+                        reason = SESSION_MIGRATION_FAILED_REASON,
+                        sealedAccount = nsKey,
+                    )
+                    return StartupAccountLoadResult.MigrationSaveFailed(SESSION_MIGRATION_FAILED_REASON, nsKey)
+                }
                 if (isDeniedPersistPending(restorable.sessionId)) {
                     val cleared = runCatching { clearSessionIfMatches(restorable.sessionId) }.getOrDefault(false)
-                    if (cleared) {
-                        clearDeniedPersistPending(restorable.sessionId)
+                    val markerCleared = if (cleared) clearDeniedPersistPending(restorable.sessionId) else false
+                    if (cleared && markerCleared) {
                         return StartupAccountLoadResult.Empty
                     }
                     sessionOwner.publishStorageError(
@@ -118,9 +136,25 @@ object StartupSessionLoader {
                     )
                     return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, nsKey)
                 }
+                // Clear any leftover redundant fallback markers once the primary SessionStore file
+                // already durably records the protective state.
+                val signingOutMarkerPresent = isSigningOutPersistPending(restorable.sessionId)
+                if (restorable.sessionState == SavedSessionState.SIGNING_OUT && signingOutMarkerPresent) {
+                    val clearedRedundant = clearSigningOutPersistPending(restorable.sessionId)
+                    if (!clearedRedundant) {
+                        // Safe: session restores as SIGNING_OUT and retries clearing the marker.
+                    }
+                }
+                val pauseMarkerPresent = isPausePersistPending(restorable.sessionId)
+                if (restorable.sessionState == SavedSessionState.PAUSED && pauseMarkerPresent) {
+                    val clearedRedundant = clearPausePersistPending(restorable.sessionId)
+                    if (!clearedRedundant) {
+                        // Safe: session restores as PAUSED and retries clearing the marker.
+                    }
+                }
                 val effective = when {
                     restorable.sessionState == SavedSessionState.SIGNING_OUT ||
-                        isSigningOutPersistPending(restorable.sessionId) ->
+                        signingOutMarkerPresent ->
                         restorable.copy(
                             sessionState = SavedSessionState.SIGNING_OUT,
                             reauthRequired = true,
@@ -128,7 +162,7 @@ object StartupSessionLoader {
                     restorable.sessionState == SavedSessionState.PAUSED ||
                         restorable.reauthRequired ||
                         !restorable.pendingRevocationEndpoint.isNullOrBlank() ||
-                        isPausePersistPending(restorable.sessionId) ->
+                        pauseMarkerPresent ->
                         restorable.copy(
                             sessionState = SavedSessionState.PAUSED,
                             reauthRequired = true,
@@ -155,8 +189,10 @@ object StartupSessionLoader {
         restorableForBuild: (StoredAccount) -> StoredAccount?,
         isPausePersistPending: (String) -> Boolean,
         isSigningOutPersistPending: (String) -> Boolean,
+        clearPausePersistPending: (String) -> Boolean = { true },
+        clearSigningOutPersistPending: (String) -> Boolean = { true },
         isDeniedPersistPending: (String) -> Boolean = { false },
-        clearDeniedPersistPending: (String) -> Unit = {},
+        clearDeniedPersistPending: (String) -> Boolean = { true },
         loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
         clearFallbackPendingWipe: (String) -> Boolean = { true },
         onRestored: (StoredAccount) -> Unit,
@@ -172,6 +208,8 @@ object StartupSessionLoader {
             restorableForBuild = restorableForBuild,
             isPausePersistPending = isPausePersistPending,
             isSigningOutPersistPending = isSigningOutPersistPending,
+            clearPausePersistPending = clearPausePersistPending,
+            clearSigningOutPersistPending = clearSigningOutPersistPending,
             isDeniedPersistPending = isDeniedPersistPending,
             clearDeniedPersistPending = clearDeniedPersistPending,
             loadFallbackPendingWipes = loadFallbackPendingWipes,
@@ -197,6 +235,7 @@ object StartupSessionLoader {
             is StartupAccountLoadResult.JournalUnreadable,
             is StartupAccountLoadResult.SessionUnreadable,
             is StartupAccountLoadResult.UnverifiedWipe,
+            is StartupAccountLoadResult.MigrationSaveFailed,
             -> Unit // Already published STORAGE_ERROR inside loadAfterJournalDrain; NEVER call finishToNone!
         }
         return result

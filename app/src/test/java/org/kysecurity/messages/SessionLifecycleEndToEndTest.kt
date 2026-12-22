@@ -301,15 +301,24 @@ class SessionLifecycleEndToEndTest {
         val scope = CoroutineScope(dispatcher + SupervisorJob())
         try {
             val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
-            var currentMode = ServerMode.KEYRING
+            var currentMode = ServerMode.UNKNOWN
             var persisted: StoredAccount? = ordinaryAccount(sessionId = "sid-mode-1")
             val owner = AccountSessionOwner()
             val wiped = AtomicInteger(0)
+            val adopted = CopyOnWriteArrayList<StoredAccount>()
+            val hostedOwner = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adopted += account
+                }
+            }
             val controller = SignInController(
                 authApi = api,
                 loadSession = { persisted },
                 saveSession = { persisted = it },
                 clearSession = { persisted = null },
+                hosted = hostedOwner,
                 wipeOrdinaryLocalStoresVerified = {
                     wiped.incrementAndGet()
                     true
@@ -319,23 +328,27 @@ class SessionLifecycleEndToEndTest {
                 scope = scope,
                 sessionOwner = owner,
             )
-            val initialEpoch = owner.snapshot.value.accessEpoch
+            // Fail closed on startup outage: stays CLASSIFYING (closed), deletes nothing, does not sign out.
             advanceUntilIdle()
-
-            // Wrong /api/settings (KEYRING) -> banner shown, chats stay ACTIVE, epoch unchanged, zero wipes.
-            assertTrue(owner.snapshot.value.isActive)
-            assertTrue(owner.snapshot.value.serverModeNotice)
-            assertEquals(initialEpoch, owner.snapshot.value.accessEpoch)
+            assertEquals(AccessState.CLASSIFYING, owner.snapshot.value.access)
             assertEquals(0, wiped.get())
+            assertTrue(adopted.isEmpty())
+            assertNotNull(persisted)
 
-            // Later /api/settings says ORDINARY again -> banner clears automatically.
+            // Once /api/settings returns ORDINARY, session classifies and opens ACTIVE.
             currentMode = ServerMode.ORDINARY
             controller.validateRestoredSession()
             advanceUntilIdle()
-            assertTrue(owner.snapshot.value.isActive)
-            assertFalse(owner.snapshot.value.serverModeNotice)
-            assertEquals(initialEpoch, owner.snapshot.value.accessEpoch)
+            assertEquals(AccessState.ACTIVE, owner.snapshot.value.access)
             assertEquals(0, wiped.get())
+
+            // If /api/settings later returns KEYRING, hand over to hosted lifecycle without wiping ordinary stores.
+            currentMode = ServerMode.KEYRING
+            controller.validateRestoredSession()
+            advanceUntilIdle()
+            assertEquals(1, adopted.size)
+            assertTrue(adopted.single().hostedKeyring)
+            assertEquals("ordinary stores stay locked, not deleted", 0, wiped.get())
         } finally {
             scope.cancel()
         }
@@ -369,7 +382,7 @@ class SessionLifecycleEndToEndTest {
                     fallbackMarked.set(true)
                     true
                 },
-                clearPausePersistPending = { fallbackMarked.set(false) },
+                clearPausePersistPending = { fallbackMarked.set(false); true },
                 advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
                 ioDispatcher = dispatcher,
                 scope = scope,
@@ -1197,6 +1210,14 @@ class SessionLifecycleEndToEndTest {
         var nextContentType = "application/json"
         var nextBody = """{"code":"reauthentication_required","error":"step up"}"""
         testServer.createContext("/") { ex ->
+            if (ex.requestURI.path == "/api/auth/me") {
+                val meBytes = """{"authenticated":true,"user":{"id":"u-rc","username":"alice","display_name":"Alice","role":"user"}}"""
+                    .toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, meBytes.size.toLong())
+                ex.responseBody.use { it.write(meBytes) }
+                return@createContext
+            }
             val bytes = nextBody.toByteArray(StandardCharsets.UTF_8)
             ex.responseHeaders.add("Content-Type", nextContentType)
             ex.sendResponseHeaders(nextStatus, bytes.size.toLong())
@@ -1227,6 +1248,8 @@ class SessionLifecycleEndToEndTest {
                 scope = scope,
                 sessionOwner = owner,
             )
+            assertEquals(AccessState.CLASSIFYING, owner.snapshot.value.access)
+            advanceUntilIdle()
             assertEquals(AccessState.ACTIVE, owner.snapshot.value.access)
 
             val ringApi = org.kysecurity.messages.core.ring.HttpRingApiClient(api)
