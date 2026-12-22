@@ -56,6 +56,8 @@ jobs:
           set -euo pipefail
           (cd native/kymessages-crypto && cargo test --locked)
           ./scripts/build-vodozemac.sh --host
+      - name: CI placeholder google-services.json (Play only)
+        run: bash scripts/ci-google-services.sh
       # Never add --write-verification-metadata here: CI must fail on an unrecorded artifact.
       # Runs JVM unit tests, lint, and exported-component + keyringCallbackHost gates across all
       # four valid brand × channel variants (krotriPlay, krotriGithub, krotriFdroid, kyFdroid).
@@ -99,6 +101,8 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
       - name: Tune Gradle HTTP retries for CI
         run: mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" && printf 'systemProp.org.gradle.internal.repository.max.tentatives=6\nsystemProp.org.gradle.internal.repository.initial.backoff=2000\n' >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      - name: CI placeholder google-services.json (Play only)
+        run: bash scripts/ci-google-services.sh
       - name: fuzz PairPayload.parse
         env:
           JAZZER_FUZZ: '1'
@@ -140,16 +144,19 @@ jobs:
             ${{ runner.os }}-cargo-android-
       - name: build Android vodozemac JNI libraries
         run: ./scripts/build-vodozemac.sh --android
+      - name: CI placeholder google-services.json (Play only)
+        run: bash scripts/ci-google-services.sh
       # Full lint runs in `unit tests and lint`; skip redundant lintVital*Release here.
       - name: assemble release
         run: >-
           ./gradlew :app:assembleRelease
           -x lintVitalKrotriPlayRelease -x lintVitalKrotriGithubRelease
           -x lintVitalKrotriFdroidRelease -x lintVitalKyFdroidRelease
-      - name: no Google Play Services or Firebase code
+      - name: no Google Play Services or Firebase code in non-Play builds
         run: |
           set -euo pipefail
-          for variant in krotriPlay krotriGithub krotriFdroid kyFdroid; do
+          # Play carries Firebase Messaging (spec 2026-12-11 §3, §5.1); non-Play variants stay Google-free.
+          for variant in krotriGithub krotriFdroid kyFdroid; do
             mapping="app/build/outputs/mapping/${variant}Release/mapping.txt"
             test -f "$mapping"
             if grep -qE '^com\.google\.(firebase|android\.gms|mlkit)\.' "$mapping"; then
@@ -255,6 +262,8 @@ jobs:
           docker run -d --name livekit-ci --network host
           mirror.gcr.io/livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
           --bind 127.0.0.1 --node-ip 127.0.0.1 --keys 'browserkey: browser-livekit-fixture-secret-0123456789'
+      - name: CI placeholder google-services.json (Play only)
+        run: bash scripts/ci-google-services.sh
       - name: Run real-server Android <-> Android and Android <-> PWA E2EE call interop
         run: |
           set -euo pipefail
@@ -323,6 +332,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - name: CI placeholder google-services.json (Play only)
+        run: bash scripts/ci-google-services.sh
       - name: run keyring lock-gate and Keystore device tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:

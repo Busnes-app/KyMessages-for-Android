@@ -66,6 +66,8 @@ class KeyringLifecycle(
     private val callbackHosts: Set<String>,
     /** Routes whose 403 means the session itself was refused, not one resource. */
     private val sessionPaths: Set<String> = emptySet(),
+    /** Synchronous ring teardown hook called on every lifecycle epoch bump (§5.4). */
+    private val onEpochBump: ((SessionIdentity?) -> Unit)? = null,
     private val stagingEnabled: Boolean = false,
     private val allowLoopbackHttp: Boolean = false,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
@@ -99,7 +101,14 @@ class KeyringLifecycle(
     /** The session whose E2EE state the live verification may be writing, for sign-out to wipe. */
     private var verifying: HostedSession? = null
 
-    /** The most recent committed session, kept after it is cleared so later rejections still escalate. */
+    @Volatile
+    private var ringSnapshot: Pair<HostedSession?, Long> = restored to 0L
+
+    /**
+     * Current `(session, epoch)` snapshot for [org.kysecurity.messages.core.ring.RingController]
+     * fencing (§5.4). Readable from any thread without opening any engine or store.
+     */
+    fun currentRingSession(): Pair<HostedSession?, Long> = ringSnapshot
     private var lastSession: HostedSession? = restored
     private var applied = Severity.NONE
     private val diagnosing = HashSet<SessionIdentity>()
@@ -741,10 +750,13 @@ class KeyringLifecycle(
         val last = lastSession ?: return
         if (last.identity != identity || severity <= applied) return
         applied = severity
-        bump(settle = if (session?.identity == identity) null else "Your previous session ended. Sign in again.")
-        if (session?.identity == identity) {
+        val clearingLive = session?.identity == identity
+        bump(
+            settle = if (clearingLive) null else "Your previous session ended. Sign in again.",
+            clearSessionSnapshot = clearingLive,
+        )
+        if (clearingLive) {
             setState(KeyringUiState.Idle)
-            session = null
             app.clearSession()
         }
         if (severity >= Severity.UNAUTHENTICATED) {
@@ -762,10 +774,9 @@ class KeyringLifecycle(
     private fun signOutNow() {
         val live = session
         val accounts = listOfNotNull(live ?: lastSession, verifying).distinctBy { KeyringOriginPolicy.normalizeOrigin(it.origin) to it.profile.id }
-        bump(settle = null)
+        bump(settle = null, clearSessionSnapshot = true)
         setState(KeyringUiState.Idle)
         if (live != null) {
-            session = null
             app.clearSession()
         }
         applied = Severity.REVOKED
@@ -803,6 +814,7 @@ class KeyringLifecycle(
         if (updated == s) return
         session = updated
         lastSession = updated
+        ringSnapshot = updated to epoch
         app.persistSession(updated)
     }
 
@@ -813,6 +825,7 @@ class KeyringLifecycle(
         app.persistSession(next)
         session = next
         lastSession = next
+        ringSnapshot = next to epoch
         applied = Severity.NONE
         diagnosing.clear()
         // Spec §4: re-auth as a different account is a Tier 1 wipe of the old one's stores.
@@ -854,10 +867,24 @@ class KeyringLifecycle(
      * was waiting on that work becomes a retryable Locked with [settle] as the reason, so the
      * user is never stuck. Callers that set the next state themselves pass null.
      */
-    private fun bump(settle: String? = "This was interrupted. Try again.") {
+    private fun bump(
+        settle: String? = "This was interrupted. Try again.",
+        clearSessionSnapshot: Boolean = false,
+    ) {
+        val bumpedIdentity = session?.identity ?: lastSession?.identity
         epoch++
+        if (clearSessionSnapshot) {
+            session = null
+        }
+        ringSnapshot = session to epoch
         closeFence()
         clearFlow()
+        // Spec §5.4: EVERY hosted epoch bump stops ringing synchronously BEFORE bump completes.
+        // Only invoke when a hosted identity existed; passing null would mean "all identities"
+        // in RingController.onEpochBump and tear down an unrelated ordinary/self-hosted session.
+        if (bumpedIdentity != null) {
+            runCatching { onEpochBump?.invoke(bumpedIdentity) }
+        }
         val reason = settle ?: return
         if (!_state.value.inProgress()) return
         val origin = lastOrigin()?.let { KeyringOriginPolicy.normalizeOrigin(it) }

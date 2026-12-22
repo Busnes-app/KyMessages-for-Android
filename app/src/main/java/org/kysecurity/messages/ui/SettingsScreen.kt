@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -43,6 +44,14 @@ import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.ui.platform.LocalContext
+import org.kysecurity.messages.KyMessagesApp
+import org.kysecurity.messages.ring.ChannelPush
+import org.unifiedpush.android.connector.UnifiedPush
 
 /**
  * Settings screen hosting Account, Phones & apps, Encryption & verification, Appearance, and About sections.
@@ -287,6 +296,62 @@ fun SettingsScreen(
                         onClick = { onSelectRailOnRight(false) },
                         label = { Text(stringResource(R.string.settings_rail_left)) },
                     )
+                }
+            }
+
+            SettingsCard(title = stringResource(R.string.settings_calls)) {
+                val context = LocalContext.current
+                val app = context.applicationContext as? KyMessagesApp
+                val canFullScreen = app?.ringNotificationManager?.canUseFullScreenIntent() ?: true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !canFullScreen) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }
+                        },
+                    ) {
+                        Text(text = stringResource(R.string.settings_calls_fullscreen_button))
+                    }
+                }
+                Text(
+                    text = stringResource(R.string.settings_calls_no_push_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val isHostedOrigin = KeyringOriginPolicy.isPinnedHostedOrigin(account.origin, BuildConfig.IS_STAGING)
+                val needsUnifiedPush = !ChannelPush.hasFirebase || !isHostedOrigin
+                val availableDistributors = remember(needsUnifiedPush) {
+                    if (needsUnifiedPush) {
+                        runCatching { UnifiedPush.getDistributors(context) }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                }
+                if (needsUnifiedPush && UnifiedPush.getAckDistributor(context) == null) {
+                    val distributor = availableDistributors.firstOrNull()
+                    if (distributor != null) {
+                        OutlinedButton(
+                            onClick = {
+                                (context.applicationContext as? org.kysecurity.messages.KyMessagesApp)
+                                    ?.nativePushRegistrar
+                                    ?.registerUnifiedPushDistributor(distributor)
+                            },
+                        ) {
+                            Text(text = stringResource(R.string.settings_calls_unifiedpush_action))
+                        }
+                    } else {
+                        Text(
+                            text = stringResource(R.string.settings_calls_unifiedpush_install_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 

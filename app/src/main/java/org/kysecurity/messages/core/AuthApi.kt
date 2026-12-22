@@ -862,7 +862,12 @@ class AuthApi(
                 if (!contentType.isNullOrEmpty()) {
                     conn.setRequestProperty("Content-Type", contentType)
                 }
-                conn.setFixedLengthStreamingMode(bodyBytes.size)
+                // Only use fixed-length streaming for large uploads: JDK HttpURLConnection leaves
+                // errorStream null on HTTP 401 in streaming mode, losing JSON error codes like
+                // session_revoked/session_expired on authenticated POST/PUT requests.
+                if (bodyBytes.size > MAX_RESPONSE_BYTES) {
+                    conn.setFixedLengthStreamingMode(bodyBytes.size)
+                }
                 conn.outputStream.use { it.write(bodyBytes) }
             }
             val code = conn.responseCode

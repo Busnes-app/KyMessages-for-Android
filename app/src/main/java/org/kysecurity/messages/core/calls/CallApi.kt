@@ -21,6 +21,16 @@ interface CallServerClient {
         protectIp: Boolean = false,
     ): CallJoinResponse
 
+    /** Answers a push ring, binding seat admission atomically to `ring_id` (spec §4.6). */
+    fun joinCallForRing(
+        roomId: String,
+        ringId: String,
+        audio: Boolean = true,
+        video: Boolean = false,
+        screenShare: Boolean = false,
+        protectIp: Boolean = false,
+    ): CallJoinResponse = joinCall(roomId, audio, video, screenShare, protectIp)
+
     fun leaveCall(roomId: String)
     fun escalateCall(roomId: String, reason: String = "manual"): CallState?
 }
@@ -53,12 +63,33 @@ class HttpCallServerClient(
         video: Boolean,
         screenShare: Boolean,
         protectIp: Boolean,
+    ): CallJoinResponse = joinCallInternal(roomId, audio, video, screenShare, protectIp, ringId = null)
+
+    override fun joinCallForRing(
+        roomId: String,
+        ringId: String,
+        audio: Boolean,
+        video: Boolean,
+        screenShare: Boolean,
+        protectIp: Boolean,
+    ): CallJoinResponse = joinCallInternal(roomId, audio, video, screenShare, protectIp, ringId = ringId)
+
+    private fun joinCallInternal(
+        roomId: String,
+        audio: Boolean,
+        video: Boolean,
+        screenShare: Boolean,
+        protectIp: Boolean,
+        ringId: String?,
     ): CallJoinResponse {
         val body = JSONObject()
             .put("audio", audio)
             .put("video", video)
             .put("screen_share", screenShare)
             .put("protect_ip", protectIp)
+            .apply {
+                if (!ringId.isNullOrBlank()) put("ring_id", ringId)
+            }
             .toString()
         val json = callObject("POST", "/api/v1/rooms/${enc(roomId)}/calls/join", body)
         val parsed = CallJsonParser.parseJoinResponse(json)

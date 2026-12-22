@@ -1,6 +1,7 @@
 package org.kysecurity.messages
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
@@ -42,6 +43,16 @@ import org.kysecurity.messages.core.keyring.lifecycle.PublishedEngine
 import org.kysecurity.messages.core.keyring.lifecycle.SubkeyVault
 import org.kysecurity.messages.core.keyring.lifecycle.VerifyOutcome
 import org.kysecurity.messages.core.keyring.lifecycle.WriteFence
+import org.kysecurity.messages.core.ring.ActiveRingRecord
+import org.kysecurity.messages.core.ring.HttpRingApiClient
+import org.kysecurity.messages.core.ring.RingApiClient
+import org.kysecurity.messages.core.ring.RingAuthContext
+import org.kysecurity.messages.core.ring.RingClaimResult
+import org.kysecurity.messages.core.ring.RingController
+import org.kysecurity.messages.core.ring.RingDeclineResult
+import org.kysecurity.messages.core.ring.RingPlatformPort
+import org.kysecurity.messages.core.ring.RingWakePort
+import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.AuthApiKeyringServer
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
@@ -49,11 +60,19 @@ import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.keyring.FencedCryptoStorage
 import org.kysecurity.messages.keyring.GatedEngineCache
 import org.kysecurity.messages.keyring.KeyringClassifier
+import org.kysecurity.messages.keyring.ServerMode
 import org.kysecurity.messages.keyring.restorableFor
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
 import org.kysecurity.messages.notifications.MessageNotifier
 import org.kysecurity.messages.notifications.UnreadPollScheduler
+import org.kysecurity.messages.ring.KeystoreWakeSealer
+import org.kysecurity.messages.ring.NativePushRegistrar
+import org.kysecurity.messages.ring.PendingDeclineJobService
+import org.kysecurity.messages.ring.RingForegroundService
+import org.kysecurity.messages.ring.RingNotificationManager
+import org.kysecurity.messages.ring.RingTelecomAdapter
+import org.kysecurity.messages.ring.SqliteRingStore
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
@@ -92,9 +111,28 @@ class KyMessagesApp : Application() {
         private set
     lateinit var messageNotifier: MessageNotifier
         private set
+    lateinit var ringStore: SqliteRingStore
+        private set
+    lateinit var ringNotificationManager: RingNotificationManager
+        private set
+    lateinit var ringNotificationCoordinator: org.kysecurity.messages.core.ring.RingNotificationCoordinator
+        private set
+
+    internal fun ringNotificationCoordinatorOrNull(): org.kysecurity.messages.core.ring.RingNotificationCoordinator? =
+        if (::ringNotificationCoordinator.isInitialized) ringNotificationCoordinator else null
+
+    internal fun ringNotificationManagerOrNull(): RingNotificationManager? =
+        if (::ringNotificationManager.isInitialized) ringNotificationManager else null
+    lateinit var ringTelecomAdapter: RingTelecomAdapter
+        private set
+    lateinit var ringController: RingController
+        private set
+    lateinit var nativePushRegistrar: NativePushRegistrar
+        private set
     @Volatile
     lateinit var keyring: KeyringLifecycle
         private set
+    private val ordinaryRingEpoch = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
     private var demoChatSessionInstance: DemoChatSession? = null
@@ -430,6 +468,125 @@ class KyMessagesApp : Application() {
         preferencesStore = PreferencesStore(this)
         authApi = DeviceTls.authApi()
         messageNotifier = MessageNotifier(this)
+        ringStore = SqliteRingStore(this)
+        ringNotificationManager = RingNotificationManager(this)
+        ringTelecomAdapter = RingTelecomAdapter(
+            context = this,
+            onTelecomAnswer = { ringId ->
+                // Always route Telecom answers through RingActivity's keyguard dismissal gate so
+                // no PendingAnswer is queued or call joined while the device is locked (§5.4).
+                val handle = ringController.handleForRingId(ringId)
+                if (handle != null) {
+                    val intent = Intent(this@KyMessagesApp, org.kysecurity.messages.ring.RingActivity::class.java)
+                        .putExtra(RingNotificationManager.EXTRA_RING_HANDLE, handle)
+                        .putExtra(RingNotificationManager.EXTRA_AUTO_ANSWER, true)
+                        .addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                        )
+                    runCatching { startActivity(intent) }
+                }
+            },
+            onTelecomDecline = { ringId ->
+                val roomId = ringController.roomIdForRingOrAnswer(ringId)
+                ringController.onDeclineByRingId(ringId)
+                ringController.onAnsweredCallEnded(ringId)
+                if (roomId != null) {
+                    val manager = signInController.account.value?.let { peekCallManager(it) }
+                    if (manager != null) {
+                        appScope.launch { manager.leaveCallIfInRoom(roomId, ringId = ringId) }
+                    }
+                }
+            },
+        )
+        val ringApi: RingApiClient = HttpRingApiClient(authApi)
+        nativePushRegistrar = NativePushRegistrar(context = this, ringApi = ringApi)
+        ringNotificationCoordinator = org.kysecurity.messages.core.ring.RingNotificationCoordinator(
+            startForeground = { record, localHandle, generation, onlyAlertOnce, allowFullScreen ->
+                val notification = ringNotificationManager.buildIncomingCallNotification(
+                    record = record,
+                    localHandle = localHandle,
+                    onlyAlertOnce = onlyAlertOnce,
+                    attachFullScreen = allowFullScreen && ringNotificationManager.shouldAttachFullScreenIntent(),
+                )
+                RingForegroundService.start(
+                    context = this@KyMessagesApp,
+                    notificationId = record.notificationId,
+                    notification = notification,
+                    generation = generation,
+                    localHandle = localHandle,
+                )
+            },
+            postNotification = { record, localHandle, onlyAlertOnce ->
+                ringNotificationManager.postIncomingCall(
+                    record = record,
+                    localHandle = localHandle,
+                    onlyAlertOnce = onlyAlertOnce,
+                )
+            },
+            cancelNotification = { ringId, notificationId ->
+                ringNotificationManager.cancelIncomingCall(ringId, notificationId)
+            },
+            stopForeground = {
+                RingForegroundService.stop(this@KyMessagesApp)
+            },
+        )
+        ringController = RingController(
+            store = ringStore,
+            sealer = KeystoreWakeSealer(),
+            platform = object : RingPlatformPort {
+                override suspend fun startRinging(record: ActiveRingRecord, localHandle: String): Boolean {
+                    val telecomOk = ringTelecomAdapter.addIncomingCall(record)
+                    if (!telecomOk) return false
+                    val started = ringNotificationCoordinator.onRingStarted(record, localHandle)
+                    if (!started) {
+                        ringTelecomAdapter.disconnect(record.ringId)
+                        return false
+                    }
+                    return true
+                }
+
+                override fun refreshRingNotification(record: ActiveRingRecord, localHandle: String) {
+                    ringNotificationCoordinator.onRingRefreshed(record, localHandle)
+                }
+
+                override fun stopRinging(ringId: String, notificationId: Int, keepTelecomActive: Boolean) {
+                    if (!keepTelecomActive) {
+                        ringTelecomAdapter.disconnect(ringId)
+                    }
+                    ringNotificationCoordinator.onRingStopped(ringId, notificationId)
+                }
+
+                override fun markTelecomActive(ringId: String) {
+                    ringTelecomAdapter.setActive(ringId)
+                }
+
+                override fun disconnectTelecom(ringId: String) {
+                    ringTelecomAdapter.disconnect(ringId)
+                }
+
+                override fun postMissedCall(ringId: String, callerName: String?, roomId: String?) {
+                    ringNotificationManager.postMissedCall(ringId, callerName, roomId)
+                }
+
+                override fun cancelMissedCalls() {
+                    ringNotificationManager.cancelAllMissedCalls()
+                }
+
+                override fun schedulePendingDeclineJob() {
+                    PendingDeclineJobService.schedule(this@KyMessagesApp)
+                }
+
+                override fun cancelPendingDeclineJob() {
+                    PendingDeclineJobService.cancel(this@KyMessagesApp)
+                }
+            },
+            resolveAuth = { resolveRingAuthContext(ringApi) },
+            currentSessionAndEpoch = { currentRingSessionAndEpoch() },
+            scope = appScope,
+            workDispatcher = Dispatchers.IO,
+        )
         // Local on purpose: only the lifecycle may reach the vault.
         val vault = KeyringSubkeyStore(
             context = this,
@@ -447,10 +604,100 @@ class KyMessagesApp : Application() {
             },
         )
         install(vault, sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING))
+        ringController.onStart()
         val restored = signInController.account.value
         if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring) {
             UnreadPollScheduler.schedule(this)
+            if (restored.keyringClassified) {
+                nativePushRegistrar.ensureRegistered(restored, isHostedReady = false)
+            }
         }
+    }
+
+    private fun currentRingSessionAndEpoch(): Pair<SessionIdentity, Long>? {
+        val (hostedSession, hostedEpoch) = keyring.currentRingSession()
+        if (hostedSession != null) {
+            return hostedSession.identity to hostedEpoch
+        }
+        val ord = signInController.account.value ?: return null
+        if (ord.authMode == AuthMode.DEMO || ord.sessionToken.isBlank() || ord.hostedKeyring) return null
+        return SessionIdentity(KeyringOriginPolicy.normalizeOrigin(ord.origin), ord.sessionToken) to ordinaryRingEpoch.get()
+    }
+
+    private fun resolveRingAuthContext(ringApi: RingApiClient): RingAuthContext {
+        val (hostedSession, hostedEpoch) = keyring.currentRingSession()
+        if (hostedSession != null) {
+            val port = object : RingWakePort {
+                override suspend fun claim(wakeId: String): RingClaimResult =
+                    ringApi.claimWake(hostedSession.origin, hostedSession.token, wakeId, hostedSession.pin)
+
+                override suspend fun decline(ringId: String): RingDeclineResult =
+                    ringApi.declineRing(hostedSession.origin, hostedSession.token, ringId, hostedSession.pin)
+            }
+            return RingAuthContext.Authorized(
+                identity = hostedSession.identity,
+                epoch = hostedEpoch,
+                pin = hostedSession.pin,
+                isHostedKeyring = true,
+                port = port,
+                onUnauthorized = { status, code, path ->
+                    keyring.onRejection(hostedSession.origin, hostedSession.token, status, code, path)
+                },
+            )
+        }
+        val inMemoryAccount = signInController.account.value
+        val stored = inMemoryAccount
+            ?: sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING)
+            ?: return RingAuthContext.Refused
+        if (stored.authMode == AuthMode.DEMO || stored.sessionToken.isBlank()) {
+            return RingAuthContext.Refused
+        }
+        val alreadyClassifiedOrdinary = inMemoryAccount != null &&
+            stored.keyringClassified &&
+            !stored.hostedKeyring &&
+            !KeyringOriginPolicy.isProductionOriginBlockedInStaging(stored.origin, BuildConfig.IS_STAGING) &&
+            !KeyringOriginPolicy.isPinnedHostedOrigin(stored.origin, BuildConfig.IS_STAGING) &&
+            !preferencesStore.keyringOrigins.isKeyring(stored.origin)
+        if (!alreadyClassifiedOrdinary) {
+            val classifier = KeyringClassifier(
+                fetchSettings = { origin, pin -> authApi.fetchSettings(origin, pin) },
+                memory = preferencesStore.keyringOrigins,
+                stagingEnabled = BuildConfig.IS_STAGING,
+            )
+            when (classifier.classify(stored.origin, stored.pin)) {
+                ServerMode.ORDINARY -> Unit
+                ServerMode.KEYRING -> {
+                    keyringOwner.adopt(stored.copy(hostedKeyring = true))
+                    return RingAuthContext.Refused
+                }
+                ServerMode.DENIED -> return RingAuthContext.Refused
+                ServerMode.UNKNOWN -> return RingAuthContext.TransientUnavailable
+            }
+        }
+        val identity = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(stored.origin), stored.sessionToken)
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                ringApi.claimWake(stored.origin, stored.sessionToken, wakeId, stored.pin)
+
+            override suspend fun decline(ringId: String): RingDeclineResult =
+                ringApi.declineRing(stored.origin, stored.sessionToken, ringId, stored.pin)
+        }
+        return RingAuthContext.Authorized(
+            identity = identity,
+            epoch = ordinaryRingEpoch.get(),
+            pin = stored.pin,
+            isHostedKeyring = false,
+            port = port,
+            onUnauthorized = { status, _, _ ->
+                if (status == 401) {
+                    // Invariant 6: a mid-session 401 does not sign out ordinary/self-hosted sessions.
+                    // Stop any active ring for this identity fail-closed without unregistering
+                    // FCM/UnifiedPush (full push teardown runs on clearSession).
+                    ordinaryRingEpoch.incrementAndGet()
+                    ringController.onEpochBump(identity, wipeAllStorage = false)
+                }
+            },
+        )
     }
 
     /** Builds the lifecycle and sign-in controller around one restored session, read once. */
@@ -470,6 +717,11 @@ class KyMessagesApp : Application() {
             workDispatcher = Dispatchers.IO,
             callbackHosts = callbackHosts,
             sessionPaths = SESSION_PATHS,
+            onEpochBump = { identity ->
+                if (identity != null && ::ringController.isInitialized) {
+                    ringController.onEpochBump(identity)
+                }
+            },
             stagingEnabled = BuildConfig.IS_STAGING,
         )
         signInController = SignInController(
@@ -478,8 +730,19 @@ class KyMessagesApp : Application() {
             saveSession = {
                 sessionStore.save(it)
                 UnreadPollScheduler.schedule(this)
+                if (::nativePushRegistrar.isInitialized && !it.hostedKeyring && it.keyringClassified) {
+                    nativePushRegistrar.ensureRegistered(it, isHostedReady = false)
+                }
             },
             clearSession = {
+                val prev = signInController.account.value
+                ordinaryRingEpoch.incrementAndGet()
+                if (::ringController.isInitialized) {
+                    ringController.onEpochBump(identity = null, wipeAllStorage = true)
+                }
+                if (::nativePushRegistrar.isInitialized) {
+                    nativePushRegistrar.unregisterAndClear(prev, unregisterProvider = true)
+                }
                 UnreadPollScheduler.cancel(this)
                 clearChatEngine()
                 sessionStore.clear()
@@ -575,6 +838,10 @@ class KyMessagesApp : Application() {
         override fun publish() {
             hosted.publish()
             UnreadPollScheduler.schedule(this@KyMessagesApp)
+            val current = signInController.account.value
+            if (current != null && current.hostedKeyring && ::nativePushRegistrar.isInitialized) {
+                nativePushRegistrar.ensureRegistered(current, isHostedReady = true)
+            }
         }
 
         override fun unpublish() {
@@ -583,6 +850,12 @@ class KyMessagesApp : Application() {
         }
 
         override fun wipeLocalStores(session: HostedSession) {
+            if (::ringController.isInitialized) {
+                ringController.onEpochBump(session.identity, wipeAllStorage = true)
+            }
+            if (::nativePushRegistrar.isInitialized) {
+                nativePushRegistrar.unregisterAndClear(session.toStoredAccount(), unregisterProvider = true)
+            }
             AndroidCryptoStorage.wipe(this@KyMessagesApp, session.origin, session.profile.id)
             AndroidChatStorage.wipe(this@KyMessagesApp, session.origin, session.profile.id)
         }
