@@ -484,7 +484,7 @@ class SessionOwnerAndJournalTest {
         journalFile.writeText("{not-valid-json")
         val journal = WipeJournal(journalFile)
         assertTrue(journal.loadResult() is WipeJournalLoadResult.Unreadable)
-        val drain = WipeJournalExecutor.drainOnStartup(journal, {}, { true })
+        val drain = WipeJournalExecutor.drainOnStartup(journal, { true }, { true })
         assertTrue(drain is WipeDrainResult.JournalUnreadable)
         assertTrue("corrupt journal deletes zero stores", files.all { it.exists() })
         val asideJournal = journal.setAsideCorrupt(nowMs = 67890L)
@@ -532,7 +532,7 @@ class SessionOwnerAndJournalTest {
             journal = journal,
             entry = WipeJournalEntry("sid-full-1", origin, userId, "", false, WipeStage.INTENDED, "revoked", 100L),
             teardownOutsideGate = {},
-            clearSessionIfMatches = {},
+            clearSessionIfMatches = { true },
             wipeStoresVerified = wipeFn,
         )
         assertFalse("failed removeEntry must count as NOT done", wiped)
@@ -553,7 +553,7 @@ class SessionOwnerAndJournalTest {
         // drainOnStartup while removeEntry still fails -> reports entry as remaining!
         val drainWhileFull = WipeJournalExecutor.drainOnStartup(
             journal = journal,
-            clearSessionIfMatches = {},
+            clearSessionIfMatches = { true },
             wipeStoresVerified = { true },
         ) as WipeDrainResult.Completed
         assertEquals("drainOnStartup must report entry as remaining when removeEntry fails", 1, drainWhileFull.remainingCommitted.size)

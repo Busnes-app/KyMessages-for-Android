@@ -110,8 +110,12 @@ interface KeyringServer {
         endpoint: ConfirmEndpoint = ConfirmEndpoint.SUITE_APPS,
     ): SessionCheck
 
-    /** Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
-    suspend fun logout(origin: String, token: String, pin: String?)
+    /**
+     * Terminates the server session (`POST /api/auth/logout`). Must not report its own 401/403
+     * back to [KeyringLifecycle.onRejection]. Returns `true` iff the server confirmed termination
+     * or returned an explicit terminal auth code (`false` on 5xx, timeout, or ambiguous answer).
+     */
+    suspend fun logout(origin: String, token: String, pin: String?): Boolean
 }
 
 sealed class VerifyOutcome {
@@ -137,15 +141,37 @@ interface HostedAppPort {
         true
     }.getOrDefault(false)
     fun clearSession()
-    fun clearSessionIfMatches(sessionId: String): Boolean {
+    fun clearSessionChecked(): Boolean = runCatching {
         clearSession()
-        return true
+        true
+    }.getOrDefault(false)
+    fun clearSessionIfMatches(sessionId: String): Boolean {
+        return clearSessionChecked()
     }
+
+    /** Fallback marker when full storage prevents persisting `paused` to `SessionStore`. */
+    fun markPausePersistPending(sessionId: String): Boolean = false
+
+    fun clearPausePersistPending(sessionId: String) {}
 
     /** Fallback marker when full storage prevents persisting `signing_out` to `SessionStore`. */
     fun markSigningOutPersistPending(sessionId: String): Boolean = false
 
     fun clearSigningOutPersistPending(sessionId: String) {}
+
+    /** Fallback marker when committing a wipe to `WipeJournal` fails on disk. */
+    fun markWipePersistPending(session: HostedSession): Boolean = false
+
+    fun clearWipePersistPending(sessionId: String): Boolean = true
+
+    /** Disk-free last-resort seal: deletes `SessionStore`'s Keystore key so restart cannot reopen the old session. */
+    fun destroySessionKey(): Boolean = false
+
+    /** Publishes `AccessState.STORAGE_ERROR` when a protective seal or wipe verification fails. */
+    fun publishStorageError(session: HostedSession, reason: String) {}
+
+    /** Removes a `COMMITTED` wipe journal entry ONLY after both session deletion and store wipe are verified. */
+    fun removeWipeJournalEntry(sessionId: String): Boolean = true
 
     /**
      * Verifies, restores or provisions the app's E2EE identity from [subkey] in an isolated

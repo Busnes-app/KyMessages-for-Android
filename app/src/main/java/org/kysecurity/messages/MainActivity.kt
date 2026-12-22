@@ -1144,6 +1144,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val app = application as? KyMessagesApp ?: return
+        app.notifyDeviceUnlocked()
         app.keyring.onHostActivityResumed()
         app.pendingLogoutQueue.flush(resetBackoff = true)
         app.signInController.retryPendingPausePersistence()

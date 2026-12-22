@@ -523,7 +523,7 @@ class RingControllerTest {
         val restored = Fx.session("tok-signout-1")
         val baseServer = FakeServer()
         val server = object : KeyringServer by baseServer {
-            override suspend fun logout(origin: String, token: String, pin: String?) {
+            override suspend fun logout(origin: String, token: String, pin: String?): Boolean {
                 // Simulate blocked/failing server logout: local teardown must still clear ringSnapshot!
                 throw java.io.IOException("server logout failed")
             }

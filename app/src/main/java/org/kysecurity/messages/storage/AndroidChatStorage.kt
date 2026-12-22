@@ -1,6 +1,7 @@
 package org.kysecurity.messages.storage
 
 import android.content.Context
+import androidx.annotation.CheckResult
 import org.kysecurity.messages.core.chat.ChatCacheUnreadableException
 import org.kysecurity.messages.core.chat.ChatSnapshot
 import org.kysecurity.messages.core.chat.ChatStorage
@@ -233,7 +234,9 @@ class AndroidChatStorage internal constructor(
                     snapshot.messagesByRoom[roomId] = parsed
                     lastRoomDigestById[roomId] = sha256Hex(roomRead.json)
                 } else {
-                    setAsideUnreadable(file)
+                    if (setAsideUnreadable(file) == null) {
+                        return false
+                    }
                     clearRoomSyncState(snapshot, roomId)
                     lastMetaDigest = null
                 }
@@ -436,6 +439,7 @@ class AndroidChatStorage internal constructor(
                 File(root, "$name.chat.sealed").exists()
         }
 
+        @CheckResult
         internal fun wipeVerifiedAt(
             filesDir: File,
             origin: String,
@@ -476,16 +480,19 @@ class AndroidChatStorage internal constructor(
             userId: String,
             deleteKeyAlias: (String) -> Unit,
         ) {
-            wipeVerifiedAt(
-                filesDir = filesDir,
-                origin = origin,
-                userId = userId,
-                storageNamespace = "",
-                deleteKeyAlias = deleteKeyAlias,
-                hasKeyAlias = { false },
-            )
+            check(
+                wipeVerifiedAt(
+                    filesDir = filesDir,
+                    origin = origin,
+                    userId = userId,
+                    storageNamespace = "",
+                    deleteKeyAlias = deleteKeyAlias,
+                    hasKeyAlias = { false },
+                ),
+            ) { "Failed to verify chat storage wipe." }
         }
 
+        @CheckResult
         fun wipeVerified(
             context: Context,
             origin: String,
@@ -501,7 +508,9 @@ class AndroidChatStorage internal constructor(
         )
 
         fun wipe(context: Context, origin: String, userId: String, storageNamespace: String = "") {
-            wipeVerified(context, origin, userId, storageNamespace)
+            check(wipeVerified(context, origin, userId, storageNamespace)) {
+                "Failed to verify chat storage wipe."
+            }
         }
     }
 }

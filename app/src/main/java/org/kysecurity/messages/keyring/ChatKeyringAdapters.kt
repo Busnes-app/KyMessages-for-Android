@@ -69,9 +69,8 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
             SessionCheckStatus.TRANSIENT_ERROR -> SessionCheck.TRANSIENT_ERROR
         }
 
-    override suspend fun logout(origin: String, token: String, pin: String?) {
+    override suspend fun logout(origin: String, token: String, pin: String?): Boolean =
         api().logout(origin, token, pin)
-    }
 
     private inline fun <T> mapped(block: () -> T): T = try {
         block()

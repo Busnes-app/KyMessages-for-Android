@@ -150,6 +150,7 @@ class CryptoEngine private constructor(
     private val clockMs: () -> Long,
     initialSnapshot: CryptoSnapshot,
     private val storageLock: ReentrantLock = ReentrantLock(),
+    private val beforeAcquireStorageLock: (() -> Unit)? = null,
 ) {
     @Volatile
     var deviceId: String = deviceId
@@ -171,6 +172,11 @@ class CryptoEngine private constructor(
     private val closed = AtomicBoolean(false)
     private var cachedSnapshot: CryptoSnapshot? = initialSnapshot
 
+    private inline fun <T> withStorageLock(block: () -> T): T {
+        beforeAcquireStorageLock?.invoke()
+        return storageLock.withLock(block)
+    }
+
     /**
      * Marks this engine closed under [storageLock] so any delayed or in-flight operation on a
      * retired instance cannot overwrite newer persisted crypto state (ratchets, pins, or
@@ -178,7 +184,7 @@ class CryptoEngine private constructor(
      * Also zeroes the raw pickle key, so a closed engine holds no key material.
      */
     fun close() {
-        storageLock.withLock {
+        withStorageLock {
             closed.set(true)
             cachedSnapshot = null
             pickleKey.fill(0)
@@ -187,19 +193,19 @@ class CryptoEngine private constructor(
 
     internal fun pickleKeyIsZeroedForTest(): Boolean = pickleKey.all { it == 0.toByte() }
 
-    private fun readSnapshotLocked(): CryptoSnapshot = storageLock.withLock {
+    private fun readSnapshotLocked(): CryptoSnapshot = withStorageLock {
         if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
         cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
     }
 
-    private fun loadMutableSnapshotLocked(): CryptoSnapshot = storageLock.withLock {
+    private fun loadMutableSnapshotLocked(): CryptoSnapshot = withStorageLock {
         if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
         cachedSnapshot = null
         storage.load()
     }
 
     private fun saveSnapshotLocked(snap: CryptoSnapshot) {
-        storageLock.withLock {
+        withStorageLock {
             if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
             cachedSnapshot = null
             storage.save(snap)
@@ -208,7 +214,7 @@ class CryptoEngine private constructor(
     }
 
     private fun clearSnapshotLocked() {
-        storageLock.withLock {
+        withStorageLock {
             if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
             cachedSnapshot = null
             storage.clear()
@@ -1854,7 +1860,7 @@ class CryptoEngine private constructor(
         }
 
         val seenSlot = "$senderKey\n$sessionId\n${decrypted.messageIndex}"
-        val replayDetected = storageLock.withLock {
+        val replayDetected = withStorageLock {
             if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
             val existingOwner = storage.seenOwner(seenSlot) ?: snap.seenIndices[seenSlot]
             if (existingOwner != null && existingOwner != message.id) {
@@ -2658,7 +2664,9 @@ class CryptoEngine private constructor(
             publish: Boolean = true,
             clockMs: () -> Long = { System.currentTimeMillis() },
             storageLock: ReentrantLock = ReentrantLock(),
+            beforeAcquireStorageLock: (() -> Unit)? = null,
         ): CryptoEngine {
+            beforeAcquireStorageLock?.invoke()
             val (pickleKey, snap) = storageLock.withLock {
                 val pk = storage.pickleKey()
                 val loaded = storage.load()
@@ -2704,6 +2712,7 @@ class CryptoEngine private constructor(
                 clockMs = clockMs,
                 initialSnapshot = snap,
                 storageLock = storageLock,
+                beforeAcquireStorageLock = beforeAcquireStorageLock,
             )
             if (publish) {
                 engine.publishKeys()

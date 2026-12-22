@@ -193,23 +193,13 @@ class SessionLifecycleEndToEndTest {
             // Stale pre-pause callback is immediately blocked by accessEpoch.
             assertFalse(owner.isActive(prePauseEpoch))
 
-            // Release the older /api/auth/me 200 valid response for the exact same user.
+            // Release the older /api/auth/me 200 valid response for the exact same user and
+            // explicitly JOIN the background validation job so assertions run strictly AFTER
+            // validateNow() finishes processing the late response.
             meRelease.countDown()
-            // Wait for the validation mutex to finish without any fixed sleep by calling validateRestoredSession
-            // only AFTER checking? Better: wait for /me handler to complete by releasing a post-write latch.
-            val meFinished = CountDownLatch(1)
-            val prevMe = meHandler
-            meHandler = { ex ->
-                prevMe?.invoke(ex)
-                meFinished.countDown()
-            }
-            // Wait deterministically for the first /me coroutine to finish processing by acquiring
-            // a synchronous check via thread-safe state poll (no sleeps when already settled).
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            while (owner.snapshot.value.access != AccessState.PAUSED && System.nanoTime() < deadline) {
-                Thread.yield()
-            }
-            // Also confirm via SignInController's live account that pause & marker stayed intact.
+            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+
+            // Confirm pause & revocation marker stayed intact after the late /me completed.
             assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
             assertEquals("/api/v1/rooms", owner.snapshot.value.pendingRevocationEndpoint)
             assertTrue(controller.account.value?.reauthRequired == true)
@@ -851,10 +841,11 @@ class SessionLifecycleEndToEndTest {
             assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
             assertEquals("/api/v1/rooms", owner.snapshot.value.pendingRevocationEndpoint)
 
-            // Release the stale /me thread; its save MUST be refused inside sessionPersistenceLock!
+            // Release the stale /me thread and JOIN the validation job so commitOrdinarySessionUpdateIfCurrent
+            // has completely executed (and refused the stale save) before asserting disk state!
             releaseHeldThread.countDown()
             assertTrue(staleAttemptFinished.await(5, TimeUnit.SECONDS))
-            // Synchronize by acquiring a clean load after validateNow exits.
+            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
             val reloaded = store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded
             assertTrue("reloaded session on disk MUST still have reauthRequired=true", reloaded.account.reauthRequired)
             assertEquals("/api/v1/rooms", reloaded.account.pendingRevocationEndpoint)
@@ -1102,7 +1093,7 @@ class SessionLifecycleEndToEndTest {
                 profileResult = restored.profile
             }
             val server = object : org.kysecurity.messages.core.keyring.lifecycle.KeyringServer by baseServer {
-                override suspend fun logout(origin: String, token: String, pin: String?) {
+                override suspend fun logout(origin: String, token: String, pin: String?): Boolean {
                     throw java.io.IOException("server down")
                 }
             }

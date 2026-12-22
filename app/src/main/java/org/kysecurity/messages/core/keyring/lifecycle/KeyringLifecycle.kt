@@ -25,6 +25,9 @@ import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
 import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
 import org.kysecurity.messages.core.keyring.SavedSessionState
+import org.kysecurity.messages.core.keyring.SealIntent
+import org.kysecurity.messages.core.keyring.SealOutcome
+import org.kysecurity.messages.core.keyring.SessionSeal
 import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -617,7 +620,17 @@ class KeyringLifecycle(
             flow.wipe()
             fragment?.wipe()
             // A session the server minted for a sign-in that goes no further must not stay live.
-            if (!handedOff) minted?.let { runCatching { server.logout(origin, it.token, flow.pin) } }
+            if (!handedOff) {
+                minted?.let {
+                    val ended = runCatching { server.logout(origin, it.token, flow.pin) }.getOrDefault(false)
+                    if (!ended) {
+                        val queued = app.enqueueServerLogout(origin, flow.pin, it.token)
+                        if (!queued) {
+                            // Best-effort cleanup of an unpersisted session; no local state exists.
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1035,23 +1048,41 @@ class KeyringLifecycle(
             session = updated
         }
         lastSession = updated
-        // Persist BEFORE publishing Locked state (and even if disk is full, still pause in memory).
-        if (updated != base) {
-            runCatching { app.persistSessionChecked(updated) }
+        // Seal durably BEFORE publishing Locked state: SessionStore -> fallback marker -> Keystore key deletion.
+        val sealOutcome = if (updated != base) {
+            SessionSeal.sealBeforeChange(
+                intent = SealIntent.PAUSE,
+                persistPrimary = { app.persistSessionChecked(updated) },
+                clearFallbackMarker = {
+                    if (updated.sessionId.isNotBlank()) app.clearPausePersistPending(updated.sessionId)
+                },
+                persistFallbackMarker = {
+                    updated.sessionId.isNotBlank() && app.markPausePersistPending(updated.sessionId)
+                },
+                destroySessionKey = { app.destroySessionKey() },
+            )
+        } else {
+            SealOutcome.SealedPrimary
         }
-        if (!wasPaused || newlyRecordedPending) {
+        val lockedState = if (sealOutcome is SealOutcome.Failed) {
+            app.publishStorageError(updated, STORAGE_ERROR_REASON)
+            storageErrorLocked(updated.origin)
+        } else {
+            pausedLocked(updated.origin)
+        }
+        if (!wasPaused || newlyRecordedPending || sealOutcome is SealOutcome.Failed) {
             bump(settle = null, clearSessionSnapshot = false)
-            setState(pausedLocked(updated.origin))
+            setState(lockedState)
         } else {
             ringSnapshot = session to epoch
             if (!_state.value.inProgress()) {
-                setState(pausedLocked(updated.origin))
+                setState(lockedState)
             }
         }
         return updated
     }
 
-    /** Confirmed two-endpoint revocation (Tier 1): wipes session, subkey, and local stores BEFORE publishing Idle. */
+    /** Confirmed two-endpoint revocation (Tier 1): seals durably and verifies session + store wipe BEFORE publishing Idle. */
     private fun wipeRevoked(identity: SessionIdentity) {
         val last = lastSession ?: return
         if (last.identity != identity || applied == Severity.REVOKED) return
@@ -1059,25 +1090,71 @@ class KeyringLifecycle(
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
         val clearingLive = session?.identity == identity
+        // Step 1: seal durably BEFORE changing live state or deleting stores.
+        val sealOutcome = SessionSeal.sealBeforeChange(
+            intent = SealIntent.WIPE,
+            persistPrimary = { app.recordWipeCommitted(last) },
+            clearFallbackMarker = {
+                if (last.sessionId.isNotBlank()) {
+                    val _cleared = app.clearWipePersistPending(last.sessionId)
+                }
+            },
+            persistFallbackMarker = { app.markWipePersistPending(last) },
+            destroySessionKey = { app.destroySessionKey() },
+        )
+        val journalCommitted = sealOutcome is SealOutcome.SealedPrimary
         bump(
             settle = if (clearingLive) null else "Your previous session ended. Sign in again.",
-            clearSessionSnapshot = clearingLive,
+            clearSessionSnapshot = false,
         )
-        if (clearingLive) {
-            app.recordWipeCommitted(last)
-            if (last.sessionId.isNotBlank()) {
-                app.clearSessionIfMatches(last.sessionId)
-            } else {
-                app.clearSession()
-            }
-        } else {
-            app.recordWipeCommitted(last)
-        }
         vault.wipe()
         refreshCached()
-        app.wipeLocalStoresVerified(last)
-        if (clearingLive) {
-            setState(KeyringUiState.Idle)
+        if (!journalCommitted) {
+            // Without a committed wipe journal entry, keep the account sealed; never transition to Idle.
+            app.publishStorageError(last, STORAGE_ERROR_REASON)
+            if (clearingLive) {
+                setState(storageErrorLocked(last.origin))
+            }
+            return
+        }
+        val sessionCleared = if (clearingLive) {
+            if (last.sessionId.isNotBlank()) {
+                runCatching { app.clearSessionIfMatches(last.sessionId) }.getOrDefault(false)
+            } else {
+                runCatching { app.clearSessionChecked() }.getOrDefault(false)
+            }
+        } else {
+            true
+        }
+        val storesWiped = runCatching { app.wipeLocalStoresVerified(last) }.getOrDefault(false)
+        val journalRemoved = if (sessionCleared && storesWiped) {
+            if (last.sessionId.isNotBlank()) {
+                runCatching { app.removeWipeJournalEntry(last.sessionId) }.getOrDefault(false)
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        val fallbackCleared = if (sessionCleared && storesWiped && journalRemoved && last.sessionId.isNotBlank()) {
+            app.clearPausePersistPending(last.sessionId)
+            app.clearSigningOutPersistPending(last.sessionId)
+            runCatching { app.clearWipePersistPending(last.sessionId) }.getOrDefault(false)
+        } else {
+            sessionCleared && storesWiped && journalRemoved
+        }
+        if (sessionCleared && storesWiped && journalRemoved && fallbackCleared) {
+            if (clearingLive) {
+                session = null
+                ringSnapshot = null to epoch
+                setState(KeyringUiState.Idle)
+            }
+        } else {
+            // Journal entry stays on disk and account stays sealed until verified cleanup succeeds.
+            app.publishStorageError(last, STORAGE_ERROR_REASON)
+            if (clearingLive) {
+                setState(storageErrorLocked(last.origin))
+            }
         }
     }
 
@@ -1096,7 +1173,8 @@ class KeyringLifecycle(
      * There is NO way back to active or paused (not via `/api/auth/me`, refresh, restart, or race).
      * Ends ONLY when:
      * 1. Server logout is confirmed or the token is durably queued (or queue unsupported), AND
-     * 2. The local session file is durably deleted (`clearSessionIfMatches` returns `true`).
+     * 2. The local session file AND local stores are durably verified gone and the wipe journal
+     *    entry is durably removed.
      */
     private fun signOutNow() {
         val live = session
@@ -1133,18 +1211,22 @@ class KeyringLifecycle(
                 completeLocalSignOutWipe(alreadyHandledServerLogout = false)
             }
             HostedAppPort.LogoutEnqueueResult.QUEUE_FULL -> {
-                persistSigningOutOrMarkPending(signingOut)
+                val sealOutcome = persistSigningOutOrMarkPending(signingOut)
+                if (sealOutcome is SealOutcome.Failed) {
+                    app.publishStorageError(signingOut, STORAGE_ERROR_REASON)
+                }
                 setState(signingOutLocked(signingOut.origin))
                 val ep = epoch
                 signOutRetryJob = scope.launch(workDispatcher) {
                     val directOk = try {
                         server.logout(live.origin, live.token, live.pin)
-                        true
                     } catch (x: Exception) {
                         if (x is CancellationException) throw x
                         false
                     }
-                    if (directOk || app.enqueueServerLogoutResult(live.origin, live.pin, live.token) == HostedAppPort.LogoutEnqueueResult.QUEUED) {
+                    val queuedNow = !directOk &&
+                        app.enqueueServerLogoutResult(live.origin, live.pin, live.token) == HostedAppPort.LogoutEnqueueResult.QUEUED
+                    if (directOk || queuedNow) {
                         post(Event.DirectSignOutConfirmed(ep, live.identity))
                     } else {
                         val baseDelayMs = confirmationBackoffMs
@@ -1158,72 +1240,136 @@ class KeyringLifecycle(
         }
     }
 
-    private fun persistSigningOutOrMarkPending(signingOut: HostedSession) {
-        val persisted = runCatching { app.persistSessionChecked(signingOut) }.getOrDefault(false)
-        if (!persisted && signingOut.sessionId.isNotBlank()) {
-            app.markSigningOutPersistPending(signingOut.sessionId)
-        } else if (persisted && signingOut.sessionId.isNotBlank()) {
-            app.clearSigningOutPersistPending(signingOut.sessionId)
-        }
-    }
+    private fun persistSigningOutOrMarkPending(signingOut: HostedSession): SealOutcome =
+        SessionSeal.sealBeforeChange(
+            intent = SealIntent.SIGNING_OUT,
+            persistPrimary = { app.persistSessionChecked(signingOut) },
+            clearFallbackMarker = {
+                if (signingOut.sessionId.isNotBlank()) app.clearSigningOutPersistPending(signingOut.sessionId)
+            },
+            persistFallbackMarker = {
+                signingOut.sessionId.isNotBlank() && app.markSigningOutPersistPending(signingOut.sessionId)
+            },
+            destroySessionKey = { app.destroySessionKey() },
+        )
 
     private fun completeLocalSignOutWipe(alreadyHandledServerLogout: Boolean) {
         val live = session
         val accounts = listOfNotNull(live ?: lastSession, verifying).distinctBy { KeyringOriginPolicy.normalizeOrigin(it.origin) to it.profile.id }
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
-        accounts.forEach { app.recordWipeCommitted(it) }
+        // Step 1: seal every account durably via WipeJournal (with fallback marker & Keystore key destruction).
+        var allJournalCommitted = true
+        for (acct in accounts) {
+            val sealOutcome = SessionSeal.sealBeforeChange(
+                intent = SealIntent.WIPE,
+                persistPrimary = { app.recordWipeCommitted(acct) },
+                clearFallbackMarker = {
+                    if (acct.sessionId.isNotBlank()) {
+                        val _cleared = app.clearWipePersistPending(acct.sessionId)
+                    }
+                },
+                persistFallbackMarker = { app.markWipePersistPending(acct) },
+                destroySessionKey = { app.destroySessionKey() },
+            )
+            if (sealOutcome !is SealOutcome.SealedPrimary) {
+                allJournalCommitted = false
+            }
+        }
+        if (!allJournalCommitted && live != null) {
+            staySigningOutSealed(live, forceStorageError = true)
+            return
+        }
         val cleared = if (live != null) {
             if (live.sessionId.isNotBlank()) {
                 runCatching { app.clearSessionIfMatches(live.sessionId) }.getOrDefault(false)
             } else {
-                runCatching { app.clearSession(); true }.getOrDefault(false)
+                runCatching { app.clearSessionChecked() }.getOrDefault(false)
             }
         } else {
             true
         }
         if (!cleared && live != null) {
-            // Local session file could not be deleted yet: stay in SIGNING_OUT with access blocked
-            // and retry deletion on backoff / resume / unlock.
-            val signingOut = live.copy(
-                sessionState = SavedSessionState.SIGNING_OUT,
-                reauthRequired = true,
-            )
-            session = signingOut
-            lastSession = signingOut
-            applied = Severity.SIGNING_OUT
-            persistSigningOutOrMarkPending(signingOut)
-            setState(signingOutLocked(signingOut.origin))
-            val ep = epoch
-            val baseDelayMs = confirmationBackoffMs
-                .getOrElse(signOutRetryAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
-            signOutRetryAttempt++
-            signOutRetryJob = scope.launch(workDispatcher) {
-                delay(jitteredDelay(baseDelayMs))
-                post(Event.SignOutRetryTick(ep))
+            staySigningOutSealed(live, forceStorageError = false)
+            return
+        }
+        vault.wipe()
+        refreshCached()
+        val allStoresWiped = accounts.all { acct ->
+            runCatching { app.wipeLocalStoresVerified(acct) }.getOrDefault(false)
+        }
+        val allJournalRemoved = if (allStoresWiped) {
+            accounts.all { acct ->
+                acct.sessionId.isBlank() || runCatching { app.removeWipeJournalEntry(acct.sessionId) }.getOrDefault(false)
+            }
+        } else {
+            false
+        }
+        val allFallbacksCleared = if (allStoresWiped && allJournalRemoved) {
+            accounts.all { acct ->
+                acct.sessionId.isBlank() || runCatching { app.clearWipePersistPending(acct.sessionId) }.getOrDefault(false)
+            }
+        } else {
+            false
+        }
+        if (!allStoresWiped || !allJournalRemoved || !allFallbacksCleared) {
+            val target = live ?: accounts.firstOrNull()
+            if (target != null) {
+                staySigningOutSealed(target, forceStorageError = true)
             }
             return
         }
         if (live != null && live.sessionId.isNotBlank()) {
+            app.clearPausePersistPending(live.sessionId)
             app.clearSigningOutPersistPending(live.sessionId)
             if (signOutServerSettledForId == live.sessionId) signOutServerSettledForId = null
         }
         signOutRetryAttempt = 0
         bump(settle = null, clearSessionSnapshot = true)
         applied = Severity.REVOKED
-        vault.wipe()
-        refreshCached()
-        accounts.forEach { app.wipeLocalStoresVerified(it) }
         setState(KeyringUiState.Idle)
         if (live != null && !alreadyHandledServerLogout) {
-            scope.launch(workDispatcher) { runCatching { server.logout(live.origin, live.token, live.pin) } }
+            scope.launch(workDispatcher) {
+                val ended = runCatching { server.logout(live.origin, live.token, live.pin) }.getOrDefault(false)
+                if (!ended) {
+                    // Queue is UNSUPPORTED in this host; no durable queue available.
+                }
+            }
+        }
+    }
+
+    private fun staySigningOutSealed(live: HostedSession, forceStorageError: Boolean) {
+        val signingOut = live.copy(
+            sessionState = SavedSessionState.SIGNING_OUT,
+            reauthRequired = true,
+        )
+        session = signingOut
+        lastSession = signingOut
+        applied = Severity.SIGNING_OUT
+        val sealOutcome = persistSigningOutOrMarkPending(signingOut)
+        if (forceStorageError || sealOutcome is SealOutcome.Failed) {
+            app.publishStorageError(signingOut, STORAGE_ERROR_REASON)
+        }
+        setState(if (forceStorageError) storageErrorLocked(signingOut.origin) else signingOutLocked(signingOut.origin))
+        val ep = epoch
+        val baseDelayMs = confirmationBackoffMs
+            .getOrElse(signOutRetryAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
+        signOutRetryAttempt++
+        signOutRetryJob = scope.launch(workDispatcher) {
+            delay(jitteredDelay(baseDelayMs))
+            post(Event.SignOutRetryTick(ep))
         }
     }
 
     /** Queues durable server logout when supported by the app port, else fires best-effort logout. */
     private fun logout(s: HostedSession) {
         if (app.enqueueServerLogoutResult(s.origin, s.pin, s.token) == HostedAppPort.LogoutEnqueueResult.QUEUED) return
-        scope.launch(workDispatcher) { runCatching { server.logout(s.origin, s.token, s.pin) } }
+        scope.launch(workDispatcher) {
+            val ended = runCatching { server.logout(s.origin, s.token, s.pin) }.getOrDefault(false)
+            if (!ended) {
+                // Best-effort cleanup of an abandoned token when durable queue is unavailable/full.
+            }
+        }
     }
 
     // -- Profile refresh & automatic resume --
@@ -1509,6 +1655,17 @@ class KeyringLifecycle(
         )
     }
 
+    private fun storageErrorLocked(origin: String): KeyringUiState.Locked {
+        val norm = KeyringOriginPolicy.normalizeOrigin(origin)
+        return KeyringUiState.Locked(
+            reason = STORAGE_ERROR_REASON,
+            origin = norm,
+            host = KeyringOriginPolicy.hostOf(norm),
+            allowRetry = true,
+            errorCode = STORAGE_ERROR_CODE,
+        )
+    }
+
     private fun normalizePath(path: String): String {
         val trimmed = path.trim().substringBefore('?').trimEnd('/')
         return if (trimmed.isEmpty()) "/" else if (trimmed.startsWith("/")) trimmed else "/$trimmed"
@@ -1608,8 +1765,10 @@ class KeyringLifecycle(
         const val HOSTED_STORAGE_NAMESPACE = "hosted"
         const val REAUTH_REQUIRED_ERROR_CODE = "reauth_required"
         const val SIGNING_OUT_ERROR_CODE = "signing_out"
+        const val STORAGE_ERROR_CODE = "storage_error"
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
         const val SIGN_OUT_PENDING_REASON = "Could not finish signing out with the server yet. Please try again when connected."
+        const val STORAGE_ERROR_REASON = "Could not verify local session or data cleanup. Unlock your device and tap Retry."
         const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."
         const val LEGACY_KEY_LOCKED_REASON =
             "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."

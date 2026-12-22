@@ -113,8 +113,11 @@ internal class FakeServer : KeyringServer {
         return checkHandler?.invoke(endpoint) ?: check
     }
 
-    override suspend fun logout(origin: String, token: String, pin: String?) {
+    var logoutResult: Boolean = true
+
+    override suspend fun logout(origin: String, token: String, pin: String?): Boolean {
         logouts += token
+        return logoutResult
     }
 
     fun binding() = KeyringBinding(

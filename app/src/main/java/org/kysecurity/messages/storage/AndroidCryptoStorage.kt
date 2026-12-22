@@ -1,6 +1,7 @@
 package org.kysecurity.messages.storage
 
 import android.content.Context
+import androidx.annotation.CheckResult
 import androidx.core.util.AtomicFile
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
@@ -152,6 +153,7 @@ class AndroidCryptoStorage(
                 File(dir, "$prefix.picklekey.sealed").exists()
         }
 
+        @CheckResult
         internal fun wipeVerifiedAt(
             filesDir: File,
             origin: String,
@@ -191,16 +193,19 @@ class AndroidCryptoStorage(
             userId: String,
             deleteKeyAlias: (String) -> Unit,
         ) {
-            wipeVerifiedAt(
-                filesDir = filesDir,
-                origin = origin,
-                userId = userId,
-                storageNamespace = "",
-                deleteKeyAlias = deleteKeyAlias,
-                hasKeyAlias = { false },
-            )
+            check(
+                wipeVerifiedAt(
+                    filesDir = filesDir,
+                    origin = origin,
+                    userId = userId,
+                    storageNamespace = "",
+                    deleteKeyAlias = deleteKeyAlias,
+                    hasKeyAlias = { false },
+                ),
+            ) { "Failed to verify crypto storage wipe." }
         }
 
+        @CheckResult
         fun wipeVerified(
             context: Context,
             origin: String,
@@ -216,7 +221,9 @@ class AndroidCryptoStorage(
         )
 
         fun wipe(context: Context, origin: String, userId: String, storageNamespace: String = "") {
-            wipeVerified(context, origin, userId, storageNamespace)
+            check(wipeVerified(context, origin, userId, storageNamespace)) {
+                "Failed to verify crypto storage wipe."
+            }
         }
     }
 }

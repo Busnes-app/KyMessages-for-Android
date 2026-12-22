@@ -3,6 +3,7 @@ package org.kysecurity.messages.storage
 import android.content.Context
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.UserNotAuthenticatedException
+import androidx.annotation.CheckResult
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -59,9 +60,11 @@ interface PendingLogoutStorage {
     fun loadResult(): PendingLogoutLoadResult
 
     /** Atomically persists [entries] (or removes the file when empty). Returns `true` on durable success. */
+    @CheckResult
     fun saveAllChecked(entries: List<PendingLogoutEntry>): Boolean
 
     /** Atomically renames a permanently unreadable queue file aside instead of deleting it. */
+    @CheckResult
     fun setAsideUnreadable(nowMs: Long = System.currentTimeMillis()): Boolean = false
 
     fun loadAll(): List<PendingLogoutEntry> = when (val r = loadResult()) {

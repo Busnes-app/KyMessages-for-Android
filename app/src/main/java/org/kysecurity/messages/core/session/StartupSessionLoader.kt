@@ -61,12 +61,18 @@ object StartupSessionLoader {
         restorableForBuild: (StoredAccount) -> StoredAccount?,
         isPausePersistPending: (String) -> Boolean,
         isSigningOutPersistPending: (String) -> Boolean,
+        isDeniedPersistPending: (String) -> Boolean = { false },
+        clearDeniedPersistPending: (String) -> Unit = {},
+        loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
+        clearFallbackPendingWipe: (String) -> Boolean = { true },
     ): StartupAccountLoadResult {
         val drain = WipeJournalExecutor.drainOnStartup(
             journal = wipeJournal,
-            clearSessionIfMatches = { sid -> clearSessionIfMatches(sid) },
+            clearSessionIfMatches = clearSessionIfMatches,
             wipeStoresVerified = wipeStoresVerified,
             inspectStoredSession = inspectStoredSession,
+            loadFallbackPendingWipes = loadFallbackPendingWipes,
+            clearFallbackPendingWipe = clearFallbackPendingWipe,
         )
         if (drain is WipeDrainResult.JournalUnreadable) {
             sessionOwner.publishStorageError(
@@ -94,6 +100,18 @@ object StartupSessionLoader {
                 }
                 val nsKey = AccountNamespaceKey.of(restorable)
                 if (remaining.any { it.namespaceKey == nsKey }) {
+                    sessionOwner.publishStorageError(
+                        reason = UNVERIFIED_WIPE_REASON,
+                        sealedAccount = nsKey,
+                    )
+                    return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, nsKey)
+                }
+                if (isDeniedPersistPending(restorable.sessionId)) {
+                    val cleared = runCatching { clearSessionIfMatches(restorable.sessionId) }.getOrDefault(false)
+                    if (cleared) {
+                        clearDeniedPersistPending(restorable.sessionId)
+                        return StartupAccountLoadResult.Empty
+                    }
                     sessionOwner.publishStorageError(
                         reason = UNVERIFIED_WIPE_REASON,
                         sealedAccount = nsKey,
@@ -137,6 +155,10 @@ object StartupSessionLoader {
         restorableForBuild: (StoredAccount) -> StoredAccount?,
         isPausePersistPending: (String) -> Boolean,
         isSigningOutPersistPending: (String) -> Boolean,
+        isDeniedPersistPending: (String) -> Boolean = { false },
+        clearDeniedPersistPending: (String) -> Unit = {},
+        loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
+        clearFallbackPendingWipe: (String) -> Boolean = { true },
         onRestored: (StoredAccount) -> Unit,
     ): StartupAccountLoadResult {
         val snapBefore = sessionOwner.snapshot.value
@@ -150,6 +172,10 @@ object StartupSessionLoader {
             restorableForBuild = restorableForBuild,
             isPausePersistPending = isPausePersistPending,
             isSigningOutPersistPending = isSigningOutPersistPending,
+            isDeniedPersistPending = isDeniedPersistPending,
+            clearDeniedPersistPending = clearDeniedPersistPending,
+            loadFallbackPendingWipes = loadFallbackPendingWipes,
+            clearFallbackPendingWipe = clearFallbackPendingWipe,
         )
         if (snapBefore.access != AccessState.STORAGE_ERROR) {
             return result

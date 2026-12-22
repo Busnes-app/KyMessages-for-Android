@@ -69,7 +69,10 @@ class PendingLogoutQueue(
                 hitLimitSize = withoutSame.size + 1
                 // Keep all currently queued tokens rather than silently evicting an unconfirmed logout.
                 if (existing.size != rawLoaded.size) {
-                    runCatching { storage.saveAllChecked(existing) }
+                    val prunedSaved = runCatching { storage.saveAllChecked(existing) }.getOrDefault(false)
+                    if (!prunedSaved) {
+                        // Failed to prune expired entries; keep existing file untouched.
+                    }
                 }
                 false
             } else {
@@ -129,10 +132,13 @@ class PendingLogoutQueue(
                     }
                     is PendingLogoutLoadResult.Entries -> {
                         val live = res.entries.filter { now - it.queuedAtMs < maxAgeMs }
-                        if (live.size != res.entries.size) {
-                            runCatching { storage.saveAllChecked(live) }
+                        val effectiveEntries = if (live.size != res.entries.size) {
+                            val prunedSaved = runCatching { storage.saveAllChecked(live) }.getOrDefault(false)
+                            if (prunedSaved) live else res.entries
+                        } else {
+                            live
                         }
-                        if (live.isEmpty()) FlushRead.Empty else FlushRead.Entries(live)
+                        if (effectiveEntries.isEmpty()) FlushRead.Empty else FlushRead.Entries(effectiveEntries)
                     }
                 }
             }
@@ -149,7 +155,7 @@ class PendingLogoutQueue(
                     for (entry in read.entries) {
                         val now = clockMs()
                         if (now - entry.queuedAtMs >= maxAgeMs) {
-                            removeEntry(entry)
+                            if (!removeEntry(entry)) anyRetry = true
                             continue
                         }
                         val outcome = try {
@@ -162,15 +168,16 @@ class PendingLogoutQueue(
                         when (outcome) {
                             LogoutAttemptOutcome.CONFIRMED,
                             LogoutAttemptOutcome.EXPLICITLY_ENDED,
-                            -> removeEntry(entry)
+                            -> if (!removeEntry(entry)) anyRetry = true
 
                             LogoutAttemptOutcome.PLAIN_AUTH_REJECTED -> {
                                 val firstAt = entry.firstPlainAuthErrorAtMs
                                 if (firstAt != null && now - firstAt >= plainAuthConfirmWindowMs) {
-                                    removeEntry(entry)
+                                    if (!removeEntry(entry)) anyRetry = true
                                 } else {
                                     if (firstAt == null) {
-                                        updateEntry(entry.copy(firstPlainAuthErrorAtMs = now))
+                                        val updatedOk = updateEntry(entry.copy(firstPlainAuthErrorAtMs = now))
+                                        if (!updatedOk) anyRetry = true
                                     }
                                     anyRetry = true
                                 }
@@ -178,7 +185,8 @@ class PendingLogoutQueue(
 
                             LogoutAttemptOutcome.RETRY -> {
                                 if (entry.firstPlainAuthErrorAtMs != null) {
-                                    updateEntry(entry.copy(firstPlainAuthErrorAtMs = null))
+                                    val clearedOk = updateEntry(entry.copy(firstPlainAuthErrorAtMs = null))
+                                    if (!clearedOk) anyRetry = true
                                 }
                                 anyRetry = true
                             }
@@ -213,27 +221,36 @@ class PendingLogoutQueue(
     private fun sameSession(entry: PendingLogoutEntry, normOrigin: String, token: String): Boolean =
         KeyringOriginPolicy.normalizeOrigin(entry.origin) == normOrigin && entry.token == token
 
-    private fun updateEntry(updated: PendingLogoutEntry) {
+    private fun updateEntry(updated: PendingLogoutEntry): Boolean {
         val normOrigin = KeyringOriginPolicy.normalizeOrigin(updated.origin)
-        synchronized(lock) {
-            val loaded = storage.loadResult() as? PendingLogoutLoadResult.Entries ?: return
+        return synchronized(lock) {
+            val loaded = storage.loadResult() as? PendingLogoutLoadResult.Entries ?: return@synchronized false
             val next = loaded.entries.map { if (sameSession(it, normOrigin, updated.token)) updated else it }
-            runCatching { storage.saveAllChecked(next) }
+            runCatching { storage.saveAllChecked(next) }.getOrDefault(false)
         }
     }
 
-    private fun removeEntry(entry: PendingLogoutEntry) {
+    private fun removeEntry(entry: PendingLogoutEntry): Boolean {
         val normOrigin = KeyringOriginPolicy.normalizeOrigin(entry.origin)
-        synchronized(lock) {
-            val loaded = storage.loadResult() as? PendingLogoutLoadResult.Entries ?: return
+        return synchronized(lock) {
+            val loaded = storage.loadResult() as? PendingLogoutLoadResult.Entries ?: return@synchronized false
             val remaining = loaded.entries.filterNot { sameSession(it, normOrigin, entry.token) }
-            runCatching { storage.saveAllChecked(remaining) }
+            runCatching { storage.saveAllChecked(remaining) }.getOrDefault(false)
         }
     }
 
     companion object {
         const val DEFAULT_MAX_ENTRIES = 64
-        const val MAX_TOKEN_AGE_MS: Long = 90L * 24 * 60 * 60 * 1000
+        /**
+         * Server hard session lifetime ceilings in KyMessages-Native:
+         * - Hosted multi-tenant native session max: `HostedNativeSessionMaxTTL = 30 * 24h`
+         *   (`internal/config/config.go`).
+         * - Single-tenant (self-hosted) session max: `MaxSingleTenantSessionTTL = 365 * 24h`
+         *   (`internal/config/session_ttl.go`, enforced on `KY_SESSION_TTL`).
+         * Keep pending logout tokens for 366 days (365 d ceiling + 1 d clock-skew margin) so no
+         * live server session can ever outlive a queued logout entry.
+         */
+        const val MAX_TOKEN_AGE_MS: Long = 366L * 24 * 60 * 60 * 1000
         const val PLAIN_AUTH_CONFIRM_WINDOW_MS: Long = 60L * 60 * 1000
         val DEFAULT_BACKOFF_MS: List<Long> = listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 60_000L)
     }

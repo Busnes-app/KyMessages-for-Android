@@ -1,10 +1,13 @@
 package org.kysecurity.messages.storage
 
 import android.content.Context
+import androidx.annotation.CheckResult
 import androidx.core.util.AtomicFile
 import org.json.JSONObject
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.core.keyring.SavedSessionState
+import org.kysecurity.messages.core.session.WipeJournalEntry
+import org.kysecurity.messages.core.session.WipeStage
 import org.kysecurity.messages.ui.ThemeMode
 import org.kysecurity.messages.ui.ThemeSelection
 import org.kysecurity.messages.ui.Themes
@@ -77,6 +80,7 @@ class SessionStore(
     private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,
     private val mintSessionId: () -> String = { UUID.randomUUID().toString() },
+    private val deleteKeyMaterial: () -> Boolean = { false },
 ) {
     constructor(context: Context) : this(
         file = File(context.filesDir, FILENAME),
@@ -87,6 +91,12 @@ class SessionStore(
         file = file,
         sealBytes = { plaintext, aad -> cipher.seal(plaintext, aad) },
         openBytes = { sealed, aad -> cipher.open(sealed, aad) },
+        deleteKeyMaterial = {
+            runCatching {
+                cipher.deleteKey()
+                !cipher.hasKey()
+            }.getOrDefault(false)
+        },
     )
 
     /**
@@ -220,6 +230,7 @@ class SessionStore(
      * Persists [account] atomically (`AtomicFile` + `fd.sync()` + parent dir fsync).
      * Returns `true` iff the write succeeded durably; never corrupts the previous file on failure.
      */
+    @CheckResult
     @Synchronized
     fun saveChecked(account: StoredAccount): Boolean {
         require(account.authMode != AuthMode.DEMO) { "Demo sessions must never be persisted." }
@@ -296,6 +307,7 @@ class SessionStore(
      * [expectedSessionId], preventing a delayed revocation or wipe from deleting either a newer
      * replacement session or an unreadable/corrupt session file.
      */
+    @CheckResult
     @Synchronized
     fun clearIfSessionMatches(expectedSessionId: String): Boolean {
         if (!file.exists()) return true
@@ -308,9 +320,18 @@ class SessionStore(
     }
 
     /**
+     * Disk-free last-resort seal: deletes the Android Keystore key protecting `kymessages_session.sealed`
+     * and verifies its absence so an offline restart can never decrypt or reopen the old session file.
+     */
+    @CheckResult
+    @Synchronized
+    fun destroySessionKey(): Boolean = runCatching { deleteKeyMaterial() }.getOrDefault(false)
+
+    /**
      * Atomically renames an unreadable session file aside BEFORE any new session file can be
      * written, preserving the unreadable artifact for diagnostics while keeping local stores intact.
      */
+    @CheckResult
     @Synchronized
     fun setAsideCorrupt(nowMs: Long = System.currentTimeMillis()): File? =
         org.kysecurity.messages.core.session.AtomicFileOps.setAsideUnreadable(file, nowMs)
@@ -373,6 +394,7 @@ class PreferencesStore(context: Context) {
     }
 
     /** Tiny fallback marker set when full storage prevents persisting a pause to [SessionStore]. */
+    @CheckResult
     fun markPausePersistPending(sessionId: String): Boolean =
         if (sessionId.isBlank()) false else prefs.edit().putBoolean("$KEY_PAUSE_PENDING_PREFIX$sessionId", true).commit()
 
@@ -386,6 +408,7 @@ class PreferencesStore(context: Context) {
     }
 
     /** Tiny fallback marker set when full storage prevents persisting `signing_out` to [SessionStore]. */
+    @CheckResult
     fun markSigningOutPersistPending(sessionId: String): Boolean =
         if (sessionId.isBlank()) false else prefs.edit().putBoolean("$KEY_SIGNING_OUT_PENDING_PREFIX$sessionId", true).commit()
 
@@ -397,6 +420,63 @@ class PreferencesStore(context: Context) {
             prefs.edit().remove("$KEY_SIGNING_OUT_PENDING_PREFIX$sessionId").commit()
         }
     }
+
+    /** Tiny fallback marker set when clearing a denied-origin session from [SessionStore] fails. */
+    @CheckResult
+    fun markDeniedPersistPending(sessionId: String): Boolean =
+        if (sessionId.isBlank()) false else prefs.edit().putBoolean("$KEY_DENIED_PENDING_PREFIX$sessionId", true).commit()
+
+    fun isDeniedPersistPending(sessionId: String): Boolean =
+        sessionId.isNotBlank() && prefs.getBoolean("$KEY_DENIED_PENDING_PREFIX$sessionId", false)
+
+    fun clearDeniedPersistPending(sessionId: String) {
+        if (sessionId.isNotBlank()) {
+            prefs.edit().remove("$KEY_DENIED_PENDING_PREFIX$sessionId").commit()
+        }
+    }
+
+    /** Tiny fallback marker set when committing a wipe to `WipeJournal` fails on disk. */
+    @CheckResult
+    fun markWipePersistPending(entry: WipeJournalEntry): Boolean {
+        if (entry.sessionId.isBlank()) return false
+        val encoded = JSONObject()
+            .put("sessionId", entry.sessionId)
+            .put("origin", entry.origin)
+            .put("userId", entry.userId)
+            .put("storageNamespace", entry.storageNamespace)
+            .put("hostedKeyring", entry.hostedKeyring)
+            .put("reason", entry.reason)
+            .put("createdAtMs", entry.createdAtMs)
+            .toString()
+        return prefs.edit().putString("$KEY_WIPE_PENDING_PREFIX${entry.sessionId}", encoded).commit()
+    }
+
+    fun loadPendingWipes(): List<WipeJournalEntry> {
+        val out = mutableListOf<WipeJournalEntry>()
+        for ((k, v) in prefs.all) {
+            if (!k.startsWith(KEY_WIPE_PENDING_PREFIX)) continue
+            val raw = v as? String ?: continue
+            val parsed = runCatching {
+                val obj = JSONObject(raw)
+                WipeJournalEntry(
+                    sessionId = obj.getString("sessionId"),
+                    origin = obj.getString("origin"),
+                    userId = obj.getString("userId"),
+                    storageNamespace = obj.optString("storageNamespace", ""),
+                    hostedKeyring = obj.optBoolean("hostedKeyring", false),
+                    stage = WipeStage.COMMITTED,
+                    reason = obj.optString("reason", "fallback_wipe"),
+                    createdAtMs = obj.optLong("createdAtMs", 0L),
+                )
+            }.getOrNull() ?: continue
+            out.add(parsed)
+        }
+        return out
+    }
+
+    @CheckResult
+    fun clearWipePersistPending(sessionId: String): Boolean =
+        if (sessionId.isBlank()) true else prefs.edit().remove("$KEY_WIPE_PENDING_PREFIX$sessionId").commit()
 
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
@@ -424,5 +504,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_KEYRING_REQUIRE_LOCK = "keyring_require_device_lock"
         private const val KEY_PAUSE_PENDING_PREFIX = "pause_pending_"
         private const val KEY_SIGNING_OUT_PENDING_PREFIX = "signing_out_pending_"
+        private const val KEY_DENIED_PENDING_PREFIX = "denied_pending_"
+        private const val KEY_WIPE_PENDING_PREFIX = "wipe_pending_"
     }
 }
