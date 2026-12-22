@@ -4,6 +4,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringProtocol
+import org.kysecurity.messages.core.session.AuthResponseClassifier
+import org.kysecurity.messages.core.session.ClassifiedAuthResponse
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -81,6 +83,7 @@ data class AuthenticatedRejection(
     val statusCode: Int,
     val errorCode: String?,
     val path: String,
+    val classification: ClassifiedAuthResponse = ClassifiedAuthResponse.Pause(errorCode),
 )
 
 data class SignedInSession(
@@ -108,8 +111,12 @@ class AuthApiException(
     val statusCode: Int,
     message: String,
     val errorCode: String? = null,
-    val isApiFormat: Boolean = true,
-) : IOException(message)
+    val classification: ClassifiedAuthResponse = ClassifiedAuthResponse.Outage,
+) : IOException(message) {
+    val isApiFormat: Boolean
+        get() = classification is ClassifiedAuthResponse.Revoked ||
+            classification is ClassifiedAuthResponse.Pause
+}
 
 /**
  * HTTP client for KyMessages-Native discovery, SSO initiation, QR device pairing,
@@ -146,10 +153,13 @@ class AuthApi(
         statusCode: Int,
         errorCode: String?,
         path: String = "",
+        classification: ClassifiedAuthResponse = when (errorCode) {
+            "session_revoked", "device_revoked" -> ClassifiedAuthResponse.Revoked(errorCode)
+            else -> ClassifiedAuthResponse.Pause(errorCode)
+        },
     ) {
         if (bearerToken.isEmpty()) return
-        if (statusCode != 401 && statusCode != 403) return
-        if (statusCode == 403 && errorCode == "reauthentication_required") return
+        if (classification !is ClassifiedAuthResponse.Revoked && classification !is ClassifiedAuthResponse.Pause) return
         val normalizedOrigin = PairPayload.parseOrigin(origin, allowLoopbackHttp) ?: origin.trim().trimEnd('/')
         onAuthenticatedRejection?.invoke(
             AuthenticatedRejection(
@@ -158,6 +168,7 @@ class AuthApi(
                 statusCode = statusCode,
                 errorCode = errorCode,
                 path = path,
+                classification = classification,
             ),
         )
     }
@@ -425,28 +436,41 @@ class AuthApi(
             notifyRejection = notifyRejection,
         )
         if (resp.code != 200) {
+            val classified = AuthResponseClassifier.classifyHttpError(resp.code, resp.contentType, resp.body)
             throw AuthApiException(
                 statusCode = resp.code,
                 message = extractError(resp.body, "Session check failed (${resp.code})"),
-                errorCode = extractErrorCode(resp.body),
-                isApiFormat = isOwnApiAuthError(resp.body),
+                errorCode = (classified as? ClassifiedAuthResponse.Revoked)?.code
+                    ?: (classified as? ClassifiedAuthResponse.Pause)?.code
+                    ?: extractErrorCode(resp.body),
+                classification = classified,
             )
         }
-        val json = parseObject(resp.body, "Invalid /api/auth/me response")
-        if (!json.optBoolean("authenticated", false)) {
+        val me200Class = AuthResponseClassifier.classifyMe200(resp.contentType, resp.body)
+        if (me200Class is ClassifiedAuthResponse.Pause) {
             if (notifyRejection) {
                 notifyAuthenticatedRejection(
                     origin = validOrigin,
                     bearerToken = sessionToken,
                     statusCode = 401,
-                    errorCode = extractErrorCode(resp.body),
+                    errorCode = null,
                     path = "/api/auth/me",
+                    classification = me200Class,
                 )
             }
-            throw AuthApiException(401, "Session is not authenticated", extractErrorCode(resp.body))
+            throw AuthApiException(
+                statusCode = 401,
+                message = "Session is not authenticated",
+                errorCode = null,
+                classification = me200Class,
+            )
         }
+        if (me200Class is ClassifiedAuthResponse.Outage) {
+            throw AuthApiException(502, "Invalid /api/auth/me response", classification = ClassifiedAuthResponse.Outage)
+        }
+        val json = parseObject(resp.body, "Invalid /api/auth/me response")
         val user = json.optJSONObject("user")
-            ?: throw AuthApiException(resp.code, "Missing user profile in response")
+            ?: throw AuthApiException(502, "Missing user profile in response", classification = ClassifiedAuthResponse.Outage)
         val keyringState = json.optString("keyring", "").ifBlank { null }
         return parseUser(user).copy(keyringState = keyringState)
     }
@@ -454,7 +478,8 @@ class AuthApi(
     /**
      * Checks an authenticated route (`GET /api/v1/suite/apps` or `GET /api/auth/me`) with
      * `notifyRejection = false` so diagnostic and second-endpoint confirmation checks never
-     * recurse into [onAuthenticatedRejection]. Unreadable/HTML 2xx bodies map to [SessionCheckStatus.TRANSIENT_ERROR].
+     * recurse into [onAuthenticatedRejection]. Unreadable/HTML/unknown answers map to
+     * [SessionCheckStatus.TRANSIENT_ERROR].
      */
     fun checkSessionStatus(
         origin: String,
@@ -474,13 +499,17 @@ class AuthApi(
                 notifyRejection = false,
             )
             when {
-                resp.code in 200..299 -> classifySuccessStatusBody(normalizedPath, resp.body, expectedUserId)
+                resp.code == 200 -> classifySuccessStatusBody(normalizedPath, resp.contentType, resp.body, expectedUserId)
                 resp.code == 401 || resp.code == 403 ->
-                    if (isOwnApiAuthError(resp.body)) {
-                        classifyErrorCode(extractErrorCode(resp.body))
-                    } else {
-                        // Captive portal / proxy HTML 401/403 is not our API's format: treat as outage.
-                        SessionCheckStatus.TRANSIENT_ERROR
+                    when (val classified = AuthResponseClassifier.classifyHttpError(resp.code, resp.contentType, resp.body)) {
+                        is ClassifiedAuthResponse.Revoked -> SessionCheckStatus.REVOKED
+                        is ClassifiedAuthResponse.Pause -> when (classified.code) {
+                            "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
+                            else -> SessionCheckStatus.UNAUTHENTICATED
+                        }
+                        ClassifiedAuthResponse.NonSessionForbidden,
+                        ClassifiedAuthResponse.Outage,
+                        -> SessionCheckStatus.TRANSIENT_ERROR
                     }
                 else -> SessionCheckStatus.TRANSIENT_ERROR
             }
@@ -491,22 +520,23 @@ class AuthApi(
 
     private fun classifySuccessStatusBody(
         path: String,
+        contentType: String?,
         body: String,
         expectedUserId: String? = null,
     ): SessionCheckStatus {
+        if (!AuthResponseClassifier.isJsonContentType(contentType)) {
+            return SessionCheckStatus.TRANSIENT_ERROR
+        }
         val json = try {
             JSONObject(body)
         } catch (_: Exception) {
             return SessionCheckStatus.TRANSIENT_ERROR
         }
-        if (json.has("authenticated") && !json.optBoolean("authenticated", true)) {
-            return classifyErrorCode(extractErrorCode(body))
-        }
         return when (path) {
             "/api/auth/me" -> {
-                if (!json.optBoolean("authenticated", false)) {
-                    return classifyErrorCode(extractErrorCode(body))
-                }
+                val meClass = AuthResponseClassifier.classifyMe200(contentType, body)
+                if (meClass is ClassifiedAuthResponse.Pause) return SessionCheckStatus.UNAUTHENTICATED
+                if (meClass is ClassifiedAuthResponse.Outage) return SessionCheckStatus.TRANSIENT_ERROR
                 val userId = json.optJSONObject("user")?.optString("id", "").orEmpty().trim()
                 if (userId.isEmpty()) {
                     SessionCheckStatus.TRANSIENT_ERROR
@@ -525,12 +555,6 @@ class AuthApi(
             }
             else -> SessionCheckStatus.TRANSIENT_ERROR
         }
-    }
-
-    private fun classifyErrorCode(code: String?): SessionCheckStatus = when (code) {
-        "session_revoked", "device_revoked" -> SessionCheckStatus.REVOKED
-        "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
-        else -> SessionCheckStatus.UNAUTHENTICATED
     }
 
     /**
@@ -912,6 +936,7 @@ class AuthApi(
         val body: String,
         val setCookies: List<String>,
         val retryAfterSec: Long? = null,
+        val contentType: String? = null,
     )
 
     private data class HttpBytesResponse(
@@ -919,6 +944,7 @@ class AuthApi(
         val body: ByteArray,
         val setCookies: List<String>,
         val retryAfterSec: Long? = null,
+        val contentType: String? = null,
     )
 
     private fun request(
@@ -947,6 +973,7 @@ class AuthApi(
             body = String(raw.body, StandardCharsets.UTF_8),
             setCookies = raw.setCookies,
             retryAfterSec = raw.retryAfterSec,
+            contentType = raw.contentType,
         )
     }
 
@@ -1012,40 +1039,36 @@ class AuthApi(
                 .values
                 .flatten()
             val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
-            HttpBytesResponse(code = code, body = bytes, setCookies = cookies, retryAfterSec = retryAfter)
+            val respContentType = conn.getHeaderField("Content-Type")
+            HttpBytesResponse(
+                code = code,
+                body = bytes,
+                setCookies = cookies,
+                retryAfterSec = retryAfter,
+                contentType = respContentType,
+            )
         } finally {
             conn.disconnect()
         }
         if (notifyRejection && !bearerToken.isNullOrEmpty() && (response.code == 401 || response.code == 403)) {
             val bodyStr = String(response.body, StandardCharsets.UTF_8)
-            // Only a 401/403 in our own API's JSON error format pauses the session; captive-portal
-            // or proxy HTML/plain-text error pages are treated as an outage and retried.
-            if (isOwnApiAuthError(bodyStr)) {
+            val classified = AuthResponseClassifier.classifyHttpError(response.code, response.contentType, bodyStr)
+            if (classified is ClassifiedAuthResponse.Revoked || classified is ClassifiedAuthResponse.Pause) {
                 val (reqHost, reqPort) = PairPayload.hostPort(parsedUri) ?: ("" to -1)
                 val reqOrigin = parsedUri.scheme?.lowercase().orEmpty() + "://" + reqHost + if (reqPort != -1) ":$reqPort" else ""
-                val errCode = extractErrorCode(bodyStr)
+                val errCode = (classified as? ClassifiedAuthResponse.Revoked)?.code
+                    ?: (classified as? ClassifiedAuthResponse.Pause)?.code
                 notifyAuthenticatedRejection(
                     origin = reqOrigin,
                     bearerToken = bearerToken,
                     statusCode = response.code,
                     errorCode = errCode,
                     path = parsedUri.rawPath.orEmpty(),
+                    classification = classified,
                 )
             }
         }
         return response
-    }
-
-    internal fun isOwnApiAuthError(body: String): Boolean {
-        val json = try {
-            JSONObject(body)
-        } catch (_: JSONException) {
-            return false
-        }
-        val hasErrorString = json.opt("error") is String && json.optString("error").isNotBlank()
-        val hasCodeString = json.opt("code") is String && json.optString("code").isNotBlank()
-        val explicitUnauth = json.has("authenticated") && !json.optBoolean("authenticated", true)
-        return hasErrorString || hasCodeString || explicitUnauth
     }
 
     private fun parseObject(body: String, fallbackError: String): JSONObject = try {

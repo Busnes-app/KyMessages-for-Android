@@ -76,7 +76,12 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
     private inline fun <T> mapped(block: () -> T): T = try {
         block()
     } catch (e: AuthApiException) {
-        throw KeyringServerException(e.statusCode, e.message ?: "Request failed (${e.statusCode}).", e.errorCode)
+        throw KeyringServerException(
+            statusCode = e.statusCode,
+            message = e.message ?: "Request failed (${e.statusCode}).",
+            errorCode = e.errorCode,
+            classification = e.classification,
+        )
     }
 }
 

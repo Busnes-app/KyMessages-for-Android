@@ -4,6 +4,7 @@ import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
+import org.kysecurity.messages.core.session.ClassifiedAuthResponse
 
 /** What a server's public settings say about keyring sign-in. */
 data class KeyringAdvert(
@@ -75,6 +76,7 @@ class KeyringServerException(
     val statusCode: Int,
     message: String,
     val errorCode: String? = null,
+    val classification: ClassifiedAuthResponse = ClassifiedAuthResponse.Outage,
 ) : Exception(message)
 
 /** The app server's keyring routes. Calls run off the lifecycle; failures throw. */

@@ -23,6 +23,8 @@ import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
+import org.kysecurity.messages.core.session.ClassifiedAuthResponse
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ThreadLocalRandom
 
@@ -200,6 +202,9 @@ class KeyringLifecycle(
     }
 
     fun refreshProfile() = post(Event.Refresh)
+
+    /** Triggered by a WebSocket `auth.revoked` frame: starts an HTTP check without pausing or wiping. */
+    fun triggerSessionCheck() = post(Event.Refresh)
 
     /** Explicit sign-out: Tier 1 locally, then a best-effort server logout. */
     fun signOut() = post(Event.SignOut)
@@ -546,6 +551,14 @@ class KeyringLifecycle(
                 keyringVersion = fragment.keyringVersion,
                 keyVersion = fragment.keyVersion,
             )
+            val prevSameAccount = lastSession?.takeIf {
+                KeyringOriginPolicy.normalizeOrigin(it.origin) == origin && it.profile.id == profile.id
+            }
+            val storageNamespace = if (prevSameAccount != null) {
+                prevSameAccount.storageNamespace
+            } else {
+                HOSTED_STORAGE_NAMESPACE
+            }
             val session = HostedSession(
                 origin = origin,
                 pin = flow.pin,
@@ -554,6 +567,8 @@ class KeyringLifecycle(
                 deviceName = device,
                 account = KeyringAccount(binding.issuer, binding.orgId, binding.userId, binding.clientId),
                 keyringState = profile.keyringState ?: "ready",
+                sessionId = UUID.randomUUID().toString(),
+                storageNamespace = storageNamespace,
             )
             handedOff = true
             return Event.Handoff(ep, session, scope, subkey, flow.fresh)
@@ -959,12 +974,15 @@ class KeyringLifecycle(
     }
 
     /**
-     * Moves [identity] to [Severity.PAUSED]: stops live sync/engine and persists `reauthRequired`,
-     * keeping the cached subkey, encrypted local stores, and unsent drafts intact for the same account.
+     * Moves [identity] to [Severity.PAUSED]: persists `reauthRequired` (and optional
+     * `pendingRevocationEndpoint`) BEFORE publishing `Locked` so observers never read stale disk
+     * state, and bumps [epoch] whenever entering `PAUSED` or newly recording a revocation marker
+     * so pre-pause `/api/auth/me` requests can never resume or clear the marker.
      */
     private fun pauseSession(identity: SessionIdentity, pendingRevocationFrom: String?): HostedSession? {
         val last = lastSession ?: return null
         if (last.identity != identity || applied == Severity.REVOKED) return null
+        val previousPending = pendingRevocationEndpoint
         if (pendingRevocationFrom != null && pendingRevocationEndpoint == null) {
             pendingRevocationEndpoint = pendingRevocationFrom
         }
@@ -974,12 +992,17 @@ class KeyringLifecycle(
             pendingRevocationEndpoint = pendingRevocationEndpoint,
         )
         val wasPaused = applied == Severity.PAUSED
+        val newlyRecordedPending = previousPending == null && pendingRevocationEndpoint != null
         applied = Severity.PAUSED
         if (session?.identity == identity) {
             session = updated
         }
         lastSession = updated
-        if (!wasPaused) {
+        // Persist BEFORE publishing Locked state (and even if disk is full, still pause in memory).
+        if (updated != base) {
+            runCatching { app.persistSessionChecked(updated) }
+        }
+        if (!wasPaused || newlyRecordedPending) {
             bump(settle = null, clearSessionSnapshot = false)
             setState(pausedLocked(updated.origin))
         } else {
@@ -988,13 +1011,10 @@ class KeyringLifecycle(
                 setState(pausedLocked(updated.origin))
             }
         }
-        if (updated != base) {
-            runCatching { app.persistSession(updated) }
-        }
         return updated
     }
 
-    /** Confirmed two-endpoint revocation (Tier 1): wipes cached subkey, session, and local stores. */
+    /** Confirmed two-endpoint revocation (Tier 1): wipes session, subkey, and local stores BEFORE publishing Idle. */
     private fun wipeRevoked(identity: SessionIdentity) {
         val last = lastSession ?: return
         if (last.identity != identity || applied == Severity.REVOKED) return
@@ -1007,12 +1027,18 @@ class KeyringLifecycle(
             clearSessionSnapshot = clearingLive,
         )
         if (clearingLive) {
-            setState(KeyringUiState.Idle)
-            app.clearSession()
+            if (last.sessionId.isNotBlank()) {
+                app.clearSessionIfMatches(last.sessionId)
+            } else {
+                app.clearSession()
+            }
         }
         vault.wipe()
         refreshCached()
-        app.wipeLocalStores(last)
+        app.wipeLocalStoresVerified(last)
+        if (clearingLive) {
+            setState(KeyringUiState.Idle)
+        }
     }
 
     private fun cancelBackgroundChecks() {
@@ -1024,8 +1050,7 @@ class KeyringLifecycle(
 
     /**
      * Explicit sign-out: always cancels everything in flight (a replacement sign-in included),
-     * then applies Tier 1 to the latest session and to any account a verification was writing for,
-     * whatever tier was applied before.
+     * wipes session, vault, and local stores BEFORE publishing Idle, then queues server logout.
      */
     private fun signOutNow() {
         val live = session
@@ -1033,14 +1058,18 @@ class KeyringLifecycle(
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
         bump(settle = null, clearSessionSnapshot = true)
-        setState(KeyringUiState.Idle)
-        if (live != null) {
-            app.clearSession()
-        }
         applied = Severity.REVOKED
+        if (live != null) {
+            if (live.sessionId.isNotBlank()) {
+                app.clearSessionIfMatches(live.sessionId)
+            } else {
+                app.clearSession()
+            }
+        }
         vault.wipe()
         refreshCached()
-        accounts.forEach(app::wipeLocalStores)
+        accounts.forEach { app.wipeLocalStoresVerified(it) }
+        setState(KeyringUiState.Idle)
         if (live != null) logout(live)
     }
 
@@ -1058,9 +1087,18 @@ class KeyringLifecycle(
         scope.launch(workDispatcher) {
             val profile = try {
                 server.profile(s.origin, s.token, s.pin)
+            } catch (x: KeyringServerException) {
+                if (x.classification is ClassifiedAuthResponse.Revoked ||
+                    x.classification is ClassifiedAuthResponse.Pause
+                ) {
+                    val code = (x.classification as? ClassifiedAuthResponse.Revoked)?.code
+                        ?: (x.classification as? ClassifiedAuthResponse.Pause)?.code
+                    post(Event.Rejected(s.identity, x.statusCode, code, ConfirmEndpoint.ME.path))
+                }
+                return@launch
             } catch (x: Exception) {
                 if (x is CancellationException) throw x
-                // A 401/403 or authenticated:false arrives separately through onRejection; offline keeps state.
+                // Offline or transient outage: keep session and cached key intact.
                 return@launch
             }
             post(Event.Profile(ep, s.identity, profile))
@@ -1380,6 +1418,7 @@ class KeyringLifecycle(
 
     companion object {
         const val LEGACY_KEY_ERROR_CODE = "legacy_key"
+        const val HOSTED_STORAGE_NAMESPACE = "hosted"
         const val REAUTH_REQUIRED_ERROR_CODE = "reauth_required"
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
         const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."

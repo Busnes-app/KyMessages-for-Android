@@ -57,6 +57,7 @@ class CallManager internal constructor(
     private val onForegroundService: ((active: Boolean, cameraActive: Boolean) -> Unit)? = null,
     private val sharedSocketOverride: CallSignalTransport? = null,
     private val onAuthRejected: (statusCode: Int, errorCode: String?, path: String) -> Unit = { _, _, _ -> },
+    private val onSessionCheckRequested: () -> Unit = {},
 ) {
     constructor(
         appContext: Context,
@@ -65,6 +66,7 @@ class CallManager internal constructor(
         crypto: CryptoEngine,
         allowLoopbackForTest: Boolean = false,
         customOkHttpFactory: ((host: String, pin: String?) -> OkHttpClient)? = null,
+        onSessionCheckRequested: () -> Unit = {},
     ) : this(
         appContext = appContext,
         account = account,
@@ -86,6 +88,7 @@ class CallManager internal constructor(
                 path = path,
             )
         },
+        onSessionCheckRequested = onSessionCheckRequested,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -182,6 +185,7 @@ class CallManager internal constructor(
                     }
                 },
                 onAuthRejected = { code, errCode -> onAuthRejected(code, errCode, "/api/v1/ws") },
+                onSessionCheckRequested = onSessionCheckRequested,
             ).also { sharedSocket = it }
         }
         sock.connect()
@@ -388,6 +392,7 @@ class CallManager internal constructor(
                             onEvent = onEvent,
                             onReconnect = onReconnect,
                             onAuthRejected = { code, errCode -> onAuthRejected(code, errCode, path) },
+                            onSessionCheckRequested = onSessionCheckRequested,
                         )
                         roomSock.connect()
                         roomSock
