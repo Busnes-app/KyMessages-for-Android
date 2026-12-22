@@ -284,6 +284,8 @@ class SourceRulesTest {
             "clearDeniedPersistPending",
             "markWipePersistPending",
             "clearWipePersistPending",
+            "markVaultWipePending",
+            "clearVaultWipePending",
             "recordIntended",
             "promoteToCommitted",
             "removeEntry",

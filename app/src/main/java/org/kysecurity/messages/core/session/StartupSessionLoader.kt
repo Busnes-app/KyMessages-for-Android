@@ -59,6 +59,30 @@ object StartupSessionLoader {
     const val REJECTED_FOR_BUILD_REASON =
         "A session for another server environment is saved on this device and cannot be opened in this build."
 
+    /**
+     * Deletes the saved session file only if it matches [sessionId], and invokes [onMatchedCleared]
+     * ONLY after matching deletion succeeds (or when [sessionId] matches the live session while the
+     * file is already absent). A stale [sessionId] belonging to another session never triggers
+     * runtime teardown or draft clearing for the live signed-in account.
+     */
+    fun clearSessionIfMatchesGuarded(
+        sessionId: String,
+        peekStoredSession: () -> SessionLoadResult,
+        liveSessionId: () -> String?,
+        clearFileIfMatches: (String) -> Boolean,
+        onMatchedCleared: (StoredAccount?) -> Unit,
+    ): Boolean {
+        val peeked = peekStoredSession()
+        val fileAccount = (peeked as? SessionLoadResult.Loaded)?.account
+        val fileMatched = fileAccount?.sessionId == sessionId
+        val liveMatched = liveSessionId() == sessionId
+        val cleared = clearFileIfMatches(sessionId)
+        if (cleared && (fileMatched || liveMatched)) {
+            onMatchedCleared(fileAccount)
+        }
+        return cleared
+    }
+
     fun loadAfterJournalDrain(
         sessionOwner: AccountSessionOwner,
         wipeJournal: WipeJournal,
@@ -75,6 +99,9 @@ object StartupSessionLoader {
         clearDeniedPersistPending: (String) -> Boolean = { true },
         loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
         clearFallbackPendingWipe: (String) -> Boolean = { true },
+        isVaultWipePending: () -> Boolean = { false },
+        wipeHostedVaultVerified: () -> Boolean = { true },
+        clearVaultWipePending: () -> Boolean = { true },
     ): StartupAccountLoadResult {
         val drain = WipeJournalExecutor.drainOnStartup(
             journal = wipeJournal,
@@ -94,6 +121,26 @@ object StartupSessionLoader {
         }
         val remaining = (drain as WipeDrainResult.Completed).remainingCommitted
         sessionOwner.setUnverifiedWipeSealedAccount(remaining.firstOrNull()?.namespaceKey)
+
+        // Retry any pending vault-only wipe (e.g., failed vault.wipe() on policy change or
+        // scope mismatch/invalidation) without touching chat/crypto stores or session files.
+        if (isVaultWipePending()) {
+            val vaultCleared = runCatching { wipeHostedVaultVerified() }.getOrDefault(false)
+            val markerCleared = if (vaultCleared) {
+                runCatching { clearVaultWipePending() }.getOrDefault(false)
+            } else {
+                false
+            }
+            if (!vaultCleared || !markerCleared) {
+                val sealedNs = sessionOwner.snapshot.value.unverifiedWipeSealedAccount
+                    ?: AccountNamespaceKey.of("", "", "")
+                sessionOwner.publishStorageError(
+                    reason = UNVERIFIED_WIPE_REASON,
+                    sealedAccount = sealedNs,
+                )
+                return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, sealedNs)
+            }
+        }
 
         return when (val loaded = loadSessionResult()) {
             SessionLoadResult.Empty -> StartupAccountLoadResult.Empty
@@ -196,6 +243,9 @@ object StartupSessionLoader {
         clearDeniedPersistPending: (String) -> Boolean = { true },
         loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
         clearFallbackPendingWipe: (String) -> Boolean = { true },
+        isVaultWipePending: () -> Boolean = { false },
+        wipeHostedVaultVerified: () -> Boolean = { true },
+        clearVaultWipePending: () -> Boolean = { true },
         onRestored: (StoredAccount) -> Unit,
     ): StartupAccountLoadResult {
         val snapBefore = sessionOwner.snapshot.value
@@ -215,6 +265,9 @@ object StartupSessionLoader {
             clearDeniedPersistPending = clearDeniedPersistPending,
             loadFallbackPendingWipes = loadFallbackPendingWipes,
             clearFallbackPendingWipe = clearFallbackPendingWipe,
+            isVaultWipePending = isVaultWipePending,
+            wipeHostedVaultVerified = wipeHostedVaultVerified,
+            clearVaultWipePending = clearVaultWipePending,
         )
         if (snapBefore.access != AccessState.STORAGE_ERROR) {
             return result

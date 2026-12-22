@@ -485,6 +485,16 @@ class PreferencesStore(context: Context) {
     fun clearWipePersistPending(sessionId: String): Boolean =
         if (sessionId.isBlank()) true else prefs.edit().remove("$KEY_WIPE_PENDING_PREFIX$sessionId").commit()
 
+    @CheckResult
+    fun markVaultWipePending(): Boolean =
+        prefs.edit().putBoolean(KEY_VAULT_WIPE_PENDING, true).commit()
+
+    fun isVaultWipePending(): Boolean = prefs.getBoolean(KEY_VAULT_WIPE_PENDING, false)
+
+    @CheckResult
+    fun clearVaultWipePending(): Boolean =
+        prefs.edit().remove(KEY_VAULT_WIPE_PENDING).commit()
+
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
         // Stored entries are canonicalized on read too, so an entry saved in an older form still matches.
@@ -513,5 +523,6 @@ class PreferencesStore(context: Context) {
         private const val KEY_SIGNING_OUT_PENDING_PREFIX = "signing_out_pending_"
         private const val KEY_DENIED_PENDING_PREFIX = "denied_pending_"
         private const val KEY_WIPE_PENDING_PREFIX = "wipe_pending_"
+        private const val KEY_VAULT_WIPE_PENDING = "vault_wipe_pending"
     }
 }

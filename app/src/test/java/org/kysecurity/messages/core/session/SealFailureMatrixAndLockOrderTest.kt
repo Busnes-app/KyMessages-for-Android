@@ -2218,4 +2218,348 @@ class SealFailureMatrixAndLockOrderTest {
             testScope.cancel()
         }
     }
+
+    @Test
+    fun profileRefreshRefusalStillPausesWhenNewerRefreshFailsWithOutage() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val firstRefreshStarted = CompletableDeferred<Unit>()
+            val releaseFirstRefresh = CompletableDeferred<Unit>()
+            val secondRefreshDone = CompletableDeferred<Unit>()
+            val profileCallNum = AtomicInteger(0)
+            val server = object : FakeServer() {
+                override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+                    return when (profileCallNum.incrementAndGet()) {
+                        1 -> {
+                            firstRefreshStarted.complete(Unit)
+                            releaseFirstRefresh.await()
+                            val unauth = AuthResponseClassifier.verifyMe200(
+                                contentType = "application/json",
+                                body = """{"authenticated":false}""",
+                            )!!
+                            throw org.kysecurity.messages.core.keyring.lifecycle.KeyringServerException(
+                                statusCode = 401,
+                                message = "unauthenticated",
+                                verifiedRejection = unauth,
+                            )
+                        }
+                        else -> {
+                            secondRefreshDone.complete(Unit)
+                            throw java.io.IOException("network offline")
+                        }
+                    }
+                }
+            }
+            val vault = FakeVault().apply { seed() }
+            val app = FakeApp()
+            val restored = Fx.session("tok-refusal-wins").copy(sessionId = "sid-refusal-wins")
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = app,
+                restored = restored,
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+            )
+            lc.unlock()
+            advanceUntilIdle()
+            assertTrue("expected Ready initially", lc.state.value is KeyringUiState.Ready)
+
+            // Refresh #1 starts and is held back before returning authenticated:false.
+            lc.refreshProfile()
+            testScheduler.runCurrent()
+            firstRefreshStarted.await()
+
+            // Refresh #2 starts and fails with an IOException outage (posts nothing).
+            lc.refreshProfile()
+            testScheduler.runCurrent()
+            secondRefreshDone.await()
+            assertTrue("outage on refresh #2 must not pause by itself", lc.state.value is KeyringUiState.Ready)
+
+            // Release refresh #1's verified authenticated:false -> confirmed refusal MUST win and pause!
+            releaseFirstRefresh.complete(Unit)
+            advanceUntilIdle()
+            val locked = lc.state.value as? KeyringUiState.Locked
+            assertTrue("expected Locked after refresh #1 refusal released, got ${lc.state.value}", locked != null)
+            assertEquals(KeyringLifecycle.REAUTH_REQUIRED_ERROR_CODE, locked!!.errorCode)
+            assertTrue(app.persisted?.reauthRequired == true)
+            assertTrue("subkey preserved on pause", vault.hasCachedSubkey())
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun olderProfileSuccessAfterNewerRefusalDoesNotResumeActiveOrAlreadyPausedSession() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            // Sub-case A: session starts ACTIVE -> refresh #1 valid held back -> refresh #2 refused (bumps epoch + records refusal) -> #1 released -> stays PAUSED.
+            run {
+                val firstRefreshStarted = CompletableDeferred<Unit>()
+                val releaseFirstRefresh = CompletableDeferred<Unit>()
+                val profileCallNum = AtomicInteger(0)
+                val server = object : FakeServer() {
+                    override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+                        return if (profileCallNum.incrementAndGet() == 1) {
+                            firstRefreshStarted.complete(Unit)
+                            releaseFirstRefresh.await()
+                            Fx.profile
+                        } else {
+                            val unauth = AuthResponseClassifier.verifyMe200(
+                                contentType = "application/json",
+                                body = """{"authenticated":false}""",
+                            )!!
+                            throw org.kysecurity.messages.core.keyring.lifecycle.KeyringServerException(
+                                statusCode = 401,
+                                message = "unauthenticated",
+                                verifiedRejection = unauth,
+                            )
+                        }
+                    }
+                }
+                val vault = FakeVault().apply { seed() }
+                val app = FakeApp()
+                val restored = Fx.session("tok-mirror-active").copy(sessionId = "sid-mirror-active")
+                val lc = KeyringLifecycle(
+                    server = server,
+                    vault = vault,
+                    app = app,
+                    restored = restored,
+                    scope = testScope,
+                    actorDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+                )
+                lc.unlock()
+                advanceUntilIdle()
+                assertTrue(lc.state.value is KeyringUiState.Ready)
+
+                lc.refreshProfile()
+                testScheduler.runCurrent()
+                firstRefreshStarted.await()
+
+                lc.refreshProfile()
+                advanceUntilIdle()
+                assertTrue("newer refusal must pause active session", lc.state.value is KeyringUiState.Locked)
+
+                releaseFirstRefresh.complete(Unit)
+                advanceUntilIdle()
+                assertTrue("older valid profile must not resume paused session", lc.state.value is KeyringUiState.Locked)
+                assertTrue(app.persisted?.reauthRequired == true)
+            }
+
+            // Sub-case B: session starts ALREADY PAUSED (so refresh #2 refusal does not bump epoch) ->
+            // refresh #1 valid held back -> refresh #2 refused -> #1 released -> MUST stay PAUSED!
+            run {
+                val firstRefreshStarted = CompletableDeferred<Unit>()
+                val releaseFirstRefresh = CompletableDeferred<Unit>()
+                val profileCallNum = AtomicInteger(0)
+                val server = object : FakeServer() {
+                    override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+                        return if (profileCallNum.incrementAndGet() == 1) {
+                            firstRefreshStarted.complete(Unit)
+                            releaseFirstRefresh.await()
+                            Fx.profile
+                        } else {
+                            val unauth = AuthResponseClassifier.verifyMe200(
+                                contentType = "application/json",
+                                body = """{"authenticated":false}""",
+                            )!!
+                            throw org.kysecurity.messages.core.keyring.lifecycle.KeyringServerException(
+                                statusCode = 401,
+                                message = "unauthenticated",
+                                verifiedRejection = unauth,
+                            )
+                        }
+                    }
+                }
+                val vault = FakeVault().apply { seed() }
+                val app = FakeApp()
+                val restoredPaused = Fx.session("tok-mirror-paused").copy(
+                    sessionId = "sid-mirror-paused",
+                    reauthRequired = true,
+                    sessionState = SavedSessionState.PAUSED,
+                )
+                val lc = KeyringLifecycle(
+                    server = server,
+                    vault = vault,
+                    app = app,
+                    restored = restoredPaused,
+                    scope = testScope,
+                    actorDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+                )
+                // Init fires refresh #1 (valid, held back).
+                testScheduler.runCurrent()
+                firstRefreshStarted.await()
+
+                // Newer refresh #2 gets authenticated:false while already PAUSED.
+                lc.refreshProfile()
+                advanceUntilIdle()
+                assertTrue(lc.state.value is KeyringUiState.Locked)
+
+                // Release older refresh #1's valid 200 profile -> MUST NOT resume over newer refusal!
+                releaseFirstRefresh.complete(Unit)
+                advanceUntilIdle()
+                assertTrue(
+                    "older valid profile must not resume already-paused session after newer refusal, got ${lc.state.value}",
+                    lc.state.value is KeyringUiState.Locked,
+                )
+                assertTrue(app.persisted?.reauthRequired != false)
+            }
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun staleSessionIdInClearSessionIfMatchesNeverTearsDownLiveAccountOrDrafts() {
+        val dir = File(tempDir, "stale-clear-guarded").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val liveAcct = ordinaryAccount("sid-live")
+        assertTrue(env.sessionStore.saveChecked(liveAcct))
+
+        var teardownCount = 0
+        var draftsIntact = true
+        val staleCleared = StartupSessionLoader.clearSessionIfMatchesGuarded(
+            sessionId = "sid-stale-journal",
+            peekStoredSession = { env.sessionStore.peekResult() },
+            liveSessionId = { "sid-live" },
+            clearFileIfMatches = { env.sessionStore.clearIfSessionMatches(it) },
+            onMatchedCleared = {
+                teardownCount++
+                draftsIntact = false
+            },
+        )
+        assertFalse("stale sessionId must not clear live session", staleCleared)
+        assertEquals("stale sessionId must NEVER run teardown", 0, teardownCount)
+        assertTrue("live account drafts must remain intact", draftsIntact)
+        assertEquals("sid-live", (env.sessionStore.peekResult() as SessionLoadResult.Loaded).account.sessionId)
+
+        // Matching sessionId clears the file AND then runs teardown.
+        val matchCleared = StartupSessionLoader.clearSessionIfMatchesGuarded(
+            sessionId = "sid-live",
+            peekStoredSession = { env.sessionStore.peekResult() },
+            liveSessionId = { "sid-live" },
+            clearFileIfMatches = { env.sessionStore.clearIfSessionMatches(it) },
+            onMatchedCleared = {
+                teardownCount++
+                draftsIntact = false
+            },
+        )
+        assertTrue(matchCleared)
+        assertEquals(1, teardownCount)
+        assertFalse(draftsIntact)
+        assertTrue(env.sessionStore.peekResult() is SessionLoadResult.Empty)
+    }
+
+    @Test
+    fun vaultOnlyWipeFailureStaysSealedUntilRetrySucceedsAndThenRestoresWithoutDeletingStores() = runTest {
+        val dir = File(tempDir, "vault-only-wipe-retry").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val hostedAcct = ordinaryAccount("sid-vault-only").copy(
+                hostedKeyring = true,
+                storageNamespace = "hosted",
+                keyringSubject = Fx.scope.userId,
+                keyringOrgId = Fx.scope.orgId,
+            )
+            assertTrue(env.sessionStore.saveChecked(hostedAcct))
+            val vaultPending = AtomicBoolean(false)
+            val vault = FakeVault().apply {
+                seed()
+                wipeFails = true
+            }
+            val app = object : FakeApp() {
+                override fun markVaultWipePending(): Boolean {
+                    vaultPending.set(true)
+                    return true
+                }
+
+                override fun publishStorageError(session: HostedSession, reason: String) {
+                    owner.publishStorageError(
+                        reason = reason,
+                        sealedAccount = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace),
+                    )
+                }
+            }
+            val restored = hostedAcct.toHostedSession()
+            val lc = KeyringLifecycle(
+                server = FakeServer(),
+                vault = vault,
+                app = app,
+                restored = restored,
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(restored.origin)!!),
+            )
+
+            // Trigger vault-only wipe failure via device-lock policy change (no WipeJournal entry!).
+            lc.changeDeviceLockPolicy { }
+            advanceUntilIdle()
+            assertTrue("vault wipe failure must mark pending vault wipe", vaultPending.get())
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+            assertTrue("no wipe journal entry needed for vault-only wipe", env.journal.committedEntries().isEmpty())
+            assertTrue("local chat/crypto stores must NOT be wiped", app.wipedStores.isEmpty())
+
+            // 1. User taps Retry while vault.wipe() still fails -> stays sealed in STORAGE_ERROR.
+            val restoredAccounts = mutableListOf<StoredAccount>()
+            val retry1 = StartupSessionLoader.retryRecovery(
+                sessionOwner = owner,
+                wipeJournal = env.journal,
+                clearSessionIfMatches = { env.sessionStore.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = { StoredSessionCheck.Absent },
+                loadSessionResult = { env.sessionStore.loadResult() },
+                restorableForBuild = { it },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+                isVaultWipePending = { vaultPending.get() },
+                wipeHostedVaultVerified = { vault.wipe() },
+                clearVaultWipePending = { vaultPending.set(false); true },
+                onRestored = { restoredAccounts += it },
+            )
+            assertTrue("Retry must stay sealed while vault.wipe() still fails, got $retry1", retry1 is StartupAccountLoadResult.UnverifiedWipe)
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+            assertTrue(restoredAccounts.isEmpty())
+
+            // 2. Vault deletion recovers -> Retry wipes vault, clears pending flag, restores hosted session!
+            vault.wipeFails = false
+            val retry2 = StartupSessionLoader.retryRecovery(
+                sessionOwner = owner,
+                wipeJournal = env.journal,
+                clearSessionIfMatches = { env.sessionStore.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = { StoredSessionCheck.Absent },
+                loadSessionResult = { env.sessionStore.loadResult() },
+                restorableForBuild = { it },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+                isVaultWipePending = { vaultPending.get() },
+                wipeHostedVaultVerified = { vault.wipe() },
+                clearVaultWipePending = { vaultPending.set(false); true },
+                onRestored = {
+                    restoredAccounts += it
+                    owner.publishSession(it, AccessState.CLASSIFYING)
+                },
+            )
+            assertTrue("Retry must restore hosted session once vault wipe succeeds, got $retry2", retry2 is StartupAccountLoadResult.Restored)
+            assertFalse("vault must now be cleanly wiped", vault.hasCachedSubkey())
+            assertFalse("pending vault wipe flag must be cleared", vaultPending.get())
+            assertEquals("STORAGE_ERROR must clear on recovery", AccessState.CLASSIFYING, owner.snapshot.value.access)
+            assertEquals(listOf("sid-vault-only"), restoredAccounts.map { it.sessionId })
+            assertTrue("local stores remain untouched", app.wipedStores.isEmpty())
+        } finally {
+            testScope.cancel()
+        }
+    }
 }

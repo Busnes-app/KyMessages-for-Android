@@ -138,6 +138,8 @@ class KeyringLifecycle(
     private var signOutRetryAttempt = 0
     private var signOutServerSettledForId: String? = null
     private var refreshGeneration = 0L
+    private var lastConfirmedRefresh = 0L
+    private var lastRefusedRefresh = 0L
 
     init {
         scope.launch(actorDispatcher) {
@@ -367,13 +369,7 @@ class KeyringLifecycle(
                 val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                 refreshCached()
                 if (!vaultWiped) {
-                    val current = session
-                    if (current != null) {
-                        app.publishStorageError(current, STORAGE_ERROR_REASON)
-                        setState(storageErrorLocked(current.origin))
-                    } else {
-                        setState(locked(STORAGE_ERROR_REASON, lastOrigin() ?: ""))
-                    }
+                    handleVaultOnlyWipeFailure(session, session?.origin ?: lastOrigin() ?: "")
                 }
             }
             Event.Reset -> {
@@ -799,8 +795,7 @@ class KeyringLifecycle(
                 val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                 refreshCached()
                 if (!vaultWiped) {
-                    app.publishStorageError(s, STORAGE_ERROR_REASON)
-                    setState(storageErrorLocked(origin))
+                    handleVaultOnlyWipeFailure(s, origin)
                 } else {
                     setState(locked("Cached encryption key does not match this account. Sign in again.", origin))
                 }
@@ -809,8 +804,7 @@ class KeyringLifecycle(
                 val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                 refreshCached()
                 if (!vaultWiped) {
-                    app.publishStorageError(s, STORAGE_ERROR_REASON)
-                    setState(storageErrorLocked(origin))
+                    handleVaultOnlyWipeFailure(s, origin)
                 } else {
                     setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
                 }
@@ -836,8 +830,7 @@ class KeyringLifecycle(
                 val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                 refreshCached()
                 if (!vaultWiped) {
-                    app.publishStorageError(e.session, STORAGE_ERROR_REASON)
-                    setState(storageErrorLocked(origin))
+                    handleVaultOnlyWipeFailure(e.session, origin)
                 } else {
                     setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
                 }
@@ -898,6 +891,9 @@ class KeyringLifecycle(
         val triggerPath = normalizePath(e.path)
         when (val classified = e.rejection.classification) {
             is ClassifiedAuthResponse.Revoked -> {
+                if (e.refreshGeneration != null && e.refreshGeneration > lastRefusedRefresh) {
+                    lastRefusedRefresh = e.refreshGeneration
+                }
                 val existingPending = pendingRevocationEndpoint
                 if (existingPending != null && normalizePath(existingPending) != triggerPath) {
                     // Two distinct endpoints have now returned explicit revocation codes.
@@ -912,7 +908,13 @@ class KeyringLifecycle(
                 }
             }
             is ClassifiedAuthResponse.Pause -> {
-                if (e.refreshGeneration != null && e.refreshGeneration != refreshGeneration) return
+                // Drop a refresh-sourced Pause ONLY if a refresh started later has already
+                // been answered with a confirmed valid same-user profile. Never let a newer
+                // outage/offline failure suppress an earlier confirmed refusal.
+                if (e.refreshGeneration != null && e.refreshGeneration < lastConfirmedRefresh) return
+                if (e.refreshGeneration != null && e.refreshGeneration > lastRefusedRefresh) {
+                    lastRefusedRefresh = e.refreshGeneration
+                }
                 val paused = pauseSession(e.identity, pendingRevocationFrom = null, pauseReason = classified.code) ?: return
                 if (classified.code == null && pendingRevocationEndpoint == null && probing.add(e.identity)) {
                     launchProbe(paused, confirmEndpointFor(triggerPath), resourceOnly = false)
@@ -1237,7 +1239,19 @@ class KeyringLifecycle(
         signOutRetryJob?.cancel()
         signOutRetryJob = null
         probing.clear()
-        refreshGeneration++
+    }
+
+    private fun handleVaultOnlyWipeFailure(s: HostedSession?, origin: String) {
+        val marked = runCatching { app.markVaultWipePending() }.getOrDefault(false)
+        if (!marked) {
+            // Even if durable marker write failed, stay sealed in STORAGE_ERROR so Retry still runs.
+        }
+        if (s != null) {
+            app.publishStorageError(s, STORAGE_ERROR_REASON)
+            setState(storageErrorLocked(origin))
+        } else {
+            setState(if (origin.isNotBlank()) storageErrorLocked(origin) else locked(STORAGE_ERROR_REASON, ""))
+        }
     }
 
     /**
@@ -1463,7 +1477,7 @@ class KeyringLifecycle(
                 // Offline or transient outage: keep session and cached key intact.
                 return@launch
             }
-            post(Event.Profile(ep, s.identity, profile))
+            post(Event.Profile(ep, s.identity, profile, refreshGeneration = gen))
         }
     }
 
@@ -1472,6 +1486,11 @@ class KeyringLifecycle(
         if (e.epoch != epoch || s.identity != e.identity || applied >= Severity.SIGNING_OUT) return
         // Never resume or update for an unreadable or mismatched user profile.
         if (e.profile.id.isBlank() || e.profile.id != s.profile.id) return
+        // An older profile success must never overrule a newer verified refusal.
+        if (e.refreshGeneration > 0L && e.refreshGeneration < lastRefusedRefresh) return
+        if (e.refreshGeneration > lastConfirmedRefresh) {
+            lastConfirmedRefresh = e.refreshGeneration
+        }
         if (applied == Severity.PAUSED) {
             val pending = pendingRevocationEndpoint
             if (pending != null) {
@@ -1533,6 +1552,8 @@ class KeyringLifecycle(
         )
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
+        lastConfirmedRefresh = 0L
+        lastRefusedRefresh = 0L
         app.persistSession(cleanNext)
         session = cleanNext
         lastSession = cleanNext
@@ -1839,7 +1860,12 @@ class KeyringLifecycle(
             val result: ConfirmSameUserResult,
         ) : Event()
         data object Refresh : Event()
-        class Profile(val epoch: Long, val identity: SessionIdentity, val profile: KeyringProfile) : Event()
+        class Profile(
+            val epoch: Long,
+            val identity: SessionIdentity,
+            val profile: KeyringProfile,
+            val refreshGeneration: Long = 0L,
+        ) : Event()
         data object SignOut : Event()
         class DirectSignOutAttempted(val epoch: Long, val identity: SessionIdentity, val directOk: Boolean) : Event()
         class EnqueueAbandonedLogout(val origin: String, val pin: String?, val token: String) : Event()

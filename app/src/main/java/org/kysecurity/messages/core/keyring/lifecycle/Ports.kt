@@ -170,6 +170,9 @@ interface HostedAppPort {
     /** Publishes `AccessState.STORAGE_ERROR` when a protective seal or wipe verification fails. */
     fun publishStorageError(session: HostedSession, reason: String) {}
 
+    /** Marks that a vault-only wipe failed so Retry and startup re-attempt `SubkeyVault.wipe()`. */
+    fun markVaultWipePending(): Boolean = true
+
     /** Removes a `COMMITTED` wipe journal entry ONLY after both session deletion and store wipe are verified. */
     fun removeWipeJournalEntry(sessionId: String): Boolean = true
 

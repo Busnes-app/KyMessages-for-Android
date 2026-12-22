@@ -173,6 +173,8 @@ class KyMessagesApp : Application() {
     lateinit var wipeJournal: WipeJournal
         private set
     private var wipeHostedVaultIfOwned: (WipeJournalEntry, StoredSessionCheck) -> Boolean = { _, _ -> false }
+    private var wipeHostedVaultDirectly: () -> Boolean = { false }
+    private val vaultWipePendingInMemory = java.util.concurrent.atomic.AtomicBoolean(false)
     private var reinstallWithVault: ((StoredAccount?) -> Unit)? = null
     private val inFlightAttachmentExports = ConcurrentHashMap.newKeySet<Job>()
 
@@ -740,6 +742,7 @@ class KyMessagesApp : Application() {
                 )
             },
         )
+        wipeHostedVaultDirectly = { runCatching { vault.wipe() }.getOrDefault(false) }
         wipeHostedVaultIfOwned = { entry, storedCheck ->
             if (WipeJournalExecutor.shouldWipeHostedVault(entry, storedCheck)) {
                 runCatching { vault.wipe() }.getOrDefault(false)
@@ -847,6 +850,13 @@ class KyMessagesApp : Application() {
             clearDeniedPersistPending = { sid -> preferencesStore.clearDeniedPersistPending(sid) },
             loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
             clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
+            isVaultWipePending = { vaultWipePendingInMemory.get() || preferencesStore.isVaultWipePending() },
+            wipeHostedVaultVerified = { wipeHostedVaultDirectly() },
+            clearVaultWipePending = {
+                val cleared = preferencesStore.clearVaultWipePending()
+                if (cleared) vaultWipePendingInMemory.set(false)
+                cleared
+            },
         )
 
     private val _deviceUnlockedSeq = MutableStateFlow(0L)
@@ -934,6 +944,13 @@ class KyMessagesApp : Application() {
                     clearDeniedPersistPending = { sid -> preferencesStore.clearDeniedPersistPending(sid) },
                     loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
                     clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
+                    isVaultWipePending = { vaultWipePendingInMemory.get() || preferencesStore.isVaultWipePending() },
+                    wipeHostedVaultVerified = { wipeHostedVaultDirectly() },
+                    clearVaultWipePending = {
+                        val cleared = preferencesStore.clearVaultWipePending()
+                        if (cleared) vaultWipePendingInMemory.set(false)
+                        cleared
+                    },
                     onRestored = { account -> reinstallWithVault?.invoke(account) },
                 )
             }
@@ -1135,19 +1152,26 @@ class KyMessagesApp : Application() {
                 saved
             },
             clearSessionIfMatches = { sid ->
-                val prev = signInController.account.value
-                if (::ringController.isInitialized) {
-                    ringController.onEpochBump(identity = null, wipeAllStorage = true)
-                }
-                if (::nativePushRegistrar.isInitialized) {
-                    nativePushRegistrar.unregisterAndClear(prev, unregisterProvider = true)
-                }
-                UnreadPollScheduler.cancel(this)
-                PendingDeclineJobService.cancel(this)
-                clearChatEngine()
-                cancelInFlightAttachmentExports()
-                clearInFlightUiState(clearDrafts = true)
-                sessionStore.clearIfSessionMatches(sid)
+                org.kysecurity.messages.core.session.StartupSessionLoader.clearSessionIfMatchesGuarded(
+                    sessionId = sid,
+                    peekStoredSession = { sessionStore.peekResult() },
+                    liveSessionId = { signInController.account.value?.sessionId },
+                    clearFileIfMatches = { sessionStore.clearIfSessionMatches(it) },
+                    onMatchedCleared = { fileAccount ->
+                        val prev = signInController.account.value?.takeIf { it.sessionId == sid } ?: fileAccount
+                        if (::ringController.isInitialized) {
+                            ringController.onEpochBump(identity = null, wipeAllStorage = true)
+                        }
+                        if (::nativePushRegistrar.isInitialized) {
+                            nativePushRegistrar.unregisterAndClear(prev, unregisterProvider = true)
+                        }
+                        UnreadPollScheduler.cancel(this)
+                        PendingDeclineJobService.cancel(this)
+                        clearChatEngine()
+                        cancelInFlightAttachmentExports()
+                        clearInFlightUiState(clearDrafts = true)
+                    },
+                )
             },
             wipeOrdinaryLocalStoresVerified = { revoked ->
                 wipeAccountStoresVerified(revoked.origin, revoked.userId, revoked.storageNamespace)
@@ -1235,13 +1259,19 @@ class KyMessagesApp : Application() {
         override fun clearSessionIfMatches(sessionId: String): Boolean =
             synchronized(sessionOwner.persistenceLock) {
                 if (signInController.account.value?.hostedKeyring == false) return@synchronized false
-                cancelInFlightAttachmentExports()
-                clearInFlightUiState(clearDrafts = true)
-                val cleared = sessionStore.clearIfSessionMatches(sessionId)
-                if (cleared && sessionOwner.snapshot.value.access != AccessState.STORAGE_ERROR) {
-                    signInController.publishHostedAccount(null)
-                }
-                cleared
+                org.kysecurity.messages.core.session.StartupSessionLoader.clearSessionIfMatchesGuarded(
+                    sessionId = sessionId,
+                    peekStoredSession = { sessionStore.peekResult() },
+                    liveSessionId = { signInController.account.value?.sessionId },
+                    clearFileIfMatches = { sessionStore.clearIfSessionMatches(it) },
+                    onMatchedCleared = {
+                        cancelInFlightAttachmentExports()
+                        clearInFlightUiState(clearDrafts = true)
+                        if (sessionOwner.snapshot.value.access != AccessState.STORAGE_ERROR) {
+                            signInController.publishHostedAccount(null)
+                        }
+                    },
+                )
             }
 
         override fun clearSessionChecked(): Boolean =
@@ -1293,6 +1323,11 @@ class KyMessagesApp : Application() {
         override fun publishStorageError(session: HostedSession, reason: String) {
             val nsKey = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace)
             sessionOwner.publishStorageError(reason = reason, sealedAccount = nsKey)
+        }
+
+        override fun markVaultWipePending(): Boolean {
+            vaultWipePendingInMemory.set(true)
+            return preferencesStore.markVaultWipePending()
         }
 
         override fun removeWipeJournalEntry(sessionId: String): Boolean {
