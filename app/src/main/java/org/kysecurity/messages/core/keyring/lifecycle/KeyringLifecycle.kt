@@ -70,7 +70,7 @@ class KeyringLifecycle(
     private val app: HostedAppPort,
     restored: HostedSession?,
     private val scope: CoroutineScope,
-    actorDispatcher: CoroutineDispatcher,
+    private val actorDispatcher: CoroutineDispatcher,
     private val workDispatcher: CoroutineDispatcher,
     /** Hosts this build's manifest can receive the App Link callback on. Keyring works only there. */
     private val callbackHosts: Set<String>,
@@ -84,6 +84,8 @@ class KeyringLifecycle(
     /** Backoff delays (ms) when retrying a second-endpoint revocation confirmation after transient failure. */
     private val confirmationBackoffMs: List<Long> = DEFAULT_CONFIRMATION_BACKOFF_MS,
     private val jitterFactor: () -> Double = { ThreadLocalRandom.current().nextDouble(0.75, 1.25) },
+    /** When `false`, the caller must invoke [start] after host properties are initialized. */
+    autoStart: Boolean = true,
 ) {
     private val inbox = Channel<Event>(Channel.UNLIMITED)
 
@@ -140,8 +142,15 @@ class KeyringLifecycle(
     private var refreshGeneration = 0L
     private var lastConfirmedRefresh = 0L
     private var lastRefusedRefresh = 0L
+    private val started = java.util.concurrent.atomic.AtomicBoolean(false)
 
     init {
+        if (autoStart) start()
+    }
+
+    /** Starts the serial actor and posts [Event.Init]. Idempotent; call after host wiring completes. */
+    fun start() {
+        if (!started.compareAndSet(false, true)) return
         scope.launch(actorDispatcher) {
             for (event in inbox) {
                 try {
@@ -352,10 +361,16 @@ class KeyringLifecycle(
                     app.publishStorageError(event.session, STORAGE_ERROR_REASON)
                     setState(storageErrorLocked(event.session.origin))
                 } else {
-                    bump(settle = null)
-                    setState(KeyringUiState.Idle)
-                    if (event.canCommit()) {
-                        commitSession(event.session)
+                    val prev = lastSession
+                    if (prev != null && !sameAccount(prev, event.session) && !wipePreviousAccountBeforeReplace(prev)) {
+                        app.publishStorageError(prev, STORAGE_ERROR_REASON)
+                        setState(storageErrorLocked(event.session.origin))
+                    } else {
+                        bump(settle = null)
+                        setState(KeyringUiState.Idle)
+                        if (event.canCommit()) {
+                            commitSession(event.session)
+                        }
                     }
                 }
             }
@@ -631,7 +646,9 @@ class KeyringLifecycle(
                 keyVersion = fragment.keyVersion,
             )
             val prevSameAccount = previousSession?.takeIf {
-                KeyringOriginPolicy.normalizeOrigin(it.origin) == origin && it.profile.id == profile.id
+                KeyringOriginPolicy.normalizeOrigin(it.origin) == origin &&
+                    it.profile.id == profile.id &&
+                    it.account?.let { a -> a.issuer == binding.issuer && a.orgId == binding.orgId } != false
             }
             val storageNamespace = if (prevSameAccount != null) {
                 prevSameAccount.storageNamespace
@@ -671,6 +688,16 @@ class KeyringLifecycle(
 
     private fun handoff(e: Event.Handoff) {
         if (e.epoch != epoch) return dispose(e)
+        val previous = lastSession
+        if (previous != null && !sameAccount(previous, e.session) && sameStorageNamespace(previous, e.session)) {
+            if (!wipePreviousAccountBeforeReplace(previous)) {
+                e.subkey.fill(0)
+                logout(e.session)
+                app.publishStorageError(previous, STORAGE_ERROR_REASON)
+                setState(storageErrorLocked(e.session.origin))
+                return
+            }
+        }
         if (!app.ensureNamespaceCleanBeforeSignIn(e.session)) {
             e.subkey.fill(0)
             logout(e.session)
@@ -729,6 +756,17 @@ class KeyringLifecycle(
                         },
                     )
                     return
+                }
+                val previous = lastSession
+                if (previous != null && !sameAccount(previous, e.session)) {
+                    if (!wipePreviousAccountBeforeReplace(previous)) {
+                        sealed.record.fill(0)
+                        vault.discard(e.ownerId)
+                        logout(e.session)
+                        app.publishStorageError(previous, STORAGE_ERROR_REASON)
+                        setState(storageErrorLocked(origin))
+                        return
+                    }
                 }
                 if (!app.ensureNamespaceCleanBeforeSignIn(e.session)) {
                     sealed.record.fill(0)
@@ -1542,8 +1580,45 @@ class KeyringLifecycle(
 
     // -- Helpers --
 
+    /**
+     * Completes and verifies the journaled Tier 1 wipe of [previous] BEFORE opening a shared
+     * storage namespace or persisting a replacement session. Returns `true` only when session
+     * removal, store deletion, and journal cleanup are all verified.
+     */
+    private fun wipePreviousAccountBeforeReplace(previous: HostedSession): Boolean {
+        val journaled = runCatching { app.recordWipeCommitted(previous) }.getOrDefault(false)
+        val fallbackMarked = if (!journaled) {
+            runCatching { app.markWipePersistPending(previous) }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!journaled && !fallbackMarked) return false
+        val sessionCleared = if (previous.sessionId.isNotBlank()) {
+            runCatching { app.clearSessionIfMatches(previous.sessionId) }.getOrDefault(false)
+        } else {
+            runCatching { app.clearSessionChecked() }.getOrDefault(false)
+        }
+        if (!sessionCleared) return false
+        val wiped = runCatching { app.wipeLocalStoresVerified(previous) }.getOrDefault(false)
+        if (!wiped) return false
+        val journalCleared = !journaled || previous.sessionId.isBlank() ||
+            runCatching { app.removeWipeJournalEntry(previous.sessionId) }.getOrDefault(false)
+        val fallbackCleared = !fallbackMarked || previous.sessionId.isBlank() ||
+            runCatching { app.clearWipePersistPending(previous.sessionId) }.getOrDefault(false)
+        if (journalCleared && fallbackCleared) {
+            if (session?.identity == previous.identity) {
+                session = null
+                ringSnapshot = null to epoch
+            }
+            if (lastSession?.identity == previous.identity) {
+                lastSession = null
+            }
+            return true
+        }
+        return false
+    }
+
     private fun commitSession(next: HostedSession) {
-        val previous = lastSession
         val cleanNext = next.copy(
             reauthRequired = false,
             pendingRevocationEndpoint = null,
@@ -1559,27 +1634,6 @@ class KeyringLifecycle(
         lastSession = cleanNext
         ringSnapshot = cleanNext to epoch
         applied = Severity.NONE
-        // Spec §4: re-auth as a different account is a journaled, verified Tier 1 wipe of the old one's stores.
-        if (previous != null && !sameAccount(previous, cleanNext)) {
-            val journaled = runCatching { app.recordWipeCommitted(previous) }.getOrDefault(false)
-            val fallbackMarked = if (!journaled) {
-                runCatching { app.markWipePersistPending(previous) }.getOrDefault(false)
-            } else {
-                false
-            }
-            val wiped = runCatching { app.wipeLocalStoresVerified(previous) }.getOrDefault(false)
-            if (wiped) {
-                val journalCleared = !journaled || previous.sessionId.isBlank() ||
-                    runCatching { app.removeWipeJournalEntry(previous.sessionId) }.getOrDefault(false)
-                val fallbackCleared = !fallbackMarked || previous.sessionId.isBlank() ||
-                    runCatching { app.clearWipePersistPending(previous.sessionId) }.getOrDefault(false)
-                if (!journalCleared || !fallbackCleared) {
-                    app.publishStorageError(previous, STORAGE_ERROR_REASON)
-                }
-            } else {
-                app.publishStorageError(previous, STORAGE_ERROR_REASON)
-            }
-        }
     }
 
     private fun goReady(restored: Int) {
@@ -1796,6 +1850,11 @@ class KeyringLifecycle(
         KeyringOriginPolicy.normalizeOrigin(a.origin) == KeyringOriginPolicy.normalizeOrigin(b.origin) &&
             a.profile.id == b.profile.id &&
             a.account?.let { x -> b.account?.let { y -> x.issuer == y.issuer && x.orgId == y.orgId } } != false
+
+    private fun sameStorageNamespace(a: HostedSession, b: HostedSession): Boolean =
+        KeyringOriginPolicy.normalizeOrigin(a.origin) == KeyringOriginPolicy.normalizeOrigin(b.origin) &&
+            a.profile.id == b.profile.id &&
+            a.storageNamespace == b.storageNamespace
 
     private fun KeyringUiState.inProgress(): Boolean = this == KeyringUiState.Starting ||
         this == KeyringUiState.Exchanging ||

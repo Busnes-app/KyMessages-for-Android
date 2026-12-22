@@ -512,4 +512,55 @@ class AndroidChatStorageDurabilityTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun recoversLegacyAtomicFileMetaBackupAndRetainsDmPins() {
+        val dir = Files.createTempDirectory("kymessages-chat-bak-recover-").toFile()
+        try {
+            val seed = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val snap = seed.load()
+            snap.rooms["dm-1"] = RoomSummary("dm-1", "dm", "Bob", "", true, 5L, 5L, 0, false)
+            snap.dmPeerByRoom["dm-1"] = "u-bob"
+            seed.save(snap)
+
+            val accountDir = File(dir, AndroidChatStorage.dirName(origin, userId))
+            val metaFile = File(accountDir, "meta.sealed")
+            val bakFile = File(accountDir, "meta.sealed.bak")
+            assertTrue(metaFile.renameTo(bakFile))
+            assertFalse(metaFile.exists())
+            assertTrue(bakFile.exists())
+
+            // 1. If recovering meta.sealed.bak fails, load() throws instead of returning empty cache.
+            val failingMove = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+                moveFile = { _, _ -> throw IOException("move refused") },
+            )
+            assertThrows(ChatCacheUnreadableException::class.java) { failingMove.load() }
+            assertTrue("backup remains intact on failed recovery", bakFile.exists())
+
+            // 2. Normal load recovers meta.sealed.bak and retains the DM peer pin.
+            val recovered = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            ).load()
+            assertEquals("u-bob", recovered.dmPeerByRoom["dm-1"])
+            assertTrue(metaFile.exists())
+            assertFalse(bakFile.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

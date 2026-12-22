@@ -788,7 +788,12 @@ class KyMessagesApp : Application() {
         } else {
             true
         }
-        val storesOk = wipeAccountStoresVerified(entry.origin, entry.userId, entry.storageNamespace)
+        val storesOk = wipeAccountStoresVerified(
+            origin = entry.origin,
+            userId = entry.userId,
+            storageNamespace = entry.storageNamespace,
+            hostedKeyring = entry.hostedKeyring,
+        )
         return vaultOk && storesOk
     }
 
@@ -803,13 +808,23 @@ class KyMessagesApp : Application() {
             )
         }
 
-    private fun wipeAccountStoresVerified(origin: String, userId: String, storageNamespace: String): Boolean {
-        val locks = storeLocksFor(origin, userId, storageNamespace)
-        return locks.withCryptoThenCache {
-            val cryptoOk = AndroidCryptoStorage.wipeVerified(this, origin, userId, storageNamespace)
-            val chatOk = AndroidChatStorage.wipeVerified(this, origin, userId, storageNamespace)
-            cryptoOk && chatOk
+    private fun wipeAccountStoresVerified(
+        origin: String,
+        userId: String,
+        storageNamespace: String,
+        hostedKeyring: Boolean = false,
+    ): Boolean {
+        var allOk = true
+        for (ns in WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring)) {
+            val locks = storeLocksFor(origin, userId, ns)
+            val nsOk = locks.withCryptoThenCache {
+                val cryptoOk = AndroidCryptoStorage.wipeVerified(this, origin, userId, ns)
+                val chatOk = AndroidChatStorage.wipeVerified(this, origin, userId, ns)
+                cryptoOk && chatOk
+            }
+            if (!nsOk) allOk = false
         }
+        return allOk
     }
 
     private fun inspectStoredSessionForJournal(): StoredSessionCheck =
@@ -1049,6 +1064,7 @@ class KyMessagesApp : Application() {
                 }
             },
             stagingEnabled = BuildConfig.IS_STAGING,
+            autoStart = false,
         )
         signInController = SignInController(
             authApi = authApi,
@@ -1188,6 +1204,9 @@ class KyMessagesApp : Application() {
             destroySessionKey = { sessionStore.destroySessionKey() },
             inspectStoredSession = ::inspectStoredSessionForJournal,
         )
+        // Start the keyring actor only after both `keyring` and `signInController` are assigned so
+        // `Event.Init` (e.g., resuming a restored SIGNING_OUT session) never hits uninitialized fields.
+        keyring.start()
         if (restored?.hostedKeyring == true) keyring.refreshProfile()
     }
 
@@ -1476,7 +1495,12 @@ class KyMessagesApp : Application() {
                 // Out-of-date wipe for a namespace now owned by a newer live session: never delete stores.
                 return true
             }
-            val verified = wipeAccountStoresVerified(session.origin, session.profile.id, session.storageNamespace)
+            val verified = wipeAccountStoresVerified(
+                origin = session.origin,
+                userId = session.profile.id,
+                storageNamespace = session.storageNamespace,
+                hostedKeyring = true,
+            )
             if (!verified) {
                 sessionOwner.publishStorageError(
                     reason = "Could not verify local data cleanup. Unlock your device and tap Retry.",

@@ -357,6 +357,21 @@ class AndroidChatStorage internal constructor(
         "org.kysecurity.messages/chat-room/v2/$aadScope/$roomId".toByteArray(StandardCharsets.UTF_8)
 
     private fun readSealedResult(file: File, aad: ByteArray): SealedRead {
+        val backupFile = File("${file.path}.bak")
+        if (!file.exists() && backupFile.exists()) {
+            // Recover an interrupted legacy AtomicFile write (<name>.bak with no base file)
+            // before treating the file as absent.
+            val recovered = runCatching {
+                moveFile(backupFile, file)
+                file.exists()
+            }.getOrDefault(false)
+            if (!recovered) {
+                return SealedRead.Unreadable(
+                    IOException("Could not recover legacy backup ${backupFile.name}."),
+                    permanentKeyLoss = false,
+                )
+            }
+        }
         if (!file.exists()) return SealedRead.Absent
         val sealed = try {
             Files.readAllBytes(file.toPath())

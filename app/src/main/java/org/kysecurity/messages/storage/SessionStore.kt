@@ -108,7 +108,7 @@ class SessionStore(
     fun peekResult(): SessionLoadResult = peekInternal().first
 
     private fun peekInternal(): Pair<SessionLoadResult, Boolean> {
-        if (!file.exists()) return SessionLoadResult.Empty to false
+        if (!file.exists() && !File("${file.path}.bak").exists()) return SessionLoadResult.Empty to false
         return try {
             val sealed = AtomicFile(file).readFully()
             val raw = openBytes(sealed, AAD)

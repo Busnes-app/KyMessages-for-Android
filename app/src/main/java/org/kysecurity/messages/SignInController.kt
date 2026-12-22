@@ -182,6 +182,7 @@ class SignInController(
     private var ordinaryConfirmAttempt = 0
     private var ordinarySignOutAttempt = 0
     private val settledServerLogoutSessions = HashSet<String>()
+    private var pendingFailedSignOutSeal: StoredAccount? = null
 
     internal var beforeOrdinarySessionSaveLockForTest: (() -> Unit)? = null
 
@@ -314,6 +315,11 @@ class SignInController(
     /** Retries an unfinished `SIGNING_OUT` transition (e.g., on Retry button, app resume, or unlock). */
     fun retryPendingSignOut() {
         val snap = sessionOwner.snapshot.value
+        val failedSeal = synchronized(stateLock) { pendingFailedSignOutSeal }
+        if (snap.access == AccessState.STORAGE_ERROR && failedSeal != null) {
+            launchOrdinarySignOutSealRetry(failedSeal, delayMs = 0L, resetAttempt = true)
+            return
+        }
         val acct = snap.account ?: return
         if (snap.access != AccessState.SIGNING_OUT && acct.sessionState != SavedSessionState.SIGNING_OUT) return
         if (acct.hostedKeyring) {
@@ -1329,25 +1335,29 @@ class SignInController(
             return
         }
         val signingOutAcct = enterOrdinarySigningOut(previous) ?: return
+        proceedOrdinarySignOutAfterSeal(signingOutAcct)
+    }
+
+    private fun proceedOrdinarySignOutAfterSeal(signingOutAcct: StoredAccount) {
         val enqueuer = enqueueServerLogout
-        val alreadySettled = synchronized(stateLock) { previous.sessionId in settledServerLogoutSessions }
+        val alreadySettled = synchronized(stateLock) { signingOutAcct.sessionId in settledServerLogoutSessions }
         val serverSettledNow = when {
-            previous.sessionToken.isEmpty() -> true
+            signingOutAcct.sessionToken.isEmpty() -> true
             alreadySettled -> true
             enqueuer == null -> {
                 scope.launch(ioDispatcher) {
-                    val ended = runCatching { authApi.logout(previous.origin, previous.sessionToken, previous.pin) }.getOrDefault(false)
+                    val ended = runCatching { authApi.logout(signingOutAcct.origin, signingOutAcct.sessionToken, signingOutAcct.pin) }.getOrDefault(false)
                     if (!ended) {
                         // No durable queue configured (unit test fallback).
                     }
                 }
                 true
             }
-            else -> enqueuer(previous.origin, previous.pin, previous.sessionToken)
+            else -> enqueuer(signingOutAcct.origin, signingOutAcct.pin, signingOutAcct.sessionToken)
         }
         if (serverSettledNow) {
-            synchronized(stateLock) { settledServerLogoutSessions.add(previous.sessionId) }
-            if (tryCompleteOrdinarySignOutLocalRemoval(previous.sessionId)) {
+            synchronized(stateLock) { settledServerLogoutSessions.add(signingOutAcct.sessionId) }
+            if (tryCompleteOrdinarySignOutLocalRemoval(signingOutAcct.sessionId)) {
                 return
             }
             // Session file could not be deleted yet: stay in SIGNING_OUT and retry deletion.
@@ -1363,10 +1373,15 @@ class SignInController(
 
     /**
      * Atomically transitions an ordinary session into the one-way [AccessState.SIGNING_OUT] state,
-     * persisting `sessionState = "signing_out"` before publishing (with a tiny fallback marker if
-     * disk is full), and tears down all active runtime surfaces outside locks.
+     * persisting `sessionState = "signing_out"` before publishing (with a tiny fallback marker or
+     * Keystore key destruction if disk is full), and tears down all active runtime surfaces outside locks.
+     *
+     * If every durable seal operation fails ([SealOutcome.Failed]), stops before queueing server
+     * logout or removing the file, publishes [AccessState.STORAGE_ERROR] with a visible error, and
+     * retries the durable seal with backoff before continuing.
      */
     private fun enterOrdinarySigningOut(account: StoredAccount): StoredAccount? {
+        var sealFailed = false
         val signingOutAcct = synchronized(sessionPersistenceLock) {
             val snap = sessionOwner.snapshot.value
             val live = snap.account ?: return null
@@ -1382,21 +1397,94 @@ class SignInController(
                 persistFallbackMarker = { markSigningOutPersistPending(updated.sessionId) },
                 destroySessionKey = destroySessionKey,
             )
-            val saved = sealOutcome is SealOutcome.SealedPrimary && !sealOutcome.fallbackMarkerLeft
-            val published = sessionOwner.publishSigningOut(
-                sessionId = updated.sessionId,
-                updatedAccount = updated,
-                signingOutPersistPending = !saved,
-            ) ?: return null
             if (sealOutcome is SealOutcome.Failed) {
+                sealFailed = true
+                synchronized(stateLock) { pendingFailedSignOutSeal = updated }
+                sessionOwner.publishStorageError(
+                    reason = SIGN_OUT_PENDING_REASON,
+                    sealedAccount = AccountNamespaceKey.of(updated),
+                    onlyIfSessionMatches = updated.sessionId,
+                )
                 _error.value = SIGN_OUT_PENDING_REASON
+                _account.value = null
+                updated
+            } else {
+                synchronized(stateLock) {
+                    if (pendingFailedSignOutSeal?.sessionId == updated.sessionId) {
+                        pendingFailedSignOutSeal = null
+                    }
+                }
+                val saved = sealOutcome is SealOutcome.SealedPrimary && !sealOutcome.fallbackMarkerLeft
+                val published = sessionOwner.publishSigningOut(
+                    sessionId = updated.sessionId,
+                    updatedAccount = updated,
+                    signingOutPersistPending = !saved,
+                ) ?: return null
+                _account.value = published.account
+                published.account ?: updated
             }
-            _account.value = published.account
-            published.account ?: updated
         }
         onBeforeAccountChange(account, null)
         onOrdinaryPaused(signingOutAcct)
+        if (sealFailed) {
+            val delayMs = nextSignOutRetryDelayMs(resetAttempt = true)
+            launchOrdinarySignOutSealRetry(signingOutAcct, delayMs = delayMs, resetAttempt = false)
+            return null
+        }
         return signingOutAcct
+    }
+
+    private fun launchOrdinarySignOutSealRetry(
+        account: StoredAccount,
+        delayMs: Long,
+        resetAttempt: Boolean,
+    ) {
+        synchronized(stateLock) {
+            ordinarySignOutJob?.cancel()
+            if (resetAttempt) ordinarySignOutAttempt = 0
+            ordinarySignOutJob = scope.launch(ioDispatcher) {
+                if (delayMs > 0L) delay(delayMs)
+                val sealedNow = synchronized(sessionPersistenceLock) {
+                    val pending = synchronized(stateLock) { pendingFailedSignOutSeal }
+                    val snap = sessionOwner.snapshot.value
+                    if (pending?.sessionId != account.sessionId || snap.access != AccessState.STORAGE_ERROR) {
+                        return@synchronized null
+                    }
+                    val sealOutcome = SessionSeal.sealBeforeChange(
+                        intent = SealIntent.SIGNING_OUT,
+                        persistPrimary = { saveSessionChecked(pending) },
+                        clearFallbackMarker = { clearSigningOutPersistPending(pending.sessionId) },
+                        persistFallbackMarker = { markSigningOutPersistPending(pending.sessionId) },
+                        destroySessionKey = destroySessionKey,
+                    )
+                    if (sealOutcome is SealOutcome.Failed) {
+                        _error.value = SIGN_OUT_PENDING_REASON
+                        return@synchronized false
+                    }
+                    synchronized(stateLock) {
+                        if (pendingFailedSignOutSeal?.sessionId == pending.sessionId) {
+                            pendingFailedSignOutSeal = null
+                        }
+                    }
+                    val saved = sealOutcome is SealOutcome.SealedPrimary && !sealOutcome.fallbackMarkerLeft
+                    val published = sessionOwner.publishSession(
+                        account = pending,
+                        access = AccessState.SIGNING_OUT,
+                        signingOutPersistPending = !saved,
+                    )
+                    _account.value = published.account
+                    true
+                }
+                when (sealedNow) {
+                    true -> proceedOrdinarySignOutAfterSeal(account)
+                    false -> {
+                        val nextDelay = nextSignOutRetryDelayMs(resetAttempt = false)
+                        launchOrdinarySignOutSealRetry(account, delayMs = nextDelay, resetAttempt = false)
+                    }
+                    null -> Unit
+                }
+            }
+        }
     }
 
     private fun tryCompleteOrdinarySignOutLocalRemoval(sessionId: String): Boolean =

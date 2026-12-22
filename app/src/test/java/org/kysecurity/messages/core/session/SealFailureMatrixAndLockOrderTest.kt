@@ -2669,4 +2669,224 @@ class SealFailureMatrixAndLockOrderTest {
             testScope.cancel()
         }
     }
+
+    @Test
+    fun coldStartRestoredSigningOutDefersInitUntilHostFieldsAssigned() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            lateinit var lc: KeyringLifecycle
+            lateinit var hostController: String
+            var persistCalls = 0
+            val app = object : FakeApp() {
+                override fun persistSessionChecked(session: HostedSession): Boolean {
+                    persistCalls++
+                    // Mirror KyMessagesApp.hostedPort reading both lateinit fields.
+                    check(hostController.isNotEmpty() && lc.state.value.toString().isNotEmpty())
+                    return super.persistSessionChecked(session)
+                }
+            }
+            val vault = FakeVault().apply { seed() }
+            val signingOut = Fx.session("tok-cold-signout").copy(
+                sessionId = "sid-cold-signout",
+                sessionState = SavedSessionState.SIGNING_OUT,
+                reauthRequired = true,
+            )
+            lc = KeyringLifecycle(
+                server = FakeServer(),
+                vault = vault,
+                app = app,
+                restored = signingOut,
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+                autoStart = false,
+            )
+            advanceUntilIdle()
+            assertEquals("Init must not run before start()", 0, persistCalls)
+
+            hostController = "assigned"
+            lc.start()
+            advanceUntilIdle()
+            assertTrue("persistSessionChecked ran safely after assignment", persistCalls >= 1)
+            assertEquals(KeyringUiState.Idle, lc.state.value)
+            assertFalse(vault.hasCachedSubkey())
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun hostedWipeNamespacesIncludePreSwitchOrdinaryNamespace() {
+        assertEquals(listOf("hosted", ""), WipeJournalExecutor.namespacesToWipeFor("hosted", hostedKeyring = true))
+        assertEquals(listOf(""), WipeJournalExecutor.namespacesToWipeFor("", hostedKeyring = true))
+        assertEquals(listOf(""), WipeJournalExecutor.namespacesToWipeFor("", hostedKeyring = false))
+    }
+
+    @Test
+    fun ordinarySignOutStopsOnFailedSealAndRetriesBeforeQueueingOrRemoving() = runTest {
+        val dir = File(tempDir, "ord-signout-seal-failed").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val acct = ordinaryAccount("sid-seal-fail").copy(keyringClassified = true)
+            assertTrue(env.sessionStore.saveChecked(acct))
+
+            var destroyKeyOk = false
+            var enqueueCalls = 0
+            env.failSessionSave = true
+            env.failSignOutMarker = true
+            env.failSessionDelete = true
+
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { acct },
+                saveSession = { if (!env.saveSessionChecked(it)) throw java.io.IOException("disk full") },
+                saveSessionChecked = env::saveSessionChecked,
+                clearSession = { env.sessionStore.clear() },
+                clearSessionIfMatches = env::clearSessionIfMatches,
+                enqueueServerLogout = { _, _, _ -> enqueueCalls++; true },
+                markSigningOutPersistPending = env::markSignOut,
+                clearSigningOutPersistPending = env::clearSignOut,
+                destroySessionKey = { if (destroyKeyOk) env.destroySessionKey() else false },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = testScope,
+                sessionOwner = owner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            owner.publishSession(acct, AccessState.ACTIVE)
+
+            // 1. All three seal operations + deletion fail: stays in STORAGE_ERROR, error visible, logout NOT queued!
+            controller.signOut()
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+            assertEquals(SignInController.SIGN_OUT_PENDING_REASON, controller.error.value)
+            assertEquals("must NOT queue server logout before durable seal succeeds", 0, enqueueCalls)
+
+            // 2. Retry while seal still fails -> remains in STORAGE_ERROR with logout still unqueued.
+            controller.retryPendingSignOut()
+            testScheduler.runCurrent()
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+            assertEquals(0, enqueueCalls)
+
+            // 3. Once a durable seal (key destruction or marker) succeeds while deletion STILL fails:
+            //    sign-out advances to SIGNING_OUT, queues logout, and a restart CANNOT reopen active!
+            destroyKeyOk = true
+            controller.retryPendingSignOut()
+            testScheduler.runCurrent()
+            assertEquals(AccessState.SIGNING_OUT, owner.snapshot.value.access)
+            assertEquals(1, enqueueCalls)
+
+            val restart = env.restartOffline(AccountSessionOwner(), allowCleanupOnRestart = false)
+            assertTrue(
+                "restarted session must be unreadable/sealed and never reopen as active, got $restart",
+                restart is StartupAccountLoadResult.SessionUnreadable,
+            )
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun hostedAccountSwitchWithSameOriginAndUserDifferentIssuerWipesOldStoresBeforePersistingNewSession() = runTest {
+        val dir = File(tempDir, "hosted-switch-diff-issuer").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val oldSession = Fx.session("tok-issuer-a").copy(
+                sessionId = "sid-issuer-a",
+                storageNamespace = "hosted",
+                account = org.kysecurity.messages.core.keyring.lifecycle.KeyringAccount(
+                    issuer = "https://id-old.example.test",
+                    orgId = "org-old",
+                    subject = "sub-old",
+                    clientId = Fx.CLIENT,
+                ),
+            )
+            assertTrue(env.sessionStore.saveChecked(oldSession.toStoredAccount()))
+
+            val events = mutableListOf<String>()
+            var oldStoresPresent = true
+            val app = object : FakeApp() {
+                override fun persistSession(session: HostedSession) {
+                    events += "persist:${session.sessionId}"
+                    assertTrue(env.sessionStore.saveChecked(session.toStoredAccount()))
+                    super.persistSession(session)
+                }
+
+                override fun clearSessionIfMatches(sessionId: String): Boolean {
+                    events += "clear:$sessionId"
+                    return env.sessionStore.clearIfSessionMatches(sessionId)
+                }
+
+                override fun wipeLocalStoresVerified(session: HostedSession): Boolean {
+                    val peeked = env.sessionStore.peekResult()
+                    val storedSid = (peeked as? SessionLoadResult.Loaded)?.account?.sessionId
+                    events += "wipe:${session.sessionId}:stored=$storedSid"
+                    // Mirror KyMessagesApp.hostedPort: refuses to wipe if a newer sessionId is already stored!
+                    if (storedSid != null && storedSid != session.sessionId) {
+                        return true
+                    }
+                    oldStoresPresent = false
+                    return super.wipeLocalStoresVerified(session)
+                }
+
+                override fun recordWipeCommitted(session: HostedSession): Boolean {
+                    val entry = WipeJournalEntry(
+                        sessionId = session.sessionId,
+                        origin = session.origin,
+                        userId = session.profile.id,
+                        storageNamespace = session.storageNamespace,
+                        hostedKeyring = true,
+                        stage = WipeStage.INTENDED,
+                        reason = "hosted_switch",
+                        createdAtMs = 1L,
+                        confirmed = true,
+                    )
+                    return env.journal.recordIntended(entry) && env.journal.promoteToCommitted(session.sessionId)
+                }
+
+                override fun removeWipeJournalEntry(sessionId: String): Boolean = env.journal.removeEntry(sessionId)
+            }
+            val server = FakeServer()
+            val vault = FakeVault().apply { seed() }
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = app,
+                restored = oldSession,
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+            )
+
+            // Sign in with SAME origin and SAME chat userId ("chat-u1") but DIFFERENT issuer (Fx.ISSUER).
+            val req = SignInRequest(
+                origin = Fx.ORIGIN,
+                advert = Fx.advert,
+                preflight = AppLinkPreflightResult.Verified,
+                browsers = BrowserSelection.Direct(Fx.chrome),
+                launcher = { _, _ -> true },
+            )
+            assertTrue(lc.beginSignIn(req))
+            advanceUntilIdle()
+            assertTrue(lc.deliverCallback(server.callback()).await())
+            advanceUntilIdle()
+
+            assertTrue("expected Ready for new issuer account, got ${lc.state.value}", lc.state.value is KeyringUiState.Ready)
+            assertFalse("old issuer's stores MUST be deleted before new session becomes Ready", oldStoresPresent)
+            assertTrue("journal cleaned up after verified wipe", env.journal.committedEntries().isEmpty())
+            val wipeIdx = events.indexOfFirst { it.startsWith("wipe:sid-issuer-a:") }
+            val persistIdx = events.indexOfFirst { it.startsWith("persist:") }
+            assertTrue("old wipe must happen BEFORE persisting replacement session; events=$events", wipeIdx in 0 until persistIdx)
+        } finally {
+            testScope.cancel()
+        }
+    }
 }

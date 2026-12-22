@@ -276,6 +276,21 @@ object WipeJournalExecutor {
     }
 
     /**
+     * Returns all local store namespaces to wipe for an account.
+     *
+     * A server flip from ordinary (`""`) to hosted (`"hosted"`) keeps the pre-switch ordinary
+     * stores locked on disk without deleting them during the flip. When the hosted account later
+     * signs out for good or is confirmed revoked, both `"hosted"` and any sealed pre-switch `""`
+     * stores for that `(origin, userId)` are wiped together so no old data remains on the device.
+     */
+    fun namespacesToWipeFor(storageNamespace: String, hostedKeyring: Boolean): List<String> =
+        if (hostedKeyring && storageNamespace.isNotBlank()) {
+            listOf(storageNamespace, "")
+        } else {
+            listOf(storageNamespace)
+        }
+
+    /**
      * Returns `true` iff wiping [entry] may clear the shared hosted subkey vault without
      * destroying another live hosted account's cached subkey.
      */
