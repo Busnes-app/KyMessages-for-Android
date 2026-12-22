@@ -2889,4 +2889,35 @@ class SealFailureMatrixAndLockOrderTest {
             testScope.cancel()
         }
     }
+
+    @Test
+    fun sessionStorePrefersNewerValidBaseOverBackupAndRecoversBackupOverDamagedBase() {
+        val dir = File(tempDir, "session-bak-order").apply { mkdirs() }
+        val file = File(dir, SessionStore.FILENAME)
+        val bakFile = File("${file.path}.bak")
+        val store = SessionStore(
+            file = file,
+            sealBytes = { p, _ -> p },
+            openBytes = { s, _ -> s },
+        )
+
+        val older = ordinaryAccount("sid-older")
+        val newer = ordinaryAccount("sid-newer")
+        assertTrue(store.saveChecked(older))
+        val olderBytes = file.readBytes()
+
+        // 1. Damaged base + valid .bak -> .bak wins.
+        bakFile.writeBytes(olderBytes)
+        file.writeBytes("""{"authMode":"PASS""".toByteArray(StandardCharsets.UTF_8))
+        val recovered = store.peekResult() as SessionLoadResult.Loaded
+        assertEquals("sid-older", recovered.account.sessionId)
+        assertFalse(bakFile.exists())
+
+        // 2. Newer valid base + leftover older .bak -> newer valid base wins (no rollback).
+        assertTrue(store.saveChecked(newer))
+        bakFile.writeBytes(olderBytes)
+        val current = store.peekResult() as SessionLoadResult.Loaded
+        assertEquals("sid-newer", current.account.sessionId)
+        assertFalse(bakFile.exists())
+    }
 }

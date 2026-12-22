@@ -107,77 +107,113 @@ class SessionStore(
     @Synchronized
     fun peekResult(): SessionLoadResult = peekInternal().first
 
+    /**
+     * Reads the sealed session file with base-first + `.bak` fallback ordering.
+     *
+     * `androidx.core:core` (>= 1.5) `AtomicFile` writes `<name>.new` and renames it over `<name>`,
+     * never creating `.bak`, while its own `openRead()` would blindly rename any leftover `.bak`
+     * over a newer valid base file. Trying `<name>` first keeps a newer valid session intact and
+     * still recovers a valid `.bak` when `<name>` is absent or damaged.
+     */
     private fun peekInternal(): Pair<SessionLoadResult, Boolean> {
-        if (!file.exists() && !File("${file.path}.bak").exists()) return SessionLoadResult.Empty to false
-        return try {
-            val sealed = AtomicFile(file).readFully()
-            val raw = openBytes(sealed, AAD)
-            val json = try {
-                JSONObject(String(raw, StandardCharsets.UTF_8))
-            } finally {
-                raw.fill(0)
+        val backupFile = File("${file.path}.bak")
+        if (!file.exists() && !backupFile.exists()) return SessionLoadResult.Empty to false
+        if (file.exists()) {
+            val primary = parseSealedFile(file)
+            if (primary != null) {
+                if (backupFile.exists()) backupFile.delete()
+                return primary
             }
-            val mode = AuthMode.valueOf(json.getString("authMode"))
-            if (mode == AuthMode.DEMO) return SessionLoadResult.Empty to false
-            val sessionId = json.optString("sessionId", "").trim()
-            val hasExplicitServerMode = json.has("serverMode")
-            val explicitServerMode = json.optString("serverMode", "").trim().lowercase()
-            val hostedKeyring = when (explicitServerMode) {
-                SERVER_MODE_HOSTED -> true
-                SERVER_MODE_ORDINARY, SERVER_MODE_UNKNOWN -> false
-                else -> json.optBoolean("hostedKeyring", false)
-            }
-            val keyringClassified = when (explicitServerMode) {
-                SERVER_MODE_ORDINARY -> true
-                SERVER_MODE_UNKNOWN, SERVER_MODE_HOSTED -> false
-                else -> json.optBoolean("keyringClassified", false)
-            }
-            val isLegacyPreUpdateFile = !hasExplicitServerMode && sessionId.isBlank()
-            val rawReauth = json.optBoolean("reauthRequired", false)
-            val rawPendingRevocation = json.optString("pendingRevocationEndpoint", "").ifBlank { null }
-            val parsedSessionState = if (json.has("sessionState")) {
-                val rawState = json.optString("sessionState", "").trim()
-                SavedSessionState.fromWireValue(rawState)
-                    ?: throw IllegalArgumentException("Unknown saved sessionState: $rawState")
-            } else if (rawReauth || rawPendingRevocation != null) {
-                SavedSessionState.PAUSED
-            } else {
-                SavedSessionState.ACTIVE
-            }
-            val effectiveReauth = parsedSessionState != SavedSessionState.ACTIVE
-            SessionLoadResult.Loaded(
-                account = StoredAccount(
-                    origin = json.getString("origin"),
-                    pin = json.optString("pin", "").ifBlank { null },
-                    authMode = mode,
-                    userId = json.optString("userId", ""),
-                    username = json.optString("username", ""),
-                    displayName = json.optString("displayName", ""),
-                    role = json.optString("role", "user"),
-                    orgId = json.optString("orgId", ""),
-                    sessionToken = json.optString("sessionToken", ""),
-                    deviceName = json.optString("deviceName", "Android"),
-                    hostedKeyring = hostedKeyring,
-                    keyringUnverifiedBuild = json.optBoolean("keyringUnverifiedBuild", false),
-                    keyringIssuer = json.optString("keyringIssuer", ""),
-                    keyringOrgId = json.optString("keyringOrgId", ""),
-                    keyringSubject = json.optString("keyringSubject", ""),
-                    keyringClientId = json.optString("keyringClientId", ""),
-                    keyringState = json.optString("keyringState", ""),
-                    keyringClassified = keyringClassified,
-                    reauthRequired = effectiveReauth,
-                    pendingRevocationEndpoint = rawPendingRevocation,
-                    sessionId = sessionId,
-                    storageNamespace = json.optString("storageNamespace", "").trim(),
-                    sessionState = parsedSessionState,
-                    pauseReason = json.optString("pauseReason", "").ifBlank { null },
-                ),
-                migrated = false,
-                persisted = true,
-            ) to isLegacyPreUpdateFile
-        } catch (t: Throwable) {
-            SessionLoadResult.Unreadable(file, t) to false
         }
+        if (backupFile.exists()) {
+            val backup = parseSealedFile(backupFile)
+            if (backup != null) {
+                if (runCatching {
+                        org.kysecurity.messages.core.session.AtomicFileOps.moveReplacing(backupFile, file)
+                        file.exists()
+                    }.getOrDefault(false)
+                ) {
+                    return backup
+                }
+            }
+        }
+        val target = if (file.exists()) file else backupFile
+        return try {
+            parseSealedFileOrThrow(target)
+        } catch (t: Throwable) {
+            SessionLoadResult.Unreadable(target, t) to false
+        }
+    }
+
+    private fun parseSealedFile(target: File): Pair<SessionLoadResult, Boolean>? =
+        runCatching { parseSealedFileOrThrow(target) }.getOrNull()
+
+    private fun parseSealedFileOrThrow(target: File): Pair<SessionLoadResult, Boolean> {
+        val sealed = target.readBytes()
+        val raw = openBytes(sealed, AAD)
+        val json = try {
+            JSONObject(String(raw, StandardCharsets.UTF_8))
+        } finally {
+            raw.fill(0)
+        }
+        val mode = AuthMode.valueOf(json.getString("authMode"))
+        if (mode == AuthMode.DEMO) return SessionLoadResult.Empty to false
+        val sessionId = json.optString("sessionId", "").trim()
+        val hasExplicitServerMode = json.has("serverMode")
+        val explicitServerMode = json.optString("serverMode", "").trim().lowercase()
+        val hostedKeyring = when (explicitServerMode) {
+            SERVER_MODE_HOSTED -> true
+            SERVER_MODE_ORDINARY, SERVER_MODE_UNKNOWN -> false
+            else -> json.optBoolean("hostedKeyring", false)
+        }
+        val keyringClassified = when (explicitServerMode) {
+            SERVER_MODE_ORDINARY -> true
+            SERVER_MODE_UNKNOWN, SERVER_MODE_HOSTED -> false
+            else -> json.optBoolean("keyringClassified", false)
+        }
+        val isLegacyPreUpdateFile = !hasExplicitServerMode && sessionId.isBlank()
+        val rawReauth = json.optBoolean("reauthRequired", false)
+        val rawPendingRevocation = json.optString("pendingRevocationEndpoint", "").ifBlank { null }
+        val parsedSessionState = if (json.has("sessionState")) {
+            val rawState = json.optString("sessionState", "").trim()
+            SavedSessionState.fromWireValue(rawState)
+                ?: throw IllegalArgumentException("Unknown saved sessionState: $rawState")
+        } else if (rawReauth || rawPendingRevocation != null) {
+            SavedSessionState.PAUSED
+        } else {
+            SavedSessionState.ACTIVE
+        }
+        val effectiveReauth = parsedSessionState != SavedSessionState.ACTIVE
+        return SessionLoadResult.Loaded(
+            account = StoredAccount(
+                origin = json.getString("origin"),
+                pin = json.optString("pin", "").ifBlank { null },
+                authMode = mode,
+                userId = json.optString("userId", ""),
+                username = json.optString("username", ""),
+                displayName = json.optString("displayName", ""),
+                role = json.optString("role", "user"),
+                orgId = json.optString("orgId", ""),
+                sessionToken = json.optString("sessionToken", ""),
+                deviceName = json.optString("deviceName", "Android"),
+                hostedKeyring = hostedKeyring,
+                keyringUnverifiedBuild = json.optBoolean("keyringUnverifiedBuild", false),
+                keyringIssuer = json.optString("keyringIssuer", ""),
+                keyringOrgId = json.optString("keyringOrgId", ""),
+                keyringSubject = json.optString("keyringSubject", ""),
+                keyringClientId = json.optString("keyringClientId", ""),
+                keyringState = json.optString("keyringState", ""),
+                keyringClassified = keyringClassified,
+                reauthRequired = effectiveReauth,
+                pendingRevocationEndpoint = rawPendingRevocation,
+                sessionId = sessionId,
+                storageNamespace = json.optString("storageNamespace", "").trim(),
+                sessionState = parsedSessionState,
+                pauseReason = json.optString("pauseReason", "").ifBlank { null },
+            ),
+            migrated = false,
+            persisted = true,
+        ) to isLegacyPreUpdateFile
     }
 
     /**

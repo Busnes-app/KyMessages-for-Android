@@ -100,7 +100,11 @@ class AndroidChatStorage internal constructor(
         unreadableRooms.clear()
         needsFullRoomMigration = false
 
-        when (val metaRead = readSealedResult(metaFile, metaAad)) {
+        when (
+            val metaRead = readSealedResult(metaFile, metaAad) {
+                runCatching { ChatSnapshot.fromMetadataJsonString(it) }.isSuccess
+            }
+        ) {
             is SealedRead.Present -> {
                 val (snap, roomIds) = try {
                     ChatSnapshot.fromMetadataJsonString(metaRead.json)
@@ -120,7 +124,11 @@ class AndroidChatStorage internal constructor(
                 var droppedRoom = false
                 for (roomId in roomIds) {
                     val file = roomFile(roomId)
-                    when (val roomRead = readSealedResult(file, roomAad(roomId))) {
+                    when (
+                        val roomRead = readSealedResult(file, roomAad(roomId)) {
+                            runCatching { ChatSnapshot.parseRoomMessages(roomId, it) }.isSuccess
+                        }
+                    ) {
                         is SealedRead.Present -> {
                             val parsed = runCatching { ChatSnapshot.parseRoomMessages(roomId, roomRead.json) }.getOrNull()
                             if (parsed != null) {
@@ -178,7 +186,11 @@ class AndroidChatStorage internal constructor(
             SealedRead.Absent -> Unit
         }
 
-        return when (val legacyRead = readSealedResult(legacyFile, legacyAad)) {
+        return when (
+            val legacyRead = readSealedResult(legacyFile, legacyAad) {
+                runCatching { ChatSnapshot.fromJsonString(it) }.isSuccess
+            }
+        ) {
             is SealedRead.Present -> {
                 try {
                     ChatSnapshot.fromJsonString(legacyRead.json).also {
@@ -227,7 +239,11 @@ class AndroidChatStorage internal constructor(
             return true
         }
         val file = roomFile(roomId)
-        return when (val roomRead = readSealedResult(file, roomAad(roomId))) {
+        return when (
+            val roomRead = readSealedResult(file, roomAad(roomId)) {
+                runCatching { ChatSnapshot.parseRoomMessages(roomId, it) }.isSuccess
+            }
+        ) {
             is SealedRead.Present -> {
                 val parsed = runCatching { ChatSnapshot.parseRoomMessages(roomId, roomRead.json) }.getOrNull()
                 if (parsed != null) {
@@ -356,22 +372,56 @@ class AndroidChatStorage internal constructor(
     private fun roomAad(roomId: String): ByteArray =
         "org.kysecurity.messages/chat-room/v2/$aadScope/$roomId".toByteArray(StandardCharsets.UTF_8)
 
-    private fun readSealedResult(file: File, aad: ByteArray): SealedRead {
+    /**
+     * Reads an authenticated sealed file, recovering any legacy `AtomicFile` `.bak` safely.
+     *
+     * Order rationale: `androidx.core:core` (>= 1.5, shipped on all KyMessages releases) writes to
+     * `<name>.new` and atomically renames `<name>.new` -> `<name>`, never creating `.bak` (it only
+     * migrates a pre-1.5 `.bak`). Trying `<name>` first ensures a newer, authenticated base file
+     * is never rolled back to an older `.bak`, while a missing or damaged/cut-off base file falls
+     * back to a valid `.bak` and promotes it atomically.
+     */
+    private fun readSealedResult(
+        file: File,
+        aad: ByteArray,
+        validate: (String) -> Boolean = { true },
+    ): SealedRead {
         val backupFile = File("${file.path}.bak")
-        if (!file.exists() && backupFile.exists()) {
-            // Recover an interrupted legacy AtomicFile write (<name>.bak with no base file)
-            // before treating the file as absent.
-            val recovered = runCatching {
-                moveFile(backupFile, file)
-                file.exists()
-            }.getOrDefault(false)
-            if (!recovered) {
-                return SealedRead.Unreadable(
-                    IOException("Could not recover legacy backup ${backupFile.name}."),
-                    permanentKeyLoss = false,
-                )
+        val primary = readSingleSealedFile(file, aad)
+        if (primary is SealedRead.Present && validate(primary.json)) {
+            if (backupFile.exists()) deleteFile(backupFile)
+            return primary
+        }
+        if (backupFile.exists()) {
+            val backup = readSingleSealedFile(backupFile, aad)
+            if (backup is SealedRead.Present && validate(backup.json)) {
+                val promoted = runCatching {
+                    moveFile(backupFile, file)
+                    file.exists()
+                }.getOrDefault(false)
+                if (!promoted) {
+                    return SealedRead.Unreadable(
+                        IOException("Could not recover legacy backup ${backupFile.name}."),
+                        permanentKeyLoss = false,
+                    )
+                }
+                return backup
+            }
+            if (primary is SealedRead.Absent) {
+                if (backup is SealedRead.Unreadable && backup.permanentKeyLoss) {
+                    // Promote backupFile to file so callers' setAsideUnreadable(file) operates on it.
+                    if (runCatching { moveFile(backupFile, file); file.exists() }.getOrDefault(false)) {
+                        return backup
+                    }
+                    return SealedRead.Unreadable(backup.cause, permanentKeyLoss = false)
+                }
+                return backup
             }
         }
+        return primary
+    }
+
+    private fun readSingleSealedFile(file: File, aad: ByteArray): SealedRead {
         if (!file.exists()) return SealedRead.Absent
         val sealed = try {
             Files.readAllBytes(file.toPath())

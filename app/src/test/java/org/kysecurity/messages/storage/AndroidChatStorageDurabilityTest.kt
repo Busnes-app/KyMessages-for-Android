@@ -563,4 +563,68 @@ class AndroidChatStorageDurabilityTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun backupWinsOverDamagedBaseFileWhileNewerValidBaseFileWinsOverOlderBackup() {
+        val dir = Files.createTempDirectory("kymessages-chat-bak-both-").toFile()
+        try {
+            val seed = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val older = seed.load()
+            older.rooms["dm-1"] = RoomSummary("dm-1", "dm", "Bob", "", true, 5L, 5L, 0, false)
+            older.dmPeerByRoom["dm-1"] = "u-bob"
+            seed.save(older)
+
+            val accountDir = File(dir, AndroidChatStorage.dirName(origin, userId))
+            val metaFile = File(accountDir, "meta.sealed")
+            val bakFile = File(accountDir, "meta.sealed.bak")
+            val olderBytes = metaFile.readBytes()
+
+            // Case A: valid meta.sealed.bak + cut-off/damaged meta.sealed -> .bak wins, pins kept!
+            bakFile.writeBytes(olderBytes)
+            metaFile.writeBytes("""{"v":2,"rooms":{""".toByteArray(StandardCharsets.UTF_8))
+            val fromDamaged = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            ).load()
+            assertEquals("valid .bak must recover pins over damaged base file", "u-bob", fromDamaged.dmPeerByRoom["dm-1"])
+            assertFalse(fromDamaged.dmPinsResetByKeyLoss)
+            assertFalse(bakFile.exists())
+
+            // Case B: newer valid meta.sealed + older leftover meta.sealed.bak -> newer valid base wins!
+            fromDamaged.rooms["dm-2"] = RoomSummary("dm-2", "dm", "Carol", "", true, 7L, 7L, 0, false)
+            fromDamaged.dmPeerByRoom["dm-2"] = "u-carol"
+            val saver = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            saver.load()
+            saver.save(fromDamaged)
+            bakFile.writeBytes(olderBytes)
+
+            val fromNewer = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            ).load()
+            assertEquals("newer valid base must keep u-bob", "u-bob", fromNewer.dmPeerByRoom["dm-1"])
+            assertEquals("newer valid base must NOT be rolled back to older .bak", "u-carol", fromNewer.dmPeerByRoom["dm-2"])
+            assertFalse("stale .bak cleaned up once newer base succeeds", bakFile.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
