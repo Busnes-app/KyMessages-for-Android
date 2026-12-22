@@ -67,6 +67,7 @@ import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
 import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.core.session.AccountNamespaceKey
 import org.kysecurity.messages.core.session.AccountSessionOwner
+import org.kysecurity.messages.core.session.StoredSessionCheck
 import org.kysecurity.messages.core.session.WipeDrainResult
 import org.kysecurity.messages.core.session.WipeJournal
 import org.kysecurity.messages.core.session.WipeJournalEntry
@@ -768,11 +769,22 @@ class KyMessagesApp : Application() {
         }
     }
 
+    private fun inspectStoredSessionForJournal(): StoredSessionCheck =
+        when (val peeked = sessionStore.peekResult()) {
+            SessionLoadResult.Empty -> StoredSessionCheck.Absent
+            is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+            is SessionLoadResult.Loaded -> StoredSessionCheck.Present(
+                sessionId = peeked.account.sessionId,
+                namespaceKey = AccountNamespaceKey.of(peeked.account),
+            )
+        }
+
     private fun loadStartupAccountAfterJournalDrain(): StoredAccount? {
         val drain = WipeJournalExecutor.drainOnStartup(
             journal = wipeJournal,
             clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
             wipeStoresVerified = ::wipeJournalEntryStoresVerified,
+            inspectStoredSession = ::inspectStoredSessionForJournal,
         )
         if (drain is WipeDrainResult.JournalUnreadable) {
             sessionOwner.publishStorageError(
@@ -848,6 +860,7 @@ class KyMessagesApp : Application() {
                 journal = wipeJournal,
                 clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
                 wipeStoresVerified = ::wipeJournalEntryStoresVerified,
+                inspectStoredSession = ::inspectStoredSessionForJournal,
             )
             if (drain is WipeDrainResult.Completed) {
                 val nextSealed = drain.remainingCommitted.firstOrNull()?.namespaceKey
@@ -1069,6 +1082,7 @@ class KyMessagesApp : Application() {
             },
             markPausePersistPending = { sid -> preferencesStore.markPausePersistPending(sid) },
             clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
+            inspectStoredSession = ::inspectStoredSessionForJournal,
         )
         if (restored?.hostedKeyring == true) keyring.refreshProfile()
     }
@@ -1217,16 +1231,42 @@ class KyMessagesApp : Application() {
             if (::nativePushRegistrar.isInitialized) {
                 nativePushRegistrar.unregisterAndClear(session.toStoredAccount(), unregisterProvider = true)
             }
-            val verified = wipeAccountStoresVerified(session.origin, session.profile.id, session.storageNamespace)
-            if (verified) {
-                if (::wipeJournal.isInitialized && session.sessionId.isNotBlank()) {
-                    wipeJournal.removeEntry(session.sessionId)
+            val nsKey = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace)
+            val storedCheck = inspectStoredSessionForJournal()
+            if (storedCheck is StoredSessionCheck.Unreadable) {
+                sessionOwner.publishStorageError(
+                    reason = "Could not verify local data cleanup while saved session is unreadable. Unlock your device and tap Retry.",
+                    sealedAccount = nsKey,
+                )
+                return false
+            }
+            if (storedCheck is StoredSessionCheck.Present &&
+                storedCheck.namespaceKey == nsKey &&
+                session.sessionId.isNotBlank() &&
+                storedCheck.sessionId != session.sessionId
+            ) {
+                // Out-of-date wipe for a namespace now owned by a newer live session: never delete stores.
+                val removed = if (::wipeJournal.isInitialized) wipeJournal.removeEntry(session.sessionId) else true
+                if (!removed) {
+                    sessionOwner.publishStorageError(
+                        reason = "Could not finish local data cleanup. Unlock your device and tap Retry.",
+                        sealedAccount = nsKey,
+                    )
                 }
+                return removed
+            }
+            val verified = wipeAccountStoresVerified(session.origin, session.profile.id, session.storageNamespace)
+            val removed = if (verified && ::wipeJournal.isInitialized && session.sessionId.isNotBlank()) {
+                wipeJournal.removeEntry(session.sessionId)
+            } else {
+                verified
+            }
+            if (verified && removed) {
                 return true
             }
             sessionOwner.publishStorageError(
                 reason = "Could not verify local data cleanup. Unlock your device and tap Retry.",
-                sealedAccount = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace),
+                sealedAccount = nsKey,
             )
             return false
         }

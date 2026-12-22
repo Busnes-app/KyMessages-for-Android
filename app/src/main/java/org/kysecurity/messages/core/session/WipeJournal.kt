@@ -49,15 +49,36 @@ sealed interface WipeDrainResult {
 }
 
 /**
+ * Snapshot of the persisted session file consulted before wiping any [WipeJournalEntry].
+ *
+ * Ensures a wipe journal entry NEVER deletes a namespace belonging to a newer live session
+ * (different `sessionId` in the same namespace) or when the session file cannot be read.
+ */
+sealed interface StoredSessionCheck {
+    /** No persisted session file exists on disk. */
+    data object Absent : StoredSessionCheck
+
+    /** Persisted session file is readable and owned by [sessionId] in [namespaceKey]. */
+    data class Present(
+        val sessionId: String,
+        val namespaceKey: AccountNamespaceKey,
+    ) : StoredSessionCheck
+
+    /** Persisted session file exists but cannot be read/decrypted — never delete stores. */
+    data object Unreadable : StoredSessionCheck
+}
+
+/**
  * Durable two-stage, session-bound wipe journal (`filesDir/wipe_journal.json`).
  *
- * Written with [AtomicFile] + `fd.sync()` + parent directory fsync. Never treats an unreadable
- * journal file as empty and never deletes local stores until a [WipeStage.COMMITTED] entry exists
- * for that exact [WipeJournalEntry.sessionId].
+ * Written atomically (`*.tmp` + `fd.sync()` + atomic rename + parent directory fsync). Never
+ * treats an unreadable journal file as empty and never deletes local stores until a
+ * [WipeStage.COMMITTED] entry exists for that exact [WipeJournalEntry.sessionId].
  */
 class WipeJournal(
     private val file: File,
     private val syncDir: (File) -> Unit = ::defaultSyncDir,
+    private val writeAtomically: (File, ByteArray, (File) -> Unit) -> Boolean = ::defaultWriteAtomically,
 ) {
     @Synchronized
     fun loadResult(): WipeJournalLoadResult {
@@ -192,34 +213,42 @@ class WipeJournal(
             )
         }
         val bytes = JSONObject().put("entries", arr).toString().toByteArray(StandardCharsets.UTF_8)
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        return try {
-            file.parentFile?.mkdirs()
-            FileOutputStream(tmp).use { fos ->
-                fos.write(bytes)
-                fos.flush()
-                fos.fd.sync()
-            }
-            try {
-                Files.move(
-                    tmp.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: Throwable) {
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
-            file.parentFile?.let(syncDir)
-            true
-        } catch (_: Throwable) {
-            runCatching { tmp.delete() }
-            false
-        }
+        return writeAtomically(file, bytes, syncDir)
     }
 
     companion object {
         const val FILENAME = "wipe_journal.json"
+
+        private fun defaultWriteAtomically(
+            target: File,
+            bytes: ByteArray,
+            syncDir: (File) -> Unit,
+        ): Boolean {
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            return try {
+                target.parentFile?.mkdirs()
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    fos.fd.sync()
+                }
+                try {
+                    Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: Throwable) {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                target.parentFile?.let(syncDir)
+                true
+            } catch (_: Throwable) {
+                runCatching { tmp.delete() }
+                false
+            }
+        }
 
         private fun defaultSyncDir(dir: File) {
             if (!dir.isDirectory) return
@@ -234,33 +263,83 @@ class WipeJournal(
  * Coordinates two-stage journaled wipes, startup drain, retry, and pre-sign-in namespace cleanup.
  */
 object WipeJournalExecutor {
+    private enum class EntryStoreDecision {
+        /** Safe to clear matching session and wipe this entry's namespace. */
+        WIPE,
+
+        /** A newer live session owns this namespace — do NOT wipe; drop this stale entry. */
+        STALE_DROP_ONLY,
+
+        /** Persisted session file is unreadable — do NOT wipe and do NOT drop entry. */
+        BLOCKED_UNREADABLE,
+    }
+
+    private fun evaluateAgainstStoredSession(
+        entry: WipeJournalEntry,
+        storedSession: StoredSessionCheck,
+    ): EntryStoreDecision = when (storedSession) {
+        StoredSessionCheck.Absent -> EntryStoreDecision.WIPE
+        StoredSessionCheck.Unreadable -> EntryStoreDecision.BLOCKED_UNREADABLE
+        is StoredSessionCheck.Present -> {
+            if (storedSession.namespaceKey == entry.namespaceKey &&
+                storedSession.sessionId != entry.sessionId
+            ) {
+                EntryStoreDecision.STALE_DROP_ONLY
+            } else {
+                EntryStoreDecision.WIPE
+            }
+        }
+    }
+
     /**
      * Startup drain run BEFORE any UI, engine, ring, or background worker opens.
      *
      * - Unreadable journal → returns [WipeDrainResult.JournalUnreadable] without deleting stores.
      * - [WipeStage.INTENDED] entries → dropped cleanly without deleting stores.
-     * - [WipeStage.COMMITTED] entries → clears `SessionStore` only if `sessionId` matches, deletes
-     *   & verifies files + both Keystore aliases, and removes the entry only after verification.
+     * - [WipeStage.COMMITTED] entries:
+     *   - If [inspectStoredSession] reports [StoredSessionCheck.Unreadable] → never deletes stores;
+     *     entry remains pending.
+     *   - If [inspectStoredSession] reports a live session in the same namespace with a DIFFERENT
+     *     `sessionId` → never deletes stores; drops the out-of-date entry (counts as done only if
+     *     `removeEntry` succeeds durably).
+     *   - Otherwise → clears `SessionStore` only if `sessionId` matches, deletes & verifies files
+     *     + both Keystore aliases, and counts the entry as done ONLY when both verification AND
+     *     `journal.removeEntry(entry.sessionId)` succeed durably.
      */
     fun drainOnStartup(
         journal: WipeJournal,
         clearSessionIfMatches: (sessionId: String) -> Unit,
         wipeStoresVerified: (WipeJournalEntry) -> Boolean,
+        inspectStoredSession: () -> StoredSessionCheck = { StoredSessionCheck.Absent },
     ): WipeDrainResult {
         val loaded = when (val res = journal.loadResult()) {
             is WipeJournalLoadResult.Unreadable -> return WipeDrainResult.JournalUnreadable(res.file, res.cause)
             is WipeJournalLoadResult.Loaded -> res
         }
+        // Best-effort drop of INTENDED entries: if this write fails (e.g., full disk), remaining
+        // INTENDED entries are harmless because startup never deletes stores for INTENDED entries
+        // and drops them on the next drain.
         journal.dropAllIntended()
         val remaining = mutableListOf<WipeJournalEntry>()
         for (entry in loaded.entries) {
             if (entry.stage != WipeStage.COMMITTED) continue
-            runCatching { clearSessionIfMatches(entry.sessionId) }
-            val verified = runCatching { wipeStoresVerified(entry) }.getOrDefault(false)
-            if (verified) {
-                journal.removeEntry(entry.sessionId)
-            } else {
-                remaining.add(entry)
+            when (evaluateAgainstStoredSession(entry, inspectStoredSession())) {
+                EntryStoreDecision.BLOCKED_UNREADABLE -> {
+                    remaining.add(entry)
+                }
+                EntryStoreDecision.STALE_DROP_ONLY -> {
+                    if (!journal.removeEntry(entry.sessionId)) {
+                        remaining.add(entry)
+                    }
+                }
+                EntryStoreDecision.WIPE -> {
+                    runCatching { clearSessionIfMatches(entry.sessionId) }
+                    val verified = runCatching { wipeStoresVerified(entry) }.getOrDefault(false)
+                    val removed = if (verified) journal.removeEntry(entry.sessionId) else false
+                    if (!verified || !removed) {
+                        remaining.add(entry)
+                    }
+                }
             }
         }
         return WipeDrainResult.Completed(remaining)
@@ -269,8 +348,9 @@ object WipeJournalExecutor {
     /**
      * Executes a full two-stage journaled wipe serialized under [owner.transitionMutex].
      *
-     * Returns `true` if verified and completed (or skipped because another session replaced
-     * [entry.sessionId]), or `false` if verification failed and the account stays sealed for Retry.
+     * Returns `true` ONLY when verification AND durable `removeEntry` succeed (or when skipped
+     * because another session already replaced [entry.sessionId]). Returns `false` and seals
+     * [entry.namespaceKey] with [AccessState.STORAGE_ERROR] if verification or `removeEntry` fails.
      */
     suspend fun executeJournaledWipe(
         owner: AccountSessionOwner,
@@ -279,6 +359,7 @@ object WipeJournalExecutor {
         teardownOutsideGate: () -> Unit,
         clearSessionIfMatches: (sessionId: String) -> Unit,
         wipeStoresVerified: (WipeJournalEntry) -> Boolean,
+        inspectStoredSession: () -> StoredSessionCheck = { StoredSessionCheck.Absent },
         afterStageForTest: ((WipeStage) -> Unit)? = null,
     ): Boolean = owner.transitionMutex.withLock {
         val live = owner.snapshot.value
@@ -296,6 +377,8 @@ object WipeJournalExecutor {
         afterStageForTest?.invoke(WipeStage.INTENDED)
 
         if (owner.beginWiping(entry.sessionId) == null) {
+            // Best-effort removal of our INTENDED entry; harmless if write fails since INTENDED
+            // never deletes stores.
             journal.removeEntry(entry.sessionId)
             return@withLock true
         }
@@ -313,10 +396,17 @@ object WipeJournalExecutor {
         }
         afterStageForTest?.invoke(WipeStage.COMMITTED)
 
-        runCatching { clearSessionIfMatches(entry.sessionId) }
-        val verified = runCatching { wipeStoresVerified(entry) }.getOrDefault(false)
-        if (verified) {
-            journal.removeEntry(entry.sessionId)
+        val storedCheck = inspectStoredSession()
+        val done = when (evaluateAgainstStoredSession(entry, storedCheck)) {
+            EntryStoreDecision.BLOCKED_UNREADABLE -> false
+            EntryStoreDecision.STALE_DROP_ONLY -> journal.removeEntry(entry.sessionId)
+            EntryStoreDecision.WIPE -> {
+                runCatching { clearSessionIfMatches(entry.sessionId) }
+                val verified = runCatching { wipeStoresVerified(entry) }.getOrDefault(false)
+                verified && journal.removeEntry(entry.sessionId)
+            }
+        }
+        if (done) {
             val remainingForSame = journal.hasCommittedEntryFor(entry.namespaceKey)
             if (!remainingForSame && owner.snapshot.value.unverifiedWipeSealedAccount == entry.namespaceKey) {
                 owner.setUnverifiedWipeSealedAccount(null)
@@ -337,22 +427,40 @@ object WipeJournalExecutor {
      * Ensures no open [WipeStage.COMMITTED] journal entry remains for [key] before signing in
      * for the same `(origin, userId, storageNamespace)`. Entries for OTHER accounts/namespaces do
      * not block [key].
+     *
+     * Returns `true` ONLY when every matching entry has been durably removed from [journal]
+     * (never deleting stores if [inspectStoredSession] reports an unreadable session file or a
+     * live replacement session in the same namespace).
      */
     fun ensureNamespaceCleanBeforeSignIn(
         journal: WipeJournal,
         key: AccountNamespaceKey,
         wipeStoresVerified: (WipeJournalEntry) -> Boolean,
+        inspectStoredSession: () -> StoredSessionCheck = { StoredSessionCheck.Absent },
     ): Boolean {
         val loaded = journal.loadResult() as? WipeJournalLoadResult.Loaded ?: return false
         val matching = loaded.entries.filter { it.stage == WipeStage.COMMITTED && it.namespaceKey == key }
         if (matching.isEmpty()) return true
+        val storedCheck = inspectStoredSession()
+        if (storedCheck is StoredSessionCheck.Unreadable) return false
         var allClean = true
         for (entry in matching) {
-            val verified = runCatching { wipeStoresVerified(entry) }.getOrDefault(false)
-            if (verified) {
-                journal.removeEntry(entry.sessionId)
-            } else {
-                allClean = false
+            when (evaluateAgainstStoredSession(entry, storedCheck)) {
+                EntryStoreDecision.BLOCKED_UNREADABLE -> {
+                    allClean = false
+                }
+                EntryStoreDecision.STALE_DROP_ONLY -> {
+                    if (!journal.removeEntry(entry.sessionId)) {
+                        allClean = false
+                    }
+                }
+                EntryStoreDecision.WIPE -> {
+                    val verified = runCatching { wipeStoresVerified(entry) }.getOrDefault(false)
+                    val removed = if (verified) journal.removeEntry(entry.sessionId) else false
+                    if (!verified || !removed) {
+                        allClean = false
+                    }
+                }
             }
         }
         return allClean

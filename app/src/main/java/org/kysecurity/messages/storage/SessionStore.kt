@@ -51,7 +51,11 @@ data class StoredAccount(
 /** Typed load result distinguishing absence from an unreadable/corrupt session file. */
 sealed interface SessionLoadResult {
     data object Empty : SessionLoadResult
-    data class Loaded(val account: StoredAccount, val migrated: Boolean) : SessionLoadResult
+    data class Loaded(
+        val account: StoredAccount,
+        val migrated: Boolean,
+        val persisted: Boolean = true,
+    ) : SessionLoadResult
     data class Unreadable(val file: File, val cause: Throwable) : SessionLoadResult
 }
 
@@ -74,22 +78,14 @@ class SessionStore(
     )
 
     /**
-     * Loads the persisted session without swallowing errors.
-     *
-     * - Absent file → [SessionLoadResult.Empty].
-     * - Corrupt or undecryptable file → [SessionLoadResult.Unreadable] (never treated as signed out
-     *   and never deletes local stores).
-     * - Legacy session missing [StoredAccount.sessionId] or [StoredAccount.keyringClassified] →
-     *   mints a fresh `sessionId`, derives confirmed mode via [deriveLegacyOrdinaryConfirmed], keeps
-     *   its existing [StoredAccount.storageNamespace] (`""`), and persists before returning; if
-     *   saving fails, nothing is deleted.
+     * Read-only inspection of the persisted session file WITHOUT migrating or writing to disk.
+     * Used before draining wipe journal entries so an unreadable file or a live replacement
+     * session in the same namespace is never overwritten or deleted.
      */
     @Synchronized
-    fun loadResult(
-        deriveLegacyOrdinaryConfirmed: (StoredAccount) -> Boolean = { true },
-    ): SessionLoadResult {
+    fun peekResult(): SessionLoadResult {
         if (!file.exists()) return SessionLoadResult.Empty
-        val parsed = try {
+        return try {
             val sealed = AtomicFile(file).readFully()
             val raw = openBytes(sealed, AAD)
             val json = try {
@@ -99,47 +95,72 @@ class SessionStore(
             }
             val mode = AuthMode.valueOf(json.getString("authMode"))
             if (mode == AuthMode.DEMO) return SessionLoadResult.Empty
-            StoredAccount(
-                origin = json.getString("origin"),
-                pin = json.optString("pin", "").ifBlank { null },
-                authMode = mode,
-                userId = json.optString("userId", ""),
-                username = json.optString("username", ""),
-                displayName = json.optString("displayName", ""),
-                role = json.optString("role", "user"),
-                orgId = json.optString("orgId", ""),
-                sessionToken = json.optString("sessionToken", ""),
-                deviceName = json.optString("deviceName", "Android"),
-                hostedKeyring = json.optBoolean("hostedKeyring", false),
-                keyringUnverifiedBuild = json.optBoolean("keyringUnverifiedBuild", false),
-                keyringIssuer = json.optString("keyringIssuer", ""),
-                keyringOrgId = json.optString("keyringOrgId", ""),
-                keyringSubject = json.optString("keyringSubject", ""),
-                keyringClientId = json.optString("keyringClientId", ""),
-                keyringState = json.optString("keyringState", ""),
-                keyringClassified = json.optBoolean("keyringClassified", false),
-                reauthRequired = json.optBoolean("reauthRequired", false),
-                pendingRevocationEndpoint = json.optString("pendingRevocationEndpoint", "").ifBlank { null },
-                sessionId = json.optString("sessionId", "").trim(),
-                storageNamespace = json.optString("storageNamespace", "").trim(),
+            SessionLoadResult.Loaded(
+                account = StoredAccount(
+                    origin = json.getString("origin"),
+                    pin = json.optString("pin", "").ifBlank { null },
+                    authMode = mode,
+                    userId = json.optString("userId", ""),
+                    username = json.optString("username", ""),
+                    displayName = json.optString("displayName", ""),
+                    role = json.optString("role", "user"),
+                    orgId = json.optString("orgId", ""),
+                    sessionToken = json.optString("sessionToken", ""),
+                    deviceName = json.optString("deviceName", "Android"),
+                    hostedKeyring = json.optBoolean("hostedKeyring", false),
+                    keyringUnverifiedBuild = json.optBoolean("keyringUnverifiedBuild", false),
+                    keyringIssuer = json.optString("keyringIssuer", ""),
+                    keyringOrgId = json.optString("keyringOrgId", ""),
+                    keyringSubject = json.optString("keyringSubject", ""),
+                    keyringClientId = json.optString("keyringClientId", ""),
+                    keyringState = json.optString("keyringState", ""),
+                    keyringClassified = json.optBoolean("keyringClassified", false),
+                    reauthRequired = json.optBoolean("reauthRequired", false),
+                    pendingRevocationEndpoint = json.optString("pendingRevocationEndpoint", "").ifBlank { null },
+                    sessionId = json.optString("sessionId", "").trim(),
+                    storageNamespace = json.optString("storageNamespace", "").trim(),
+                ),
+                migrated = false,
+                persisted = true,
             )
         } catch (t: Throwable) {
-            return SessionLoadResult.Unreadable(file, t)
+            SessionLoadResult.Unreadable(file, t)
         }
+    }
+
+    /**
+     * Loads the persisted session without swallowing errors.
+     *
+     * - Absent file → [SessionLoadResult.Empty].
+     * - Corrupt or undecryptable file → [SessionLoadResult.Unreadable] (never treated as signed out
+     *   and never deletes local stores).
+     * - Legacy session missing [StoredAccount.sessionId] or [StoredAccount.keyringClassified] →
+     *   mints a fresh `sessionId`, derives confirmed mode via [deriveLegacyOrdinaryConfirmed], keeps
+     *   its existing [StoredAccount.storageNamespace] (`""`), and persists before returning; if
+     *   saving fails, nothing is deleted and [SessionLoadResult.Loaded.persisted] is `false`.
+     */
+    @Synchronized
+    fun loadResult(
+        deriveLegacyOrdinaryConfirmed: (StoredAccount) -> Boolean = { true },
+    ): SessionLoadResult {
+        val peeked = peekResult()
+        if (peeked !is SessionLoadResult.Loaded) return peeked
+        val parsed = peeked.account
 
         val needsSessionId = parsed.sessionId.isBlank()
         val needsModeBackfill = !parsed.hostedKeyring && !parsed.keyringClassified && deriveLegacyOrdinaryConfirmed(parsed)
         if (!needsSessionId && !needsModeBackfill) {
-            return SessionLoadResult.Loaded(parsed, migrated = false)
+            return SessionLoadResult.Loaded(parsed, migrated = false, persisted = true)
         }
         val migrated = parsed.copy(
             sessionId = if (needsSessionId) mintSessionId() else parsed.sessionId,
             keyringClassified = if (needsModeBackfill) true else parsed.keyringClassified,
         )
-        // Persist the minted sessionId and derived mode before anything uses it; if saving fails,
-        // nothing is deleted and the migrated account is still returned so offline updates work.
-        saveChecked(migrated)
-        return SessionLoadResult.Loaded(migrated, migrated = true)
+        // Persist the minted sessionId and derived mode before anything uses it; if saving fails
+        // (e.g., full disk), nothing is deleted, the legacy file remains intact, and callers see
+        // persisted = false.
+        val saved = saveChecked(migrated)
+        return SessionLoadResult.Loaded(migrated, migrated = true, persisted = saved)
     }
 
     /** Convenience accessor returning the loaded account or `null` when empty/unreadable. */
@@ -214,18 +235,19 @@ class SessionStore(
     }
 
     /**
-     * Deletes the persisted session file ONLY when it belongs to [expectedSessionId], preventing
-     * a delayed revocation or wipe from deleting a newer replacement session.
+     * Deletes the persisted session file ONLY when it is readable and belongs to
+     * [expectedSessionId], preventing a delayed revocation or wipe from deleting either a newer
+     * replacement session or an unreadable/corrupt session file.
      */
     @Synchronized
     fun clearIfSessionMatches(expectedSessionId: String): Boolean {
         if (!file.exists()) return true
-        val loaded = loadResult()
-        if (loaded is SessionLoadResult.Loaded && loaded.account.sessionId != expectedSessionId) {
+        val peeked = peekResult()
+        if (peeked !is SessionLoadResult.Loaded || peeked.account.sessionId != expectedSessionId) {
             return false
         }
         clear()
-        return true
+        return !file.exists()
     }
 
     /**

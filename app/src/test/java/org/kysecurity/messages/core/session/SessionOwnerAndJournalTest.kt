@@ -302,11 +302,9 @@ class SessionOwnerAndJournalTest {
         assertTrue("COMMITTED deletes all Keystore aliases", aliases.isEmpty())
         assertTrue(journal.committedEntries().isEmpty())
 
-        // Stage 3-5: crash after partial deletion (crypto gone, chat + aliases remain; OR files gone, alias remains)
-        // AND replacement session sid-new already present -> sid-old COMMITTED entry wipes old stores without deleting sid-new!
+        // Stage 3-5: crash after partial deletion (crypto gone, chat + aliases remain) with NO live
+        // replacement session -> startup finishes deleting remaining chat files & aliases and removes entry!
         val files3 = seedStores(origin, userId, "", aliases)
-        val newAcct = sampleAccount(origin = origin, userId = userId, sessionId = "sid-new")
-        assertTrue(store.saveChecked(newAcct))
         assertTrue(
             journal.recordIntended(
                 WipeJournalEntry("sid-old", origin, userId, "", false, WipeStage.INTENDED, "test", 102L),
@@ -322,11 +320,17 @@ class SessionOwnerAndJournalTest {
                 AndroidCryptoStorage.wipeVerifiedAt(tempDir, it.origin, it.userId, it.storageNamespace, { a -> aliases.remove(a) }, { a -> a in aliases }) &&
                     AndroidChatStorage.wipeVerifiedAt(tempDir, it.origin, it.userId, it.storageNamespace, { a -> aliases.remove(a) }, { a -> a in aliases })
             },
+            inspectStoredSession = {
+                when (val peeked = store.peekResult()) {
+                    SessionLoadResult.Empty -> StoredSessionCheck.Absent
+                    is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+                    is SessionLoadResult.Loaded -> StoredSessionCheck.Present(peeked.account.sessionId, AccountNamespaceKey.of(peeked.account))
+                }
+            },
         )
         assertTrue(drain3 is WipeDrainResult.Completed && drain3.remainingCommitted.isEmpty())
         assertTrue(files3.none { it.exists() })
         assertTrue(aliases.isEmpty())
-        assertEquals("sid-old COMMITTED must never clear replacement sid-new", "sid-new", (store.loadResult() as SessionLoadResult.Loaded).account.sessionId)
 
         // Stage 6: Locked Keystore -> wipe verification returns false -> seals ONLY that account's namespace;
         // another account is NOT blocked; Retry after unlock completes and removes entry!
@@ -433,6 +437,7 @@ class SessionOwnerAndJournalTest {
         )
         val roLoaded = failingSaveStore.loadResult { true } as SessionLoadResult.Loaded
         assertEquals("minted-ro-1", roLoaded.account.sessionId)
+        assertFalse("legacy migration reports persisted=false when saveChecked fails", roLoaded.persisted)
         assertTrue(ordinaryFiles.all { it.exists() })
 
         // New hosted namespace ("hosted") is completely isolated from ordinary ("") stores & aliases!
@@ -487,6 +492,188 @@ class SessionOwnerAndJournalTest {
         assertTrue(asideJournal!!.exists())
         assertFalse("original corrupt journal moved aside before new write", journalFile.exists())
         assertTrue(journal.loadResult() is WipeJournalLoadResult.Loaded)
+    }
+
+    @Test
+    fun removeEntryFailureAfterVerifiedWipeRefusesSameNamespaceSignInAndReportsRemainingOnStartup() = runBlocking {
+        val origin = "https://chat.example.test"
+        val userId = "u-full-disk"
+        val journalFile = File(tempDir, WipeJournal.FILENAME)
+        val allowJournalWrites = AtomicBoolean(true)
+        val journal = WipeJournal(
+            file = journalFile,
+            writeAtomically = { target, bytes, _ ->
+                if (!allowJournalWrites.get()) {
+                    false
+                } else {
+                    target.parentFile?.mkdirs()
+                    target.writeBytes(bytes)
+                    true
+                }
+            },
+        )
+        val aliases = mutableSetOf<String>()
+        val files = seedStores(origin, userId, "", aliases)
+        val owner = AccountSessionOwner()
+        owner.publishSession(sampleAccount(origin = origin, userId = userId, sessionId = "sid-full-1"), AccessState.ACTIVE)
+
+        val wipeCalls = AtomicInteger(0)
+        val wipeFn: (WipeJournalEntry) -> Boolean = { entry ->
+            wipeCalls.incrementAndGet()
+            val ok = AndroidCryptoStorage.wipeVerifiedAt(tempDir, entry.origin, entry.userId, entry.storageNamespace, { aliases.remove(it) }, { it in aliases }) &&
+                AndroidChatStorage.wipeVerifiedAt(tempDir, entry.origin, entry.userId, entry.storageNamespace, { aliases.remove(it) }, { it in aliases })
+            // Flip journal writes off right after wipe succeeds so removeEntry() fails!
+            allowJournalWrites.set(false)
+            ok
+        }
+
+        val wiped = WipeJournalExecutor.executeJournaledWipe(
+            owner = owner,
+            journal = journal,
+            entry = WipeJournalEntry("sid-full-1", origin, userId, "", false, WipeStage.INTENDED, "revoked", 100L),
+            teardownOutsideGate = {},
+            clearSessionIfMatches = {},
+            wipeStoresVerified = wipeFn,
+        )
+        assertFalse("failed removeEntry must count as NOT done", wiped)
+        assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+        assertEquals(AccountNamespaceKey.of(origin, userId, ""), owner.snapshot.value.unverifiedWipeSealedAccount)
+        assertTrue(files.none { it.exists() })
+        assertEquals(1, journal.committedEntries().size)
+
+        // Same user trying to sign in while removeEntry still fails -> REFUSED!
+        val cleanBeforeSignIn = WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
+            journal = journal,
+            key = AccountNamespaceKey.of(origin, userId, ""),
+            wipeStoresVerified = { true },
+        )
+        assertFalse("sign-in for same namespace must be refused while removeEntry fails", cleanBeforeSignIn)
+        assertEquals(1, journal.committedEntries().size)
+
+        // drainOnStartup while removeEntry still fails -> reports entry as remaining!
+        val drainWhileFull = WipeJournalExecutor.drainOnStartup(
+            journal = journal,
+            clearSessionIfMatches = {},
+            wipeStoresVerified = { true },
+        ) as WipeDrainResult.Completed
+        assertEquals("drainOnStartup must report entry as remaining when removeEntry fails", 1, drainWhileFull.remainingCommitted.size)
+
+        // Once disk space returns, removeEntry succeeds and namespace becomes clean!
+        allowJournalWrites.set(true)
+        assertTrue(
+            WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
+                journal = journal,
+                key = AccountNamespaceKey.of(origin, userId, ""),
+                wipeStoresVerified = { true },
+            ),
+        )
+        assertTrue(journal.committedEntries().isEmpty())
+    }
+
+    @Test
+    fun oldCommittedEntryWithNewLiveSessionInSameNamespaceDropsEntryWithoutDeletingStores() {
+        val origin = "https://chat.example.test"
+        val userId = "u-same-ns"
+        val sessionFile = File(tempDir, SessionStore.FILENAME)
+        val journalFile = File(tempDir, WipeJournal.FILENAME)
+        val store = SessionStore(sessionFile, { p, _ -> p }, { s, _ -> s })
+        val journal = WipeJournal(journalFile)
+        val aliases = mutableSetOf<String>()
+        val newSessionFiles = seedStores(origin, userId, "", aliases)
+
+        // Live replacement session sid-new owns the namespace; stale COMMITTED sid-old is still in journal.
+        assertTrue(store.saveChecked(sampleAccount(origin = origin, userId = userId, sessionId = "sid-new")))
+        assertTrue(journal.recordIntended(WipeJournalEntry("sid-old", origin, userId, "", false, WipeStage.INTENDED, "revoked", 100L)))
+        assertTrue(journal.promoteToCommitted("sid-old"))
+
+        val wipeCalls = AtomicInteger(0)
+        val inspect: () -> StoredSessionCheck = {
+            when (val peeked = store.peekResult()) {
+                SessionLoadResult.Empty -> StoredSessionCheck.Absent
+                is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+                is SessionLoadResult.Loaded -> StoredSessionCheck.Present(peeked.account.sessionId, AccountNamespaceKey.of(peeked.account))
+            }
+        }
+        val drain = WipeJournalExecutor.drainOnStartup(
+            journal = journal,
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            wipeStoresVerified = {
+                wipeCalls.incrementAndGet()
+                true
+            },
+            inspectStoredSession = inspect,
+        ) as WipeDrainResult.Completed
+
+        assertTrue("stale entry dropped cleanly", drain.remainingCommitted.isEmpty())
+        assertTrue("journal is now empty", journal.committedEntries().isEmpty())
+        assertEquals("wipe must NEVER run for a namespace owned by another live session", 0, wipeCalls.get())
+        assertTrue("new session files completely untouched", newSessionFiles.all { it.exists() })
+        assertEquals("new session Keystore aliases completely untouched", 2, aliases.size)
+        assertEquals("sid-new", (store.peekResult() as SessionLoadResult.Loaded).account.sessionId)
+    }
+
+    @Test
+    fun unreadableSessionFileWithCommittedEntryDeletesNothingAndPreservesEntryAndCorruptSession() {
+        val origin = "https://chat.example.test"
+        val userId = "u-unreadable"
+        val sessionFile = File(tempDir, SessionStore.FILENAME)
+        val journalFile = File(tempDir, WipeJournal.FILENAME)
+        sessionFile.writeBytes("corrupt-session-bytes".toByteArray(StandardCharsets.UTF_8))
+        val store = SessionStore(
+            file = sessionFile,
+            sealBytes = { p, _ -> p },
+            openBytes = { _, _ -> throw javax.crypto.AEADBadTagException("corrupt") },
+        )
+        val journal = WipeJournal(journalFile)
+        val aliases = mutableSetOf<String>()
+        val files = seedStores(origin, userId, "", aliases)
+
+        assertTrue(journal.recordIntended(WipeJournalEntry("sid-1", origin, userId, "", false, WipeStage.INTENDED, "revoked", 100L)))
+        assertTrue(journal.promoteToCommitted("sid-1"))
+
+        val wipeCalls = AtomicInteger(0)
+        val inspect: () -> StoredSessionCheck = {
+            when (val peeked = store.peekResult()) {
+                SessionLoadResult.Empty -> StoredSessionCheck.Absent
+                is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+                is SessionLoadResult.Loaded -> StoredSessionCheck.Present(peeked.account.sessionId, AccountNamespaceKey.of(peeked.account))
+            }
+        }
+
+        // clearIfSessionMatches must also refuse to delete an unreadable session file.
+        assertFalse(store.clearIfSessionMatches("sid-1"))
+        assertTrue("corrupt session file preserved", sessionFile.exists())
+
+        val drain = WipeJournalExecutor.drainOnStartup(
+            journal = journal,
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            wipeStoresVerified = {
+                wipeCalls.incrementAndGet()
+                true
+            },
+            inspectStoredSession = inspect,
+        ) as WipeDrainResult.Completed
+
+        assertEquals("COMMITTED entry remains pending when session is unreadable", 1, drain.remainingCommitted.size)
+        assertEquals("zero wipes when session file is unreadable", 0, wipeCalls.get())
+        assertTrue("all local files preserved", files.all { it.exists() })
+        assertEquals("all Keystore aliases preserved", 2, aliases.size)
+        assertTrue("corrupt session file still preserved", sessionFile.exists())
+
+        // Pre-sign-in check also refuses without deleting anything when session is unreadable.
+        assertFalse(
+            WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
+                journal = journal,
+                key = AccountNamespaceKey.of(origin, userId, ""),
+                wipeStoresVerified = {
+                    wipeCalls.incrementAndGet()
+                    true
+                },
+                inspectStoredSession = inspect,
+            ),
+        )
+        assertEquals(0, wipeCalls.get())
+        assertTrue(files.all { it.exists() })
     }
 
     @Test

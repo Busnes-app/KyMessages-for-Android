@@ -34,6 +34,7 @@ import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.core.session.AccountNamespaceKey
 import org.kysecurity.messages.core.session.AccountSessionOwner
+import org.kysecurity.messages.core.session.StoredSessionCheck
 import org.kysecurity.messages.core.session.WipeJournal
 import org.kysecurity.messages.core.session.WipeJournalEntry
 import org.kysecurity.messages.core.session.WipeJournalExecutor
@@ -107,6 +108,7 @@ class SignInController(
     },
     private val markPausePersistPending: (String) -> Boolean = { false },
     private val clearPausePersistPending: (String) -> Unit = {},
+    private val inspectStoredSession: () -> StoredSessionCheck = { StoredSessionCheck.Absent },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val mintSessionId: () -> String = { UUID.randomUUID().toString() },
 ) {
@@ -310,6 +312,8 @@ class SignInController(
                 if (!current.keyringClassified) {
                     current = current.copy(keyringClassified = true)
                     if (sessionOwner.isRequestEpochCurrent(sessionId, startEpoch)) {
+                        // Best-effort persistence of the confirmed mode flag; if full disk prevents
+                        // saving, the session still opens for this run and re-checks on next start.
                         saveSessionChecked(current)
                         sessionOwner.updateAccountInPlace(
                             sessionId = sessionId,
@@ -370,6 +374,8 @@ class SignInController(
                 }
             } else {
                 if (refreshed != latest) {
+                    // Best-effort profile metadata refresh; failure leaves the previous persisted
+                    // session intact on disk without affecting auth state.
                     saveSessionChecked(refreshed)
                 }
                 val updated = sessionOwner.updateAccountInPlace(sessionId) { refreshed }
@@ -765,6 +771,7 @@ class SignInController(
                     clearSessionIfMatches(sid)
                 },
                 wipeStoresVerified = { wipeOrdinaryLocalStoresVerified(account) },
+                inspectStoredSession = inspectStoredSession,
             )
             if (sessionOwner.snapshot.value.account == null) {
                 _account.value = null
@@ -1054,8 +1061,13 @@ class SignInController(
                         ),
                     )
                 },
+                inspectStoredSession = inspectStoredSession,
             )
             if (!clean) {
+                sessionOwner.publishStorageError(
+                    reason = "Previous local data cleanup for this account could not be completed. Unlock your device, free space, and tap Retry.",
+                    sealedAccount = namespaceKey,
+                )
                 throw IllegalStateException("Previous local data cleanup for this account is still pending. Unlock your device and try again.")
             }
         }
