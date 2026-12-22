@@ -35,12 +35,74 @@ sealed interface ClassifiedAuthResponse {
     data object Outage : ClassifiedAuthResponse
 }
 
+/**
+ * Type-enforced proof that a real HTTP status code, `Content-Type`, and body were evaluated by
+ * [AuthResponseClassifier] and classified as either [ClassifiedAuthResponse.Revoked] or
+ * [ClassifiedAuthResponse.Pause].
+ *
+ * Implementations are private to [AuthResponseClassifier], so no caller of
+ * `AuthApi.notifyAuthenticatedRejection`, `KeyringLifecycle.onRejection`, `CallSocket`, or
+ * `RingController` can construct or forward an unclassified rejection (such as a route-level `403`,
+ * `403 reauthentication_required`, or an HTML/proxy `401`/`403`).
+ */
+sealed interface VerifiedAuthRejection {
+    val statusCode: Int
+    val errorCode: String?
+    val classification: ClassifiedAuthResponse
+}
+
 object AuthResponseClassifier {
+    private data class VerifiedRevoked(
+        override val statusCode: Int,
+        override val classification: ClassifiedAuthResponse.Revoked,
+    ) : VerifiedAuthRejection {
+        override val errorCode: String
+            get() = classification.code
+    }
+
+    private data class VerifiedPause(
+        override val statusCode: Int,
+        override val classification: ClassifiedAuthResponse.Pause,
+    ) : VerifiedAuthRejection {
+        override val errorCode: String?
+            get() = classification.code
+    }
+
     private const val EXACT_UNAUTH_ERROR = "Authentication required"
     private const val EXACT_ORG_INACTIVE_ERROR = "Organization is suspended or inactive"
 
     private val REVOCATION_CODES = setOf("session_revoked", "device_revoked")
     private val PAUSE_401_CODES = setOf("session_expired", "device_expired")
+
+    /**
+     * Strictly classifies an HTTP error response and returns a [VerifiedAuthRejection] ONLY when
+     * it qualifies as [ClassifiedAuthResponse.Revoked] or [ClassifiedAuthResponse.Pause].
+     * Returns `null` for `403 reauthentication_required`, route-level `403`s, HTML `401`/`403`s,
+     * proxy JSON, `5xx`, and all other non-qualifying responses.
+     */
+    fun verifyHttpError(
+        statusCode: Int,
+        contentType: String?,
+        body: String,
+    ): VerifiedAuthRejection? = when (val classified = classifyHttpError(statusCode, contentType, body)) {
+        is ClassifiedAuthResponse.Revoked -> VerifiedRevoked(statusCode, classified)
+        is ClassifiedAuthResponse.Pause -> VerifiedPause(statusCode, classified)
+        ClassifiedAuthResponse.NonSessionForbidden,
+        ClassifiedAuthResponse.Outage,
+        -> null
+    }
+
+    /**
+     * Strictly classifies a `200 /api/auth/me` response and returns a [VerifiedAuthRejection] ONLY
+     * for `application/json` with boolean `authenticated === false` and no `"user"` object.
+     */
+    fun verifyMe200(
+        contentType: String?,
+        body: String,
+    ): VerifiedAuthRejection? = when (val classified = classifyMe200(contentType, body)) {
+        is ClassifiedAuthResponse.Pause -> VerifiedPause(401, classified)
+        else -> null
+    }
 
     /** Returns `true` iff [contentType]'s media type is strictly `application/json`. */
     fun isJsonContentType(contentType: String?): Boolean {

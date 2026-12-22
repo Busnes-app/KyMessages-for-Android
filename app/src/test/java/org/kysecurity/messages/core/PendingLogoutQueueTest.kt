@@ -15,15 +15,18 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.kysecurity.messages.storage.PendingLogoutEntry
+import org.kysecurity.messages.storage.PendingLogoutLoadResult
 import org.kysecurity.messages.storage.PendingLogoutStorage
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PendingLogoutQueueTest {
     private class MemoryStorage : PendingLogoutStorage {
         private var entries: List<PendingLogoutEntry> = emptyList()
-        override fun loadAll(): List<PendingLogoutEntry> = entries
-        override fun saveAll(entries: List<PendingLogoutEntry>) {
+        override fun loadResult(): PendingLogoutLoadResult =
+            if (entries.isEmpty()) PendingLogoutLoadResult.Empty else PendingLogoutLoadResult.Entries(entries)
+        override fun saveAllChecked(entries: List<PendingLogoutEntry>): Boolean {
             this.entries = entries.toList()
+            return true
         }
     }
 
@@ -243,6 +246,154 @@ class PendingLogoutQueueTest {
             assertTrue(storage.loadAll().isEmpty())
         } finally {
             queueScope.cancel()
+        }
+    }
+
+    @Test
+    fun transientlyUnreadableQueuePreservesSealedFileRefusesNewEntriesAndFlushesOnceReadableAcrossRestart() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("kymessages-logout-unreadable-").toFile()
+        val queueFile = java.io.File(dir, org.kysecurity.messages.storage.PendingLogoutStore.FILENAME)
+        var keystoreLocked = false
+        val store = org.kysecurity.messages.storage.PendingLogoutStore(
+            file = queueFile,
+            sealBytes = { p, _ -> p },
+            openBytes = { s, _ ->
+                if (keystoreLocked) {
+                    throw java.security.KeyStoreException("DEVICE_LOCKED")
+                }
+                s
+            },
+        )
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope1 = CoroutineScope(dispatcher + SupervisorJob())
+        val confirmedTokens = mutableListOf<String>()
+        try {
+            // 1. Seed one pending logout entry while storage is readable and server is down.
+            val queue1 = PendingLogoutQueue(
+                storage = store,
+                sendLogout = { LogoutAttemptOutcome.RETRY },
+                scope = scope1,
+                dispatcher = dispatcher,
+                backoffMs = listOf(1_000L),
+                jitterFactor = { 1.0 },
+            )
+            assertTrue(queue1.enqueue("https://chat.example.test", null, "tok-existing-1"))
+            runCurrent()
+            assertTrue("sealed file exists on disk", queueFile.exists())
+
+            // 2. Keystore locks -> loadResult returns Unreadable(permanentKeyLoss=false), file is NOT deleted,
+            // and enqueue of a new logout returns false so sign-out stays in SIGNING_OUT!
+            keystoreLocked = true
+            val unreadable = store.loadResult()
+            assertTrue(unreadable is PendingLogoutLoadResult.Unreadable)
+            assertEquals(false, (unreadable as PendingLogoutLoadResult.Unreadable).permanentKeyLoss)
+            assertTrue("unreadable file must NOT be deleted", queueFile.exists())
+            assertEquals(false, queue1.enqueue("https://chat.example.test", null, "tok-new-2"))
+            runCurrent()
+            assertTrue("file still untouched after failed enqueue", queueFile.exists())
+            // Advance past one retry tick while still locked -> file stays intact!
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertTrue("file still untouched after unreadable flush tick", queueFile.exists())
+        } finally {
+            scope1.cancel()
+        }
+
+        // 3. Simulated restart: Keystore unlocks -> existing entry is STILL THERE and flushed to server!
+        keystoreLocked = false
+        val scope2 = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val loadedAfterRestart = store.loadResult() as PendingLogoutLoadResult.Entries
+            assertEquals(listOf("tok-existing-1"), loadedAfterRestart.entries.map { it.token })
+
+            val queue2 = PendingLogoutQueue(
+                storage = store,
+                sendLogout = { entry ->
+                    confirmedTokens += entry.token
+                    LogoutAttemptOutcome.CONFIRMED
+                },
+                scope = scope2,
+                dispatcher = dispatcher,
+                backoffMs = listOf(1_000L),
+                jitterFactor = { 1.0 },
+            )
+            queue2.flush(resetBackoff = true)
+            runCurrent()
+            assertEquals(listOf("tok-existing-1"), confirmedTokens)
+            assertEquals(PendingLogoutLoadResult.Empty, store.loadResult())
+        } finally {
+            scope2.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun permanentKeyLossSetsAsideQueueFileInsteadOfDeletingItAndAllowsSubsequentEnqueues() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("kymessages-logout-permloss-").toFile()
+        val queueFile = java.io.File(dir, org.kysecurity.messages.storage.PendingLogoutStore.FILENAME)
+        var simulateKeyMissing = false
+        val store = org.kysecurity.messages.storage.PendingLogoutStore(
+            file = queueFile,
+            sealBytes = { p, _ -> p },
+            openBytes = { s, _ ->
+                if (simulateKeyMissing) {
+                    throw org.kysecurity.messages.storage.KeystoreKeyMissingException("org.kysecurity.messages.pending_logout.v1")
+                }
+                s
+            },
+        )
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queueScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            assertTrue(store.saveAllChecked(listOf(PendingLogoutEntry("https://chat.example.test", null, "tok-lost", 1_000L))))
+            assertTrue(queueFile.exists())
+
+            simulateKeyMissing = true
+            val res = store.loadResult() as PendingLogoutLoadResult.Unreadable
+            assertTrue("missing Keystore alias is permanent key loss", res.permanentKeyLoss)
+            assertTrue("loadResult itself never deletes or moves the file", queueFile.exists())
+
+            val queue = PendingLogoutQueue(
+                storage = store,
+                sendLogout = { LogoutAttemptOutcome.RETRY },
+                scope = queueScope,
+                dispatcher = dispatcher,
+                clockMs = { 123_456L },
+                backoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            // Enqueue detects permanent key loss, atomically sets aside the old file, and saves the new entry.
+            simulateKeyMissing = true
+            // Once set aside, the new entry will be readable under a fresh key.
+            var calls = 0
+            val recoveringStore = org.kysecurity.messages.storage.PendingLogoutStore(
+                file = queueFile,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ ->
+                    calls++
+                    if (calls == 1) {
+                        throw javax.crypto.AEADBadTagException("wrong key")
+                    }
+                    s
+                },
+            )
+            val queue2 = PendingLogoutQueue(
+                storage = recoveringStore,
+                sendLogout = { LogoutAttemptOutcome.RETRY },
+                scope = queueScope,
+                dispatcher = dispatcher,
+                clockMs = { 777_000L },
+                backoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            assertTrue(queue2.enqueue("https://chat.example.test", null, "tok-fresh"))
+            runCurrent()
+            val setAside = java.io.File(dir, "${org.kysecurity.messages.storage.PendingLogoutStore.FILENAME}.corrupt.777000")
+            assertTrue("old unrecoverable file was set aside, not deleted", setAside.exists())
+            assertEquals(listOf("tok-fresh"), (recoveringStore.loadResult() as PendingLogoutLoadResult.Entries).entries.map { it.token })
+        } finally {
+            queueScope.cancel()
+            dir.deleteRecursively()
         }
     }
 }

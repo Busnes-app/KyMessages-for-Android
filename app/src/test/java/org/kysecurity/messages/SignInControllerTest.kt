@@ -424,7 +424,12 @@ class SignInControllerTest {
         masterStatus = 403
         masterBody = """{"code":"reauthentication_required","error":"step up"}"""
         runCatching { HttpKeyServerClient(api, origin, "tok-live").getMaster() }
-        api.notifyAuthenticatedRejection(origin, "tok-live", 401, "session_revoked", "/api/v1/ws")
+        val wsRevoked = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"code":"session_revoked","error":"revoked"}""",
+        )!!
+        api.notifyAuthenticatedRejection(origin, "tok-live", wsRevoked, "/api/v1/ws")
 
         val seen = owner.rejections.map { Triple(it.statusCode, it.errorCode, it.path) }
         assertEquals(

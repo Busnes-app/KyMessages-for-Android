@@ -6,6 +6,7 @@ import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
+import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -73,18 +74,19 @@ enum class LogoutAttemptOutcome {
 
 /**
  * Event emitted by [AuthApi] whenever an authenticated HTTP or WebSocket call (carrying a
- * non-empty Bearer token) receives a `401` or `403` response (excluding `403 reauthentication_required`).
- * Observed centrally by `SignInController` so every caller — startup, chat, E2EE keys, calls, and
- * background unread polling — enforces the spec #422 §4 three-tier fail-closed policy.
+ * non-empty Bearer token) receives a strictly verified `Revoked` or `Pause` classification from
+ * [AuthResponseClassifier]. Observed centrally by `SignInController` and `KeyringLifecycle`.
  */
 data class AuthenticatedRejection(
     val origin: String,
     val bearerToken: String,
-    val statusCode: Int,
-    val errorCode: String?,
+    val verified: VerifiedAuthRejection,
     val path: String,
-    val classification: ClassifiedAuthResponse = ClassifiedAuthResponse.Pause(errorCode),
-)
+) {
+    val statusCode: Int get() = verified.statusCode
+    val errorCode: String? get() = verified.errorCode
+    val classification: ClassifiedAuthResponse get() = verified.classification
+}
 
 data class SignedInSession(
     val origin: String,
@@ -112,9 +114,11 @@ class AuthApiException(
     message: String,
     val errorCode: String? = null,
     val classification: ClassifiedAuthResponse = ClassifiedAuthResponse.Outage,
+    val verifiedRejection: VerifiedAuthRejection? = null,
 ) : IOException(message) {
     val isApiFormat: Boolean
-        get() = classification is ClassifiedAuthResponse.Revoked ||
+        get() = verifiedRejection != null ||
+            classification is ClassifiedAuthResponse.Revoked ||
             classification is ClassifiedAuthResponse.Pause
 }
 
@@ -144,31 +148,28 @@ class AuthApi(
     var onAuthenticatedRejection: ((AuthenticatedRejection) -> Unit)? = null
 
     /**
-     * Reports an authenticated `401`/`403` rejection (used internally by [requestBytes]/[fetchMe]
-     * and externally by authenticated WebSocket clients such as `CallSocket`).
+     * Reports a strictly verified authenticated auth rejection (used internally by
+     * [requestBytes]/[fetchMe] and externally by authenticated WebSocket/ring clients).
+     *
+     * Accepts ONLY a [VerifiedAuthRejection] produced by [AuthResponseClassifier] from the real
+     * HTTP status, `Content-Type`, and response body, making it impossible at compile time to
+     * pause or wipe a session on a route-level `403`, `403 reauthentication_required`, or a proxy's
+     * HTML/JSON error page.
      */
     fun notifyAuthenticatedRejection(
         origin: String,
         bearerToken: String,
-        statusCode: Int,
-        errorCode: String?,
+        rejection: VerifiedAuthRejection,
         path: String = "",
-        classification: ClassifiedAuthResponse = when (errorCode) {
-            "session_revoked", "device_revoked" -> ClassifiedAuthResponse.Revoked(errorCode)
-            else -> ClassifiedAuthResponse.Pause(errorCode)
-        },
     ) {
         if (bearerToken.isEmpty()) return
-        if (classification !is ClassifiedAuthResponse.Revoked && classification !is ClassifiedAuthResponse.Pause) return
         val normalizedOrigin = PairPayload.parseOrigin(origin, allowLoopbackHttp) ?: origin.trim().trimEnd('/')
         onAuthenticatedRejection?.invoke(
             AuthenticatedRejection(
                 origin = normalizedOrigin,
                 bearerToken = bearerToken,
-                statusCode = statusCode,
-                errorCode = errorCode,
+                verified = rejection,
                 path = path,
-                classification = classification,
             ),
         )
     }
@@ -437,34 +438,34 @@ class AuthApi(
         )
         if (resp.code != 200) {
             val classified = AuthResponseClassifier.classifyHttpError(resp.code, resp.contentType, resp.body)
+            val verified = AuthResponseClassifier.verifyHttpError(resp.code, resp.contentType, resp.body)
             throw AuthApiException(
                 statusCode = resp.code,
                 message = extractError(resp.body, "Session check failed (${resp.code})"),
-                errorCode = (classified as? ClassifiedAuthResponse.Revoked)?.code
-                    ?: (classified as? ClassifiedAuthResponse.Pause)?.code
-                    ?: extractErrorCode(resp.body),
+                errorCode = verified?.errorCode ?: extractErrorCode(resp.body),
                 classification = classified,
+                verifiedRejection = verified,
             )
         }
-        val me200Class = AuthResponseClassifier.classifyMe200(resp.contentType, resp.body)
-        if (me200Class is ClassifiedAuthResponse.Pause) {
+        val me200Verified = AuthResponseClassifier.verifyMe200(resp.contentType, resp.body)
+        if (me200Verified != null) {
             if (notifyRejection) {
                 notifyAuthenticatedRejection(
                     origin = validOrigin,
                     bearerToken = sessionToken,
-                    statusCode = 401,
-                    errorCode = null,
+                    rejection = me200Verified,
                     path = "/api/auth/me",
-                    classification = me200Class,
                 )
             }
             throw AuthApiException(
                 statusCode = 401,
                 message = "Session is not authenticated",
                 errorCode = null,
-                classification = me200Class,
+                classification = me200Verified.classification,
+                verifiedRejection = me200Verified,
             )
         }
+        val me200Class = AuthResponseClassifier.classifyMe200(resp.contentType, resp.body)
         if (me200Class is ClassifiedAuthResponse.Outage) {
             throw AuthApiException(502, "Invalid /api/auth/me response", classification = ClassifiedAuthResponse.Outage)
         }
@@ -1065,19 +1066,15 @@ class AuthApi(
         }
         if (notifyRejection && !bearerToken.isNullOrEmpty() && (response.code == 401 || response.code == 403)) {
             val bodyStr = String(response.body, StandardCharsets.UTF_8)
-            val classified = AuthResponseClassifier.classifyHttpError(response.code, response.contentType, bodyStr)
-            if (classified is ClassifiedAuthResponse.Revoked || classified is ClassifiedAuthResponse.Pause) {
+            val verified = AuthResponseClassifier.verifyHttpError(response.code, response.contentType, bodyStr)
+            if (verified != null) {
                 val (reqHost, reqPort) = PairPayload.hostPort(parsedUri) ?: ("" to -1)
                 val reqOrigin = parsedUri.scheme?.lowercase().orEmpty() + "://" + reqHost + if (reqPort != -1) ":$reqPort" else ""
-                val errCode = (classified as? ClassifiedAuthResponse.Revoked)?.code
-                    ?: (classified as? ClassifiedAuthResponse.Pause)?.code
                 notifyAuthenticatedRejection(
                     origin = reqOrigin,
                     bearerToken = bearerToken,
-                    statusCode = response.code,
-                    errorCode = errCode,
+                    rejection = verified,
                     path = parsedUri.rawPath.orEmpty(),
-                    classification = classified,
                 )
             }
         }

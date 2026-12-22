@@ -24,6 +24,8 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
 import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
+import org.kysecurity.messages.core.keyring.SavedSessionState
+import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ThreadLocalRandom
@@ -119,14 +121,19 @@ class KeyringLifecycle(
     fun currentRingSession(): Pair<HostedSession?, Long> = ringSnapshot
     private var lastSession: HostedSession? = restored
     private var pendingRevocationEndpoint: String? = restored?.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
-    private var applied = if (restored?.reauthRequired == true || pendingRevocationEndpoint != null) {
-        Severity.PAUSED
-    } else {
-        Severity.NONE
+    private var applied = when {
+        restored?.sessionState == SavedSessionState.SIGNING_OUT -> Severity.SIGNING_OUT
+        restored?.sessionState == SavedSessionState.PAUSED ||
+            restored?.reauthRequired == true ||
+            pendingRevocationEndpoint != null -> Severity.PAUSED
+        else -> Severity.NONE
     }
     private val probing = HashSet<SessionIdentity>()
     private var confirmationJob: Job? = null
     private var confirmationAttempt = 0
+    private var signOutRetryJob: Job? = null
+    private var signOutRetryAttempt = 0
+    private var signOutServerSettledForId: String? = null
 
     init {
         scope.launch(actorDispatcher) {
@@ -194,11 +201,11 @@ class KeyringLifecycle(
     /** Opens the cached subkey for the restored session. */
     fun unlock() = post(Event.Unlock)
 
-    /** Every authenticated 401/403 the app sees, from any thread. */
-    fun onRejection(origin: String, token: String, statusCode: Int, errorCode: String?, path: String) {
+    /** Every verified authenticated rejection the app sees, from any thread. */
+    fun onRejection(origin: String, token: String, rejection: VerifiedAuthRejection, path: String) {
         if (token.isEmpty()) return
         val identity = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
-        post(Event.Rejected(identity, statusCode, errorCode, path))
+        post(Event.Rejected(identity, rejection, path))
     }
 
     fun refreshProfile() = post(Event.Refresh)
@@ -229,7 +236,10 @@ class KeyringLifecycle(
                 vault.reconcile()
                 refreshCached()
                 val current = session
-                if (current != null && applied == Severity.PAUSED) {
+                if (current != null && applied == Severity.SIGNING_OUT) {
+                    setState(signingOutLocked(current.origin))
+                    signOutNow()
+                } else if (current != null && applied == Severity.PAUSED) {
                     setState(pausedLocked(current.origin))
                     val pendingFrom = pendingRevocationEndpoint
                     if (pendingFrom != null) {
@@ -253,7 +263,9 @@ class KeyringLifecycle(
                     setState(KeyringUiState.NoCallback(awaiting.origin, awaiting.fresh))
                 } else {
                     val current = session
-                    if (current != null && applied == Severity.PAUSED && !_state.value.inProgress()) {
+                    if (current != null && applied == Severity.SIGNING_OUT) {
+                        signOutNow()
+                    } else if (current != null && applied == Severity.PAUSED && !_state.value.inProgress()) {
                         val pendingFrom = pendingRevocationEndpoint
                         if (pendingFrom != null) {
                             confirmationAttempt = 0
@@ -267,7 +279,13 @@ class KeyringLifecycle(
             is Event.Callback -> event.accepted.complete(callback(event.rawUri))
             is Event.Handoff -> handoff(event)
             is Event.SignInVerified -> signInVerified(event)
-            Event.Unlock -> unlock(session)
+            Event.Unlock -> {
+                if (applied == Severity.SIGNING_OUT) {
+                    signOutNow()
+                } else {
+                    unlock(session)
+                }
+            }
             is Event.Opened -> opened(event)
             is Event.UnlockVerified -> unlockVerified(event)
             is Event.Failed -> {
@@ -286,14 +304,24 @@ class KeyringLifecycle(
             is Event.Profile -> profileFetched(event)
             Event.SignOut -> signOutNow()
             is Event.DirectSignOutConfirmed -> {
-                if (event.epoch == epoch && session?.identity == event.identity) {
+                if (event.epoch == epoch && session?.identity == event.identity && applied == Severity.SIGNING_OUT) {
+                    session?.sessionId?.takeIf { it.isNotBlank() }?.let { signOutServerSettledForId = it }
                     completeLocalSignOutWipe(alreadyHandledServerLogout = true)
                 }
             }
+            is Event.SignOutRetryTick -> {
+                if (event.epoch == epoch && applied == Severity.SIGNING_OUT) {
+                    signOutNow()
+                }
+            }
             is Event.Adopt -> {
-                bump(settle = null)
-                setState(KeyringUiState.Idle)
-                commitSession(event.session)
+                if (applied == Severity.SIGNING_OUT) {
+                    signOutNow()
+                } else {
+                    bump(settle = null)
+                    setState(KeyringUiState.Idle)
+                    commitSession(event.session)
+                }
             }
             is Event.Policy -> {
                 event.apply()
@@ -315,6 +343,11 @@ class KeyringLifecycle(
     // -- Sign-in --
 
     private fun begin(e: Event.Begin) {
+        if (applied == Severity.SIGNING_OUT) {
+            setState(signingOutLocked(session?.origin ?: e.origin))
+            signOutNow()
+            return
+        }
         val req = e.request
         val norm = e.origin
         signInOrigin = norm
@@ -778,42 +811,33 @@ class KeyringLifecycle(
 
     private fun rejected(e: Event.Rejected) {
         val last = lastSession ?: return
-        if (e.identity != last.identity || applied == Severity.REVOKED) return
-        if (e.statusCode != 401 && e.statusCode != 403) return
-        if (e.statusCode == 403 && e.errorCode == "reauthentication_required") return
+        if (e.identity != last.identity || applied >= Severity.SIGNING_OUT) return
 
         val triggerPath = normalizePath(e.path)
-        when (e.errorCode) {
-            "session_revoked", "device_revoked" -> {
+        when (val classified = e.rejection.classification) {
+            is ClassifiedAuthResponse.Revoked -> {
                 val existingPending = pendingRevocationEndpoint
                 if (existingPending != null && normalizePath(existingPending) != triggerPath) {
                     // Two distinct endpoints have now returned explicit revocation codes.
                     wipeRevoked(e.identity)
                     return
                 }
-                val paused = pauseSession(e.identity, pendingRevocationFrom = triggerPath) ?: return
+                val paused = pauseSession(e.identity, pendingRevocationFrom = triggerPath, pauseReason = classified.code) ?: return
                 val confirmEndpoint = confirmEndpointFor(triggerPath)
                 if (confirmationJob?.isActive != true) {
                     confirmationAttempt = 0
                     launchConfirmation(paused, confirmEndpoint, delayMs = 0L)
                 }
             }
-            "session_expired", "device_expired" -> {
-                pauseSession(e.identity, pendingRevocationFrom = null)
-            }
-            else -> {
-                if (e.statusCode == 401 || triggerPath in sessionPaths) {
-                    val paused = pauseSession(e.identity, pendingRevocationFrom = null) ?: return
-                    if (pendingRevocationEndpoint == null && probing.add(e.identity)) {
-                        launchProbe(paused, confirmEndpointFor(triggerPath), resourceOnly = false)
-                    }
-                } else {
-                    // Non-session-route 403: do not pause until a session endpoint confirms the issue.
-                    if (applied == Severity.NONE && pendingRevocationEndpoint == null && probing.add(e.identity)) {
-                        launchProbe(last, ConfirmEndpoint.SUITE_APPS, resourceOnly = true)
-                    }
+            is ClassifiedAuthResponse.Pause -> {
+                val paused = pauseSession(e.identity, pendingRevocationFrom = null, pauseReason = classified.code) ?: return
+                if (classified.code == null && pendingRevocationEndpoint == null && probing.add(e.identity)) {
+                    launchProbe(paused, confirmEndpointFor(triggerPath), resourceOnly = false)
                 }
             }
+            ClassifiedAuthResponse.NonSessionForbidden,
+            ClassifiedAuthResponse.Outage,
+            -> Unit
         }
     }
 
@@ -833,7 +857,7 @@ class KeyringLifecycle(
     private fun probed(e: Event.Probed) {
         probing.remove(e.identity)
         val last = lastSession ?: return
-        if (e.identity != last.identity || applied == Severity.REVOKED || e.epoch != epoch) return
+        if (e.identity != last.identity || applied >= Severity.SIGNING_OUT || e.epoch != epoch) return
         when (e.result) {
             SessionCheck.REVOKED -> {
                 // First explicit revocation came from the probe endpoint; require a second distinct endpoint to confirm.
@@ -878,7 +902,7 @@ class KeyringLifecycle(
 
     private fun confirmed(e: Event.Confirmed) {
         val last = lastSession ?: return
-        if (e.identity != last.identity || applied == Severity.REVOKED || e.epoch != epoch) return
+        if (e.identity != last.identity || applied >= Severity.SIGNING_OUT || e.epoch != epoch) return
         confirmationJob = null
         when (e.result) {
             SessionCheck.REVOKED -> {
@@ -943,7 +967,7 @@ class KeyringLifecycle(
 
     private fun confirmSameUserChecked(e: Event.ConfirmSameUserChecked) {
         val last = lastSession ?: return
-        if (e.identity != last.identity || applied == Severity.REVOKED || e.epoch != epoch) return
+        if (e.identity != last.identity || applied >= Severity.SIGNING_OUT || e.epoch != epoch) return
         confirmationJob = null
         when (val result = e.result) {
             is ConfirmSameUserResult.SameUser -> {
@@ -956,6 +980,8 @@ class KeyringLifecycle(
                     keyringState = result.profile.keyringState ?: s.keyringState,
                     reauthRequired = false,
                     pendingRevocationEndpoint = null,
+                    sessionState = SavedSessionState.ACTIVE,
+                    pauseReason = null,
                 )
                 session = resumed
                 lastSession = resumed
@@ -984,9 +1010,13 @@ class KeyringLifecycle(
      * state, and bumps [epoch] whenever entering `PAUSED` or newly recording a revocation marker
      * so pre-pause `/api/auth/me` requests can never resume or clear the marker.
      */
-    private fun pauseSession(identity: SessionIdentity, pendingRevocationFrom: String?): HostedSession? {
+    private fun pauseSession(
+        identity: SessionIdentity,
+        pendingRevocationFrom: String?,
+        pauseReason: String? = null,
+    ): HostedSession? {
         val last = lastSession ?: return null
-        if (last.identity != identity || applied == Severity.REVOKED) return null
+        if (last.identity != identity || applied >= Severity.SIGNING_OUT) return null
         val previousPending = pendingRevocationEndpoint
         if (pendingRevocationFrom != null && pendingRevocationEndpoint == null) {
             pendingRevocationEndpoint = pendingRevocationFrom
@@ -995,6 +1025,8 @@ class KeyringLifecycle(
         val updated = base.copy(
             reauthRequired = true,
             pendingRevocationEndpoint = pendingRevocationEndpoint,
+            sessionState = SavedSessionState.PAUSED,
+            pauseReason = pauseReason ?: base.pauseReason,
         )
         val wasPaused = applied == Severity.PAUSED
         val newlyRecordedPending = previousPending == null && pendingRevocationEndpoint != null
@@ -1053,47 +1085,86 @@ class KeyringLifecycle(
         confirmationJob?.cancel()
         confirmationJob = null
         confirmationAttempt = 0
+        signOutRetryJob?.cancel()
+        signOutRetryJob = null
         probing.clear()
     }
 
     /**
-     * Explicit sign-out: always cancels everything in flight (a replacement sign-in included).
-     * When a durable logout queue is present, enqueues the server logout BEFORE clearing local
-     * state; if the queue is full, pauses local access immediately, attempts a direct server
-     * logout, and keeps sign-out pending until either direct logout succeeds or a queue slot opens.
+     * Explicit sign-out: one-way transition into [Severity.SIGNING_OUT].
+     *
+     * There is NO way back to active or paused (not via `/api/auth/me`, refresh, restart, or race).
+     * Ends ONLY when:
+     * 1. Server logout is confirmed or the token is durably queued (or queue unsupported), AND
+     * 2. The local session file is durably deleted (`clearSessionIfMatches` returns `true`).
      */
     private fun signOutNow() {
         val live = session
-        if (live != null) {
-            when (app.enqueueServerLogoutResult(live.origin, live.pin, live.token)) {
-                HostedAppPort.LogoutEnqueueResult.QUEUED -> {
-                    completeLocalSignOutWipe(alreadyHandledServerLogout = true)
-                    return
-                }
-                HostedAppPort.LogoutEnqueueResult.QUEUE_FULL -> {
-                    // Queue is full: do NOT drop the token or wipe SessionStore until server
-                    // logout succeeds or the token is durably queued. Pause local access at once.
-                    val paused = pauseSession(live.identity, pendingRevocationFrom = null) ?: live
-                    val ep = epoch
-                    setState(locked(SIGN_OUT_PENDING_REASON, paused.origin, allowRetry = true))
-                    scope.launch(workDispatcher) {
-                        val directOk = try {
-                            server.logout(live.origin, live.token, live.pin)
-                            true
-                        } catch (x: Exception) {
-                            if (x is CancellationException) throw x
-                            false
-                        }
-                        if (directOk || app.enqueueServerLogoutResult(live.origin, live.pin, live.token) == HostedAppPort.LogoutEnqueueResult.QUEUED) {
-                            post(Event.DirectSignOutConfirmed(ep, live.identity))
-                        }
+        if (live == null) {
+            completeLocalSignOutWipe(alreadyHandledServerLogout = true)
+            return
+        }
+        val wasSigningOut = applied == Severity.SIGNING_OUT
+        val signingOut = live.copy(
+            sessionState = SavedSessionState.SIGNING_OUT,
+            reauthRequired = true,
+        )
+        applied = Severity.SIGNING_OUT
+        cancelBackgroundChecks()
+        pendingRevocationEndpoint = null
+        session = signingOut
+        lastSession = signingOut
+        if (!wasSigningOut) {
+            bump(settle = null, clearSessionSnapshot = false)
+        }
+
+        val alreadySettled = live.sessionId.isNotBlank() && signOutServerSettledForId == live.sessionId
+        val enqueueResult = if (alreadySettled) {
+            HostedAppPort.LogoutEnqueueResult.QUEUED
+        } else {
+            app.enqueueServerLogoutResult(live.origin, live.pin, live.token)
+        }
+        when (enqueueResult) {
+            HostedAppPort.LogoutEnqueueResult.QUEUED -> {
+                if (live.sessionId.isNotBlank()) signOutServerSettledForId = live.sessionId
+                completeLocalSignOutWipe(alreadyHandledServerLogout = true)
+            }
+            HostedAppPort.LogoutEnqueueResult.UNSUPPORTED -> {
+                completeLocalSignOutWipe(alreadyHandledServerLogout = false)
+            }
+            HostedAppPort.LogoutEnqueueResult.QUEUE_FULL -> {
+                persistSigningOutOrMarkPending(signingOut)
+                setState(signingOutLocked(signingOut.origin))
+                val ep = epoch
+                signOutRetryJob = scope.launch(workDispatcher) {
+                    val directOk = try {
+                        server.logout(live.origin, live.token, live.pin)
+                        true
+                    } catch (x: Exception) {
+                        if (x is CancellationException) throw x
+                        false
                     }
-                    return
+                    if (directOk || app.enqueueServerLogoutResult(live.origin, live.pin, live.token) == HostedAppPort.LogoutEnqueueResult.QUEUED) {
+                        post(Event.DirectSignOutConfirmed(ep, live.identity))
+                    } else {
+                        val baseDelayMs = confirmationBackoffMs
+                            .getOrElse(signOutRetryAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
+                        signOutRetryAttempt++
+                        delay(jitteredDelay(baseDelayMs))
+                        post(Event.SignOutRetryTick(ep))
+                    }
                 }
-                HostedAppPort.LogoutEnqueueResult.UNSUPPORTED -> Unit
             }
         }
-        completeLocalSignOutWipe(alreadyHandledServerLogout = false)
+    }
+
+    private fun persistSigningOutOrMarkPending(signingOut: HostedSession) {
+        val persisted = runCatching { app.persistSessionChecked(signingOut) }.getOrDefault(false)
+        if (!persisted && signingOut.sessionId.isNotBlank()) {
+            app.markSigningOutPersistPending(signingOut.sessionId)
+        } else if (persisted && signingOut.sessionId.isNotBlank()) {
+            app.clearSigningOutPersistPending(signingOut.sessionId)
+        }
     }
 
     private fun completeLocalSignOutWipe(alreadyHandledServerLogout: Boolean) {
@@ -1101,16 +1172,45 @@ class KeyringLifecycle(
         val accounts = listOfNotNull(live ?: lastSession, verifying).distinctBy { KeyringOriginPolicy.normalizeOrigin(it.origin) to it.profile.id }
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
+        accounts.forEach { app.recordWipeCommitted(it) }
+        val cleared = if (live != null) {
+            if (live.sessionId.isNotBlank()) {
+                runCatching { app.clearSessionIfMatches(live.sessionId) }.getOrDefault(false)
+            } else {
+                runCatching { app.clearSession(); true }.getOrDefault(false)
+            }
+        } else {
+            true
+        }
+        if (!cleared && live != null) {
+            // Local session file could not be deleted yet: stay in SIGNING_OUT with access blocked
+            // and retry deletion on backoff / resume / unlock.
+            val signingOut = live.copy(
+                sessionState = SavedSessionState.SIGNING_OUT,
+                reauthRequired = true,
+            )
+            session = signingOut
+            lastSession = signingOut
+            applied = Severity.SIGNING_OUT
+            persistSigningOutOrMarkPending(signingOut)
+            setState(signingOutLocked(signingOut.origin))
+            val ep = epoch
+            val baseDelayMs = confirmationBackoffMs
+                .getOrElse(signOutRetryAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
+            signOutRetryAttempt++
+            signOutRetryJob = scope.launch(workDispatcher) {
+                delay(jitteredDelay(baseDelayMs))
+                post(Event.SignOutRetryTick(ep))
+            }
+            return
+        }
+        if (live != null && live.sessionId.isNotBlank()) {
+            app.clearSigningOutPersistPending(live.sessionId)
+            if (signOutServerSettledForId == live.sessionId) signOutServerSettledForId = null
+        }
+        signOutRetryAttempt = 0
         bump(settle = null, clearSessionSnapshot = true)
         applied = Severity.REVOKED
-        accounts.forEach { app.recordWipeCommitted(it) }
-        if (live != null) {
-            if (live.sessionId.isNotBlank()) {
-                app.clearSessionIfMatches(live.sessionId)
-            } else {
-                app.clearSession()
-            }
-        }
         vault.wipe()
         refreshCached()
         accounts.forEach { app.wipeLocalStoresVerified(it) }
@@ -1130,17 +1230,15 @@ class KeyringLifecycle(
 
     private fun refresh() {
         val s = session ?: return
+        if (applied >= Severity.SIGNING_OUT) return
         val ep = epoch
         scope.launch(workDispatcher) {
             val profile = try {
                 server.profile(s.origin, s.token, s.pin)
             } catch (x: KeyringServerException) {
-                if (x.classification is ClassifiedAuthResponse.Revoked ||
-                    x.classification is ClassifiedAuthResponse.Pause
-                ) {
-                    val code = (x.classification as? ClassifiedAuthResponse.Revoked)?.code
-                        ?: (x.classification as? ClassifiedAuthResponse.Pause)?.code
-                    post(Event.Rejected(s.identity, x.statusCode, code, ConfirmEndpoint.ME.path))
+                val verified = x.verifiedRejection
+                if (verified != null) {
+                    post(Event.Rejected(s.identity, verified, ConfirmEndpoint.ME.path))
                 }
                 return@launch
             } catch (x: Exception) {
@@ -1154,7 +1252,7 @@ class KeyringLifecycle(
 
     private fun profileFetched(e: Event.Profile) {
         val s = session ?: return
-        if (e.epoch != epoch || s.identity != e.identity || applied == Severity.REVOKED) return
+        if (e.epoch != epoch || s.identity != e.identity || applied >= Severity.SIGNING_OUT) return
         // Never resume or update for an unreadable or mismatched user profile.
         if (e.profile.id.isBlank() || e.profile.id != s.profile.id) return
         if (applied == Severity.PAUSED) {
@@ -1188,6 +1286,8 @@ class KeyringLifecycle(
                 keyringState = e.profile.keyringState ?: s.keyringState,
                 reauthRequired = false,
                 pendingRevocationEndpoint = null,
+                sessionState = SavedSessionState.ACTIVE,
+                pauseReason = null,
             )
             session = resumed
             lastSession = resumed
@@ -1208,7 +1308,12 @@ class KeyringLifecycle(
 
     private fun commitSession(next: HostedSession) {
         val previous = lastSession
-        val cleanNext = next.copy(reauthRequired = false, pendingRevocationEndpoint = null)
+        val cleanNext = next.copy(
+            reauthRequired = false,
+            pendingRevocationEndpoint = null,
+            sessionState = SavedSessionState.ACTIVE,
+            pauseReason = null,
+        )
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
         app.persistSession(cleanNext)
@@ -1393,6 +1498,17 @@ class KeyringLifecycle(
         )
     }
 
+    private fun signingOutLocked(origin: String): KeyringUiState.Locked {
+        val norm = KeyringOriginPolicy.normalizeOrigin(origin)
+        return KeyringUiState.Locked(
+            reason = SIGN_OUT_PENDING_REASON,
+            origin = norm,
+            host = KeyringOriginPolicy.hostOf(norm),
+            allowRetry = true,
+            errorCode = SIGNING_OUT_ERROR_CODE,
+        )
+    }
+
     private fun normalizePath(path: String): String {
         val trimmed = path.trim().substringBefore('?').trimEnd('/')
         return if (trimmed.isEmpty()) "/" else if (trimmed.startsWith("/")) trimmed else "/$trimmed"
@@ -1450,7 +1566,7 @@ class KeyringLifecycle(
         class Opened(val epoch: Long, val session: HostedSession, val result: SubkeyOpenResult) : Event()
         class UnlockVerified(val epoch: Long, val outcome: VerifyOutcome, val fence: WriteFence) : Event()
         class Failed(val epoch: Long, val locked: KeyringUiState, val cleanup: () -> Unit = {}) : Event()
-        class Rejected(val identity: SessionIdentity, val statusCode: Int, val errorCode: String?, val path: String) : Event()
+        class Rejected(val identity: SessionIdentity, val rejection: VerifiedAuthRejection, val path: String) : Event()
         class Probed(
             val epoch: Long,
             val identity: SessionIdentity,
@@ -1474,6 +1590,7 @@ class KeyringLifecycle(
         class Profile(val epoch: Long, val identity: SessionIdentity, val profile: KeyringProfile) : Event()
         data object SignOut : Event()
         class DirectSignOutConfirmed(val epoch: Long, val identity: SessionIdentity) : Event()
+        class SignOutRetryTick(val epoch: Long) : Event()
         class Adopt(val session: HostedSession) : Event()
         class Policy(val apply: () -> Unit) : Event()
         data object Reset : Event()
@@ -1490,6 +1607,7 @@ class KeyringLifecycle(
         const val LEGACY_KEY_ERROR_CODE = "legacy_key"
         const val HOSTED_STORAGE_NAMESPACE = "hosted"
         const val REAUTH_REQUIRED_ERROR_CODE = "reauth_required"
+        const val SIGNING_OUT_ERROR_CODE = "signing_out"
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
         const val SIGN_OUT_PENDING_REASON = "Could not finish signing out with the server yet. Please try again when connected."
         const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."
@@ -1500,4 +1618,4 @@ class KeyringLifecycle(
 }
 
 /** Monotonic lifecycle tiers, weakest first. Order matters: comparisons use it. */
-enum class Severity { NONE, PAUSED, REVOKED }
+enum class Severity { NONE, PAUSED, SIGNING_OUT, REVOKED }

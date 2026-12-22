@@ -70,7 +70,12 @@ class KeyringMigrationTest {
         assertTrue("no cached subkey or scope: locked until a keyring sign-in", lc.state.value is KeyringUiState.Locked)
         assertEquals(0, app.publishCount)
 
-        lc.onRejection(KeyringOriginPolicy.PROD_CHAT_ORIGIN, "tok-old", 401, "session_revoked", "/api/v1/rooms")
+        val revoked = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"code":"session_revoked","error":"revoked"}""",
+        )!!
+        lc.onRejection(KeyringOriginPolicy.PROD_CHAT_ORIGIN, "tok-old", revoked, "/api/v1/rooms")
         advanceUntilIdle()
         assertEquals(listOf("u-1"), app.wipedStores)
         scope.cancel()

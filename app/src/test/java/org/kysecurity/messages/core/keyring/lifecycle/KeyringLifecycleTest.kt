@@ -99,8 +99,20 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
     }
 
-    private fun KeyringLifecycle.reject(token: String, status: Int, code: String?, path: String = "/api/v1/rooms") =
-        onRejection(Fx.ORIGIN, token, status, code, path)
+    private fun KeyringLifecycle.reject(token: String, status: Int, code: String?, path: String = "/api/v1/rooms") {
+        val body = when {
+            code != null -> """{"code":"$code","error":"rejected"}"""
+            status == 401 -> """{"error":"Authentication required"}"""
+            status == 403 -> """{"error":"Organization is suspended or inactive"}"""
+            else -> """{"error":"rejected"}"""
+        }
+        val verified = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            statusCode = status,
+            contentType = "application/json",
+            body = body,
+        ) ?: return
+        onRejection(Fx.ORIGIN, token, verified, path)
+    }
 
     // ---- Invariant 1: nothing published before Ready ----
 
@@ -999,7 +1011,7 @@ class KeyringLifecycleTest {
         assertNotNull("plain 401 keeps subkey while probing", vault.active)
 
         // Two distinct endpoints explicitly report revocation while the first probe is still blocked.
-        lc.reject("tok-0", 403, "session_revoked", path = "/api/v1/rooms")
+        lc.reject("tok-0", 401, "session_revoked", path = "/api/v1/rooms")
         lc.reject("tok-0", 401, "session_revoked", path = "/api/auth/me")
         advanceUntilIdle()
         assertEquals(listOf("chat-u1"), app.wipedStores)
@@ -1012,59 +1024,57 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun resourceOnly403KeepsTheSessionWhenTheDiagnosticSaysValid() = runTest {
+    fun routeOnly403AndStepUp403DoNotClassifyAsRejectionsWhileSession403Pauses() = runTest {
         vault.seed()
         server.check = SessionCheck.VALID
         val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 403, null, path = "/api/v1/rooms/r1")
-        advanceUntilIdle()
+        // Route-level 403 and 403 reauthentication_required are rejected at the type boundary by
+        // AuthResponseClassifier.verifyHttpError and never reach KeyringLifecycle.onRejection.
+        assertNull(
+            org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                403,
+                "application/json",
+                """{"error":"Forbidden","code":"no_shared_room"}""",
+            ),
+        )
+        assertNull(
+            org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                403,
+                "application/json",
+                """{"code":"reauthentication_required","error":"step up"}""",
+            ),
+        )
         assertNotNull(vault.active)
         assertEquals(0, app.clears)
         assertFalse(app.persisted?.reauthRequired == true)
 
-        lc.reject("tok-0", 403, "reauthentication_required", path = "/api/v1/keys/master")
-        advanceUntilIdle()
-        assertNotNull("step-up 403 is not a rejection", vault.active)
-        assertEquals(1, server.checkCalls)
-
+        // Definite session-level 403 pauses without deleting keys or stores.
         server.check = SessionCheck.UNAUTHENTICATED
-        lc.reject("tok-0", 403, null, path = "/api/auth/me")
+        val orgSuspended = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            403,
+            "application/json",
+            """{"error":"Organization is suspended or inactive"}""",
+        )!!
+        lc.onRejection(Fx.ORIGIN, "tok-0", orgSuspended, "/api/auth/me")
         advanceUntilIdle()
-        assertTrue("a session-route 403 pauses without wiping subkey", app.persisted?.reauthRequired == true)
+        assertTrue("a definite session 403 pauses without wiping subkey", app.persisted?.reauthRequired == true)
         assertNotNull(vault.active)
         assertTrue(app.wipedStores.isEmpty())
     }
 
     @Test
-    fun resourceOnly403WithATransientDiagnosticKeepsTheSession() = runTest {
-        // A user denied one room, then a network blip: no definitive answer, so nothing changes.
+    fun passwordChangeRequired403PausesWithoutWipingSubkeyOrStores() = runTest {
         vault.seed()
-        server.check = SessionCheck.TRANSIENT_ERROR
         val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 403, null, path = "/api/v1/rooms/r1")
-        advanceUntilIdle()
-        assertEquals(1, server.checkCalls)
-        assertNotNull("subkey kept", vault.active)
-        assertEquals("session kept", 0, app.clears)
-        assertFalse(app.persisted?.reauthRequired == true)
-
-        // A session-route 403 pauses without deleting keys or stores.
-        lc.reject("tok-0", 403, null, path = "/api/auth/me")
+        val pwChange = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            403,
+            "application/json",
+            """{"code":"password_change_required","error":"Password change required"}""",
+        )!!
+        lc.onRejection(Fx.ORIGIN, "tok-0", pwChange, "/api/v1/rooms/r1")
         advanceUntilIdle()
         assertTrue(app.persisted?.reauthRequired == true)
-        assertNotNull(vault.active)
-        assertTrue(app.wipedStores.isEmpty())
-    }
-
-    @Test
-    fun resourceOnly403PausesOnDefinitiveUnauthenticatedWithoutWiping() = runTest {
-        vault.seed()
-        server.check = SessionCheck.UNAUTHENTICATED
-        val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 403, null, path = "/api/v1/rooms/r1")
-        advanceUntilIdle()
-        assertTrue(app.persisted?.reauthRequired == true)
-        assertNotNull("unauthenticated pauses without wiping subkey", vault.active)
+        assertNotNull("session pause keeps subkey", vault.active)
         assertTrue(app.wipedStores.isEmpty())
     }
 
@@ -1088,7 +1098,12 @@ class KeyringLifecycleTest {
         // Invariant 6: self-hosted tokens reach the lifecycle too, and must change nothing.
         vault.seed()
         val lc = lifecycle()
-        lc.onRejection("https://self.hosted.test", "self-tok", 401, "session_revoked", "/api/v1/rooms")
+        val selfRevoked = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"code":"session_revoked","error":"revoked"}""",
+        )!!
+        lc.onRejection("https://self.hosted.test", "self-tok", selfRevoked, "/api/v1/rooms")
         advanceUntilIdle()
         assertNotNull(vault.active)
         assertEquals(0, app.clears)

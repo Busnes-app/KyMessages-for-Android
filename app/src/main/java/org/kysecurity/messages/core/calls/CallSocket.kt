@@ -9,7 +9,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import org.kysecurity.messages.core.keyring.AuthResponseClassifier
-import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
+import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import org.kysecurity.messages.core.PairPayload
 import java.net.URI
 import java.util.concurrent.Executors
@@ -51,7 +51,7 @@ class CallSocket(
     private val onStatus: (CallSocketStatus) -> Unit = {},
     private val onEvent: (CallWireEvent) -> Unit,
     private val onReconnect: () -> Unit = {},
-    private val onAuthRejected: (statusCode: Int, errorCode: String?) -> Unit = { _, _ -> },
+    private val onAuthRejected: (VerifiedAuthRejection) -> Unit = {},
     private val onSessionCheckRequested: () -> Unit = {},
 ) : CallSignalTransport {
 
@@ -133,22 +133,12 @@ class CallSocket(
                 if (code == 401 || code == 403) {
                     val contentType = response.header("Content-Type")
                     val raw = runCatching { response.peekBody(4096).string() }.getOrDefault("")
-                    when (val classified = AuthResponseClassifier.classifyHttpError(code, contentType, raw)) {
-                        is ClassifiedAuthResponse.Revoked -> {
-                            revoked.set(true)
-                            lock.withLock { liveReady.complete(false) }
-                            onStatus(CallSocketStatus.REVOKED)
-                            onAuthRejected(code, classified.code)
-                        }
-                        is ClassifiedAuthResponse.Pause -> {
-                            revoked.set(true)
-                            lock.withLock { liveReady.complete(false) }
-                            onStatus(CallSocketStatus.REVOKED)
-                            onAuthRejected(code, classified.code)
-                        }
-                        ClassifiedAuthResponse.NonSessionForbidden,
-                        ClassifiedAuthResponse.Outage,
-                        -> Unit
+                    val verified = AuthResponseClassifier.verifyHttpError(code, contentType, raw)
+                    if (verified != null) {
+                        revoked.set(true)
+                        lock.withLock { liveReady.complete(false) }
+                        onStatus(CallSocketStatus.REVOKED)
+                        onAuthRejected(verified)
                     }
                 }
                 handleDisconnect(webSocket)

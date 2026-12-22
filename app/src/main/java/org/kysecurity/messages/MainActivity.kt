@@ -544,17 +544,20 @@ class MainActivity : ComponentActivity() {
                     }
 
                     else -> {
-                        val shellGate = if (sessionSnap.access == AccessState.PAUSED && !active.hostedKeyring) {
-                            SessionShellGate.SESSION_PAUSED
-                        } else {
-                            HostedKeyringAccessGate.evaluate(
+                        val isSigningOut = sessionSnap.access == AccessState.SIGNING_OUT ||
+                            active.sessionState == org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT
+                        val shellGate = when {
+                            isSigningOut -> SessionShellGate.SESSION_SIGNING_OUT
+                            sessionSnap.access == AccessState.PAUSED && !active.hostedKeyring -> SessionShellGate.SESSION_PAUSED
+                            else -> HostedKeyringAccessGate.evaluate(
                                 hostedKeyring = active.hostedKeyring,
                                 unverifiedBuild = active.keyringUnverifiedBuild,
                                 keyringState = keyringState,
                                 reauthRequired = active.reauthRequired || !active.pendingRevocationEndpoint.isNullOrBlank(),
+                                signingOut = false,
                             )
                         }
-                        if (active.hostedKeyring) {
+                        if (active.hostedKeyring && !isSigningOut) {
                             LaunchedEffect(
                                 active.origin,
                                 active.userId,
@@ -663,6 +666,9 @@ class MainActivity : ComponentActivity() {
                                     hasUnsentDrafts = lockRoomDrafts.isNotEmpty(),
                                     onRetryPausedConnection = {
                                         app.signInController.validateRestoredSession()
+                                    },
+                                    onRetrySignOut = {
+                                        app.signInController.retryPendingSignOut()
                                     },
                                     onReauthenticatePaused = signOutFromLock,
                                     onUnlockWithDeviceLock = {
@@ -1139,11 +1145,15 @@ class MainActivity : ComponentActivity() {
         app.keyring.onHostActivityResumed()
         app.pendingLogoutQueue.flush(resetBackoff = true)
         app.signInController.retryPendingPausePersistence()
-        if (app.sessionOwner.snapshot.value.unverifiedWipeSealedAccount != null) {
+        app.signInController.retryPendingSignOut()
+        val snap = app.sessionOwner.snapshot.value
+        if (snap.unverifiedWipeSealedAccount != null || snap.access == AccessState.STORAGE_ERROR) {
             app.retryUnverifiedWipes()
         }
         val currentAccount = app.signInController.account.value
         if (currentAccount != null && !currentAccount.hostedKeyring && currentAccount.authMode != AuthMode.DEMO &&
+            currentAccount.sessionState != org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT &&
+            snap.access != AccessState.SIGNING_OUT &&
             (currentAccount.reauthRequired || !currentAccount.pendingRevocationEndpoint.isNullOrBlank())
         ) {
             app.signInController.validateRestoredSession()

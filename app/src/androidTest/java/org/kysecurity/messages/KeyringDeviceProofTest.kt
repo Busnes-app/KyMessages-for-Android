@@ -421,11 +421,21 @@ class KeyringDeviceProofTest {
             assertNull("the seed is single-use", store.loadPendingFlow(System.currentTimeMillis()))
 
             // Expired pauses and keeps the Keystore subkey; a confirmed two-endpoint revocation wipes it.
-            lc.onRejection(origin, "device-bearer-tok", 401, "session_expired", "/api/v1/rooms")
+            val expired = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"code":"session_expired","error":"expired"}""",
+            )!!
+            val revoked = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"code":"session_revoked","error":"revoked"}""",
+            )!!
+            lc.onRejection(origin, "device-bearer-tok", expired, "/api/v1/rooms")
             awaitTrue { port.persisted?.reauthRequired == true }
             assertTrue(store.hasCachedSubkey())
             serverRevoked.set(true)
-            lc.onRejection(origin, "device-bearer-tok", 401, "session_revoked", "/api/v1/rooms")
+            lc.onRejection(origin, "device-bearer-tok", revoked, "/api/v1/rooms")
             // Confirmed via /api/v1/suite/apps returning 401 session_revoked -> full Tier 1 wipe.
             awaitTrue { port.wipedStores == 1 }
             assertNull(port.persisted)

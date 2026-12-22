@@ -705,7 +705,7 @@ class SessionOwnerAndJournalTest {
                         override suspend fun claim(wakeId: String) = RingClaimResult.NotFound
                         override suspend fun decline(ringId: String) = RingDeclineResult.Done(ringId, "declined")
                     },
-                    onUnauthorized = { _, _, _ -> },
+                    onUnauthorized = { _, _ -> },
                 )
             },
             currentSessionAndEpoch = {
@@ -788,6 +788,177 @@ class SessionOwnerAndJournalTest {
             pool.shutdownNow()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun startupRecoveryNeverClearsStorageErrorWhenKeystoreIsLockedAndRestoresOnceUnlocked() {
+        val dir = Files.createTempDirectory("kymessages-keystore-lock-").toFile()
+        try {
+            val owner = AccountSessionOwner()
+            val journal = WipeJournal(File(dir, WipeJournal.FILENAME))
+            val sessionFile = File(dir, SessionStore.FILENAME)
+            var keystoreLocked = false
+            val store = SessionStore(
+                file = sessionFile,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ ->
+                    if (keystoreLocked) {
+                        throw java.security.KeyStoreException("DEVICE_LOCKED")
+                    }
+                    s
+                },
+            )
+            val saved = StoredAccount(
+                origin = "https://chat.example.test",
+                pin = null,
+                authMode = AuthMode.SESSION,
+                userId = "u-lock",
+                username = "alice",
+                displayName = "Alice",
+                role = "user",
+                orgId = "",
+                sessionToken = "tok-lock-1",
+                deviceName = "Phone",
+                keyringClassified = true,
+                sessionId = "sid-lock-1",
+            )
+            assertTrue(store.saveChecked(saved))
+
+            // 1. Simulated restart while Keystore is locked -> SessionUnreadable -> STORAGE_ERROR.
+            keystoreLocked = true
+            val firstLoad = StartupSessionLoader.loadAfterJournalDrain(
+                sessionOwner = owner,
+                wipeJournal = journal,
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = { StoredSessionCheck.Unreadable },
+                loadSessionResult = { store.loadResult() },
+                restorableForBuild = { it },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+            )
+            assertTrue(firstLoad is StartupAccountLoadResult.SessionUnreadable)
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+
+            // 2. Calling retryRecovery (retryUnverifiedWipes) while Keystore is STILL locked MUST
+            // stay in STORAGE_ERROR — never call finishToNone or reveal sign-in!
+            var restoredFromRetry: StoredAccount? = null
+            val retryWhileLocked = StartupSessionLoader.retryRecovery(
+                sessionOwner = owner,
+                wipeJournal = journal,
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = { StoredSessionCheck.Unreadable },
+                loadSessionResult = { store.loadResult() },
+                restorableForBuild = { it },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+                onRestored = { restoredFromRetry = it },
+            )
+            assertTrue(retryWhileLocked is StartupAccountLoadResult.SessionUnreadable)
+            assertEquals(
+                "locked Keystore retry must stay STORAGE_ERROR, never finishToNone",
+                AccessState.STORAGE_ERROR,
+                owner.snapshot.value.access,
+            )
+            assertNull(restoredFromRetry)
+            assertTrue("session file stays intact on disk", sessionFile.exists())
+
+            // 3. Build-rejected session (e.g., prod session in staging) also stays STORAGE_ERROR.
+            keystoreLocked = false
+            val rejectedResult = StartupSessionLoader.retryRecovery(
+                sessionOwner = owner,
+                wipeJournal = journal,
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = {
+                    StoredSessionCheck.Present(saved.sessionId, AccountNamespaceKey.of(saved))
+                },
+                loadSessionResult = { store.loadResult() },
+                restorableForBuild = { null },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+                onRestored = { restoredFromRetry = it },
+            )
+            assertTrue(rejectedResult is StartupAccountLoadResult.RejectedForBuild)
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+            assertNull(restoredFromRetry)
+
+            // 4. Keystore unlocked & build accepts session -> retryRecovery restores the exact saved session!
+            val retryUnlocked = StartupSessionLoader.retryRecovery(
+                sessionOwner = owner,
+                wipeJournal = journal,
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = {
+                    StoredSessionCheck.Present(saved.sessionId, AccountNamespaceKey.of(saved))
+                },
+                loadSessionResult = { store.loadResult() },
+                restorableForBuild = { it },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+                onRestored = {
+                    restoredFromRetry = it
+                    owner.publishSession(it, AccessState.ACTIVE)
+                },
+            )
+            assertTrue(retryUnlocked is StartupAccountLoadResult.Restored)
+            assertEquals("sid-lock-1", restoredFromRetry?.sessionId)
+            assertEquals(AccessState.ACTIVE, owner.snapshot.value.access)
+
+            // 5. Only a genuinely Empty reload clears STORAGE_ERROR to NONE.
+            store.clear()
+            owner.publishStorageError("transient error")
+            val emptyRecovery = StartupSessionLoader.retryRecovery(
+                sessionOwner = owner,
+                wipeJournal = journal,
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = { StoredSessionCheck.Absent },
+                loadSessionResult = { store.loadResult() },
+                restorableForBuild = { it },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+                onRestored = { restoredFromRetry = it },
+            )
+            assertEquals(StartupAccountLoadResult.Empty, emptyRecovery)
+            assertEquals(AccessState.NONE, owner.snapshot.value.access)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun transitionTableForbidsLeavingSigningOutBackToActiveOrPaused() {
+        val owner = AccountSessionOwner()
+        val acct = StoredAccount(
+            origin = "https://chat.example.test",
+            pin = null,
+            authMode = AuthMode.SESSION,
+            userId = "u-1",
+            username = "alice",
+            displayName = "Alice",
+            role = "user",
+            orgId = "",
+            sessionToken = "tok-1",
+            deviceName = "Phone",
+            keyringClassified = true,
+            sessionId = "sid-so-1",
+        )
+        owner.publishSession(acct, AccessState.ACTIVE)
+        val signingOutSnap = owner.publishSigningOut(
+            "sid-so-1",
+            acct.copy(sessionState = org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT, reauthRequired = true),
+        )!!
+        assertEquals(AccessState.SIGNING_OUT, signingOutSnap.access)
+
+        assertNull("cannot pause from SIGNING_OUT", owner.publishPaused("sid-so-1", acct))
+        assertNull("cannot resume from SIGNING_OUT", owner.publishResumedIfCurrent("sid-so-1", signingOutSnap.accessEpoch, acct))
+        assertNull("cannot update in place from SIGNING_OUT", owner.updateAccountInPlace("sid-so-1") { it.copy(displayName = "X") })
+        owner.publishSession(acct, AccessState.ACTIVE)
+        assertEquals(AccessState.SIGNING_OUT, owner.snapshot.value.access)
+        assertNotNull(owner.finishToNone("sid-so-1"))
+        assertEquals(AccessState.NONE, owner.snapshot.value.access)
     }
 
     private class InMemoryRingStore : RingStore {

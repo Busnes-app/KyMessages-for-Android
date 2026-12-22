@@ -3,8 +3,11 @@ package org.kysecurity.messages.core.keyring.lifecycle
 import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
+import org.kysecurity.messages.core.keyring.SavedSessionState
+import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 
 /** What a server's public settings say about keyring sign-in. */
 data class KeyringAdvert(
@@ -51,6 +54,14 @@ data class HostedSession(
     val sessionId: String = "",
     /** Local store namespace (`""` for legacy installs; `"hosted"` for newly signed-in hosted accounts). */
     val storageNamespace: String = "",
+    /** Single persisted lifecycle state (`active`, `paused`, `signing_out`). */
+    val sessionState: SavedSessionState = if (reauthRequired || !pendingRevocationEndpoint.isNullOrBlank()) {
+        SavedSessionState.PAUSED
+    } else {
+        SavedSessionState.ACTIVE
+    },
+    /** Optional machine-readable reason when [sessionState] is [SavedSessionState.PAUSED]. */
+    val pauseReason: String? = null,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
 }
@@ -77,6 +88,7 @@ class KeyringServerException(
     message: String,
     val errorCode: String? = null,
     val classification: ClassifiedAuthResponse = ClassifiedAuthResponse.Outage,
+    val verifiedRejection: VerifiedAuthRejection? = null,
 ) : Exception(message)
 
 /** The app server's keyring routes. Calls run off the lifecycle; failures throw. */
@@ -129,6 +141,11 @@ interface HostedAppPort {
         clearSession()
         return true
     }
+
+    /** Fallback marker when full storage prevents persisting `signing_out` to `SessionStore`. */
+    fun markSigningOutPersistPending(sessionId: String): Boolean = false
+
+    fun clearSigningOutPersistPending(sessionId: String) {}
 
     /**
      * Verifies, restores or provisions the app's E2EE identity from [subkey] in an isolated

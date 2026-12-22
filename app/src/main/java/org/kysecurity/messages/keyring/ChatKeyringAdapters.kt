@@ -81,6 +81,7 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
             message = e.message ?: "Request failed (${e.statusCode}).",
             errorCode = e.errorCode,
             classification = e.classification,
+            verifiedRejection = e.verifiedRejection,
         )
     }
 }
@@ -127,6 +128,8 @@ fun StoredAccount.toHostedSession() = HostedSession(
     pendingRevocationEndpoint = pendingRevocationEndpoint,
     sessionId = sessionId,
     storageNamespace = storageNamespace,
+    sessionState = sessionState,
+    pauseReason = pauseReason,
 )
 
 fun HostedSession.toStoredAccount() = StoredAccount(
@@ -147,10 +150,12 @@ fun HostedSession.toStoredAccount() = StoredAccount(
     keyringSubject = account?.subject.orEmpty(),
     keyringClientId = account?.clientId.orEmpty(),
     keyringState = keyringState,
-    reauthRequired = reauthRequired,
+    reauthRequired = reauthRequired || sessionState != org.kysecurity.messages.core.keyring.SavedSessionState.ACTIVE,
     pendingRevocationEndpoint = pendingRevocationEndpoint,
     sessionId = sessionId,
     storageNamespace = storageNamespace,
+    sessionState = sessionState,
+    pauseReason = pauseReason,
 )
 
 /** A [CryptoStorage] whose every access goes through [fence], so nothing lands after a wipe. */

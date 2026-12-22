@@ -23,6 +23,7 @@ import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.DeniedOriginException
 import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import org.kysecurity.messages.core.calls.CallCrypto
 import org.kysecurity.messages.core.calls.CallMediaBackend
 import org.kysecurity.messages.core.calls.CallServerClient
@@ -56,7 +57,7 @@ class CallManager internal constructor(
     private val mediaBackendFactory: (() -> CallMediaBackend)? = null,
     private val onForegroundService: ((active: Boolean, cameraActive: Boolean) -> Unit)? = null,
     private val sharedSocketOverride: CallSignalTransport? = null,
-    private val onAuthRejected: (statusCode: Int, errorCode: String?, path: String) -> Unit = { _, _, _ -> },
+    private val onAuthRejected: (VerifiedAuthRejection, path: String) -> Unit = { _, _ -> },
     private val onSessionCheckRequested: () -> Unit = {},
 ) {
     constructor(
@@ -79,12 +80,11 @@ class CallManager internal constructor(
         callCrypto = CryptoEngineCallCrypto(crypto),
         allowLoopbackForTest = allowLoopbackForTest,
         customOkHttpFactory = customOkHttpFactory,
-        onAuthRejected = { statusCode, errorCode, path ->
+        onAuthRejected = { rejection, path ->
             authApi.notifyAuthenticatedRejection(
                 origin = account.origin,
                 bearerToken = account.sessionToken,
-                statusCode = statusCode,
-                errorCode = errorCode,
+                rejection = rejection,
                 path = path,
             )
         },
@@ -184,7 +184,7 @@ class CallManager internal constructor(
                         scope.launch { activeCoord.handleSharedSocketReconnect() }
                     }
                 },
-                onAuthRejected = { code, errCode -> onAuthRejected(code, errCode, "/api/v1/ws") },
+                onAuthRejected = { rejection -> onAuthRejected(rejection, "/api/v1/ws") },
                 onSessionCheckRequested = onSessionCheckRequested,
             ).also { sharedSocket = it }
         }
@@ -391,7 +391,7 @@ class CallManager internal constructor(
                             },
                             onEvent = onEvent,
                             onReconnect = onReconnect,
-                            onAuthRejected = { code, errCode -> onAuthRejected(code, errCode, path) },
+                            onAuthRejected = { rejection -> onAuthRejected(rejection, path) },
                             onSessionCheckRequested = onSessionCheckRequested,
                         )
                         roomSock.connect()

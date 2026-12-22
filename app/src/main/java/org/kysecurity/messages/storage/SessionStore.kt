@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.core.util.AtomicFile
 import org.json.JSONObject
 import org.kysecurity.messages.BuildConfig
+import org.kysecurity.messages.core.keyring.SavedSessionState
 import org.kysecurity.messages.ui.ThemeMode
 import org.kysecurity.messages.ui.ThemeSelection
 import org.kysecurity.messages.ui.Themes
@@ -46,6 +47,17 @@ data class StoredAccount(
     val sessionId: String = "",
     /** Local store namespace (`""` for legacy/ordinary installs; `"hosted"` for newly signed-in hosted accounts). */
     val storageNamespace: String = "",
+    /**
+     * Single persisted lifecycle state (`active`, `paused`, `signing_out`).
+     * Defaults from [reauthRequired]/[pendingRevocationEndpoint] for compatibility with pre-update callers.
+     */
+    val sessionState: SavedSessionState = if (reauthRequired || !pendingRevocationEndpoint.isNullOrBlank()) {
+        SavedSessionState.PAUSED
+    } else {
+        SavedSessionState.ACTIVE
+    },
+    /** Optional machine-readable reason when [sessionState] is [SavedSessionState.PAUSED]. */
+    val pauseReason: String? = null,
 )
 
 /** Typed load result distinguishing absence from an unreadable/corrupt session file. */
@@ -111,6 +123,18 @@ class SessionStore(
                 else -> json.optBoolean("keyringClassified", false)
             }
             val isLegacyPreUpdateFile = !hasExplicitServerMode && sessionId.isBlank()
+            val rawReauth = json.optBoolean("reauthRequired", false)
+            val rawPendingRevocation = json.optString("pendingRevocationEndpoint", "").ifBlank { null }
+            val parsedSessionState = if (json.has("sessionState")) {
+                val rawState = json.optString("sessionState", "").trim()
+                SavedSessionState.fromWireValue(rawState)
+                    ?: throw IllegalArgumentException("Unknown saved sessionState: $rawState")
+            } else if (rawReauth || rawPendingRevocation != null) {
+                SavedSessionState.PAUSED
+            } else {
+                SavedSessionState.ACTIVE
+            }
+            val effectiveReauth = parsedSessionState != SavedSessionState.ACTIVE
             SessionLoadResult.Loaded(
                 account = StoredAccount(
                     origin = json.getString("origin"),
@@ -131,10 +155,12 @@ class SessionStore(
                     keyringClientId = json.optString("keyringClientId", ""),
                     keyringState = json.optString("keyringState", ""),
                     keyringClassified = keyringClassified,
-                    reauthRequired = json.optBoolean("reauthRequired", false),
-                    pendingRevocationEndpoint = json.optString("pendingRevocationEndpoint", "").ifBlank { null },
+                    reauthRequired = effectiveReauth,
+                    pendingRevocationEndpoint = rawPendingRevocation,
                     sessionId = sessionId,
                     storageNamespace = json.optString("storageNamespace", "").trim(),
+                    sessionState = parsedSessionState,
+                    pauseReason = json.optString("pauseReason", "").ifBlank { null },
                 ),
                 migrated = false,
                 persisted = true,
@@ -227,7 +253,9 @@ class SessionStore(
             .put("keyringState", effective.keyringState)
             .put("keyringClassified", effective.keyringClassified)
             .put("serverMode", serverMode)
-            .put("reauthRequired", effective.reauthRequired)
+            .put("sessionState", effective.sessionState.wireValue)
+            .put("pauseReason", effective.pauseReason ?: "")
+            .put("reauthRequired", effective.reauthRequired || effective.sessionState != SavedSessionState.ACTIVE)
             .put("pendingRevocationEndpoint", effective.pendingRevocationEndpoint ?: "")
             .put("sessionId", effective.sessionId)
             .put("storageNamespace", effective.storageNamespace)
@@ -376,6 +404,19 @@ class PreferencesStore(context: Context) {
         }
     }
 
+    /** Tiny fallback marker set when full storage prevents persisting `signing_out` to [SessionStore]. */
+    fun markSigningOutPersistPending(sessionId: String): Boolean =
+        if (sessionId.isBlank()) false else prefs.edit().putBoolean("$KEY_SIGNING_OUT_PENDING_PREFIX$sessionId", true).commit()
+
+    fun isSigningOutPersistPending(sessionId: String): Boolean =
+        sessionId.isNotBlank() && prefs.getBoolean("$KEY_SIGNING_OUT_PENDING_PREFIX$sessionId", false)
+
+    fun clearSigningOutPersistPending(sessionId: String) {
+        if (sessionId.isNotBlank()) {
+            prefs.edit().remove("$KEY_SIGNING_OUT_PENDING_PREFIX$sessionId").commit()
+        }
+    }
+
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
         // Stored entries are canonicalized on read too, so an entry saved in an older form still matches.
@@ -401,5 +442,6 @@ class PreferencesStore(context: Context) {
         private const val KEY_RAIL_RIGHT = "rail_on_right"
         private const val KEY_KEYRING_REQUIRE_LOCK = "keyring_require_device_lock"
         private const val KEY_PAUSE_PENDING_PREFIX = "pause_pending_"
+        private const val KEY_SIGNING_OUT_PENDING_PREFIX = "signing_out_pending_"
     }
 }

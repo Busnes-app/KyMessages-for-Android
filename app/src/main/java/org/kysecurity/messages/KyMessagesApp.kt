@@ -742,7 +742,8 @@ class KyMessagesApp : Application() {
         )
         wipeHostedVault = { vault.wipe() }
         reinstallWithVault = { account -> install(vault, account) }
-        val restoredForInstall = loadStartupAccountAfterJournalDrain()
+        val startupLoad = loadStartupAccountAfterJournalDrain()
+        val restoredForInstall = (startupLoad as? org.kysecurity.messages.core.session.StartupAccountLoadResult.Restored)?.account
         install(vault, restoredForInstall)
         registerUserUnlockedRecoveryReceiver()
         ringController.onStart()
@@ -793,58 +794,26 @@ class KyMessagesApp : Application() {
             )
         }
 
-    private fun loadStartupAccountAfterJournalDrain(): StoredAccount? {
-        val drain = WipeJournalExecutor.drainOnStartup(
-            journal = wipeJournal,
+    private fun loadStartupAccountAfterJournalDrain(): org.kysecurity.messages.core.session.StartupAccountLoadResult =
+        org.kysecurity.messages.core.session.StartupSessionLoader.loadAfterJournalDrain(
+            sessionOwner = sessionOwner,
+            wipeJournal = wipeJournal,
             clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
             wipeStoresVerified = ::wipeJournalEntryStoresVerified,
             inspectStoredSession = ::inspectStoredSessionForJournal,
-        )
-        if (drain is WipeDrainResult.JournalUnreadable) {
-            sessionOwner.publishStorageError(
-                reason = "Could not read local cleanup journal. Tap Retry or Sign in again.",
-                sealedAccount = null,
-            )
-            return null
-        }
-        val remaining = (drain as WipeDrainResult.Completed).remainingCommitted
-        if (remaining.isNotEmpty()) {
-            sessionOwner.setUnverifiedWipeSealedAccount(remaining.first().namespaceKey)
-        }
-        val loaded = sessionStore.loadResult(
-            deriveLegacyOrdinaryConfirmed = { acct ->
-                AndroidCryptoStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
-                    AndroidChatStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
-                    !preferencesStore.keyringOrigins.isKeyring(acct.origin)
-            },
-        )
-        return when (loaded) {
-            SessionLoadResult.Empty -> null
-            is SessionLoadResult.Unreadable -> {
-                sessionOwner.publishStorageError(
-                    reason = "Could not read saved session. Unlock your device and tap Retry, or Sign in again.",
-                    sealedAccount = null,
+            loadSessionResult = {
+                sessionStore.loadResult(
+                    deriveLegacyOrdinaryConfirmed = { acct ->
+                        AndroidCryptoStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
+                            AndroidChatStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
+                            !preferencesStore.keyringOrigins.isKeyring(acct.origin)
+                    },
                 )
-                null
-            }
-            is SessionLoadResult.Loaded -> {
-                val restorable = loaded.account.restorableFor(BuildConfig.IS_STAGING) ?: return null
-                val nsKey = AccountNamespaceKey.of(restorable)
-                if (remaining.any { it.namespaceKey == nsKey }) {
-                    sessionOwner.publishStorageError(
-                        reason = "Could not verify local data cleanup. Unlock your device and tap Retry.",
-                        sealedAccount = nsKey,
-                    )
-                    return null
-                }
-                if (preferencesStore.isPausePersistPending(restorable.sessionId)) {
-                    restorable.copy(reauthRequired = true)
-                } else {
-                    restorable
-                }
-            }
-        }
-    }
+            },
+            restorableForBuild = { acct -> acct.restorableFor(BuildConfig.IS_STAGING) },
+            isPausePersistPending = { sid -> preferencesStore.isPausePersistPending(sid) },
+            isSigningOutPersistPending = { sid -> preferencesStore.isSigningOutPersistPending(sid) },
+        )
 
     private fun registerUserUnlockedRecoveryReceiver() {
         val receiver = object : BroadcastReceiver() {
@@ -852,8 +821,12 @@ class KyMessagesApp : Application() {
                 if (intent?.action != Intent.ACTION_USER_UNLOCKED) return
                 appScope.launch {
                     retryUnverifiedWipes()
+                    if (::pendingLogoutQueue.isInitialized) {
+                        pendingLogoutQueue.flush(resetBackoff = true)
+                    }
                     if (::signInController.isInitialized) {
                         signInController.retryPendingPausePersistence()
+                        signInController.retryPendingSignOut()
                     }
                 }
             }
@@ -870,27 +843,26 @@ class KyMessagesApp : Application() {
     /** Retries draining any remaining `COMMITTED` wipe journal entries (e.g., after device unlock or Retry). */
     fun retryUnverifiedWipes() {
         appScope.launch {
-            val drain = WipeJournalExecutor.drainOnStartup(
-                journal = wipeJournal,
+            org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
+                sessionOwner = sessionOwner,
+                wipeJournal = wipeJournal,
                 clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
                 wipeStoresVerified = ::wipeJournalEntryStoresVerified,
                 inspectStoredSession = ::inspectStoredSessionForJournal,
+                loadSessionResult = {
+                    sessionStore.loadResult(
+                        deriveLegacyOrdinaryConfirmed = { acct ->
+                            AndroidCryptoStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
+                                AndroidChatStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
+                                !preferencesStore.keyringOrigins.isKeyring(acct.origin)
+                        },
+                    )
+                },
+                restorableForBuild = { acct -> acct.restorableFor(BuildConfig.IS_STAGING) },
+                isPausePersistPending = { sid -> preferencesStore.isPausePersistPending(sid) },
+                isSigningOutPersistPending = { sid -> preferencesStore.isSigningOutPersistPending(sid) },
+                onRestored = { account -> reinstallWithVault?.invoke(account) },
             )
-            if (drain is WipeDrainResult.Completed) {
-                val nextSealed = drain.remainingCommitted.firstOrNull()?.namespaceKey
-                sessionOwner.setUnverifiedWipeSealedAccount(nextSealed)
-                val snap = sessionOwner.snapshot.value
-                if (snap.access == AccessState.STORAGE_ERROR && nextSealed == null) {
-                    val reloaded = loadStartupAccountAfterJournalDrain()
-                    if (sessionOwner.snapshot.value.access == AccessState.STORAGE_ERROR) {
-                        if (reloaded == null) {
-                            sessionOwner.finishToNone(null)
-                        } else {
-                            reinstallWithVault?.invoke(reloaded)
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -947,11 +919,11 @@ class KyMessagesApp : Application() {
             pin = acct.pin,
             isHostedKeyring = acct.hostedKeyring,
             port = port,
-            onUnauthorized = { status, code, path ->
+            onUnauthorized = { rejection, path ->
                 if (acct.hostedKeyring) {
-                    keyring.onRejection(acct.origin, acct.sessionToken, status, code, path)
+                    keyring.onRejection(acct.origin, acct.sessionToken, rejection, path)
                 } else {
-                    authApi.notifyAuthenticatedRejection(acct.origin, acct.sessionToken, status, code, path)
+                    authApi.notifyAuthenticatedRejection(acct.origin, acct.sessionToken, rejection, path)
                 }
             },
         )
@@ -1096,6 +1068,8 @@ class KyMessagesApp : Application() {
             },
             markPausePersistPending = { sid -> preferencesStore.markPausePersistPending(sid) },
             clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
+            markSigningOutPersistPending = { sid -> preferencesStore.markSigningOutPersistPending(sid) },
+            clearSigningOutPersistPending = { sid -> preferencesStore.clearSigningOutPersistPending(sid) },
             inspectStoredSession = ::inspectStoredSessionForJournal,
         )
         if (restored?.hostedKeyring == true) keyring.refreshProfile()
@@ -1106,8 +1080,7 @@ class KyMessagesApp : Application() {
         override fun onRejection(rejection: AuthenticatedRejection) = keyring.onRejection(
             origin = rejection.origin,
             token = rejection.bearerToken,
-            statusCode = rejection.statusCode,
-            errorCode = rejection.errorCode,
+            rejection = rejection.verified,
             path = rejection.path,
         )
 
@@ -1163,10 +1136,17 @@ class KyMessagesApp : Application() {
             cancelInFlightAttachmentExports()
             clearInFlightUiState(clearDrafts = true)
             val cleared = sessionStore.clearIfSessionMatches(sessionId)
-            if (sessionOwner.snapshot.value.access != AccessState.STORAGE_ERROR) {
+            if (cleared && sessionOwner.snapshot.value.access != AccessState.STORAGE_ERROR) {
                 signInController.publishHostedAccount(null)
             }
             return cleared
+        }
+
+        override fun markSigningOutPersistPending(sessionId: String): Boolean =
+            preferencesStore.markSigningOutPersistPending(sessionId)
+
+        override fun clearSigningOutPersistPending(sessionId: String) {
+            preferencesStore.clearSigningOutPersistPending(sessionId)
         }
 
         override fun recordWipeCommitted(session: HostedSession): Boolean {

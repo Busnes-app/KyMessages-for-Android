@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
+import org.kysecurity.messages.core.keyring.SavedSessionState
 import org.kysecurity.messages.storage.StoredAccount
 
 /** High-level session access state owned exclusively by [AccountSessionOwner]. */
@@ -12,7 +13,7 @@ enum class AccessState {
     /** Signed out (no live session). */
     NONE,
 
-    /** First sign-in awaiting initial server mode classification; no engine/content open. */
+    /** First sign-in awaiting initial server mode classification (or hosted unlock); no engine/content open. */
     CLASSIFYING,
 
     /** Session is live and authorized to open engines, UI, calls, notifications, and exports. */
@@ -21,11 +22,94 @@ enum class AccessState {
     /** Re-authentication required; keys and encrypted stores stay sealed on disk; zero content shown. */
     PAUSED,
 
+    /**
+     * Explicit user sign-out in progress (**one-way**): access blocked, zero content shown.
+     * Cannot transition back to [ACTIVE], [PAUSED], or [CLASSIFYING] via `/api/auth/me`, refresh,
+     * `/api/settings`, restart, or race. Ends only when server logout is confirmed or durably
+     * queued AND the local session file is durably deleted.
+     */
+    SIGNING_OUT,
+
     /** Confirmed revocation or explicit wipe in progress; blocks content and same-namespace sign-in. */
     WIPING,
 
     /** Unreadable session or journal file, or an unverified wipe awaiting Retry/recovery. */
     STORAGE_ERROR,
+}
+
+/**
+ * Single authoritative transition table for [AccessState] and [SavedSessionState].
+ * Every state transition in [AccountSessionOwner] validates against this table.
+ */
+object SessionStateTransitions {
+    private val ALLOWED_ACCESS_TRANSITIONS: Map<AccessState, Set<AccessState>> = mapOf(
+        AccessState.NONE to setOf(
+            AccessState.NONE,
+            AccessState.CLASSIFYING,
+            AccessState.ACTIVE,
+            AccessState.PAUSED,
+            AccessState.SIGNING_OUT,
+            AccessState.STORAGE_ERROR,
+        ),
+        AccessState.CLASSIFYING to setOf(
+            AccessState.CLASSIFYING,
+            AccessState.ACTIVE,
+            AccessState.PAUSED,
+            AccessState.SIGNING_OUT,
+            AccessState.WIPING,
+            AccessState.NONE,
+            AccessState.STORAGE_ERROR,
+        ),
+        AccessState.ACTIVE to setOf(
+            AccessState.ACTIVE,
+            AccessState.CLASSIFYING, // hosted relock / replacement sign-in
+            AccessState.PAUSED,
+            AccessState.SIGNING_OUT,
+            AccessState.WIPING,
+            AccessState.NONE,
+            AccessState.STORAGE_ERROR,
+        ),
+        AccessState.PAUSED to setOf(
+            AccessState.PAUSED,
+            AccessState.ACTIVE, // same-user current-epoch resume (and 2nd endpoint valid if marker existed)
+            AccessState.CLASSIFYING, // hosted re-unlock / replacement sign-in
+            AccessState.SIGNING_OUT,
+            AccessState.WIPING,
+            AccessState.NONE,
+            AccessState.STORAGE_ERROR,
+        ),
+        // One-way: SIGNING_OUT can NEVER return to ACTIVE, PAUSED, or CLASSIFYING!
+        AccessState.SIGNING_OUT to setOf(
+            AccessState.SIGNING_OUT,
+            AccessState.WIPING,
+            AccessState.NONE,
+            AccessState.STORAGE_ERROR,
+        ),
+        AccessState.WIPING to setOf(
+            AccessState.WIPING,
+            AccessState.NONE,
+            AccessState.STORAGE_ERROR,
+        ),
+        AccessState.STORAGE_ERROR to setOf(
+            AccessState.STORAGE_ERROR,
+            AccessState.NONE, // ONLY on confirmed Empty reload or explicit set-aside recovery
+            AccessState.CLASSIFYING,
+            AccessState.ACTIVE,
+            AccessState.PAUSED,
+            AccessState.SIGNING_OUT,
+        ),
+    )
+
+    /** Returns `true` iff transitioning from [from] to [to] for the same live session is allowed. */
+    fun isAllowedAccessTransition(from: AccessState, to: AccessState): Boolean =
+        to in ALLOWED_ACCESS_TRANSITIONS[from].orEmpty()
+
+    /** Returns `true` iff transitioning persisted [SavedSessionState] from [from] to [to] is allowed. */
+    fun isAllowedSavedTransition(from: SavedSessionState, to: SavedSessionState): Boolean = when (from) {
+        SavedSessionState.ACTIVE -> true
+        SavedSessionState.PAUSED -> true
+        SavedSessionState.SIGNING_OUT -> to == SavedSessionState.SIGNING_OUT
+    }
 }
 
 /**
@@ -45,6 +129,7 @@ data class SessionSnapshot(
     val pendingRevocationEndpoint: String? = null,
     val serverModeNotice: Boolean = false,
     val pausePersistPending: Boolean = false,
+    val signingOutPersistPending: Boolean = false,
     val storageErrorReason: String? = null,
     val unverifiedWipeSealedAccount: AccountNamespaceKey? = null,
 ) {
@@ -79,18 +164,21 @@ data class AccountNamespaceKey(
  * ### Strict Acyclic Lock Order
  * 1. [transitionMutex] (suspending outer lock): startup journal drain, sign-in commit, confirmed
  *    wipe, sign-out, and storage recovery.
- * 2. [gateLock] (short synchronous monitor): reading/updating [_snapshot] and [accessEpoch] and
+ * 2. `SignInController.sessionPersistenceLock`: serializes `(sessionId, accessEpoch)` verification,
+ *    `SessionStore` writes, and [AccountSessionOwner] publication. Never held across network I/O
+ *    or teardown.
+ * 3. [gateLock] (short synchronous monitor): reading/updating [_snapshot] and [accessEpoch] and
  *    detaching live engine references. **NEVER** held across network I/O, disk I/O, Keystore
  *    prompts, or teardown (`engine.close()`, `callManager.close()`, `ringController.onEpochBump()`,
  *    notification cancellation, or attachment export cancellation).
- * 3. Leaf locks (`RingController.lock`, engine caches, `SessionStore`, `WipeJournal`, storage
- *    files): NEVER acquire Level 1 or Level 2; `RingController` reads [snapshot] lock-free.
+ * 4. Leaf locks (`RingController.lock`, engine caches, `SessionStore`, `WipeJournal`, storage
+ *    files): NEVER acquire Levels 1–3; `RingController` reads [snapshot] lock-free.
  */
 class AccountSessionOwner {
     /** Level 1 outer suspending lock serializing multi-step lifecycle transitions. */
     val transitionMutex = Mutex()
 
-    /** Level 2 short synchronous monitor protecting snapshot transitions and epoch checks. */
+    /** Level 3 short synchronous monitor protecting snapshot transitions and epoch checks. */
     private val gateLock = Any()
 
     private val _snapshot = MutableStateFlow(SessionSnapshot())
@@ -125,26 +213,46 @@ class AccountSessionOwner {
         return current.sessionId == sessionId && current.accessEpoch == startAccessEpoch
     }
 
-    /** Runs [block] under the short Level-2 [gateLock]. Never perform I/O or teardown inside. */
+    /** Runs [block] under the short [gateLock]. Never perform I/O or teardown inside. */
     fun <T> withGate(block: (SessionSnapshot) -> T): T = synchronized(gateLock) {
         block(_snapshot.value)
     }
 
-    /** Publishes a newly signed-in or restored session, advancing [SessionSnapshot.accessEpoch]. */
+    /**
+     * Publishes a newly signed-in or restored session, advancing [SessionSnapshot.accessEpoch].
+     * Never allows a session that is already in [AccessState.SIGNING_OUT] to transition back to
+     * [AccessState.ACTIVE], [AccessState.PAUSED], or [AccessState.CLASSIFYING].
+     */
     fun publishSession(
         account: StoredAccount,
         access: AccessState,
         pausePersistPending: Boolean = false,
+        signingOutPersistPending: Boolean = false,
     ): SessionSnapshot = synchronized(gateLock) {
         val prev = _snapshot.value
+        val nextSessionId = account.sessionId.ifBlank { null }
+        val effectiveAccess = if (account.sessionState == SavedSessionState.SIGNING_OUT) {
+            AccessState.SIGNING_OUT
+        } else {
+            access
+        }
+        // If the same session is already SIGNING_OUT, never allow downgrading back out of SIGNING_OUT.
+        if (prev.access == AccessState.SIGNING_OUT &&
+            prev.sessionId != null &&
+            prev.sessionId == nextSessionId &&
+            !SessionStateTransitions.isAllowedAccessTransition(prev.access, effectiveAccess)
+        ) {
+            return@synchronized prev
+        }
         val next = SessionSnapshot(
-            sessionId = account.sessionId.ifBlank { null },
+            sessionId = nextSessionId,
             accessEpoch = prev.accessEpoch + 1L,
             account = account,
-            access = access,
+            access = effectiveAccess,
             pendingRevocationEndpoint = account.pendingRevocationEndpoint?.takeIf { it.isNotBlank() },
             serverModeNotice = false,
-            pausePersistPending = pausePersistPending,
+            pausePersistPending = pausePersistPending && effectiveAccess == AccessState.PAUSED,
+            signingOutPersistPending = signingOutPersistPending && effectiveAccess == AccessState.SIGNING_OUT,
             storageErrorReason = null,
             unverifiedWipeSealedAccount = prev.unverifiedWipeSealedAccount,
         )
@@ -155,6 +263,7 @@ class AccountSessionOwner {
     /**
      * Updates account metadata (e.g., refreshed profile or token, or initial classification)
      * WITHOUT bumping [SessionSnapshot.accessEpoch] so active calls and drafts survive intact.
+     * Refuses any update while in [AccessState.SIGNING_OUT], [AccessState.WIPING], or [AccessState.NONE].
      */
     fun updateAccountInPlace(
         sessionId: String,
@@ -164,8 +273,22 @@ class AccountSessionOwner {
         val prev = _snapshot.value
         val acct = prev.account ?: return null
         if (prev.sessionId != sessionId) return null
+        if (prev.access == AccessState.SIGNING_OUT ||
+            prev.access == AccessState.WIPING ||
+            prev.access == AccessState.NONE ||
+            prev.access == AccessState.STORAGE_ERROR ||
+            acct.sessionState == SavedSessionState.SIGNING_OUT
+        ) {
+            return null
+        }
         val updated = transform(acct)
-        val nextAccess = if (promoteToActiveIfClassifying && prev.access == AccessState.CLASSIFYING) {
+        if (!SessionStateTransitions.isAllowedSavedTransition(acct.sessionState, updated.sessionState)) {
+            return null
+        }
+        val nextAccess = if (promoteToActiveIfClassifying &&
+            prev.access == AccessState.CLASSIFYING &&
+            updated.sessionState == SavedSessionState.ACTIVE
+        ) {
             AccessState.ACTIVE
         } else {
             prev.access
@@ -183,6 +306,7 @@ class AccountSessionOwner {
     fun setServerModeNotice(sessionId: String, noticed: Boolean): SessionSnapshot? = synchronized(gateLock) {
         val prev = _snapshot.value
         if (prev.sessionId != sessionId || prev.serverModeNotice == noticed) return null
+        if (prev.access == AccessState.SIGNING_OUT || prev.access == AccessState.WIPING) return null
         val next = prev.copy(serverModeNotice = noticed)
         _snapshot.value = next
         next
@@ -191,10 +315,7 @@ class AccountSessionOwner {
     /**
      * Marks the session [AccessState.PAUSED], bumping [SessionSnapshot.accessEpoch] so every
      * pre-pause request, engine callback, notification, ring, and attachment export is fenced off.
-     *
-     * Callers MUST persist the paused [updatedAccount] BEFORE calling this when disk space allows;
-     * if disk persistence failed, pass `pausePersistPending = true` so the owner pauses in memory
-     * immediately and retries persistence.
+     * Refuses if the session is already [AccessState.SIGNING_OUT], [AccessState.WIPING], or [AccessState.NONE].
      */
     fun publishPaused(
         sessionId: String,
@@ -203,13 +324,48 @@ class AccountSessionOwner {
     ): SessionSnapshot? = synchronized(gateLock) {
         val prev = _snapshot.value
         if (prev.sessionId != sessionId) return null
-        if (prev.access == AccessState.WIPING || prev.access == AccessState.NONE) return null
+        if (!SessionStateTransitions.isAllowedAccessTransition(prev.access, AccessState.PAUSED)) return null
+        if (prev.account?.sessionState == SavedSessionState.SIGNING_OUT) return null
+        val pausedAccount = updatedAccount.copy(
+            sessionState = SavedSessionState.PAUSED,
+            reauthRequired = true,
+        )
         val next = prev.copy(
             accessEpoch = prev.accessEpoch + 1L,
-            account = updatedAccount,
+            account = pausedAccount,
             access = AccessState.PAUSED,
-            pendingRevocationEndpoint = updatedAccount.pendingRevocationEndpoint?.takeIf { it.isNotBlank() },
+            pendingRevocationEndpoint = pausedAccount.pendingRevocationEndpoint?.takeIf { it.isNotBlank() },
             pausePersistPending = pausePersistPending,
+        )
+        _snapshot.value = next
+        next
+    }
+
+    /**
+     * One-way transition into [AccessState.SIGNING_OUT], bumping [SessionSnapshot.accessEpoch].
+     * Once entered, no `/api/auth/me`, refresh, settings answer, or restart can return this session
+     * to [AccessState.ACTIVE] or [AccessState.PAUSED].
+     */
+    fun publishSigningOut(
+        sessionId: String,
+        updatedAccount: StoredAccount,
+        signingOutPersistPending: Boolean = false,
+    ): SessionSnapshot? = synchronized(gateLock) {
+        val prev = _snapshot.value
+        if (prev.sessionId != sessionId) return null
+        if (!SessionStateTransitions.isAllowedAccessTransition(prev.access, AccessState.SIGNING_OUT)) return null
+        val signingOutAccount = updatedAccount.copy(
+            sessionState = SavedSessionState.SIGNING_OUT,
+            reauthRequired = true,
+        )
+        val nextEpoch = if (prev.access == AccessState.SIGNING_OUT) prev.accessEpoch else prev.accessEpoch + 1L
+        val next = prev.copy(
+            accessEpoch = nextEpoch,
+            account = signingOutAccount,
+            access = AccessState.SIGNING_OUT,
+            pendingRevocationEndpoint = signingOutAccount.pendingRevocationEndpoint?.takeIf { it.isNotBlank() },
+            pausePersistPending = false,
+            signingOutPersistPending = signingOutPersistPending,
         )
         _snapshot.value = next
         next
@@ -223,9 +379,17 @@ class AccountSessionOwner {
         true
     }
 
+    /** Clears [SessionSnapshot.signingOutPersistPending] once a background retry saves `signing_out`. */
+    fun markSigningOutPersisted(sessionId: String): Boolean = synchronized(gateLock) {
+        val prev = _snapshot.value
+        if (prev.sessionId != sessionId || !prev.signingOutPersistPending) return false
+        _snapshot.value = prev.copy(signingOutPersistPending = false)
+        true
+    }
+
     /**
      * Resumes from [AccessState.PAUSED] to [AccessState.ACTIVE] ONLY if the request started in
-     * [startAccessEpoch] for [sessionId]. Callers MUST persist [resumedAccount] BEFORE calling.
+     * [startAccessEpoch] for [sessionId]. Never resumes from [AccessState.SIGNING_OUT].
      */
     fun publishResumedIfCurrent(
         sessionId: String,
@@ -235,12 +399,20 @@ class AccountSessionOwner {
         val prev = _snapshot.value
         if (prev.sessionId != sessionId || prev.accessEpoch != startAccessEpoch) return null
         if (prev.access != AccessState.PAUSED) return null
+        if (prev.account?.sessionState == SavedSessionState.SIGNING_OUT) return null
+        val activeAccount = resumedAccount.copy(
+            sessionState = SavedSessionState.ACTIVE,
+            pauseReason = null,
+            reauthRequired = false,
+            pendingRevocationEndpoint = null,
+        )
         val next = prev.copy(
             accessEpoch = prev.accessEpoch + 1L,
-            account = resumedAccount.copy(reauthRequired = false, pendingRevocationEndpoint = null),
+            account = activeAccount,
             access = AccessState.ACTIVE,
             pendingRevocationEndpoint = null,
             pausePersistPending = false,
+            signingOutPersistPending = false,
         )
         _snapshot.value = next
         next
@@ -253,19 +425,21 @@ class AccountSessionOwner {
     fun beginWiping(sessionId: String): SessionSnapshot? = synchronized(gateLock) {
         val prev = _snapshot.value
         if (prev.sessionId != sessionId) return null
+        if (!SessionStateTransitions.isAllowedAccessTransition(prev.access, AccessState.WIPING)) return null
         val next = prev.copy(
             accessEpoch = prev.accessEpoch + 1L,
             access = AccessState.WIPING,
             pausePersistPending = false,
+            signingOutPersistPending = false,
         )
         _snapshot.value = next
         next
     }
 
     /**
-     * Finishes sign-out or wipe to [AccessState.NONE] ONLY if [sessionId] still matches (or if
-     * [sessionId] is null when clearing from an empty/error state), so an older wipe never clears
-     * a newer replacement session.
+     * Finishes sign-out, wipe, or confirmed-empty recovery to [AccessState.NONE] ONLY if
+     * [sessionId] still matches (or if [sessionId] is null when clearing from an empty/error state),
+     * so an older wipe never clears a newer replacement session.
      */
     fun finishToNone(sessionId: String?): SessionSnapshot? = synchronized(gateLock) {
         val prev = _snapshot.value
@@ -278,6 +452,7 @@ class AccountSessionOwner {
             pendingRevocationEndpoint = null,
             serverModeNotice = false,
             pausePersistPending = false,
+            signingOutPersistPending = false,
             storageErrorReason = null,
             unverifiedWipeSealedAccount = prev.unverifiedWipeSealedAccount,
         )
@@ -301,6 +476,7 @@ class AccountSessionOwner {
             pendingRevocationEndpoint = null,
             serverModeNotice = false,
             pausePersistPending = false,
+            signingOutPersistPending = false,
             storageErrorReason = reason,
             unverifiedWipeSealedAccount = sealedAccount ?: prev.unverifiedWipeSealedAccount,
         )

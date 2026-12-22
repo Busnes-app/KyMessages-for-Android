@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.storage.PendingLogoutEntry
+import org.kysecurity.messages.storage.PendingLogoutLoadResult
 import org.kysecurity.messages.storage.PendingLogoutStorage
 import java.util.concurrent.ThreadLocalRandom
 
@@ -16,6 +17,12 @@ import java.util.concurrent.ThreadLocalRandom
  * credentials, keeping only the sealed logout token until the server confirms (`2xx` valid JSON /
  * `204`), reports an explicit terminal code (`session_revoked`/`session_expired`), confirms a
  * plain `401`/`403` across [plainAuthConfirmWindowMs], or the token exceeds [maxAgeMs].
+ *
+ * When the sealed queue file is temporarily unreadable (e.g., Keystore locked), the file is kept
+ * untouched on disk, new [enqueue] calls return `false` (keeping sign-out in `SIGNING_OUT`), and
+ * the flush loop retries with jittered backoff until the file becomes readable again. For permanent
+ * key loss (`KeyPermanentlyInvalidatedException` etc.), the file is atomically renamed aside rather
+ * than deleted.
  */
 class PendingLogoutQueue(
     private val storage: PendingLogoutStorage,
@@ -37,9 +44,9 @@ class PendingLogoutQueue(
      * Durably queues a server logout for `(origin, token)`.
      *
      * Returns `true` iff the token was merged or persisted into the queue (or was blank). Returns
-     * `false` without silently evicting any existing unconfirmed entry when the queue is full at
-     * [maxEntries] or if durable storage fails, so callers keep sign-out pending instead of
-     * dropping the token.
+     * `false` without deleting or silently evicting any existing unconfirmed entry when the queue
+     * is full at [maxEntries], when the sealed queue file is unreadable, or if durable storage
+     * fails, so callers keep sign-out pending in `SIGNING_OUT`.
      */
     fun enqueue(origin: String, pin: String?, token: String): Boolean {
         val normOrigin = KeyringOriginPolicy.normalizeOrigin(origin)
@@ -47,8 +54,8 @@ class PendingLogoutQueue(
         val now = clockMs()
         var hitLimitSize: Int? = null
         val accepted: Boolean = synchronized(lock) {
-            val existing = storage.loadAll()
-                .filter { now - it.queuedAtMs < maxAgeMs }
+            val rawLoaded = loadOrRecoverPermanentLocked(now) ?: return@synchronized false
+            val existing = rawLoaded.filter { now - it.queuedAtMs < maxAgeMs }
             val prior = existing.firstOrNull { sameSession(it, normOrigin, token) }
             val merged = PendingLogoutEntry(
                 origin = normOrigin,
@@ -61,16 +68,13 @@ class PendingLogoutQueue(
             if (prior == null && withoutSame.size >= maxEntries) {
                 hitLimitSize = withoutSame.size + 1
                 // Keep all currently queued tokens rather than silently evicting an unconfirmed logout.
-                if (existing.size != storage.loadAll().size) {
-                    runCatching { storage.saveAll(existing) }
+                if (existing.size != rawLoaded.size) {
+                    runCatching { storage.saveAllChecked(existing) }
                 }
                 false
             } else {
                 val next = withoutSame + merged
-                runCatching {
-                    storage.saveAll(next)
-                    true
-                }.getOrDefault(false)
+                runCatching { storage.saveAllChecked(next) }.getOrDefault(false)
             }
         }
         hitLimitSize?.let(onLimitReached)
@@ -86,68 +90,117 @@ class PendingLogoutQueue(
         }
     }
 
+    private sealed interface FlushRead {
+        data object Empty : FlushRead
+        data class Entries(val entries: List<PendingLogoutEntry>) : FlushRead
+        data object TransientUnreadable : FlushRead
+    }
+
+    /**
+     * Loads the queue under [lock]; returns `null` if temporarily unreadable (or if permanent
+     * set-aside failed), leaving the sealed file completely untouched.
+     */
+    private fun loadOrRecoverPermanentLocked(now: Long): List<PendingLogoutEntry>? =
+        when (val res = storage.loadResult()) {
+            PendingLogoutLoadResult.Empty -> emptyList()
+            is PendingLogoutLoadResult.Entries -> res.entries
+            is PendingLogoutLoadResult.Unreadable -> {
+                if (res.permanentKeyLoss && storage.setAsideUnreadable(now)) {
+                    emptyList()
+                } else {
+                    null
+                }
+            }
+        }
+
     private suspend fun runFlushLoop() {
         var attempt = 0
         while (true) {
-            val snapshot = synchronized(lock) {
+            val read = synchronized(lock) {
                 val now = clockMs()
-                val loaded = storage.loadAll()
-                val live = loaded.filter { now - it.queuedAtMs < maxAgeMs }
-                if (live.size != loaded.size) {
-                    storage.saveAll(live)
+                when (val res = storage.loadResult()) {
+                    PendingLogoutLoadResult.Empty -> FlushRead.Empty
+                    is PendingLogoutLoadResult.Unreadable -> {
+                        if (res.permanentKeyLoss && storage.setAsideUnreadable(now)) {
+                            FlushRead.Empty
+                        } else {
+                            FlushRead.TransientUnreadable
+                        }
+                    }
+                    is PendingLogoutLoadResult.Entries -> {
+                        val live = res.entries.filter { now - it.queuedAtMs < maxAgeMs }
+                        if (live.size != res.entries.size) {
+                            runCatching { storage.saveAllChecked(live) }
+                        }
+                        if (live.isEmpty()) FlushRead.Empty else FlushRead.Entries(live)
+                    }
                 }
-                live
             }
-            if (snapshot.isEmpty()) return
-
-            var anyRetry = false
-            for (entry in snapshot) {
-                val now = clockMs()
-                if (now - entry.queuedAtMs >= maxAgeMs) {
-                    removeEntry(entry)
+            when (read) {
+                FlushRead.Empty -> return
+                FlushRead.TransientUnreadable -> {
+                    val baseDelayMs = backoffMs.getOrElse(attempt) { backoffMs.lastOrNull() ?: 60_000L }
+                    attempt++
+                    delay(jitteredDelay(baseDelayMs))
                     continue
                 }
-                val outcome = try {
-                    sendLogout(entry)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    LogoutAttemptOutcome.RETRY
-                }
-                when (outcome) {
-                    LogoutAttemptOutcome.CONFIRMED,
-                    LogoutAttemptOutcome.EXPLICITLY_ENDED,
-                    -> removeEntry(entry)
-
-                    LogoutAttemptOutcome.PLAIN_AUTH_REJECTED -> {
-                        val firstAt = entry.firstPlainAuthErrorAtMs
-                        if (firstAt != null && now - firstAt >= plainAuthConfirmWindowMs) {
+                is FlushRead.Entries -> {
+                    var anyRetry = false
+                    for (entry in read.entries) {
+                        val now = clockMs()
+                        if (now - entry.queuedAtMs >= maxAgeMs) {
                             removeEntry(entry)
-                        } else {
-                            if (firstAt == null) {
-                                updateEntry(entry.copy(firstPlainAuthErrorAtMs = now))
-                            }
-                            anyRetry = true
+                            continue
                         }
-                    }
+                        val outcome = try {
+                            sendLogout(entry)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            LogoutAttemptOutcome.RETRY
+                        }
+                        when (outcome) {
+                            LogoutAttemptOutcome.CONFIRMED,
+                            LogoutAttemptOutcome.EXPLICITLY_ENDED,
+                            -> removeEntry(entry)
 
-                    LogoutAttemptOutcome.RETRY -> {
-                        if (entry.firstPlainAuthErrorAtMs != null) {
-                            updateEntry(entry.copy(firstPlainAuthErrorAtMs = null))
+                            LogoutAttemptOutcome.PLAIN_AUTH_REJECTED -> {
+                                val firstAt = entry.firstPlainAuthErrorAtMs
+                                if (firstAt != null && now - firstAt >= plainAuthConfirmWindowMs) {
+                                    removeEntry(entry)
+                                } else {
+                                    if (firstAt == null) {
+                                        updateEntry(entry.copy(firstPlainAuthErrorAtMs = now))
+                                    }
+                                    anyRetry = true
+                                }
+                            }
+
+                            LogoutAttemptOutcome.RETRY -> {
+                                if (entry.firstPlainAuthErrorAtMs != null) {
+                                    updateEntry(entry.copy(firstPlainAuthErrorAtMs = null))
+                                }
+                                anyRetry = true
+                            }
                         }
-                        anyRetry = true
                     }
+                    if (!anyRetry) {
+                        val done = synchronized(lock) {
+                            when (val remaining = storage.loadResult()) {
+                                PendingLogoutLoadResult.Empty -> true
+                                is PendingLogoutLoadResult.Entries -> remaining.entries.isEmpty()
+                                is PendingLogoutLoadResult.Unreadable -> false
+                            }
+                        }
+                        if (done) return
+                        attempt = 0
+                        continue
+                    }
+                    val baseDelayMs = backoffMs.getOrElse(attempt) { backoffMs.lastOrNull() ?: 60_000L }
+                    attempt++
+                    delay(jitteredDelay(baseDelayMs))
                 }
             }
-            if (!anyRetry) {
-                val remaining = synchronized(lock) { storage.loadAll() }
-                if (remaining.isEmpty()) return
-                attempt = 0
-                continue
-            }
-            val baseDelayMs = backoffMs.getOrElse(attempt) { backoffMs.lastOrNull() ?: 60_000L }
-            attempt++
-            delay(jitteredDelay(baseDelayMs))
         }
     }
 
@@ -163,17 +216,18 @@ class PendingLogoutQueue(
     private fun updateEntry(updated: PendingLogoutEntry) {
         val normOrigin = KeyringOriginPolicy.normalizeOrigin(updated.origin)
         synchronized(lock) {
-            val all = storage.loadAll()
-            val next = all.map { if (sameSession(it, normOrigin, updated.token)) updated else it }
-            storage.saveAll(next)
+            val loaded = storage.loadResult() as? PendingLogoutLoadResult.Entries ?: return
+            val next = loaded.entries.map { if (sameSession(it, normOrigin, updated.token)) updated else it }
+            runCatching { storage.saveAllChecked(next) }
         }
     }
 
     private fun removeEntry(entry: PendingLogoutEntry) {
         val normOrigin = KeyringOriginPolicy.normalizeOrigin(entry.origin)
         synchronized(lock) {
-            val remaining = storage.loadAll().filterNot { sameSession(it, normOrigin, entry.token) }
-            storage.saveAll(remaining)
+            val loaded = storage.loadResult() as? PendingLogoutLoadResult.Entries ?: return
+            val remaining = loaded.entries.filterNot { sameSession(it, normOrigin, entry.token) }
+            runCatching { storage.saveAllChecked(remaining) }
         }
     }
 

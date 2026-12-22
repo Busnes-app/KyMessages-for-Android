@@ -297,7 +297,7 @@ class KeyringLifecycleHttpTest {
     fun allEightHttpConditionsPreserveLocalStateUnlessTwoEndpointsConfirmRevocation() = runBlocking {
         val lc = lifecycle()
         api.onAuthenticatedRejection = { r ->
-            lc.onRejection(r.origin, r.bearerToken, r.statusCode, r.errorCode, r.path)
+            lc.onRejection(r.origin, r.bearerToken, r.verified, r.path)
         }
         assertTrue(lc.beginSignIn(request(hostedSettings().toAdvert())))
         lc.await { it is KeyringUiState.AwaitingBrowser }
@@ -477,7 +477,7 @@ class KeyringLifecycleHttpTest {
     fun oversizedHtml401DoesNotCrashOrPauseWhileApiJson401PausesLifecycle() = runBlocking {
         val lc = lifecycle()
         api.onAuthenticatedRejection = { r ->
-            lc.onRejection(r.origin, r.bearerToken, r.statusCode, r.errorCode, r.path)
+            lc.onRejection(r.origin, r.bearerToken, r.verified, r.path)
         }
         lc.beginSignIn(request(hostedSettings().toAdvert()))
         lc.await { it is KeyringUiState.AwaitingBrowser }

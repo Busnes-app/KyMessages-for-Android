@@ -17,6 +17,9 @@ enum class SessionShellGate {
 
     /** Ordinary account paused on an unconfirmed API auth rejection: data kept on disk, not shown. */
     SESSION_PAUSED,
+
+    /** Account is in one-way sign-out awaiting server confirmation/queueing and local session removal. */
+    SESSION_SIGNING_OUT,
 }
 
 /**
@@ -33,7 +36,9 @@ object HostedKeyringAccessGate {
         unverifiedBuild: Boolean,
         keyringState: KeyringUiState,
         reauthRequired: Boolean = false,
+        signingOut: Boolean = false,
     ): SessionShellGate {
+        if (signingOut) return SessionShellGate.SESSION_SIGNING_OUT
         if (!hostedKeyring) {
             return if (reauthRequired) {
                 SessionShellGate.SESSION_PAUSED
@@ -69,10 +74,12 @@ object HostedKeyringAccessGate {
         unverifiedBuild: Boolean,
         keyringState: KeyringUiState,
         reauthRequired: Boolean = false,
+        signingOut: Boolean = false,
     ): Boolean = evaluate(
         hostedKeyring = hostedKeyring,
         unverifiedBuild = unverifiedBuild,
         keyringState = keyringState,
         reauthRequired = reauthRequired,
+        signingOut = signingOut,
     ) == SessionShellGate.ALLOW_APP_SHELL
 }
