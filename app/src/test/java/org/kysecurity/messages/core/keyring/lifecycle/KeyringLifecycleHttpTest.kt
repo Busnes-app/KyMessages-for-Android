@@ -306,10 +306,11 @@ class KeyringLifecycleHttpTest {
         app.store += "local-messages"
         val token = app.persisted!!.token
 
-        // 1. 5xx -> no pause, no wipe
-        roomsResponder = { ex -> respond(ex, 503, """{"error":"db unavailable"}""") }
+        // 1. 5xx & proxy JSON 401 -> no pause, no wipe
+        roomsResponder = { ex -> respond(ex, 503, """{"code":"unavailable","error":"db unavailable"}""") }
         runCatching { api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", token) }
-        delay(50)
+        roomsResponder = { ex -> respond(ex, 401, """{"error":"proxy denied"}""") }
+        runCatching { api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", token) }
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
         assertNotNull(vault.active)
         assertTrue(app.wipedStores.isEmpty())
@@ -347,28 +348,31 @@ class KeyringLifecycleHttpTest {
         )
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
 
-        // 5. Non-session 403 when suite/apps says 200 -> stays Ready, no wipe
+        // 5. Non-session 403 -> stays Ready, no wipe
         suiteAppsResponder = { ex -> respond(ex, 200, """{"apps":[]}""") }
-        roomsResponder = { ex -> respond(ex, 403, """{"error":"forbidden"}""") }
+        roomsResponder = { ex -> respond(ex, 403, """{"code":"no_shared_room","error":"forbidden"}""") }
         runCatching { api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", token) }
-        delay(100)
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
         assertNotNull(vault.active)
         assertTrue(app.wipedStores.isEmpty())
 
-        // 6. Plain 401 -> pauses, keeps keys and stores; 200 authenticated:true same user auto-resumes!
-        suiteAppsResponder = { ex -> respond(ex, 401, """{"error":"unauthorized"}""") }
-        roomsResponder = { ex -> respond(ex, 401, """{"error":"unauthorized"}""") }
+        // 6. Definite server 401 -> pauses (persisting BEFORE publishing Locked), keeps keys and stores.
+        suiteAppsResponder = { ex -> respond(ex, 401, """{"error":"Authentication required"}""") }
+        roomsResponder = { ex -> respond(ex, 401, """{"error":"Authentication required"}""") }
         runCatching { api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", token) }
         lc.await { it is KeyringUiState.Locked }
-        assertNotNull("plain 401 keeps subkey", vault.active)
-        assertTrue("plain 401 keeps stores", app.wipedStores.isEmpty())
-        assertTrue(app.persisted?.reauthRequired == true)
+        assertNotNull("definite 401 keeps subkey", vault.active)
+        assertTrue("definite 401 keeps stores", app.wipedStores.isEmpty())
+        assertTrue("pause persisted before Locked published", app.persisted?.reauthRequired == true)
 
         // 7. authenticated:false on /api/auth/me -> stays paused, never resumes, never wipes
-        meResponder = { ex -> respond(ex, 200, """{"authenticated":false}""") }
+        val meUnauthCalled = java.util.concurrent.CountDownLatch(1)
+        meResponder = { ex ->
+            respond(ex, 200, """{"authenticated":false}""")
+            meUnauthCalled.countDown()
+        }
         lc.refreshProfile()
-        delay(100)
+        assertTrue(meUnauthCalled.await(5, java.util.concurrent.TimeUnit.SECONDS))
         assertTrue(lc.state.value is KeyringUiState.Locked)
         assertNotNull(vault.active)
         assertTrue(app.wipedStores.isEmpty())
@@ -379,16 +383,20 @@ class KeyringLifecycleHttpTest {
         assertEquals(KeyringUiState.Ready(2), lc.await { it is KeyringUiState.Ready })
         assertFalse(app.persisted!!.reauthRequired)
 
-        // 8a. First endpoint says session_revoked, second says 503 then plain 401 -> NOT wiped!
-        suiteAppsResponder = { ex -> respond(ex, 401, """{"error":"unauthorized"}""") }
+        // 8a. First endpoint says session_revoked, second says 401 Authentication required -> NOT wiped!
+        val suiteCheckedOnce = java.util.concurrent.CountDownLatch(1)
+        suiteAppsResponder = { ex ->
+            respond(ex, 401, """{"error":"Authentication required"}""")
+            suiteCheckedOnce.countDown()
+        }
         roomsResponder = { ex -> respond(ex, 401, """{"error":"revoked","code":"session_revoked"}""") }
         runCatching { api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", token) }
         lc.await { it is KeyringUiState.Locked }
-        delay(100)
+        assertTrue(suiteCheckedOnce.await(5, java.util.concurrent.TimeUnit.SECONDS))
         assertNotNull("unconfirmed revocation keeps subkey", vault.active)
         assertTrue("unconfirmed revocation keeps stores", app.wipedStores.isEmpty())
 
-        // 8b. Both distinct endpoints return session_revoked -> confirmed full wipe!
+        // 8b. Both distinct endpoints return session_revoked -> confirmed full wipe BEFORE Idle!
         suiteAppsResponder = { ex -> respond(ex, 401, """{"error":"revoked","code":"session_revoked"}""") }
         runCatching { api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", token) }
         lc.await { it is KeyringUiState.Idle }
@@ -443,8 +451,13 @@ class KeyringLifecycleHttpTest {
     fun suiteAppsOnlyCountsAsValidWithAppsArrayAndNeverAuthenticatedFalse() {
         suiteAppsResponder = { ex -> respond(ex, 200, """{"authenticated":false}""") }
         assertEquals(
-            SessionCheckStatus.UNAUTHENTICATED,
+            SessionCheckStatus.TRANSIENT_ERROR,
             api.checkSessionStatus(origin, "tok-1", path = "/api/v1/suite/apps"),
+        )
+        meResponder = { ex -> respond(ex, 200, """{"authenticated":false}""") }
+        assertEquals(
+            SessionCheckStatus.UNAUTHENTICATED,
+            api.checkSessionStatus(origin, "tok-1", path = "/api/auth/me"),
         )
 
         suiteAppsResponder = { ex -> respond(ex, 200, """{"ok":true}""") }

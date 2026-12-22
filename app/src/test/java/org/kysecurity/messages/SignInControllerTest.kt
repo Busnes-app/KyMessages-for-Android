@@ -108,12 +108,14 @@ class SignInControllerTest {
                 400 to """{"error":"pairing secret already consumed"}"""
             }
             val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(code, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/auth/me") { ex ->
+            ex.responseHeaders.set("Content-Type", "application/json")
             if (unauthMeCallsRemaining.getAndDecrement() > 0) {
-                val err = """{"authenticated":false,"error":"session expired"}""".toByteArray(StandardCharsets.UTF_8)
+                val err = """{"code":"session_expired","error":"Session expired"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(401, err.size.toLong())
                 ex.responseBody.use { it.write(err) }
                 return@createContext
@@ -138,6 +140,7 @@ class SignInControllerTest {
             val call = settingsCalls.incrementAndGet()
             settingsGate?.invoke(call)
             val settingsKeyring = settingsModeFor?.invoke(call) ?: settingsKeyring
+            ex.responseHeaders.set("Content-Type", "application/json")
             if (settingsDown) {
                 val err = """{"error":"down"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(503, err.size.toLong())
@@ -157,6 +160,7 @@ class SignInControllerTest {
         server.createContext("/api/auth/logout") { ex ->
             logoutCalls.incrementAndGet()
             val body = """{"logged_out":true}""".toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -164,6 +168,7 @@ class SignInControllerTest {
             suiteAppsEntered?.countDown()
             suiteAppsRelease?.await(5, TimeUnit.SECONDS)
             val body = suiteAppsBody.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(suiteAppsStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -175,11 +180,13 @@ class SignInControllerTest {
                 roomsStatus to roomsBody
             }
             val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(code, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/v1/keys/master") { ex ->
             val body = masterBody.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(masterStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -344,6 +351,7 @@ class SignInControllerTest {
             sessionToken = "valid-tok",
             deviceName = "TestPhone",
             keyringClassified = true,
+            sessionId = "sid-stable-1",
         )
         var persisted: StoredAccount? = stored
         val controller = SignInController(
@@ -408,7 +416,7 @@ class SignInControllerTest {
         roomsBody = """{"code":"session_revoked","error":"revoked"}"""
         runCatching { HttpChatServerClient(api, origin, "tok-live").listRooms() }
         masterStatus = 401
-        masterBody = """{"error":"unauthorized"}"""
+        masterBody = """{"error":"Authentication required"}"""
         runCatching { HttpKeyServerClient(api, origin, "tok-live").getMaster() }
         callStateStatus = 401
         callStateBody = """{"code":"session_expired","error":"expired"}"""
@@ -430,7 +438,8 @@ class SignInControllerTest {
         )
         assertTrue(owner.rejections.all { it.bearerToken == "tok-live" })
         assertEquals("the controller never writes a hosted session", 0, writes.get())
-        assertEquals("only the lifecycle clears a hosted session", hosted, controller.account.value)
+        assertEquals("only the lifecycle clears a hosted session", hosted.sessionToken, controller.account.value?.sessionToken)
+        assertEquals(hosted.hostedKeyring, controller.account.value?.hostedKeyring)
     }
 
     @Test
@@ -508,28 +517,36 @@ class SignInControllerTest {
         settingsKeyring = true
         assertEquals(1, start(api, account("tok-a", hosted = false)).second.adopted.size)
 
-        // The server now says "not keyring", even for a session already marked classified.
+        // The server now says "not keyring": for a previously confirmed ordinary session, the
+        // remembered keyring origin surfaces a non-blocking server-mode notice without deleting
+        // or hiding ordinary chats; for a new unclassified session it still hands off to hosted.
         settingsKeyring = false
-        val (_, owner) = start(api, account("tok-b", hosted = false).copy(keyringClassified = true))
-        assertEquals("a downgrade is ignored: still keyring", 1, owner.adopted.size)
+        val (classifiedCtrl, classifiedOwner) = start(api, account("tok-b", hosted = false).copy(keyringClassified = true))
+        assertTrue(classifiedCtrl.sessionOwner.snapshot.value.serverModeNotice)
+        assertTrue(classifiedOwner.adopted.isEmpty())
+        val (_, unclassifiedOwner) = start(api, account("tok-c", hosted = false))
+        assertEquals("a downgrade is ignored for unclassified sign-in: still keyring", 1, unclassifiedOwner.adopted.size)
     }
 
     @Test
-    fun anOrdinarySessionIsRelockedWhenTheServerLaterRequiresKeyring() {
+    fun anOrdinarySessionShowsServerModeNoticeWithoutHidingOrDeletingWhenServerLaterRequiresKeyring() {
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
         settingsKeyring = false
         val (first, firstOwner) = start(api, account("tok-a", hosted = false))
         assertTrue(first.account.value!!.keyringClassified)
         assertTrue(firstOwner.adopted.isEmpty())
 
-        // Next start: the same classified session, but the server now advertises keyring mode.
+        // Next start: the same confirmed ordinary session, but /api/settings now advertises keyring.
+        // Mode change never deletes or hides ordinary chats: keeps ACTIVE and shows notice banner.
         settingsKeyring = true
-        val (_, owner) = start(api, first.account.value!!)
-        assertTrue("re-checked at start and handed to the lifecycle", owner.adopted.single().hostedKeyring)
+        val (second, owner) = start(api, first.account.value!!)
+        assertTrue("confirmed ordinary stays active", second.sessionOwner.snapshot.value.isActive)
+        assertTrue("non-blocking mode notice shown", second.sessionOwner.snapshot.value.serverModeNotice)
+        assertTrue("does not destructively adopt confirmed ordinary", owner.adopted.isEmpty())
     }
 
     @Test
-    fun aRestoredClassifiedSessionOpensNothingUntilThisStartsCheckSucceeds() {
+    fun aRestoredConfirmedOrdinarySessionOpensImmediatelyOfflineWhileSettingsAreSlow() {
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
         settingsKeyring = false
         settingsEntered = CountDownLatch(1)
@@ -538,7 +555,7 @@ class SignInControllerTest {
         try {
             val controller = SignInController(
                 authApi = api,
-                loadSession = { account("tok-a", hosted = false).copy(keyringClassified = true) },
+                loadSession = { account("tok-a", hosted = false).copy(keyringClassified = true, sessionId = "sid-offline-1") },
                 saveSession = {},
                 clearSession = {},
                 hosted = RecordingOwner(),
@@ -546,24 +563,23 @@ class SignInControllerTest {
                 ioDispatcher = Dispatchers.IO,
                 scope = ioScope,
             )
-            assertFalse("the stored flag is not trusted before this start's check", controller.account.value!!.keyringClassified)
+            assertTrue("confirmed ordinary opens cached chats immediately", controller.account.value!!.keyringClassified)
+            assertTrue("sessionOwner is immediately ACTIVE offline", controller.sessionOwner.snapshot.value.isActive)
             assertTrue(settingsEntered!!.await(5, TimeUnit.SECONDS))
-            assertFalse("still closed while the check is slow", controller.account.value!!.keyringClassified)
             settingsRelease!!.countDown()
-            val deadline = System.currentTimeMillis() + 5_000
-            while (controller.account.value?.keyringClassified != true && System.currentTimeMillis() < deadline) Thread.sleep(20)
-            assertTrue("open once the check succeeds", controller.account.value!!.keyringClassified)
+            assertTrue(controller.account.value!!.keyringClassified)
         } finally {
             ioScope.cancel()
         }
     }
 
     @Test
-    fun aRestoredClassifiedSessionStaysClosedWhenSettingsAreDown() {
+    fun aRestoredConfirmedOrdinarySessionStaysOpenOfflineWhenSettingsAreDown() {
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
         settingsDown = true
-        val (controller, owner) = start(api, account("tok-a", hosted = false).copy(keyringClassified = true))
-        assertFalse(controller.account.value!!.keyringClassified)
+        val (controller, owner) = start(api, account("tok-a", hosted = false).copy(keyringClassified = true, sessionId = "sid-offline-2"))
+        assertTrue("offline restart keeps confirmed ordinary open", controller.account.value!!.keyringClassified)
+        assertTrue(controller.sessionOwner.snapshot.value.isActive)
         assertTrue(owner.adopted.isEmpty())
     }
 
@@ -861,10 +877,10 @@ class SignInControllerTest {
             while (controller.account.value?.keyringClassified != true && System.nanoTime() < deadline) Thread.sleep(10)
             assertTrue(controller.account.value!!.keyringClassified)
 
-            release[1].countDown() // the next answer: "keyring"
-            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) Thread.sleep(10)
-            assertEquals("the keyring answer takes the session to the lifecycle", 1, owner.adopted.size)
-            assertTrue(owner.adopted.single().hostedKeyring)
+            release[1].countDown() // the next answer: "keyring" -> surfaces serverModeNotice without wiping
+            while (!controller.sessionOwner.snapshot.value.serverModeNotice && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) Thread.sleep(10)
+            assertTrue("the keyring answer surfaces the non-blocking mode notice", controller.sessionOwner.snapshot.value.serverModeNotice)
+            assertTrue("confirmed ordinary session is never destructively adopted", owner.adopted.isEmpty())
         } finally {
             ioScope.cancel()
         }

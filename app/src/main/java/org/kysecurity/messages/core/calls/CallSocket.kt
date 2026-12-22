@@ -77,6 +77,18 @@ class CallSocket(
         return withTimeoutOrNull(timeoutMs) { deferred.await() } == true
     }
 
+    internal fun handleInboundFrame(text: String) {
+        if (closed.get()) return
+        val event = parseServerFrame(text) ?: return
+        if (event is CallWireEvent.AuthRevoked) {
+            // The server's auth.revoked frame carries no code and may be sent for non-revocation
+            // reasons; trigger HTTP checks instead of inventing session_revoked or pausing here.
+            lock.withLock { liveReady.complete(false) }
+            onSessionCheckRequested()
+        }
+        onEvent(event)
+    }
+
     fun connect() {
         if (closed.get() || revoked.get()) return
         val wsUrl = buildWebSocketUrl(origin, wsPath, allowLoopbackHttp)
@@ -113,15 +125,7 @@ class CallSocket(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (closed.get()) return
-                val event = parseServerFrame(text) ?: return
-                if (event is CallWireEvent.AuthRevoked) {
-                    // The server's auth.revoked frame carries no code and may be sent for non-revocation
-                    // reasons; trigger HTTP checks instead of inventing session_revoked or pausing here.
-                    lock.withLock { liveReady.complete(false) }
-                    onSessionCheckRequested()
-                }
-                onEvent(event)
+                handleInboundFrame(text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {

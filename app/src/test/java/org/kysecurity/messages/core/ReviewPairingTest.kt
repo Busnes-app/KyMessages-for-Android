@@ -239,6 +239,7 @@ class ReviewPairingTest {
                 .put("payload", qrJsonFor(localOrigin))
                 .toString()
                 .toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(200, resp.size.toLong())
             ex.responseBody.use { it.write(resp) }
         }
@@ -261,6 +262,7 @@ class ReviewPairingTest {
                 )
                 .toString()
                 .toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(200, resp.size.toLong())
             ex.responseBody.use { it.write(resp) }
         }
