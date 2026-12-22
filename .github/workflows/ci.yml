@@ -51,6 +51,8 @@ jobs:
             | cmp - app/src/test/resources/kt/safety-number.json
       - name: Check hosted certificate pin generation
         run: python3 scripts/test-chat-pins.py
+      - name: release verification scripts and hostile fixture tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Rust vodozemac JNI unit tests and host build
         run: |
           set -euo pipefail
@@ -170,11 +172,14 @@ jobs:
               exit 1
             fi
           done
-      - name: verify release APKs (no cert fixtures, native vodozemac bundled)
+      - name: verify release APKs (no cert fixtures, canonical ZIP, native vodozemac bundled)
         run: |
           python3 - <<'PY'
+          import sys
           from pathlib import Path
           from zipfile import ZipFile
+          sys.path.insert(0, 'scripts')
+          import release_verify as rv
           apks = sorted(Path('app/build/outputs/apk').glob('*/release/*.apk'))
           expected = {'krotriPlay', 'krotriGithub', 'krotriFdroid', 'kyFdroid'}
           found = {apk.parents[1].name for apk in apks}
@@ -186,6 +191,7 @@ jobs:
               'lib/x86_64/libkymessages_crypto.so',
           }
           for apk in apks:
+              rv.validate_canonical_zip(apk)
               with ZipFile(apk) as zf:
                   names = set(zf.namelist())
                   bad = [n for n in names if n.lower().endswith(bad_ext)]

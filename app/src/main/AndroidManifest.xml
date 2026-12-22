@@ -48,6 +48,13 @@
         android:theme="@style/Theme.KyMessages"
         tools:targetApi="36">
 
+        <meta-data
+            android:name="org.kysecurity.release.brand"
+            android:value="${kyBrand}" />
+        <meta-data
+            android:name="org.kysecurity.release.channel"
+            android:value="${kyChannel}" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
