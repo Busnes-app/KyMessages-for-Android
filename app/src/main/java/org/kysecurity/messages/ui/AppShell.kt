@@ -38,6 +38,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.kysecurity.messages.R
+import org.kysecurity.messages.PendingRoomAttachment
 import org.kysecurity.messages.RoomComposerDraft
 import org.kysecurity.messages.core.calls.CallSnapshot
 import org.kysecurity.messages.core.calls.CallState
@@ -76,6 +77,8 @@ fun AppShell(
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
+    onRetryPendingAttachment: (roomId: String, PendingRoomAttachment) -> Unit = { _, _ -> },
+    onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     keyringLockedBanner: String? = null,
     deviceReregisteredBanner: String? = null,
@@ -138,6 +141,8 @@ fun AppShell(
                                 onUpdateRoomDraft = onUpdateRoomDraft,
                                 onSendTextMessage = onSendTextMessage,
                                 onRequestPickAttachment = onRequestPickAttachment,
+                                onRetryPendingAttachment = onRetryPendingAttachment,
+                                onClearPendingAttachment = onClearPendingAttachment,
                                 onDownloadAttachment = onDownloadAttachment,
                                 onStartCall = onStartCall,
                             )
@@ -229,6 +234,8 @@ fun AppShell(
                             onUpdateRoomDraft = onUpdateRoomDraft,
                             onSendTextMessage = onSendTextMessage,
                             onRequestPickAttachment = onRequestPickAttachment,
+                            onRetryPendingAttachment = onRetryPendingAttachment,
+                            onClearPendingAttachment = onClearPendingAttachment,
                             onDownloadAttachment = onDownloadAttachment,
                             onStartCall = onStartCall,
                         )
@@ -317,6 +324,8 @@ private fun DestinationContent(
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
+    onRetryPendingAttachment: (roomId: String, PendingRoomAttachment) -> Unit = { _, _ -> },
+    onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (roomId: String, video: Boolean) -> Unit,
 ) {
@@ -331,6 +340,8 @@ private fun DestinationContent(
             onUpdateRoomDraft = onUpdateRoomDraft,
             onSendTextMessage = onSendTextMessage,
             onRequestPickAttachment = onRequestPickAttachment,
+            onRetryPendingAttachment = onRetryPendingAttachment,
+            onClearPendingAttachment = onClearPendingAttachment,
             onDownloadAttachment = onDownloadAttachment,
             onStartCall = onStartCall,
         )

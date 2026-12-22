@@ -54,6 +54,7 @@ fun KeyringLockScreen(
     gate: SessionShellGate,
     keyringState: KeyringUiState,
     hasCachedSubkey: Boolean,
+    hasUnsentDrafts: Boolean = false,
     onUnlockWithDeviceLock: () -> Unit,
     onReauthenticate: (fresh: Boolean) -> Unit,
     onPickBrowser: (AllowedBrowser) -> Unit,
@@ -284,6 +285,14 @@ fun KeyringLockScreen(
                                     ) {
                                         Text(stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME))
                                     }
+                                }
+                                if (hasUnsentDrafts) {
+                                    Text(
+                                        text = stringResource(R.string.keyring_unsent_drafts_account_switch_warning),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
                                 }
                             }
 

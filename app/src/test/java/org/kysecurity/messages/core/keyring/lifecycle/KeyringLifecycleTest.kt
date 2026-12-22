@@ -8,7 +8,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -165,10 +167,11 @@ class KeyringLifecycleTest {
 
     @Test
     fun revocationDuringVerificationLeavesNothingPersisted() = runTest {
-        // r4 High 2: a verification context must not re-persist E2EE state after a wipe.
+        // r4 High 2: a verification context must not re-persist E2EE state after a confirmed wipe.
         vault.seed()
         app.store += "old-state"
         app.verifyGate = CompletableDeferred()
+        server.check = SessionCheck.REVOKED
         val lc = lifecycle(restored = Fx.session("tok-0"))
         lc.unlock()
         advanceUntilIdle()
@@ -192,6 +195,7 @@ class KeyringLifecycleTest {
     @Test
     fun revocationDuringSaveDiscardsTheSaveAndCommitsNothing() = runTest {
         vault.seed()
+        server.check = SessionCheck.REVOKED
         val gate = CompletableDeferred<Unit>().also { vault.sealGates += it }
         val lc = lifecycle(restored = Fx.session("tok-0"))
         signIn(lc) // re-auth while the old session is still current
@@ -214,6 +218,7 @@ class KeyringLifecycleTest {
     fun revocationJustBeforeTheCommitEventDropsTheCommit() = runTest {
         // r4 Medium: a stale session commit must not survive the fence.
         vault.seed()
+        server.check = SessionCheck.REVOKED
         val gate = CompletableDeferred<Unit>().also { vault.sealGates += it }
         val lc = lifecycle(restored = Fx.session("tok-0"))
         signIn(lc)
@@ -230,6 +235,7 @@ class KeyringLifecycleTest {
 
     @Test
     fun revocationJustAfterTheCommitWipesTheNewSession() = runTest {
+        server.check = SessionCheck.REVOKED
         val lc = lifecycle()
         signIn(lc)
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
@@ -585,21 +591,24 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun signOutAfterExpiredOrUnknownStillWipesEverything() = runTest {
+    fun signOutAfterPauseStillWipesEverything() = runTest {
         for (code in listOf("session_expired", null)) {
             vault.seed()
             app.store += "drafts"
             app.wipedStores.clear()
+            server.check = SessionCheck.UNAUTHENTICATED
             val lc = lifecycle(restored = Fx.session("tok-$code"))
             lc.reject("tok-$code", 401, code)
             advanceUntilIdle()
-            assertNull(app.persisted)
+            assertTrue("pause keeps session marked reauthRequired", app.persisted?.reauthRequired == true)
+            assertNotNull("pause keeps subkey", vault.active)
 
             lc.signOut()
             advanceUntilIdle()
             assertNull("sign-out after $code wipes the subkey", vault.active)
             assertEquals("sign-out after $code wipes the stores", listOf("chat-u1"), app.wipedStores)
             assertTrue(app.store.isEmpty())
+            assertNull(app.persisted)
             assertEquals(KeyringUiState.Idle, lc.state.value)
         }
     }
@@ -645,71 +654,273 @@ class KeyringLifecycleTest {
         assertTrue((lc.state.value as KeyringUiState.AwaitingBrowser).fresh)
     }
 
-    // ---- Invariant 3: rejections are monotonic and never lost ----
+    // ---- Invariant 3: pause without data loss; wipe only on two-endpoint confirmed revocation ----
 
     @Test
-    fun expiredThenUnknown401StillWipesTheSubkey() = runTest {
-        // r4 High 1: EXPIRED cleared the account first; the later unknown 401 must still apply Tier 2.
+    fun plain401AndExpiredPauseWithoutWipingKeysOrStores() = runTest {
         vault.seed()
+        app.store += "drafts"
+        server.check = SessionCheck.UNAUTHENTICATED
         val lc = lifecycle(restored = Fx.session("tok-0"))
         lc.reject("tok-0", 401, "session_expired")
         advanceUntilIdle()
-        assertNull("Tier 3 clears the session", app.persisted)
-        assertNotNull("Tier 3 keeps the subkey", vault.active)
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertTrue(app.persisted?.reauthRequired == true)
+        assertNotNull("expired keeps the subkey", vault.active)
+        assertTrue("expired keeps local stores", app.wipedStores.isEmpty())
 
         lc.reject("tok-0", 401, null)
         advanceUntilIdle()
-        assertNull("the later unknown 401 wipes the subkey", vault.active)
-        assertTrue("Tier 2 keeps local stores", app.wipedStores.isEmpty())
+        assertNotNull("plain 401 keeps the subkey locked in place", vault.active)
+        assertTrue("plain 401 keeps local stores", app.wipedStores.isEmpty())
+        assertEquals(listOf("drafts"), app.store)
     }
 
     @Test
-    fun unknownThenRevokedEscalatesToTier1AfterTheAccountWasCleared() = runTest {
+    fun plain401ProbesAndWipesOnlyWhenTwoDistinctEndpointsConfirmRevocation() = runTest {
         vault.seed()
         app.store += "drafts"
+        server.checkHandler = { ep ->
+            when (ep) {
+                ConfirmEndpoint.SUITE_APPS -> SessionCheck.REVOKED
+                ConfirmEndpoint.ME -> SessionCheck.REVOKED
+            }
+        }
         val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 401, "weird_code")
+        lc.reject("tok-0", 401, null, path = "/api/v1/rooms")
         advanceUntilIdle()
-        assertNull(vault.active)
-        assertEquals(listOf("drafts"), app.store)
-
-        lc.reject("tok-0", 401, "session_revoked")
-        advanceUntilIdle()
+        assertEquals(listOf(ConfirmEndpoint.SUITE_APPS, ConfirmEndpoint.ME), server.checkedEndpoints)
+        assertNull("confirmed two-endpoint revocation wipes subkey", vault.active)
+        assertNull(app.persisted)
         assertEquals(listOf("chat-u1"), app.wipedStores)
         assertTrue(app.store.isEmpty())
     }
 
     @Test
-    fun diagnosticCanRaiseButNeverRescue() = runTest {
-        vault.seed()
-        server.check = SessionCheck.VALID
-        val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 401, null)
-        advanceUntilIdle()
-        assertEquals(1, server.checkCalls)
-        assertNull("a VALID diagnostic never rescues an unknown 401", vault.active)
-        assertNull(app.persisted)
-
-        vault.seed()
-        server.check = SessionCheck.REVOKED
-        val lc2 = lifecycle(restored = Fx.session("tok-1"))
-        lc2.reject("tok-1", 401, null)
-        advanceUntilIdle()
-        assertEquals("diagnostic raises to Tier 1", listOf("chat-u1"), app.wipedStores)
+    fun revokedThenNotRevokedLeavesAllKeysAndStoresIntact() = runTest {
+        for (secondAnswer in listOf(SessionCheck.UNAUTHENTICATED, SessionCheck.EXPIRED, SessionCheck.VALID)) {
+            vault.seed()
+            app.store.clear()
+            app.store += "drafts"
+            app.wipedStores.clear()
+            server.checkedEndpoints.clear()
+            server.profileError = Exception("keep paused during check")
+            server.check = secondAnswer
+            val lc = lifecycle(restored = Fx.session("tok-$secondAnswer"))
+            lc.reject("tok-$secondAnswer", 401, "session_revoked", path = "/api/v1/rooms")
+            advanceUntilIdle()
+            assertEquals(listOf(ConfirmEndpoint.SUITE_APPS), server.checkedEndpoints)
+            assertNotNull("unconfirmed revocation ($secondAnswer) keeps subkey", vault.active)
+            assertTrue("unconfirmed revocation ($secondAnswer) keeps stores", app.wipedStores.isEmpty())
+            assertEquals(listOf("drafts"), app.store)
+            assertNull(
+                "non-transient non-revoked second answer clears pendingRevocationEndpoint",
+                app.persisted?.pendingRevocationEndpoint,
+            )
+            assertTrue(app.persisted?.reauthRequired == true)
+        }
     }
 
     @Test
-    fun slowDiagnosticNeitherDelaysNorDowngradesARevocation() = runTest {
+    fun revokedOnSuiteAppsConfirmsAgainstMeNotSuiteAppsAgain() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        server.check = SessionCheck.REVOKED
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, "session_revoked", path = "/api/v1/suite/apps")
+        advanceUntilIdle()
+        assertEquals(listOf(ConfirmEndpoint.ME), server.checkedEndpoints)
+        assertNull(vault.active)
+        assertEquals(listOf("chat-u1"), app.wipedStores)
+    }
+
+    @Test
+    fun revokedThenTimeoutRetriesWithGrowingBackoffAndWipesOnceConfirmed() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        var calls = 0
+        val callTimes = mutableListOf<Long>()
+        server.checkHandler = { ep ->
+            assertEquals(ConfirmEndpoint.SUITE_APPS, ep)
+            calls++
+            callTimes += testScheduler.currentTime
+            if (calls < 3) SessionCheck.TRANSIENT_ERROR else SessionCheck.REVOKED
+        }
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, "device_revoked", path = "/api/auth/me")
+        runCurrent()
+        assertEquals(1, calls)
+        assertNotNull("transient second endpoint keeps subkey until confirmed", vault.active)
+        assertTrue(app.wipedStores.isEmpty())
+        assertEquals("/api/auth/me", app.persisted?.pendingRevocationEndpoint)
+
+        advanceTimeBy(999L)
+        runCurrent()
+        assertEquals(1, calls)
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(2, calls)
+        assertNotNull(vault.active)
+
+        advanceTimeBy(1_999L)
+        runCurrent()
+        assertEquals(2, calls)
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(3, calls)
+        assertEquals(listOf(0L, 1_000L, 3_000L), callTimes)
+        assertNull("confirmed on retry wipes subkey", vault.active)
+        assertNull(app.persisted)
+        assertEquals(listOf("chat-u1"), app.wipedStores)
+        assertTrue(app.store.isEmpty())
+    }
+
+    @Test
+    fun pendingRevocationSurvivesProcessDeathAndWipesOnNextStart() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        server.check = SessionCheck.TRANSIENT_ERROR
+        val firstProcess = lifecycle(restored = Fx.session("tok-0"))
+        firstProcess.reject("tok-0", 401, "session_revoked", path = "/api/v1/rooms")
+        runCurrent()
+        val persistedBeforeCrash = app.persisted!!
+        assertTrue(persistedBeforeCrash.reauthRequired)
+        assertEquals("/api/v1/rooms", persistedBeforeCrash.pendingRevocationEndpoint)
+        assertNotNull(vault.active)
+        assertTrue(app.wipedStores.isEmpty())
+
+        // Simulate process death by cancelling the first lifecycle's scope before restarting.
+        scopes.removeAt(scopes.lastIndex).cancel()
+        server.checkedEndpoints.clear()
+        server.check = SessionCheck.REVOKED
+        val restarted = lifecycle(restored = persistedBeforeCrash)
+        advanceUntilIdle()
+        assertEquals(listOf(ConfirmEndpoint.SUITE_APPS), server.checkedEndpoints)
+        assertNull(vault.active)
+        assertNull(app.persisted)
+        assertEquals(listOf("chat-u1"), app.wipedStores)
+        assertEquals(KeyringUiState.Idle, restarted.state.value)
+    }
+
+    @Test
+    fun explicitSignOutWipesLocalStateImmediatelyAndQueuesDurableServerLogout() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        val lc = lifecycle(restored = Fx.session("tok-signout"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+
+        lc.signOut()
+        advanceUntilIdle()
+        assertNull("local subkey wiped immediately", vault.active)
+        assertNull("local session wiped immediately", app.persisted)
+        assertNull("engine closed immediately", app.published)
+        assertEquals(listOf("chat-u1"), app.wipedStores)
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+        assertEquals(listOf("tok-signout"), app.enqueuedLogouts)
+    }
+
+    @Test
+    fun processDeathWhilePausedStaysLockedUntilHealthySameUserAnswer() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("still down")
+        val paused = Fx.session("tok-0").copy(reauthRequired = true)
+        val lc = lifecycle(restored = paused)
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertEquals(0, app.publishCount)
+
+        // Direct unlock while paused must stay locked and never publish the engine.
+        lc.unlock()
+        advanceUntilIdle()
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertEquals(0, app.publishCount)
+        assertNotNull(vault.active)
+        assertEquals(listOf("drafts"), app.store)
+    }
+
+    @Test
+    fun outagePauseAutomaticallyResumesForSameUserAndRefusesDifferentUser() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        server.check = SessionCheck.UNAUTHENTICATED
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+
+        // Outage plain 401 pauses without deleting keys or stores.
+        lc.reject("tok-0", 401, null, path = "/api/v1/rooms")
+        advanceUntilIdle()
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertNull(app.published)
+        assertNotNull(vault.active)
+        assertTrue(app.wipedStores.isEmpty())
+        assertTrue(app.persisted?.reauthRequired == true)
+
+        // A 200 profile for a DIFFERENT user must NOT resume.
+        server.profileResult = Fx.profile.copy(id = "other-user")
+        lc.refreshProfile()
+        advanceUntilIdle()
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertTrue(app.persisted?.reauthRequired == true)
+        assertNull(app.published)
+
+        // Once the server returns 200 for the SAME user, the app clears reauthRequired and resumes.
+        server.profileResult = Fx.profile
+        lc.refreshProfile()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertFalse(app.persisted!!.reauthRequired)
+        assertNotNull(app.published)
+        assertNotNull(vault.active)
+        assertTrue(app.wipedStores.isEmpty())
+    }
+
+    @Test
+    fun flappingServerPausesAndResumesRepeatedlyWithoutDataLoss() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+
+        repeat(3) {
+            server.check = SessionCheck.TRANSIENT_ERROR
+            lc.reject("tok-0", 401, null, path = "/api/v1/rooms")
+            advanceUntilIdle()
+            assertTrue(lc.state.value is KeyringUiState.Locked)
+            assertNotNull(vault.active)
+            assertTrue(app.wipedStores.isEmpty())
+
+            server.profileResult = Fx.profile
+            lc.onHostActivityResumed()
+            advanceUntilIdle()
+            assertEquals(KeyringUiState.Ready(2), lc.state.value)
+            assertFalse(app.persisted!!.reauthRequired)
+        }
+        assertNotNull(vault.active)
+        assertTrue(app.wipedStores.isEmpty())
+    }
+
+    @Test
+    fun slowProbeDoesNotDelayConfirmedRevocationFromSecondEndpoint() = runTest {
         vault.seed()
         app.store += "drafts"
         server.check = SessionCheck.VALID
         server.checkGate = CompletableDeferred()
         val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 401, null)
+        lc.reject("tok-0", 401, null, path = "/api/v1/rooms")
         advanceUntilIdle()
-        assertNull("Tier 2 applies without waiting for the diagnostic", vault.active)
+        assertNotNull("plain 401 keeps subkey while probing", vault.active)
 
-        lc.reject("tok-0", 403, "session_revoked")
+        // Two distinct endpoints explicitly report revocation while the first probe is still blocked.
+        lc.reject("tok-0", 403, "session_revoked", path = "/api/v1/rooms")
+        lc.reject("tok-0", 401, "session_revoked", path = "/api/auth/me")
         advanceUntilIdle()
         assertEquals(listOf("chat-u1"), app.wipedStores)
 
@@ -717,7 +928,7 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertTrue(app.store.isEmpty())
         assertNull(app.persisted)
-        assertEquals(1, server.checkCalls)
+        assertNull(vault.active)
     }
 
     @Test
@@ -729,15 +940,19 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertNotNull(vault.active)
         assertEquals(0, app.clears)
+        assertFalse(app.persisted?.reauthRequired == true)
 
         lc.reject("tok-0", 403, "reauthentication_required", path = "/api/v1/keys/master")
         advanceUntilIdle()
         assertNotNull("step-up 403 is not a rejection", vault.active)
         assertEquals(1, server.checkCalls)
 
+        server.check = SessionCheck.UNAUTHENTICATED
         lc.reject("tok-0", 403, null, path = "/api/auth/me")
         advanceUntilIdle()
-        assertNull("a session-route 403 is at least Tier 2", vault.active)
+        assertTrue("a session-route 403 pauses without wiping subkey", app.persisted?.reauthRequired == true)
+        assertNotNull(vault.active)
+        assertTrue(app.wipedStores.isEmpty())
     }
 
     @Test
@@ -751,27 +966,31 @@ class KeyringLifecycleTest {
         assertEquals(1, server.checkCalls)
         assertNotNull("subkey kept", vault.active)
         assertEquals("session kept", 0, app.clears)
+        assertFalse(app.persisted?.reauthRequired == true)
 
-        // The session-route rule is untouched: an unknown 401 or session-route 403 is still Tier 2.
+        // A session-route 403 pauses without deleting keys or stores.
         lc.reject("tok-0", 403, null, path = "/api/auth/me")
         advanceUntilIdle()
-        assertNull(vault.active)
-        assertEquals(1, app.clears)
+        assertTrue(app.persisted?.reauthRequired == true)
+        assertNotNull(vault.active)
+        assertTrue(app.wipedStores.isEmpty())
     }
 
     @Test
-    fun resourceOnly403EscalatesOnlyOnADefinitiveDiagnostic() = runTest {
+    fun resourceOnly403PausesOnDefinitiveUnauthenticatedWithoutWiping() = runTest {
         vault.seed()
         server.check = SessionCheck.UNAUTHENTICATED
         val lc = lifecycle(restored = Fx.session("tok-0"))
         lc.reject("tok-0", 403, null, path = "/api/v1/rooms/r1")
         advanceUntilIdle()
-        assertNull("a definitive UNAUTHENTICATED is Tier 2", vault.active)
+        assertTrue(app.persisted?.reauthRequired == true)
+        assertNotNull("unauthenticated pauses without wiping subkey", vault.active)
         assertTrue(app.wipedStores.isEmpty())
     }
 
     @Test
     fun rejectionForASupersededSessionIsIgnored() = runTest {
+        server.check = SessionCheck.REVOKED
         val lc = lifecycle(restored = Fx.session("tok-0"))
         signIn(lc)
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
@@ -798,28 +1017,34 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun profileRefreshAfterARejectionCannotResurrectTheSession() = runTest {
+    fun staleProfileRefreshFromBeforeRejectionCannotResurrectPausedSession() = runTest {
         vault.seed()
         server.profileGate = CompletableDeferred()
         server.profileResult = Fx.profile.copy(displayName = "Alice Renamed")
+        server.check = SessionCheck.UNAUTHENTICATED
         val lc = lifecycle(restored = Fx.session("tok-0"))
         lc.refreshProfile()
         advanceUntilIdle()
         lc.reject("tok-0", 401, null)
         advanceUntilIdle()
+        assertTrue(app.persisted?.reauthRequired == true)
+
+        // Complete the stale pre-rejection profile response: epoch changed, so it must be dropped.
         server.profileGate!!.complete(Unit)
         advanceUntilIdle()
-        assertNull(app.persisted)
-        assertEquals(0, app.persistCount)
+        assertTrue("stale profile response must not clear pause", app.persisted?.reauthRequired == true)
+        assertTrue(lc.state.value is KeyringUiState.Locked)
 
+        server.check = SessionCheck.REVOKED
         lc.reject("tok-0", 401, "session_revoked")
         advanceUntilIdle()
-        assertEquals("classification survives the refresh", listOf("chat-u1"), app.wipedStores)
+        assertEquals("confirmed revocation still wipes", listOf("chat-u1"), app.wipedStores)
     }
 
     @Test
     fun profileRefreshUpdatesTheLiveSession() = runTest {
         server.profileResult = Fx.profile.copy(displayName = "Alice Renamed")
+        server.check = SessionCheck.REVOKED
         val lc = lifecycle(restored = Fx.session("tok-0"))
         lc.refreshProfile()
         advanceUntilIdle()

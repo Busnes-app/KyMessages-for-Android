@@ -81,6 +81,7 @@
     <string name="chat_create_channel">Create channel</string>
     <string name="chat_replying_to">Replying to</string>
     <string name="chat_attach_file">Attach encrypted file</string>
+    <string name="chat_unsent_attachment">Unsent attachment: %1$s</string>
     <string name="chat_message_placeholder">Message (end-to-end encrypted)</string>
     <string name="chat_send">Send</string>
     <string name="chat_reply">Reply</string>
@@ -188,6 +189,7 @@
     <string name="keyring_device_lock_prompt_subtitle">Confirm your screen lock or biometrics to access your encryption key.</string>
     <string name="keyring_device_lock_unavailable">Set a device PIN, pattern, password, or biometric lock in Android settings first.</string>
     <string name="keyring_locked_title">Encryption keys locked</string>
+    <string name="keyring_unsent_drafts_account_switch_warning">Signing in with a different account will remove unsent drafts.</string>
     <string name="channel_incoming_calls">Incoming calls</string>
     <string name="channel_missed_calls">Missed calls</string>
     <string name="incoming_call_generic_title">Incoming call</string>

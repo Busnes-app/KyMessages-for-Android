@@ -22,6 +22,7 @@ import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.ReviewExchangeResult
 import org.kysecurity.messages.core.ReviewFailure
 import org.kysecurity.messages.core.ReviewPairing
+import org.kysecurity.messages.core.SessionCheckStatus
 import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.VerifiedPairing
 import org.kysecurity.messages.core.chat.DemoChat
@@ -57,6 +58,7 @@ class SignInController(
     private val saveSession: (StoredAccount) -> Unit,
     private val clearSession: () -> Unit,
     private val clearDemoState: () -> Unit = {},
+    private val enqueueServerLogout: ((origin: String, pin: String?, token: String) -> Unit)? = null,
     private val hosted: HostedSessionOwner? = null,
     private val isHostedKeyringOrigin: (String) -> Boolean = { false },
     private val isAppLinkVerified: (String) -> Boolean = { false },
@@ -155,21 +157,47 @@ class SignInController(
         }
         try {
             val profile = authApi.fetchMe(restored.origin, restored.sessionToken, restored.pin)
+            if (profile.id.isBlank() || (restored.userId.isNotBlank() && profile.id != restored.userId)) {
+                keepClassification(restored, current)
+                return
+            }
             val refreshed = current.copy(
                 userId = profile.id,
                 username = profile.username,
                 displayName = profile.displayName,
                 role = profile.role,
                 orgId = profile.orgId,
+                reauthRequired = false,
+                pendingRevocationEndpoint = null,
             )
             if (_account.value == restored && refreshed != restored) {
                 runCatching { saveSession(refreshed) }
                 _account.value = refreshed
             }
         } catch (e: AuthApiException) {
+            val isExplicitRevocation = (e.statusCode == 401 || e.statusCode == 403) &&
+                (e.errorCode == "session_revoked" || e.errorCode == "device_revoked")
+            if (isExplicitRevocation && _account.value == restored) {
+                val confirmed = authApi.checkSessionStatus(
+                    origin = restored.origin,
+                    sessionToken = restored.sessionToken,
+                    pin = restored.pin,
+                    path = "/api/v1/suite/apps",
+                )
+                if (confirmed == SessionCheckStatus.REVOKED && _account.value == restored) {
+                    runCatching { clearSession() }
+                    _account.value = null
+                    return
+                }
+            }
             if ((e.statusCode == 401 || e.statusCode == 403) && _account.value == restored) {
-                runCatching { clearSession() }
-                _account.value = null
+                // Keep local state and session intact on unconfirmed 401/403; ask user to sign in again.
+                val paused = current.copy(reauthRequired = true)
+                if (paused != restored) {
+                    runCatching { saveSession(paused) }
+                    _account.value = paused
+                }
+                _error.value = "Syncing is paused. Sign in again to continue."
             } else {
                 keepClassification(restored, current)
             }
@@ -372,9 +400,14 @@ class SignInController(
         }
         clearSession()
         if (previous != null && previous.sessionToken.isNotEmpty()) {
-            scope.launch(ioDispatcher) {
-                runCatching {
-                    authApi.logout(previous.origin, previous.sessionToken, previous.pin)
+            val enqueuer = enqueueServerLogout
+            if (enqueuer != null) {
+                enqueuer(previous.origin, previous.pin, previous.sessionToken)
+            } else {
+                scope.launch(ioDispatcher) {
+                    runCatching {
+                        authApi.logout(previous.origin, previous.sessionToken, previous.pin)
+                    }
                 }
             }
         }

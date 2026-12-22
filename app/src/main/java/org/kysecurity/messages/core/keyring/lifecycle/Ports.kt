@@ -42,8 +42,18 @@ data class HostedSession(
     val unverifiedBuild: Boolean = false,
     val account: KeyringAccount? = null,
     val keyringState: String = "",
+    /** Persisted when sync paused on an unconfirmed auth failure; blocks auto-unlock until resumed or re-authed. */
+    val reauthRequired: Boolean = false,
+    /** Persisted path of the first endpoint that returned an explicit revocation code while awaiting second-endpoint confirmation. */
+    val pendingRevocationEndpoint: String? = null,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
+}
+
+/** Distinct server endpoints used to confirm revocation across two independent routes. */
+enum class ConfirmEndpoint(val path: String) {
+    SUITE_APPS("/api/v1/suite/apps"),
+    ME("/api/auth/me"),
 }
 
 data class NativeStart(val authorizeUrl: String, val state: String)
@@ -74,8 +84,13 @@ interface KeyringServer {
     /** `null` when the binding expired or was already claimed. */
     suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding?
 
-    /** Diagnostic call. Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
-    suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck
+    /** Diagnostic/confirmation call. Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
+    suspend fun checkSession(
+        origin: String,
+        token: String,
+        pin: String?,
+        endpoint: ConfirmEndpoint = ConfirmEndpoint.SUITE_APPS,
+    ): SessionCheck
 
     /** Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
     suspend fun logout(origin: String, token: String, pin: String?)
@@ -122,6 +137,13 @@ interface HostedAppPort {
 
     /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
     fun wipeLocalStores(session: HostedSession)
+
+    /**
+     * Queues a sealed server-logout retry after local sign-out has already wiped local data.
+     * Return `true` if the app took ownership of retrying the server logout; return `false` to
+     * fall back to [KeyringServer.logout].
+     */
+    fun enqueueServerLogout(origin: String, pin: String?, token: String): Boolean = false
 }
 
 sealed class SubkeyLoadStart {

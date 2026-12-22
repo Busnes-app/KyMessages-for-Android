@@ -68,6 +68,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.R
+import org.kysecurity.messages.PendingRoomAttachment
 import org.kysecurity.messages.RoomComposerDraft
 import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.chat.CachedMessage
@@ -91,6 +92,8 @@ fun ChatsTabContent(
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
+    onRetryPendingAttachment: (roomId: String, PendingRoomAttachment) -> Unit = { _, _ -> },
+    onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (roomId: String, video: Boolean) -> Unit,
 ) {
@@ -142,6 +145,8 @@ fun ChatsTabContent(
             onSendTextMessage = { text, replyId -> onSendTextMessage(selectedRoomId, text, replyId) },
             onBack = { onSelectRoom(null) },
             onRequestPickAttachment = { replyId -> onRequestPickAttachment(selectedRoomId, replyId) },
+            onRetryPendingAttachment = { att -> onRetryPendingAttachment(selectedRoomId, att) },
+            onClearPendingAttachment = { onClearPendingAttachment(selectedRoomId) },
             onDownloadAttachment = onDownloadAttachment,
             onStartCall = { video -> onStartCall(selectedRoomId, video) },
         )
@@ -389,6 +394,8 @@ private fun RoomConversationScreen(
     onSendTextMessage: suspend (text: String, replyToId: String?) -> Unit,
     onBack: () -> Unit,
     onRequestPickAttachment: (replyToId: String?) -> Unit,
+    onRetryPendingAttachment: (PendingRoomAttachment) -> Unit,
+    onClearPendingAttachment: () -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (video: Boolean) -> Unit,
 ) {
@@ -660,6 +667,36 @@ private fun RoomConversationScreen(
                                 ),
                             )
                         },
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_cancel))
+                    }
+                }
+            }
+
+            val pendingAttachment = composerDraft.pendingAttachment
+            if (pendingAttachment != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_unsent_attachment, pendingAttachment.displayName),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { onRetryPendingAttachment(pendingAttachment) },
+                        enabled = !busy && !isSending,
+                    ) {
+                        Text(stringResource(R.string.keyring_try_again))
+                    }
+                    IconButton(
+                        onClick = onClearPendingAttachment,
+                        enabled = !isSending,
                     ) {
                         Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_cancel))
                     }

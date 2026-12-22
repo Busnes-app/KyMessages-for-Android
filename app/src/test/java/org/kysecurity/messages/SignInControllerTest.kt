@@ -323,8 +323,10 @@ class SignInControllerTest {
             scope = scope,
         )
 
-        assertNull(controller.account.value)
-        assertNull(persisted)
+        // Plain unauthenticated /api/auth/me pauses instead of clearing local state.
+        assertEquals(true, controller.account.value?.reauthRequired)
+        assertEquals(true, persisted?.reauthRequired)
+        assertEquals("Syncing is paused. Sign in again to continue.", controller.error.value)
     }
 
     @Test

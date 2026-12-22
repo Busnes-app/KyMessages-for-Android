@@ -587,11 +587,13 @@ class MainActivity : ComponentActivity() {
                                     onBack = { showSettings = false },
                                 )
                             } else {
+                                val lockRoomDrafts by app.roomDrafts.collectAsState()
                                 KeyringLockScreen(
                                     account = active,
                                     gate = shellGate,
                                     keyringState = keyringState,
                                     hasCachedSubkey = hasCachedSubkey,
+                                    hasUnsentDrafts = lockRoomDrafts.isNotEmpty(),
                                     onUnlockWithDeviceLock = {
                                         app.keyring.unlock()
                                     },
@@ -946,6 +948,17 @@ class MainActivity : ComponentActivity() {
                                     pendingUploadTarget = roomId to replyToId
                                     openAttachmentLauncher.launch(arrayOf("*/*"))
                                 },
+                                onRetryPendingAttachment = { roomId, pending ->
+                                    uploadSelectedAttachment(
+                                        uri = Uri.parse(pending.uriString),
+                                        roomId = roomId,
+                                        replyToId = pending.replyToId,
+                                        existingIdempotencyKey = pending.idempotencyKey,
+                                    )
+                                },
+                                onClearPendingAttachment = { roomId ->
+                                    app.clearPendingRoomAttachment(roomId)
+                                },
                                 onDownloadAttachment = { descriptor ->
                                     if (!ChatEngine.isWithinInMemoryAttachmentLimit(descriptor)) {
                                         val limitMiB = minOf(
@@ -1000,6 +1013,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val app = application as? KyMessagesApp ?: return
         app.keyring.onHostActivityResumed()
+        app.pendingLogoutQueue.flush(resetBackoff = true)
         // Back from installing a browser: try the same sign-in again.
         (app.keyring.state.value as? KeyringUiState.BrowserInstallRequired)?.let { waiting ->
             startKeyringSignIn(waiting.origin, settings = null, fresh = waiting.fresh, isRetry = true, pin = app.signInController.account.value?.pin)
@@ -1119,13 +1133,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun uploadSelectedAttachment(uri: Uri, roomId: String, replyToId: String?) {
+    private fun uploadSelectedAttachment(
+        uri: Uri,
+        roomId: String,
+        replyToId: String?,
+        existingIdempotencyKey: String? = null,
+    ) {
         val app = application as KyMessagesApp
         val active = app.signInController.account.value ?: return
         lifecycleScope.launch {
             try {
                 val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
-                app.sendRoomAttachment(engine, roomId, uri, replyToId)
+                app.sendRoomAttachment(engine, roomId, uri, replyToId, existingIdempotencyKey)
             } catch (e: CancellationException) {
                 throw e
             } catch (err: Exception) {

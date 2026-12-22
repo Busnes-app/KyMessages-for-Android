@@ -31,6 +31,10 @@ data class StoredAccount(
     val keyringState: String = "",
     /** Set once the server's settings showed it is not a keyring server; until then no engine opens. */
     val keyringClassified: Boolean = false,
+    /** Set when the session paused on an unexpected auth answer; keeps keys and local stores intact. */
+    val reauthRequired: Boolean = false,
+    /** First endpoint that returned an explicit revocation code while awaiting second-endpoint confirmation. */
+    val pendingRevocationEndpoint: String? = null,
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
@@ -69,6 +73,8 @@ class SessionStore(context: Context) {
                 keyringClientId = json.optString("keyringClientId", ""),
                 keyringState = json.optString("keyringState", ""),
                 keyringClassified = json.optBoolean("keyringClassified", false),
+                reauthRequired = json.optBoolean("reauthRequired", false),
+                pendingRevocationEndpoint = json.optString("pendingRevocationEndpoint", "").ifBlank { null },
             )
         } catch (_: Exception) {
             null
@@ -97,6 +103,8 @@ class SessionStore(context: Context) {
             .put("keyringClientId", account.keyringClientId)
             .put("keyringState", account.keyringState)
             .put("keyringClassified", account.keyringClassified)
+            .put("reauthRequired", account.reauthRequired)
+            .put("pendingRevocationEndpoint", account.pendingRevocationEndpoint ?: "")
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {

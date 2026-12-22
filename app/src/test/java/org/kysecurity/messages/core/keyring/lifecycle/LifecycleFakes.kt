@@ -51,10 +51,14 @@ internal class FakeServer : KeyringServer {
     var advertOverride: KeyringAdvert? = Fx.advert
     var advertCalls = 0
     var check = SessionCheck.UNAUTHENTICATED
+    var checkHandler: (suspend (ConfirmEndpoint) -> SessionCheck)? = null
     var checkGate: CompletableDeferred<Unit>? = null
     var checkCalls = 0
+    val checkedEndpoints = mutableListOf<ConfirmEndpoint>()
     var profileGate: CompletableDeferred<Unit>? = null
+    var profileError: Exception? = null
     var profileResult = Fx.profile
+    var profileCalls = 0
     val logouts = mutableListOf<String>()
 
     override suspend fun advert(origin: String, pin: String?): KeyringAdvert? {
@@ -88,17 +92,25 @@ internal class FakeServer : KeyringServer {
     }
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+        profileCalls++
         profileGate?.await()
+        profileError?.let { throw it }
         return profileResult
     }
 
     override suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding =
         binding().copy(handoffExpected = bindingHandoffExpected, orgId = bindingOrg)
 
-    override suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck {
+    override suspend fun checkSession(
+        origin: String,
+        token: String,
+        pin: String?,
+        endpoint: ConfirmEndpoint,
+    ): SessionCheck {
         checkCalls++
+        checkedEndpoints += endpoint
         checkGate?.await()
-        return check
+        return checkHandler?.invoke(endpoint) ?: check
     }
 
     override suspend fun logout(origin: String, token: String, pin: String?) {
@@ -248,6 +260,12 @@ internal class FakeApp : HostedAppPort {
     var lastFence: WriteFence? = null
     var verifiedSubkeys = mutableListOf<ByteArray>()
     var fencedWritesRefused = 0
+    val enqueuedLogouts = mutableListOf<String>()
+
+    override fun enqueueServerLogout(origin: String, pin: String?, token: String): Boolean {
+        enqueuedLogouts += token
+        return false
+    }
 
     override fun persistSession(session: HostedSession) {
         persistError?.let { throw it }

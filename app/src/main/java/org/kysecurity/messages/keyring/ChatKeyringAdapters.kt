@@ -14,6 +14,7 @@ import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.lifecycle.ConfirmEndpoint
 import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringAccount
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringAdvert
@@ -54,8 +55,13 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
     override suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding? =
         mapped { api().claimKeyringBinding(origin, token, pin) }
 
-    override suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck =
-        when (api().checkSessionStatus(origin, token, pin)) {
+    override suspend fun checkSession(
+        origin: String,
+        token: String,
+        pin: String?,
+        endpoint: ConfirmEndpoint,
+    ): SessionCheck =
+        when (api().checkSessionStatus(origin, token, pin, endpoint.path)) {
             SessionCheckStatus.VALID -> SessionCheck.VALID
             SessionCheckStatus.REVOKED -> SessionCheck.REVOKED
             SessionCheckStatus.EXPIRED -> SessionCheck.EXPIRED
@@ -63,7 +69,9 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
             SessionCheckStatus.TRANSIENT_ERROR -> SessionCheck.TRANSIENT_ERROR
         }
 
-    override suspend fun logout(origin: String, token: String, pin: String?) = api().logout(origin, token, pin)
+    override suspend fun logout(origin: String, token: String, pin: String?) {
+        api().logout(origin, token, pin)
+    }
 
     private inline fun <T> mapped(block: () -> T): T = try {
         block()
@@ -110,6 +118,8 @@ fun StoredAccount.toHostedSession() = HostedSession(
     unverifiedBuild = keyringUnverifiedBuild,
     account = if (keyringIssuer.isBlank()) null else KeyringAccount(keyringIssuer, keyringOrgId, keyringSubject, keyringClientId),
     keyringState = keyringState,
+    reauthRequired = reauthRequired,
+    pendingRevocationEndpoint = pendingRevocationEndpoint,
 )
 
 fun HostedSession.toStoredAccount() = StoredAccount(
@@ -130,6 +140,8 @@ fun HostedSession.toStoredAccount() = StoredAccount(
     keyringSubject = account?.subject.orEmpty(),
     keyringClientId = account?.clientId.orEmpty(),
     keyringState = keyringState,
+    reauthRequired = reauthRequired,
+    pendingRevocationEndpoint = pendingRevocationEndpoint,
 )
 
 /** A [CryptoStorage] whose every access goes through [fence], so nothing lands after a wipe. */

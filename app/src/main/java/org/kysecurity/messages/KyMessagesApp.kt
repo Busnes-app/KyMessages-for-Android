@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.AuthApi
+import org.kysecurity.messages.core.PendingLogoutQueue
 import org.kysecurity.messages.core.AuthenticatedRejection
 import org.kysecurity.messages.core.chat.CachedMessage
 import org.kysecurity.messages.core.chat.ChatEngine
@@ -77,6 +78,7 @@ import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.KeyringSubkeyStore
+import org.kysecurity.messages.storage.PendingLogoutStore
 import org.kysecurity.messages.storage.PreferencesStore
 import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
@@ -87,12 +89,23 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
+data class PendingRoomAttachment(
+    val uriString: String,
+    val displayName: String,
+    val replyToId: String? = null,
+    val idempotencyKey: String,
+)
+
 data class RoomComposerDraft(
     val text: String = "",
     val replyToId: String? = null,
     val replyToSenderName: String? = null,
     val pendingRef: String? = null,
-)
+    val pendingAttachment: PendingRoomAttachment? = null,
+) {
+    val isEmpty: Boolean
+        get() = text.isEmpty() && replyToId == null && pendingAttachment == null
+}
 
 data class PendingQrVerification(
     val offer: QrVerificationOffer? = null,
@@ -102,6 +115,8 @@ data class PendingQrVerification(
 
 class KyMessagesApp : Application() {
     lateinit var sessionStore: SessionStore
+        private set
+    lateinit var pendingLogoutQueue: PendingLogoutQueue
         private set
     lateinit var preferencesStore: PreferencesStore
         private set
@@ -201,7 +216,7 @@ class KyMessagesApp : Application() {
     fun updateRoomDraft(roomId: String, draft: RoomComposerDraft) {
         _roomDrafts.update { current ->
             val next = current.toMutableMap()
-            if (draft.text.isEmpty() && draft.replyToId == null) {
+            if (draft.isEmpty) {
                 next.remove(roomId)
             } else {
                 next[roomId] = draft
@@ -217,16 +232,31 @@ class KyMessagesApp : Application() {
             if (existing.replyToId != replyToId) return@update current
             val updated = existing.copy(replyToId = null, replyToSenderName = null)
             val next = current.toMutableMap()
-            if (updated.text.isEmpty()) next.remove(roomId) else next[roomId] = updated
+            if (updated.isEmpty) next.remove(roomId) else next[roomId] = updated
             next
+        }
+    }
+
+    fun clearPendingRoomAttachment(roomId: String) {
+        synchronized(this) {
+            val existing = _roomDrafts.value[roomId]?.pendingAttachment
+            if (existing != null) {
+                pendingAttachmentRefs.remove("$roomId\n${existing.uriString}\n${existing.replyToId.orEmpty()}")
+            }
+            _roomDrafts.update { current ->
+                val draft = current[roomId] ?: return@update current
+                val updated = draft.copy(pendingAttachment = null)
+                val next = current.toMutableMap()
+                if (updated.isEmpty) next.remove(roomId) else next[roomId] = updated
+                next
+            }
         }
     }
 
     /**
      * Sends a room text message on [appScope], deduplicating concurrent submissions for the same
-     * room, preserving the submission's idempotency key across ambiguous retryable failures, and
-     * clearing the matching draft on completion even if the calling UI coroutine is cancelled by
-     * rotation or navigation mid-send.
+     * room, preserving the submission's text and idempotency key in [_roomDrafts] across pauses
+     * and retryable failures, and clearing the matching draft only on confirmed completion.
      */
     suspend fun sendRoomTextMessage(
         engine: ChatEngine,
@@ -243,9 +273,18 @@ class KyMessagesApp : Application() {
                 val ref = draftNow?.takeIf {
                     it.text.trim() == text && it.replyToId == replyToId && !it.pendingRef.isNullOrBlank()
                 }?.pendingRef ?: UUID.randomUUID().toString()
-                if (draftNow != null && draftNow.text.trim() == text && draftNow.replyToId == replyToId && draftNow.pendingRef != ref) {
-                    updateRoomDraft(roomId, draftNow.copy(pendingRef = ref))
+                val preservedDraft = if (draftNow != null && draftNow.text.trim() == text && draftNow.replyToId == replyToId) {
+                    draftNow.copy(pendingRef = ref)
+                } else {
+                    RoomComposerDraft(
+                        text = text,
+                        replyToId = replyToId,
+                        replyToSenderName = draftNow?.takeIf { it.replyToId == replyToId }?.replyToSenderName,
+                        pendingRef = ref,
+                        pendingAttachment = draftNow?.pendingAttachment,
+                    )
                 }
+                updateRoomDraft(roomId, preservedDraft)
                 _sendingRoomIds.update { it + roomId }
                 appScope.async {
                     val sent = engine.sendTextMessage(roomId, text, replyToId, idempotencyKey = ref)
@@ -254,18 +293,23 @@ class KyMessagesApp : Application() {
                             _roomDrafts.update { current ->
                                 val existingDraft = current[roomId] ?: return@update current
                                 val next = current.toMutableMap()
-                                when {
+                                val updated = when {
                                     existingDraft.text.trim() == text && existingDraft.replyToId == replyToId ->
-                                        next.remove(roomId)
-                                    existingDraft.replyToId == replyToId -> {
-                                        val updated = existingDraft.copy(
+                                        existingDraft.copy(
+                                            text = "",
                                             replyToId = null,
                                             replyToSenderName = null,
                                             pendingRef = null,
                                         )
-                                        if (updated.text.isEmpty()) next.remove(roomId) else next[roomId] = updated
-                                    }
+                                    existingDraft.replyToId == replyToId ->
+                                        existingDraft.copy(
+                                            replyToId = null,
+                                            replyToSenderName = null,
+                                            pendingRef = null,
+                                        )
+                                    else -> existingDraft
                                 }
+                                if (updated.isEmpty) next.remove(roomId) else next[roomId] = updated
                                 next
                             }
                         }
@@ -289,26 +333,44 @@ class KyMessagesApp : Application() {
 
     /**
      * Reads, encrypts, and uploads an attachment on [appScope], sharing [inFlightRoomSends] and
-     * [sendingRoomIds] so activity recreation mid-upload keeps the composer disabled, prevents
-     * duplicate retries (preserving the submission idempotency key across retries), and clears
-     * the matching reply target upon completion.
+     * [sendingRoomIds] so activity recreation or a lifecycle pause keeps the unsent attachment and
+     * its idempotency key in [_roomDrafts] for deduplicated retry, clearing it only on completion.
      */
     suspend fun sendRoomAttachment(
         engine: ChatEngine,
         roomId: String,
         uri: Uri,
         replyToId: String?,
+        existingIdempotencyKey: String? = null,
     ): CachedMessage {
         val deferred = synchronized(this) {
             val existing = inFlightRoomSends[roomId]
             if (existing != null && existing.isActive) {
                 existing
             } else {
-                val attKey = "$roomId\n$uri\n${replyToId.orEmpty()}"
-                val ref = pendingAttachmentRefs.getOrPut(attKey) { UUID.randomUUID().toString() }
+                val uriString = uri.toString()
+                val attKey = "$roomId\n$uriString\n${replyToId.orEmpty()}"
+                val existingDraftAtt = _roomDrafts.value[roomId]?.pendingAttachment
+                val ref = existingIdempotencyKey?.takeIf { it.isNotBlank() }
+                    ?: existingDraftAtt?.takeIf { it.uriString == uriString && it.replyToId == replyToId }?.idempotencyKey
+                    ?: pendingAttachmentRefs.getOrPut(attKey) { UUID.randomUUID().toString() }
+                pendingAttachmentRefs[attKey] = ref
+                val (displayName, resolvedMime) = runCatching { resolveDisplayMeta(uri) }
+                    .getOrElse { "attachment" to "application/octet-stream" }
+                val draftNow = _roomDrafts.value[roomId] ?: RoomComposerDraft()
+                updateRoomDraft(
+                    roomId,
+                    draftNow.copy(
+                        pendingAttachment = PendingRoomAttachment(
+                            uriString = uriString,
+                            displayName = displayName,
+                            replyToId = replyToId,
+                            idempotencyKey = ref,
+                        ),
+                    ),
+                )
                 _sendingRoomIds.update { it + roomId }
                 appScope.async {
-                    val (name, mime) = resolveDisplayMeta(uri)
                     val uploadCap = minOf(
                         AttachmentCipher.maxPlaintextBytes(),
                         ChatEngine.MAX_IN_MEMORY_ATTACHMENT_BYTES,
@@ -316,8 +378,8 @@ class KyMessagesApp : Application() {
                     val plaintext = readBoundedBytes(uri, uploadCap)
                     val sent = engine.sendEncryptedAttachment(
                         roomId = roomId,
-                        filename = name,
-                        mimeType = mime,
+                        filename = displayName,
+                        mimeType = resolvedMime,
                         plaintextBytes = plaintext,
                         replyToId = replyToId,
                         idempotencyKey = ref,
@@ -325,7 +387,20 @@ class KyMessagesApp : Application() {
                     synchronized(this@KyMessagesApp) {
                         pendingAttachmentRefs.remove(attKey)
                         if (cachedChatEngine === engine) {
-                            clearRoomReplyTarget(roomId, replyToId)
+                            _roomDrafts.update { current ->
+                                val draft = current[roomId] ?: return@update current
+                                var updated = if (draft.pendingAttachment?.idempotencyKey == ref) {
+                                    draft.copy(pendingAttachment = null)
+                                } else {
+                                    draft
+                                }
+                                if (replyToId != null && updated.replyToId == replyToId) {
+                                    updated = updated.copy(replyToId = null, replyToSenderName = null)
+                                }
+                                val next = current.toMutableMap()
+                                if (updated.isEmpty) next.remove(roomId) else next[roomId] = updated
+                                next
+                            }
                         }
                     }
                     sent
@@ -467,6 +542,13 @@ class KyMessagesApp : Application() {
         sessionStore = SessionStore(this)
         preferencesStore = PreferencesStore(this)
         authApi = DeviceTls.authApi()
+        pendingLogoutQueue = PendingLogoutQueue(
+            storage = PendingLogoutStore(this),
+            sendLogout = { entry -> authApi.logout(entry.origin, entry.token, entry.pin) },
+            scope = appScope,
+            dispatcher = Dispatchers.IO,
+        )
+        pendingLogoutQueue.flush()
         messageNotifier = MessageNotifier(this)
         ringStore = SqliteRingStore(this)
         ringNotificationManager = RingNotificationManager(this)
@@ -745,11 +827,15 @@ class KyMessagesApp : Application() {
                 }
                 UnreadPollScheduler.cancel(this)
                 clearChatEngine()
+                clearInFlightUiState(clearDrafts = true)
                 sessionStore.clear()
             },
             clearDemoState = {
                 demoChatSessionInstance = null
-                clearInFlightUiState()
+                clearInFlightUiState(clearDrafts = true)
+            },
+            enqueueServerLogout = { origin, pin, token ->
+                pendingLogoutQueue.enqueue(origin, pin, token)
             },
             hosted = keyringOwner,
             isHostedKeyringOrigin = { origin ->
@@ -806,6 +892,7 @@ class KyMessagesApp : Application() {
 
         override fun clearSession() {
             if (signInController.account.value?.hostedKeyring == false) return
+            clearInFlightUiState(clearDrafts = true)
             sessionStore.clear()
             signInController.publishHostedAccount(null)
         }
@@ -850,6 +937,7 @@ class KyMessagesApp : Application() {
         }
 
         override fun wipeLocalStores(session: HostedSession) {
+            clearInFlightUiState(clearDrafts = true)
             if (::ringController.isInitialized) {
                 ringController.onEpochBump(session.identity, wipeAllStorage = true)
             }
@@ -858,6 +946,12 @@ class KyMessagesApp : Application() {
             }
             AndroidCryptoStorage.wipe(this@KyMessagesApp, session.origin, session.profile.id)
             AndroidChatStorage.wipe(this@KyMessagesApp, session.origin, session.profile.id)
+        }
+
+        override fun enqueueServerLogout(origin: String, pin: String?, token: String): Boolean {
+            if (!::pendingLogoutQueue.isInitialized) return false
+            pendingLogoutQueue.enqueue(origin, pin, token)
+            return true
         }
     }
 
@@ -955,7 +1049,7 @@ class KyMessagesApp : Application() {
     private val ordinary = GatedEngineCache<OrdinaryEngine> { o ->
         o.callManager?.close()
         o.engine.close()
-        clearInFlightUiState()
+        clearInFlightUiState(clearDrafts = false)
     }
 
     private fun accountEngineKey(account: StoredAccount): String =
@@ -981,7 +1075,7 @@ class KyMessagesApp : Application() {
     private val hosted = PublishedEngine<HostedEngine> { h ->
         h.callManager?.close()
         h.engine.close()
-        clearInFlightUiState()
+        clearInFlightUiState(clearDrafts = false)
     }
 
     private fun liveHosted(account: StoredAccount): HostedEngine? =
@@ -1073,14 +1167,16 @@ class KyMessagesApp : Application() {
     }
 
     @Synchronized
-    private fun clearInFlightUiState() {
+    internal fun clearInFlightUiState(clearDrafts: Boolean = true) {
         val jobsToCancel = inFlightRoomSends.values.toList()
         inFlightRoomSends.clear()
-        pendingAttachmentRefs.clear()
         _sendingRoomIds.value = emptySet()
         _pendingRecoveryKey.value = null
-        _roomDrafts.value = emptyMap()
         _pendingQrVerification.value = PendingQrVerification()
+        if (clearDrafts) {
+            pendingAttachmentRefs.clear()
+            _roomDrafts.value = emptyMap()
+        }
         jobsToCancel.forEach { it.cancel() }
     }
 

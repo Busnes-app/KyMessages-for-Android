@@ -435,34 +435,65 @@ class AuthApi(
     }
 
     /**
-     * Checks an authenticated route (`GET /api/v1/suite/apps`) so `KyMessages-Native`'s
-     * `writeAuthError` distinguishes `401 session_revoked` (must wipe Keystore subkey & local E2EE
-     * caches) from `401 session_expired` (keep Keystore subkey intact for re-authentication) and
-     * generic `401`. Passes `notifyRejection = false` so the diagnostic call never recurses into
-     * [onAuthenticatedRejection].
+     * Checks an authenticated route (`GET /api/v1/suite/apps` or `GET /api/auth/me`) with
+     * `notifyRejection = false` so diagnostic and second-endpoint confirmation checks never
+     * recurse into [onAuthenticatedRejection]. Unreadable/HTML 2xx bodies map to [SessionCheckStatus.TRANSIENT_ERROR].
      */
-    fun checkSessionStatus(origin: String, sessionToken: String, pin: String? = null): SessionCheckStatus {
+    fun checkSessionStatus(
+        origin: String,
+        sessionToken: String,
+        pin: String? = null,
+        path: String = "/api/v1/suite/apps",
+    ): SessionCheckStatus {
         val validOrigin = requireOrigin(origin)
+        val normalizedPath = if (path.startsWith("/")) path else "/$path"
         return try {
             val resp = request(
                 method = "GET",
-                url = "$validOrigin/api/v1/suite/apps",
+                url = "$validOrigin$normalizedPath",
                 bearerToken = sessionToken,
                 pin = pin,
                 notifyRejection = false,
             )
             when {
-                resp.code in 200..299 -> SessionCheckStatus.VALID
-                resp.code == 401 || resp.code == 403 -> when (extractErrorCode(resp.body)) {
-                    "session_revoked", "device_revoked" -> SessionCheckStatus.REVOKED
-                    "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
-                    else -> SessionCheckStatus.UNAUTHENTICATED
-                }
+                resp.code in 200..299 -> classifySuccessStatusBody(normalizedPath, resp.body)
+                resp.code == 401 || resp.code == 403 -> classifyErrorCode(extractErrorCode(resp.body))
                 else -> SessionCheckStatus.TRANSIENT_ERROR
             }
         } catch (_: Exception) {
             SessionCheckStatus.TRANSIENT_ERROR
         }
+    }
+
+    private fun classifySuccessStatusBody(path: String, body: String): SessionCheckStatus {
+        if (path == "/api/auth/me") {
+            val json = try {
+                JSONObject(body)
+            } catch (_: Exception) {
+                return SessionCheckStatus.TRANSIENT_ERROR
+            }
+            if (json.optBoolean("authenticated", false)) {
+                val userId = json.optJSONObject("user")?.optString("id", "").orEmpty().trim()
+                return if (userId.isNotEmpty()) SessionCheckStatus.VALID else SessionCheckStatus.TRANSIENT_ERROR
+            }
+            return classifyErrorCode(extractErrorCode(body))
+        }
+        return try {
+            val parsed = org.json.JSONTokener(body).nextValue()
+            if (parsed is JSONObject || parsed is org.json.JSONArray) {
+                SessionCheckStatus.VALID
+            } else {
+                SessionCheckStatus.TRANSIENT_ERROR
+            }
+        } catch (_: Exception) {
+            SessionCheckStatus.TRANSIENT_ERROR
+        }
+    }
+
+    private fun classifyErrorCode(code: String?): SessionCheckStatus = when (code) {
+        "session_revoked", "device_revoked" -> SessionCheckStatus.REVOKED
+        "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
+        else -> SessionCheckStatus.UNAUTHENTICATED
     }
 
     /**
@@ -605,16 +636,26 @@ class AuthApi(
         throw AuthApiException(429, "Too many keyring binding requests", "rate_limited")
     }
 
-    fun logout(origin: String, sessionToken: String, pin: String? = null) {
+    /**
+     * Requests server-side session termination (`POST /api/auth/logout`). Returns `true` once the
+     * server confirms (`2xx`) or reports the session is already ended (`401`/`403`), and `false`
+     * on `5xx`, redirects, or network failures so the caller can retry later.
+     */
+    fun logout(origin: String, sessionToken: String, pin: String? = null): Boolean {
         val validOrigin = requireOrigin(origin)
-        request(
-            method = "POST",
-            url = "$validOrigin/api/auth/logout",
-            body = "{}",
-            bearerToken = sessionToken,
-            pin = pin,
-            notifyRejection = false,
-        )
+        return try {
+            val resp = request(
+                method = "POST",
+                url = "$validOrigin/api/auth/logout",
+                body = "{}",
+                bearerToken = sessionToken,
+                pin = pin,
+                notifyRejection = false,
+            )
+            resp.code in 200..299 || resp.code == 401 || resp.code == 403
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**
