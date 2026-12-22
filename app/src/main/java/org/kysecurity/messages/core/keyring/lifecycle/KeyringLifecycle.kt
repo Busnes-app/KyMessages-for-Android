@@ -309,10 +309,30 @@ class KeyringLifecycle(
             Event.Refresh -> refresh()
             is Event.Profile -> profileFetched(event)
             Event.SignOut -> signOutNow()
-            is Event.DirectSignOutConfirmed -> {
+            is Event.DirectSignOutAttempted -> {
                 if (event.epoch == epoch && session?.identity == event.identity && applied == Severity.SIGNING_OUT) {
-                    session?.sessionId?.takeIf { it.isNotBlank() }?.let { signOutServerSettledForId = it }
-                    completeLocalSignOutWipe(alreadyHandledServerLogout = true)
+                    val live = session ?: return
+                    val settled = event.directOk ||
+                        app.enqueueServerLogoutResult(live.origin, live.pin, live.token) == HostedAppPort.LogoutEnqueueResult.QUEUED
+                    if (settled) {
+                        live.sessionId.takeIf { it.isNotBlank() }?.let { signOutServerSettledForId = it }
+                        completeLocalSignOutWipe(alreadyHandledServerLogout = true)
+                    } else {
+                        val ep = epoch
+                        val baseDelayMs = confirmationBackoffMs
+                            .getOrElse(signOutRetryAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
+                        signOutRetryAttempt++
+                        signOutRetryJob = scope.launch(workDispatcher) {
+                            delay(jitteredDelay(baseDelayMs))
+                            post(Event.SignOutRetryTick(ep))
+                        }
+                    }
+                }
+            }
+            is Event.EnqueueAbandonedLogout -> {
+                val result = app.enqueueServerLogoutResult(event.origin, event.pin, event.token)
+                if (result != HostedAppPort.LogoutEnqueueResult.QUEUED) {
+                    // Best-effort cleanup of an abandoned unpersisted token when queue is full/unavailable.
                 }
             }
             is Event.SignOutRetryTick -> {
@@ -325,6 +345,9 @@ class KeyringLifecycle(
                     signOutNow()
                 } else if (!event.canCommit()) {
                     // Stale adoption from a mode check that started before sign-out or replacement.
+                } else if (!app.ensureNamespaceCleanBeforeSignIn(event.session)) {
+                    app.publishStorageError(event.session, STORAGE_ERROR_REASON)
+                    setState(storageErrorLocked(event.session.origin))
                 } else {
                     bump(settle = null)
                     setState(KeyringUiState.Idle)
@@ -340,8 +363,17 @@ class KeyringLifecycle(
                     // The cache is about to go: stop the app and ask for a sign-in under the new policy.
                     setState(locked("The device lock setting changed. Sign in again to protect your encryption key with it.", session?.origin ?: ""))
                 }
-                vault.wipe()
+                val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                 refreshCached()
+                if (!vaultWiped) {
+                    val current = session
+                    if (current != null) {
+                        app.publishStorageError(current, STORAGE_ERROR_REASON)
+                        setState(storageErrorLocked(current.origin))
+                    } else {
+                        setState(locked(STORAGE_ERROR_REASON, lastOrigin() ?: ""))
+                    }
+                }
             }
             Event.Reset -> {
                 bump(settle = null)
@@ -532,7 +564,8 @@ class KeyringLifecycle(
                 setState(KeyringUiState.Exchanging)
                 val ep = epoch
                 val device = deviceName
-                work(ep) { exchange(ep, flow, parsed.code, parsed.fragment, device) }
+                val previousSession = lastSession
+                work(ep) { exchange(ep, flow, parsed.code, parsed.fragment, device, previousSession) }
             }
         }
         return true
@@ -545,6 +578,7 @@ class KeyringLifecycle(
         code: String,
         fragment: HandoffFragment?,
         device: String,
+        previousSession: HostedSession?,
     ): Event {
         val origin = flow.origin
         var minted: NativeExchange? = null
@@ -599,7 +633,7 @@ class KeyringLifecycle(
                 keyringVersion = fragment.keyringVersion,
                 keyVersion = fragment.keyVersion,
             )
-            val prevSameAccount = lastSession?.takeIf {
+            val prevSameAccount = previousSession?.takeIf {
                 KeyringOriginPolicy.normalizeOrigin(it.origin) == origin && it.profile.id == profile.id
             }
             val storageNamespace = if (prevSameAccount != null) {
@@ -631,10 +665,7 @@ class KeyringLifecycle(
                 minted?.let {
                     val ended = runCatching { server.logout(origin, it.token, flow.pin) }.getOrDefault(false)
                     if (!ended) {
-                        val queued = app.enqueueServerLogout(origin, flow.pin, it.token)
-                        if (!queued) {
-                            // Best-effort cleanup of an unpersisted session; no local state exists.
-                        }
+                        post(Event.EnqueueAbandonedLogout(origin, flow.pin, it.token))
                     }
                 }
             }
@@ -643,6 +674,13 @@ class KeyringLifecycle(
 
     private fun handoff(e: Event.Handoff) {
         if (e.epoch != epoch) return dispose(e)
+        if (!app.ensureNamespaceCleanBeforeSignIn(e.session)) {
+            e.subkey.fill(0)
+            logout(e.session)
+            app.publishStorageError(e.session, STORAGE_ERROR_REASON)
+            setState(storageErrorLocked(e.session.origin))
+            return
+        }
         val f = newFence()
         verifying = e.session
         val seal = vault.beginSeal(e.scope)
@@ -693,6 +731,14 @@ class KeyringLifecycle(
                             locked(err?.message ?: "Could not save encryption key to device security hardware.", origin)
                         },
                     )
+                    return
+                }
+                if (!app.ensureNamespaceCleanBeforeSignIn(e.session)) {
+                    sealed.record.fill(0)
+                    vault.discard(e.ownerId)
+                    logout(e.session)
+                    app.publishStorageError(e.session, STORAGE_ERROR_REASON)
+                    setState(storageErrorLocked(origin))
                     return
                 }
                 vault.commit(sealed)
@@ -749,14 +795,24 @@ class KeyringLifecycle(
             SubkeyLoadStart.Missing ->
                 setState(locked("Encryption keys are locked on this device. Sign in again to unlock.", origin))
             SubkeyLoadStart.ScopeMismatch -> {
-                vault.wipe()
+                val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                 refreshCached()
-                setState(locked("Cached encryption key does not match this account. Sign in again.", origin))
+                if (!vaultWiped) {
+                    app.publishStorageError(s, STORAGE_ERROR_REASON)
+                    setState(storageErrorLocked(origin))
+                } else {
+                    setState(locked("Cached encryption key does not match this account. Sign in again.", origin))
+                }
             }
             SubkeyLoadStart.Invalidated -> {
-                vault.wipe()
+                val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                 refreshCached()
-                setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
+                if (!vaultWiped) {
+                    app.publishStorageError(s, STORAGE_ERROR_REASON)
+                    setState(storageErrorLocked(origin))
+                } else {
+                    setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
+                }
             }
             SubkeyLoadStart.AuthenticationRequired ->
                 setState(locked("Confirm your device lock to unlock encryption keys.", origin, requiresDeviceAuth = true))
@@ -776,9 +832,14 @@ class KeyringLifecycle(
                 // Never wipe here: the key is intact and waits for the device lock (D1).
                 setState(locked("Confirm your device lock to unlock encryption keys.", origin, requiresDeviceAuth = true))
             SubkeyOpenResult.Invalidated -> {
-                vault.wipe()
+                val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                 refreshCached()
-                setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
+                if (!vaultWiped) {
+                    app.publishStorageError(e.session, STORAGE_ERROR_REASON)
+                    setState(storageErrorLocked(origin))
+                } else {
+                    setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
+                }
             }
             is SubkeyOpenResult.Loaded -> {
                 val f = newFence()
@@ -970,9 +1031,7 @@ class KeyringLifecycle(
                     ConfirmSameUserResult.MismatchOrAmbiguous
                 }
             } catch (x: KeyringServerException) {
-                if ((x.statusCode == 401 || x.statusCode == 403) &&
-                    (x.errorCode == "session_revoked" || x.errorCode == "device_revoked")
-                ) {
+                if (x.verifiedRejection?.classification is ClassifiedAuthResponse.Revoked) {
                     ConfirmSameUserResult.RevokedOnMe
                 } else {
                     ConfirmSameUserResult.MismatchOrAmbiguous
@@ -1113,7 +1172,7 @@ class KeyringLifecycle(
             settle = if (clearingLive) null else "Your previous session ended. Sign in again.",
             clearSessionSnapshot = false,
         )
-        vault.wipe()
+        val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
         refreshCached()
         if (!journalCommitted) {
             // Without a committed wipe journal entry, keep the account sealed; never transition to Idle.
@@ -1137,7 +1196,7 @@ class KeyringLifecycle(
         } else {
             false
         }
-        val journalRemoved = if (sessionCleared && storesWiped) {
+        val journalRemoved = if (vaultWiped && sessionCleared && storesWiped) {
             if (last.sessionId.isNotBlank()) {
                 runCatching { app.removeWipeJournalEntry(last.sessionId) }.getOrDefault(false)
             } else {
@@ -1146,15 +1205,15 @@ class KeyringLifecycle(
         } else {
             false
         }
-        val fallbackCleared = if (sessionCleared && storesWiped && journalRemoved && last.sessionId.isNotBlank()) {
+        val fallbackCleared = if (vaultWiped && sessionCleared && storesWiped && journalRemoved && last.sessionId.isNotBlank()) {
             val pauseCleared = runCatching { app.clearPausePersistPending(last.sessionId) }.getOrDefault(false)
             val signOutCleared = runCatching { app.clearSigningOutPersistPending(last.sessionId) }.getOrDefault(false)
             val wipeCleared = runCatching { app.clearWipePersistPending(last.sessionId) }.getOrDefault(false)
             pauseCleared && signOutCleared && wipeCleared
         } else {
-            sessionCleared && storesWiped && journalRemoved && !markerLeftAtSeal
+            vaultWiped && sessionCleared && storesWiped && journalRemoved && !markerLeftAtSeal
         }
-        if (sessionCleared && storesWiped && journalRemoved && fallbackCleared) {
+        if (vaultWiped && sessionCleared && storesWiped && journalRemoved && fallbackCleared) {
             if (clearingLive) {
                 session = null
                 ringSnapshot = null to epoch
@@ -1239,17 +1298,7 @@ class KeyringLifecycle(
                         if (x is CancellationException) throw x
                         false
                     }
-                    val queuedNow = !directOk &&
-                        app.enqueueServerLogoutResult(live.origin, live.pin, live.token) == HostedAppPort.LogoutEnqueueResult.QUEUED
-                    if (directOk || queuedNow) {
-                        post(Event.DirectSignOutConfirmed(ep, live.identity))
-                    } else {
-                        val baseDelayMs = confirmationBackoffMs
-                            .getOrElse(signOutRetryAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
-                        signOutRetryAttempt++
-                        delay(jitteredDelay(baseDelayMs))
-                        post(Event.SignOutRetryTick(ep))
-                    }
+                    post(Event.DirectSignOutAttempted(ep, live.identity, directOk))
                 }
             }
         }
@@ -1306,19 +1355,19 @@ class KeyringLifecycle(
             staySigningOutSealed(live, forceStorageError = false)
             return
         }
-        vault.wipe()
+        val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
         refreshCached()
         val allStoresWiped = accounts.all { acct ->
             runCatching { app.wipeLocalStoresVerified(acct) }.getOrDefault(false)
         }
-        val allJournalRemoved = if (allStoresWiped) {
+        val allJournalRemoved = if (vaultWiped && allStoresWiped) {
             accounts.all { acct ->
                 acct.sessionId.isBlank() || runCatching { app.removeWipeJournalEntry(acct.sessionId) }.getOrDefault(false)
             }
         } else {
             false
         }
-        val allFallbacksCleared = if (allStoresWiped && allJournalRemoved) {
+        val allFallbacksCleared = if (vaultWiped && allStoresWiped && allJournalRemoved) {
             val wipeCleared = accounts.all { acct ->
                 acct.sessionId.isBlank() || runCatching { app.clearWipePersistPending(acct.sessionId) }.getOrDefault(false)
             }
@@ -1332,7 +1381,7 @@ class KeyringLifecycle(
         } else {
             false
         }
-        if (!allStoresWiped || !allJournalRemoved || !allFallbacksCleared) {
+        if (!vaultWiped || !allStoresWiped || !allJournalRemoved || !allFallbacksCleared) {
             val target = live ?: accounts.firstOrNull()
             if (target != null) {
                 staySigningOutSealed(target, forceStorageError = true)
@@ -1485,8 +1534,27 @@ class KeyringLifecycle(
         lastSession = cleanNext
         ringSnapshot = cleanNext to epoch
         applied = Severity.NONE
-        // Spec §4: re-auth as a different account is a Tier 1 wipe of the old one's stores.
-        if (previous != null && !sameAccount(previous, cleanNext)) app.wipeLocalStores(previous)
+        // Spec §4: re-auth as a different account is a journaled, verified Tier 1 wipe of the old one's stores.
+        if (previous != null && !sameAccount(previous, cleanNext)) {
+            val journaled = runCatching { app.recordWipeCommitted(previous) }.getOrDefault(false)
+            val fallbackMarked = if (!journaled) {
+                runCatching { app.markWipePersistPending(previous) }.getOrDefault(false)
+            } else {
+                false
+            }
+            val wiped = runCatching { app.wipeLocalStoresVerified(previous) }.getOrDefault(false)
+            if (wiped) {
+                val journalCleared = !journaled || previous.sessionId.isBlank() ||
+                    runCatching { app.removeWipeJournalEntry(previous.sessionId) }.getOrDefault(false)
+                val fallbackCleared = !fallbackMarked || previous.sessionId.isBlank() ||
+                    runCatching { app.clearWipePersistPending(previous.sessionId) }.getOrDefault(false)
+                if (!journalCleared || !fallbackCleared) {
+                    app.publishStorageError(previous, STORAGE_ERROR_REASON)
+                }
+            } else {
+                app.publishStorageError(previous, STORAGE_ERROR_REASON)
+            }
+        }
     }
 
     private fun goReady(restored: Int) {
@@ -1764,7 +1832,8 @@ class KeyringLifecycle(
         data object Refresh : Event()
         class Profile(val epoch: Long, val identity: SessionIdentity, val profile: KeyringProfile) : Event()
         data object SignOut : Event()
-        class DirectSignOutConfirmed(val epoch: Long, val identity: SessionIdentity) : Event()
+        class DirectSignOutAttempted(val epoch: Long, val identity: SessionIdentity, val directOk: Boolean) : Event()
+        class EnqueueAbandonedLogout(val origin: String, val pin: String?, val token: String) : Event()
         class SignOutRetryTick(val epoch: Long) : Event()
         class Adopt(
             val session: HostedSession,

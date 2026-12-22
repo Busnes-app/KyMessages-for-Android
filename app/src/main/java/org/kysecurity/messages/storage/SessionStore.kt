@@ -310,13 +310,19 @@ class SessionStore(
     @CheckResult
     @Synchronized
     fun clearIfSessionMatches(expectedSessionId: String): Boolean {
-        if (!file.exists()) return true
+        if (!file.exists() && !File("${file.path}.bak").exists()) return true
         val peeked = peekResult()
         if (peeked !is SessionLoadResult.Loaded || peeked.account.sessionId != expectedSessionId) {
             return false
         }
+        return clearChecked()
+    }
+
+    @CheckResult
+    @Synchronized
+    fun clearChecked(): Boolean {
         clear()
-        return !file.exists()
+        return !file.exists() && !File("${file.path}.bak").exists()
     }
 
     /**

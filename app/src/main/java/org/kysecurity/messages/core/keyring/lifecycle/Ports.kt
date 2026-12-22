@@ -174,6 +174,13 @@ interface HostedAppPort {
     fun removeWipeJournalEntry(sessionId: String): Boolean = true
 
     /**
+     * Resolves and verifies any pending wipe entries for [session]'s account namespace before
+     * opening stores or committing a new hosted sign-in. Returns `false` if cleanup could not be
+     * verified, keeping sign-in locked with a retry.
+     */
+    fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean = true
+
+    /**
      * Verifies, restores or provisions the app's E2EE identity from [subkey] in an isolated
      * context. Every local write goes through [fence]; the context is closed and its key
      * material zeroed when this returns or when [fence] closes, whichever comes first.
@@ -276,7 +283,9 @@ interface SubkeyVault {
 
     /** Deletes one uncommitted save's own artifacts; never the active cache. */
     fun discard(ownerId: String)
-    fun wipe()
+
+    /** Deletes every cached subkey file and Keystore alias and returns `true` only when verified gone. */
+    fun wipe(): Boolean
 
     fun savePendingFlow(flow: PendingNativeFlow)
     fun loadPendingFlow(nowMs: Long): PendingNativeFlow?

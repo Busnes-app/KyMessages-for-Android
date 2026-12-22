@@ -172,7 +172,7 @@ class KyMessagesApp : Application() {
     val sessionOwner = AccountSessionOwner()
     lateinit var wipeJournal: WipeJournal
         private set
-    private var wipeHostedVaultIfOwned: (WipeJournalEntry, StoredSessionCheck) -> Unit = { _, _ -> }
+    private var wipeHostedVaultIfOwned: (WipeJournalEntry, StoredSessionCheck) -> Boolean = { _, _ -> false }
     private var reinstallWithVault: ((StoredAccount?) -> Unit)? = null
     private val inFlightAttachmentExports = ConcurrentHashMap.newKeySet<Job>()
 
@@ -742,9 +742,9 @@ class KyMessagesApp : Application() {
         )
         wipeHostedVaultIfOwned = { entry, storedCheck ->
             if (WipeJournalExecutor.shouldWipeHostedVault(entry, storedCheck)) {
-                vault.wipe()
+                runCatching { vault.wipe() }.getOrDefault(false)
             } else if (entry.hostedKeyring && storedCheck is StoredSessionCheck.Present && storedCheck.hostedKeyring) {
-                val activeScope = vault.activeScope()
+                val activeScope = runCatching { vault.activeScope() }.getOrNull()
                 val matchesEntry = activeScope != null &&
                     !entry.keyringSubject.isNullOrBlank() &&
                     activeScope.userId == entry.keyringSubject &&
@@ -753,8 +753,12 @@ class KyMessagesApp : Application() {
                     !storedCheck.keyringSubject.isNullOrBlank() &&
                     activeScope.userId == storedCheck.keyringSubject
                 if (matchesEntry && !matchesStored) {
-                    vault.wipe()
+                    runCatching { vault.wipe() }.getOrDefault(false)
+                } else {
+                    true
                 }
+            } else {
+                true
             }
         }
         reinstallWithVault = { account -> install(vault, account) }
@@ -776,10 +780,13 @@ class KyMessagesApp : Application() {
     }
 
     private fun wipeJournalEntryStoresVerified(entry: WipeJournalEntry): Boolean {
-        if (entry.hostedKeyring) {
-            runCatching { wipeHostedVaultIfOwned(entry, inspectStoredSessionForJournal()) }
+        val vaultOk = if (entry.hostedKeyring) {
+            runCatching { wipeHostedVaultIfOwned(entry, inspectStoredSessionForJournal()) }.getOrDefault(false)
+        } else {
+            true
         }
-        return wipeAccountStoresVerified(entry.origin, entry.userId, entry.storageNamespace)
+        val storesOk = wipeAccountStoresVerified(entry.origin, entry.userId, entry.storageNamespace)
+        return vaultOk && storesOk
     }
 
     private fun storeLocksFor(
@@ -1242,10 +1249,7 @@ class KyMessagesApp : Application() {
                 if (signInController.account.value?.hostedKeyring == false) return@synchronized false
                 cancelInFlightAttachmentExports()
                 clearInFlightUiState(clearDrafts = true)
-                val cleared = runCatching {
-                    sessionStore.clear()
-                    true
-                }.getOrDefault(false)
+                val cleared = runCatching { sessionStore.clearChecked() }.getOrDefault(false)
                 if (cleared && sessionOwner.snapshot.value.access != AccessState.STORAGE_ERROR) {
                     signInController.publishHostedAccount(null)
                 }
@@ -1294,6 +1298,28 @@ class KyMessagesApp : Application() {
         override fun removeWipeJournalEntry(sessionId: String): Boolean {
             if (!::wipeJournal.isInitialized || sessionId.isBlank()) return true
             return wipeJournal.removeEntry(sessionId)
+        }
+
+        override fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean {
+            if (!::wipeJournal.isInitialized) return true
+            val nsKey = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace)
+            val clean = WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
+                journal = wipeJournal,
+                key = nsKey,
+                wipeStoresVerified = ::wipeJournalEntryStoresVerified,
+                inspectStoredSession = ::inspectStoredSessionForJournal,
+                clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
+                loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
+                clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
+                persistenceLock = sessionOwner.persistenceLock,
+            )
+            if (!clean) {
+                sessionOwner.publishStorageError(
+                    reason = KeyringLifecycle.STORAGE_ERROR_REASON,
+                    sealedAccount = nsKey,
+                )
+            }
+            return clean
         }
 
         override fun recordWipeCommitted(session: HostedSession): Boolean {

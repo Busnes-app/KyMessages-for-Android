@@ -297,6 +297,7 @@ class SourceRulesTest {
             "executeJournaledWipe",
             "ensureNamespaceCleanBeforeSignIn",
             "saveAllChecked",
+            "clearChecked",
             "setAsideUnreadable",
             "setAsideCorrupt",
             "enqueueServerLogout",
@@ -305,10 +306,11 @@ class SourceRulesTest {
         )
         val methodAlt = protectiveMethods.joinToString("|")
         val bareStatementPattern = Regex("""^\s*(?:[\w.?!]+\.)?(?:$methodAlt)\s*\(""")
+        val bareVaultWipePattern = Regex("""^\s*(?:vault|layout)\.wipe\s*\(""")
         val bareLogoutPattern = Regex("""^\s*(?:server|authApi|api\(\))\.logout\s*\(""")
-        val bareRunCatchingPattern = Regex("""^\s*runCatching\s*\{[^}]*\b(?:$methodAlt|logout)\s*\([^}]*\}\s*$""")
-        val forEachDiscardingPattern = Regex("""\.forEach\s*\{[^}]*\b(?:$methodAlt|logout)\s*\(""")
-        val assignedProtectivePattern = Regex("""^\s*va[lr]\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*.*\b(?:$methodAlt|logout)\s*\(""")
+        val bareRunCatchingPattern = Regex("""^\s*runCatching\s*\{[^}]*\b(?:$methodAlt|logout|(?:vault|layout)\.wipe)\s*\([^}]*\}\s*$""")
+        val forEachDiscardingPattern = Regex("""\.forEach\s*\{[^}]*\b(?:$methodAlt|logout|(?:vault|layout)\.wipe)\s*\(""")
+        val assignedProtectivePattern = Regex("""^\s*va[lr]\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*.*\b(?:$methodAlt|logout|(?:vault|layout)\.wipe)\s*\(""")
 
         val violations = mutableListOf<String>()
         for (file in sources) {
@@ -364,7 +366,10 @@ class SourceRulesTest {
                         return@forEachIndexed
                     }
                 }
-                if (bareStatementPattern.containsMatchIn(line) || bareLogoutPattern.containsMatchIn(line)) {
+                if (bareStatementPattern.containsMatchIn(line) ||
+                    bareVaultWipePattern.containsMatchIn(line) ||
+                    bareLogoutPattern.containsMatchIn(line)
+                ) {
                     // Check if this line is the value of a multi-line expression (=, ->, &&, ||,
                     // if/else/try expression, or final return expression of a value-returning lambda).
                     val prevNonBlank = (idx - 1 downTo 0).firstOrNull { cleanedLines[it].trim().isNotEmpty() }

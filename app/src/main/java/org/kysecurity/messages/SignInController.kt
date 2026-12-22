@@ -390,54 +390,11 @@ class SignInController(
         val detectedMode = advertisesKeyring(current.origin, current.pin)
         when (detectedMode) {
             ServerMode.KEYRING -> {
-                // Reject stale adoption if the session was signed out or replaced while `/api/settings` was in flight.
-                val stillCurrent: () -> Boolean = { sessionOwner.isRequestEpochCurrent(sessionId, startEpoch) }
-                if (!stillCurrent()) return
-                // Fail closed (owner decision, 10 Dec 2026): hand over to the hosted lifecycle
-                // and close any ordinary engine; ordinary stores stay locked on disk (not deleted).
-                synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
-                if (!stillCurrent()) return
-                onOrdinaryPaused(current)
-                if (hosted != null) {
-                    if (!stillCurrent()) return
-                    onBeforeAccountChange(current, current.copy(hostedKeyring = true))
-                    hosted.adopt(current.copy(hostedKeyring = true), canCommit = stillCurrent)
-                } else {
-                    if (stillCurrent()) {
-                        sessionOwner.setServerModeNotice(sessionId, noticed = true)
-                    }
-                }
+                handOverOrdinaryToKeyring(sessionId, startEpoch, current)
                 return
             }
             ServerMode.DENIED -> {
-                if (!sessionOwner.isRequestEpochCurrent(sessionId, startEpoch)) return
-                synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
-                onBeforeAccountChange(restored, null)
-                onOrdinaryPaused(restored)
-                synchronized(sessionPersistenceLock) {
-                    if (!sessionOwner.isRequestEpochCurrent(sessionId, startEpoch)) return
-                    val sealOutcome = SessionSeal.sealBeforeChange(
-                        intent = SealIntent.DENIED_ORIGIN,
-                        persistPrimary = { clearSessionIfMatches(sessionId) },
-                        clearFallbackMarker = { clearDeniedPersistPending(sessionId) },
-                        persistFallbackMarker = { markDeniedPersistPending(sessionId) },
-                        destroySessionKey = destroySessionKey,
-                    )
-                    val fullyCleared = sealOutcome is SealOutcome.SealedPrimary &&
-                        !sealOutcome.fallbackMarkerLeft &&
-                        clearPausePersistPending(sessionId) &&
-                        clearSigningOutPersistPending(sessionId)
-                    if (fullyCleared) {
-                        sessionOwner.finishToNone(sessionId)
-                        _account.value = null
-                    } else {
-                        sessionOwner.publishStorageError(
-                            reason = DENIED_ORIGIN_CLEANUP_REASON,
-                            sealedAccount = AccountNamespaceKey.of(restored),
-                            onlyIfSessionMatches = sessionId,
-                        )
-                    }
-                }
+                clearDeniedOrdinarySession(sessionId, startEpoch, restored)
                 return
             }
             ServerMode.ORDINARY -> {
@@ -867,9 +824,14 @@ class SignInController(
                 wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, live)
             }
             SessionCheckStatus.VALID -> {
-                if (!tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live)) {
-                    if (sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) {
-                        scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, confirmPath)
+                when (tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live)) {
+                    OrdinaryResumeOutcome.RESUMED,
+                    OrdinaryResumeOutcome.TERMINATED,
+                    -> Unit
+                    OrdinaryResumeOutcome.RETRY_LATER -> {
+                        if (sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) {
+                            scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, confirmPath)
+                        }
                     }
                 }
             }
@@ -882,17 +844,105 @@ class SignInController(
         }
     }
 
+    private enum class OrdinaryResumeOutcome {
+        RESUMED,
+        TERMINATED,
+        RETRY_LATER,
+    }
+
+    private fun handOverOrdinaryToKeyring(
+        sessionId: String,
+        startEpoch: Long,
+        current: StoredAccount,
+    ) {
+        // Reject stale adoption if the session was signed out or replaced while `/api/settings` was in flight.
+        val stillCurrent: () -> Boolean = { sessionOwner.isRequestEpochCurrent(sessionId, startEpoch) }
+        if (!stillCurrent()) return
+        // Fail closed (owner decision, 10 Dec 2026): hand over to the hosted lifecycle
+        // and close any ordinary engine; ordinary stores stay locked on disk (not deleted).
+        synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+        if (!stillCurrent()) return
+        onOrdinaryPaused(current)
+        if (hosted != null) {
+            if (!stillCurrent()) return
+            onBeforeAccountChange(current, current.copy(hostedKeyring = true))
+            hosted.adopt(current.copy(hostedKeyring = true), canCommit = stillCurrent)
+        } else {
+            if (stillCurrent()) {
+                sessionOwner.setServerModeNotice(sessionId, noticed = true)
+            }
+        }
+    }
+
+    private fun clearDeniedOrdinarySession(
+        sessionId: String,
+        startEpoch: Long,
+        account: StoredAccount,
+    ) {
+        if (!sessionOwner.isRequestEpochCurrent(sessionId, startEpoch)) return
+        synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+        onBeforeAccountChange(account, null)
+        onOrdinaryPaused(account)
+        synchronized(sessionPersistenceLock) {
+            if (!sessionOwner.isRequestEpochCurrent(sessionId, startEpoch)) return
+            val sealOutcome = SessionSeal.sealBeforeChange(
+                intent = SealIntent.DENIED_ORIGIN,
+                persistPrimary = { clearSessionIfMatches(sessionId) },
+                clearFallbackMarker = { clearDeniedPersistPending(sessionId) },
+                persistFallbackMarker = { markDeniedPersistPending(sessionId) },
+                destroySessionKey = destroySessionKey,
+            )
+            val fullyCleared = sealOutcome is SealOutcome.SealedPrimary &&
+                !sealOutcome.fallbackMarkerLeft &&
+                clearPausePersistPending(sessionId) &&
+                clearSigningOutPersistPending(sessionId)
+            if (fullyCleared) {
+                sessionOwner.finishToNone(sessionId)
+                _account.value = null
+            } else {
+                sessionOwner.publishStorageError(
+                    reason = DENIED_ORIGIN_CLEANUP_REASON,
+                    sealedAccount = AccountNamespaceKey.of(account),
+                    onlyIfSessionMatches = sessionId,
+                )
+            }
+        }
+    }
+
     private suspend fun tryResumeOrdinaryFromMe(
         sessionId: String,
         startAccessEpoch: Long,
         account: StoredAccount,
-    ): Boolean {
+    ): OrdinaryResumeOutcome {
         return try {
             val profile = authApi.fetchMe(account.origin, account.sessionToken, account.pin, notifyRejection = false)
             if (profile.id.isBlank() || (account.userId.isNotBlank() && profile.id != account.userId)) {
-                return false
+                return OrdinaryResumeOutcome.RETRY_LATER
             }
-            if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return false
+            if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) {
+                return OrdinaryResumeOutcome.TERMINATED
+            }
+            // Re-classify before resuming so a restored PAUSED session only becomes ACTIVE with
+            // keyringClassified = true once this start has confirmed ORDINARY (fail-closed rule).
+            when (advertisesKeyring(account.origin, account.pin)) {
+                ServerMode.KEYRING -> {
+                    handOverOrdinaryToKeyring(sessionId, startAccessEpoch, account)
+                    return OrdinaryResumeOutcome.TERMINATED
+                }
+                ServerMode.DENIED -> {
+                    clearDeniedOrdinarySession(sessionId, startAccessEpoch, account)
+                    return OrdinaryResumeOutcome.TERMINATED
+                }
+                ServerMode.UNKNOWN -> {
+                    return OrdinaryResumeOutcome.RETRY_LATER
+                }
+                ServerMode.ORDINARY -> {
+                    sessionOwner.setServerModeNotice(sessionId, noticed = false)
+                }
+            }
+            if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) {
+                return OrdinaryResumeOutcome.TERMINATED
+            }
             beforeOrdinarySessionSaveLockForTest?.invoke()
             val published = commitOrdinarySessionUpdateIfCurrent(
                 sessionId = sessionId,
@@ -908,16 +958,19 @@ class SignInController(
                     displayName = profile.displayName,
                     role = profile.role,
                     orgId = profile.orgId,
+                    keyringClassified = true,
                     reauthRequired = false,
                     pendingRevocationEndpoint = null,
                     sessionState = SavedSessionState.ACTIVE,
                     pauseReason = null,
                 )
-            } ?: return false
+            } ?: return OrdinaryResumeOutcome.RETRY_LATER
             if (published.access == AccessState.ACTIVE) {
                 synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+                OrdinaryResumeOutcome.RESUMED
+            } else {
+                OrdinaryResumeOutcome.RETRY_LATER
             }
-            published.access == AccessState.ACTIVE
         } catch (e: AuthApiException) {
             if (e.classification is ClassifiedAuthResponse.Revoked &&
                 sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)
@@ -925,13 +978,14 @@ class SignInController(
                 val pending = account.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
                 if (pending != null && normalizePath(pending) != PATH_ME) {
                     wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, account)
+                    return OrdinaryResumeOutcome.TERMINATED
                 }
             }
-            false
+            OrdinaryResumeOutcome.RETRY_LATER
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            false
+            OrdinaryResumeOutcome.RETRY_LATER
         }
     }
 

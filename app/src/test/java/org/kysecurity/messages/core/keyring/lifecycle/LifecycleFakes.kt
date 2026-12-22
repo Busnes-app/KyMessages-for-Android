@@ -38,7 +38,7 @@ internal object Fx {
     )
 }
 
-internal class FakeServer : KeyringServer {
+internal open class FakeServer : KeyringServer {
     var startCount = 0
     var lastFresh = false
     var lastKeyringPk = ""
@@ -149,6 +149,7 @@ internal class FakeVault : SubkeyVault {
     val commits = mutableListOf<String>()
     val discarded = mutableListOf<String>()
     var wipes = 0
+    var wipeFails: Boolean = false
     var sealGates = ArrayDeque<CompletableDeferred<Unit>>()
     var sealError: Exception? = null
     var openGate: CompletableDeferred<Unit>? = null
@@ -212,10 +213,12 @@ internal class FakeVault : SubkeyVault {
         plain.remove(ownerId)
     }
 
-    override fun wipe() {
+    override fun wipe(): Boolean {
         wipes++
+        if (wipeFails) return false
         active = null
         plain.clear()
+        return true
     }
 
     override fun savePendingFlow(flow: PendingNativeFlow) {
@@ -238,7 +241,7 @@ internal class FakeVault : SubkeyVault {
  * The app half. [store] stands for the local E2EE store: verification writes to it only
  * through the fence, the way the real verification context does.
  */
-internal class FakeApp : HostedAppPort {
+internal open class FakeApp : HostedAppPort {
     var persisted: HostedSession? = null
     var persistCount = 0
     var persistError: Exception? = null
@@ -264,6 +267,13 @@ internal class FakeApp : HostedAppPort {
     var verifiedSubkeys = mutableListOf<ByteArray>()
     var fencedWritesRefused = 0
     val enqueuedLogouts = mutableListOf<String>()
+    var ensureNamespaceClean: (HostedSession) -> Boolean = { true }
+    var ensureNamespaceCleanCalls = 0
+
+    override fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean {
+        ensureNamespaceCleanCalls++
+        return ensureNamespaceClean(session)
+    }
 
     override fun enqueueServerLogout(origin: String, pin: String?, token: String): Boolean {
         enqueuedLogouts += token

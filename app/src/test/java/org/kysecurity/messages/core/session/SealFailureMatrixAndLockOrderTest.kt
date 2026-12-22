@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -30,7 +31,10 @@ import org.kysecurity.messages.core.AuthenticatedRejection
 import org.kysecurity.messages.core.LogoutAttemptOutcome
 import org.kysecurity.messages.core.PendingLogoutQueue
 import org.kysecurity.messages.core.Tls
+import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
 import org.kysecurity.messages.core.keyring.AuthResponseClassifier
+import org.kysecurity.messages.core.keyring.BrowserSelection
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SavedSessionState
@@ -44,6 +48,7 @@ import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringProfile
 import org.kysecurity.messages.core.keyring.lifecycle.SessionCheck
+import org.kysecurity.messages.core.keyring.lifecycle.SignInRequest
 import org.kysecurity.messages.keyring.ServerMode
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
@@ -97,6 +102,12 @@ class SealFailureMatrixAndLockOrderTest {
     @Volatile
     private var logoutStatus: Int = 503
 
+    @Volatile
+    private var suiteAppsStatus: Int = 503
+
+    @Volatile
+    private var suiteAppsBody: String = """{"code":"unavailable"}"""
+
     @Before
     fun setUp() {
         tempDir = Files.createTempDirectory("kymessages-seal-matrix-").toFile()
@@ -107,7 +118,7 @@ class SealFailureMatrixAndLockOrderTest {
                 "/api/v1/rooms" -> respond(ex, roomsStatus, roomsBody)
                 "/api/auth/me" -> respond(ex, meStatus, meBody)
                 "/api/auth/logout" -> respond(ex, logoutStatus, """{"code":"unavailable"}""")
-                "/api/v1/suite/apps" -> respond(ex, 503, """{"code":"unavailable"}""")
+                "/api/v1/suite/apps" -> respond(ex, suiteAppsStatus, suiteAppsBody)
                 else -> respond(ex, 404, """{"error":"not found"}""")
             }
         }
@@ -1749,5 +1760,395 @@ class SealFailureMatrixAndLockOrderTest {
         val persisted = env.sessionStore.peekResult() as SessionLoadResult.Loaded
         assertEquals("sid-new-serial", persisted.account.sessionId)
         assertEquals("sid-new-serial", owner.snapshot.value.sessionId)
+    }
+
+    @Test
+    fun restoredPausedOrdinarySessionWithPendingMarkerResumesWithKeyringClassifiedWhenOrdinary() = runTest {
+        val dir = File(tempDir, "resume-paused-marker-ordinary").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            suiteAppsStatus = 200
+            suiteAppsBody = """{"apps":[]}"""
+            meStatus = 200
+            meBody = """{"authenticated":true,"user":{"id":"u-1","username":"alice","display_name":"Alice","role":"user"}}"""
+
+            val restoredPaused = ordinaryAccount("sid-paused-ord").copy(
+                reauthRequired = true,
+                pendingRevocationEndpoint = "/api/v1/rooms",
+                sessionState = SavedSessionState.PAUSED,
+                keyringClassified = false,
+            )
+            assertTrue(env.sessionStore.saveChecked(restoredPaused))
+
+            // Simulate /api/settings returning UNKNOWN on initial startup check, then ORDINARY
+            // when tryResumeOrdinaryFromMe runs after /api/v1/suite/apps + /api/auth/me succeed.
+            val modeCalls = AtomicInteger(0)
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { restoredPaused },
+                saveSession = { env.sessionStore.save(it) },
+                clearSession = { env.sessionStore.clear() },
+                advertisesKeyring = { _, _ ->
+                    if (modeCalls.incrementAndGet() == 1) ServerMode.UNKNOWN else ServerMode.ORDINARY
+                },
+                ioDispatcher = dispatcher,
+                scope = testScope,
+                confirmationBackoffMs = listOf(10L),
+                jitterFactor = { 1.0 },
+                sessionOwner = owner,
+                wipeJournal = env.journal,
+                saveSessionChecked = { env.sessionStore.saveChecked(it) },
+                clearSessionIfMatches = { env.sessionStore.clearIfSessionMatches(it) },
+            )
+
+            controller.validateRestoredSession()
+            advanceUntilIdle()
+
+            val snap = owner.snapshot.value
+            assertEquals("session must resume to ACTIVE", AccessState.ACTIVE, snap.access)
+            assertTrue(
+                "resumed session must have keyringClassified=true so chats open without restart",
+                snap.account?.keyringClassified == true,
+            )
+            assertNull(snap.account?.pendingRevocationEndpoint)
+            assertFalse(snap.account?.reauthRequired ?: true)
+            assertTrue("resumed session must be active and classified", snap.isActive && snap.account?.keyringClassified == true)
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun restoredPausedOrdinarySessionWithPendingMarkerHandsOverWhenServerNowRequiresKeyring() = runTest {
+        val dir = File(tempDir, "resume-paused-marker-keyring").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            suiteAppsStatus = 200
+            suiteAppsBody = """{"apps":[]}"""
+            meStatus = 200
+            meBody = """{"authenticated":true,"user":{"id":"u-1","username":"alice","display_name":"Alice","role":"user"}}"""
+
+            val restoredPaused = ordinaryAccount("sid-paused-kr").copy(
+                reauthRequired = true,
+                pendingRevocationEndpoint = "/api/v1/rooms",
+                sessionState = SavedSessionState.PAUSED,
+                keyringClassified = false,
+            )
+            assertTrue(env.sessionStore.saveChecked(restoredPaused))
+
+            val modeCalls = AtomicInteger(0)
+            val adopted = mutableListOf<StoredAccount>()
+            val wipes = AtomicInteger(0)
+            val fakeHosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adopted += account
+                }
+            }
+
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { restoredPaused },
+                saveSession = { env.sessionStore.save(it) },
+                clearSession = { env.sessionStore.clear() },
+                wipeOrdinaryLocalStores = { wipes.incrementAndGet() },
+                hosted = fakeHosted,
+                advertisesKeyring = { _, _ ->
+                    if (modeCalls.incrementAndGet() == 1) ServerMode.UNKNOWN else ServerMode.KEYRING
+                },
+                ioDispatcher = dispatcher,
+                scope = testScope,
+                confirmationBackoffMs = listOf(10L),
+                jitterFactor = { 1.0 },
+                sessionOwner = owner,
+                wipeJournal = env.journal,
+                saveSessionChecked = { env.sessionStore.saveChecked(it) },
+                clearSessionIfMatches = { env.sessionStore.clearIfSessionMatches(it) },
+            )
+
+            controller.validateRestoredSession()
+            advanceUntilIdle()
+
+            assertFalse("ordinary engine must remain refused when server now requires keyring", owner.snapshot.value.isActive && owner.snapshot.value.account?.keyringClassified == true)
+            assertEquals("session must be handed over to hosted lifecycle", 1, adopted.size)
+            assertTrue(adopted.single().hostedKeyring)
+            assertEquals("ordinary stores must NOT be deleted on mode switch", 0, wipes.get())
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun hostedSignOutQueueFullRetriesViaActorThreadAndCompletesWhenServerAccepts() = runBlocking {
+        val actorExec = Executors.newSingleThreadExecutor { r -> Thread(r, "keyring-actor-test") }
+        val workExec = Executors.newSingleThreadExecutor { r -> Thread(r, "keyring-work-test") }
+        val actorDispatcher = actorExec.asCoroutineDispatcher()
+        val workDispatcher = workExec.asCoroutineDispatcher()
+        val testScope = CoroutineScope(SupervisorJob() + actorDispatcher)
+        try {
+            val enqueueThreads = CopyOnWriteArrayList<String>()
+            val logoutAttempts = AtomicInteger(0)
+            val server = object : FakeServer() {
+                override suspend fun logout(origin: String, token: String, pin: String?): Boolean {
+                    return logoutAttempts.incrementAndGet() >= 2
+                }
+            }
+            val vault = FakeVault().apply { seed() }
+            val app = object : FakeApp() {
+                override fun enqueueServerLogoutResult(
+                    origin: String,
+                    pin: String?,
+                    token: String,
+                ): HostedAppPort.LogoutEnqueueResult {
+                    enqueueThreads += Thread.currentThread().name
+                    return HostedAppPort.LogoutEnqueueResult.QUEUE_FULL
+                }
+            }
+            val restored = Fx.session("tok-qfull-1").copy(sessionId = "sid-qfull-actor")
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = app,
+                restored = restored,
+                scope = testScope,
+                actorDispatcher = actorDispatcher,
+                workDispatcher = workDispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+                confirmationBackoffMs = listOf(10L, 10L),
+                jitterFactor = { 1.0 },
+            )
+
+            lc.signOut()
+
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline &&
+                (logoutAttempts.get() < 2 || lc.state.value != KeyringUiState.Idle)
+            ) {
+                Thread.sleep(20L)
+            }
+            assertEquals(KeyringUiState.Idle, lc.state.value)
+            assertTrue("expected at least 2 direct logout attempts", logoutAttempts.get() >= 2)
+            assertTrue("expected enqueueServerLogoutResult to be called", enqueueThreads.isNotEmpty())
+            assertTrue(
+                "every enqueueServerLogoutResult call must run on the serial actor thread, saw $enqueueThreads",
+                enqueueThreads.all { it.startsWith("keyring-actor-test") },
+            )
+        } finally {
+            testScope.cancel()
+            actorDispatcher.close()
+            workDispatcher.close()
+            actorExec.shutdownNow()
+            workExec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun hostedConfirmSameUserRejectsUnverifiedRevocationCodeAndKeepsMarker() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val server = object : FakeServer() {
+                override suspend fun checkSession(
+                    origin: String,
+                    token: String,
+                    pin: String?,
+                    endpoint: ConfirmEndpoint,
+                ): SessionCheck = SessionCheck.VALID
+
+                override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+                    // Simulate a non-API-format 401/403 where an error code string appeared
+                    // without a verified API rejection classification.
+                    throw org.kysecurity.messages.core.keyring.lifecycle.KeyringServerException(
+                        statusCode = 401,
+                        message = "proxy error",
+                        errorCode = "session_revoked",
+                        verifiedRejection = null,
+                    )
+                }
+            }
+            val vault = FakeVault().apply { seed() }
+            val app = FakeApp()
+            val restored = Fx.session("tok-unverified-1").copy(sessionId = "sid-unverified-second")
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = app,
+                restored = restored,
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+
+            // First endpoint returns a verified revocation code.
+            val verifiedRevoked = AuthResponseClassifier.verifyHttpError(
+                statusCode = 401,
+                contentType = "application/json",
+                body = """{"code":"session_revoked","error":"revoked"}""",
+            )!!
+            lc.onRejection(restored.origin, restored.token, verifiedRevoked, "/api/v1/rooms")
+            testScheduler.runCurrent()
+
+            // Must NOT wipe: cached subkey and local stores remain intact, marker persists.
+            assertTrue("cached subkey must remain intact on unverified second answer", vault.hasCachedSubkey())
+            assertEquals("no local store wipe on unverified second answer", 0, app.wipedStores.size)
+            assertEquals("/api/v1/rooms", app.persisted?.pendingRevocationEndpoint)
+            assertEquals(SavedSessionState.PAUSED, app.persisted?.sessionState)
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun startupDrainKeepsJournalEntryPendingWhenHostedVaultDeletionFails() {
+        val dir = File(tempDir, "startup-vault-wipe-fails").apply { mkdirs() }
+        val env = FaultablePersistence(dir)
+        val owner = AccountSessionOwner()
+
+        val vault = FakeVault().apply {
+            seed()
+            wipeFails = true
+        }
+        val entry = WipeJournalEntry(
+            sessionId = "sid-vault-fail",
+            origin = "https://chat.example.test",
+            userId = "u-hosted",
+            storageNamespace = "hosted",
+            hostedKeyring = true,
+            stage = WipeStage.INTENDED,
+            reason = "hosted_wipe",
+            createdAtMs = 1L,
+            confirmed = true,
+            keyringSubject = Fx.scope.userId,
+            keyringOrgId = Fx.scope.orgId,
+        )
+        assertTrue(env.journal.recordIntended(entry))
+        assertTrue(env.journal.promoteToCommitted("sid-vault-fail"))
+
+        val wipeCallback: (WipeJournalEntry) -> Boolean = { e ->
+            val vaultOk = if (e.hostedKeyring) {
+                if (WipeJournalExecutor.shouldWipeHostedVault(e, StoredSessionCheck.Absent)) {
+                    vault.wipe()
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+            val storesOk = true
+            vaultOk && storesOk
+        }
+
+        // First startup drain: vault.wipe() fails -> callback returns false -> entry stays pending & namespace sealed!
+        val firstResult = StartupSessionLoader.loadAfterJournalDrain(
+            sessionOwner = owner,
+            wipeJournal = env.journal,
+            clearSessionIfMatches = { sid -> env.sessionStore.clearIfSessionMatches(sid) },
+            wipeStoresVerified = wipeCallback,
+            inspectStoredSession = { StoredSessionCheck.Absent },
+            loadSessionResult = { env.sessionStore.loadResult() },
+            restorableForBuild = { it },
+            isPausePersistPending = { false },
+            isSigningOutPersistPending = { false },
+        )
+        assertTrue(firstResult is StartupAccountLoadResult.Empty)
+        assertEquals("namespace must remain sealed while vault deletion fails", entry.namespaceKey, owner.snapshot.value.unverifiedWipeSealedAccount)
+        assertEquals("journal entry must stay pending", 1, env.journal.committedEntries().size)
+        assertTrue("vault still holds subkey", vault.hasCachedSubkey())
+        assertFalse(
+            "re-sign-in for the same namespace must remain blocked until vault deletion succeeds",
+            WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(env.journal, entry.namespaceKey, wipeCallback),
+        )
+
+        // Retry after vault deletion recovers: vault AND stores gone -> journal entry removed!
+        vault.wipeFails = false
+        val secondResult = StartupSessionLoader.loadAfterJournalDrain(
+            sessionOwner = owner,
+            wipeJournal = env.journal,
+            clearSessionIfMatches = { sid -> env.sessionStore.clearIfSessionMatches(sid) },
+            wipeStoresVerified = wipeCallback,
+            inspectStoredSession = { StoredSessionCheck.Absent },
+            loadSessionResult = { env.sessionStore.loadResult() },
+            restorableForBuild = { it },
+            isPausePersistPending = { false },
+            isSigningOutPersistPending = { false },
+        )
+        assertTrue(secondResult is StartupAccountLoadResult.Empty)
+        assertNull("sealed namespace clears once vault AND stores are gone", owner.snapshot.value.unverifiedWipeSealedAccount)
+        assertTrue("journal entry removed once vault AND stores are verified gone", env.journal.committedEntries().isEmpty())
+        assertFalse(vault.hasCachedSubkey())
+    }
+
+    @Test
+    fun hostedSignInStaysLockedWithRetryWhenPendingWipeCleanupFailsAndNeverOpensStores() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val server = FakeServer()
+            val vault = FakeVault()
+            val cleanupReady = AtomicBoolean(false)
+            val app = FakeApp().apply {
+                ensureNamespaceClean = { cleanupReady.get() }
+            }
+            val lc = KeyringLifecycle(
+                server = server,
+                vault = vault,
+                app = app,
+                restored = null,
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+            )
+
+            fun signInReq(isRetry: Boolean = false) = SignInRequest(
+                origin = Fx.ORIGIN,
+                advert = Fx.advert,
+                preflight = AppLinkPreflightResult.Verified,
+                browsers = BrowserSelection.Direct(Fx.chrome),
+                isRetry = isRetry,
+                launcher = { _, _ -> true },
+            )
+
+            // 1. Pending wipe cleanup fails -> sign-in stays locked with retry, never calls verify() or commits!
+            assertTrue(lc.beginSignIn(signInReq()))
+            advanceUntilIdle()
+            val cb1 = server.callback()
+            assertTrue(lc.deliverCallback(cb1).await())
+            advanceUntilIdle()
+
+            val locked = lc.state.value as? KeyringUiState.Locked
+            assertTrue("expected Locked state on failed pending-wipe cleanup, got ${lc.state.value}", locked != null)
+            assertEquals(KeyringLifecycle.STORAGE_ERROR_CODE, locked!!.errorCode)
+            assertTrue("must offer retry", locked.allowRetry)
+            assertEquals("must NEVER open stores via verify() while pending wipe failed", 0, app.verifyCalls)
+            assertNull("must NEVER commit session while pending wipe failed", app.persisted)
+            assertFalse("must NEVER commit subkey while pending wipe failed", vault.hasCachedSubkey())
+            assertTrue("ensureNamespaceCleanBeforeSignIn must have been called", app.ensureNamespaceCleanCalls >= 1)
+
+            // 2. Once pending wipe cleanup succeeds, retry sign-in succeeds and reaches Ready!
+            cleanupReady.set(true)
+            assertTrue(lc.beginSignIn(signInReq(isRetry = true)))
+            advanceUntilIdle()
+            val cb2 = server.callback()
+            assertTrue(lc.deliverCallback(cb2).await())
+            advanceUntilIdle()
+
+            assertTrue("expected Ready after pending wipe cleanup succeeds, got ${lc.state.value}", lc.state.value is KeyringUiState.Ready)
+            assertEquals(1, app.verifyCalls)
+            assertEquals(Fx.profile.id, app.persisted?.profile?.id)
+            assertTrue(vault.hasCachedSubkey())
+        } finally {
+            testScope.cancel()
+        }
     }
 }

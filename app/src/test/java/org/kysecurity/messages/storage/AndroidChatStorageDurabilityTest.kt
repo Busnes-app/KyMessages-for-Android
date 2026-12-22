@@ -20,6 +20,7 @@ import org.kysecurity.messages.core.chat.WireMessage
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.CryptoEngineInteropTest
 import org.kysecurity.messages.core.crypto.InMemoryCryptoStorage
+import org.kysecurity.messages.core.crypto.RoomMessageInner
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -357,6 +358,156 @@ class AndroidChatStorageDurabilityTest {
             // Existing cache and DM pin on disk remain completely intact!
             val loaded = fresh.load()
             assertEquals("u-bob", loaded.dmPeerByRoom["dm-1"])
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun dmRoomOmittedAfterKeyLossRemainsUnverifiedWhenReturnedLaterWithChangedPeer() {
+        val dir = Files.createTempDirectory("kymessages-chat-dm-omission-").toFile()
+        try {
+            val dmBob = RoomSummary("dm-1", "dm", "Bob", "", true, 10L, 10L, 0, false)
+            val dmOmitted = RoomSummary("dm-2", "dm", "Carol", "", true, 20L, 20L, 0, false)
+
+            // Seed meta.sealed with two pinned DMs before permanent key loss.
+            val seedStorage = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val initial = seedStorage.load()
+            initial.rooms["dm-1"] = dmBob
+            initial.rooms["dm-2"] = dmOmitted
+            initial.dmPeerByRoom["dm-1"] = "u-bob"
+            initial.dmPeerByRoom["dm-2"] = "u-carol"
+            seedStorage.save(initial)
+
+            // Permanent key loss sets aside meta.sealed and marks dmPinsResetByKeyLoss = true.
+            var keyLost = true
+            val storage = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ ->
+                    if (keyLost) throw KeystoreKeyMissingException("chat.key")
+                    s
+                },
+                nowMs = { 777_000L },
+            )
+            val recovered = storage.load()
+            assertTrue(recovered.dmPinsResetByKeyLoss)
+            keyLost = false
+            storage.saveMetadata(recovered)
+
+            // Mutable server fixture: initially omits dm-2, then later returns dm-2 with a changed peer!
+            var serverRooms = listOf(dmBob)
+            var serverPeers = mapOf("dm-1" to listOf(userId, "u-bob"))
+            val dynamicApi = object : ChatServerClient by fakeChatApi(emptyList()) {
+                override fun bootstrap(): BootstrapPayload = BootstrapPayload(
+                    rooms = serverRooms,
+                    attachmentsAvailable = false,
+                    maxUploadBytes = 0L,
+                )
+                override fun listRooms(): List<RoomSummary> = serverRooms
+                override fun getRoom(roomId: String): RoomDetail {
+                    val room = serverRooms.first { it.id == roomId }
+                    return RoomDetail(room = room, memberIds = serverPeers[roomId] ?: listOf(userId))
+                }
+                override fun listMessages(roomId: String, beforeSeq: Long, afterSeq: Long, limit: Int): MessagePage =
+                    MessagePage(messages = emptyList(), hasMore = false)
+                override fun markRead(roomId: String, lastReadSeq: Long) = Unit
+            }
+
+            // Set up Bob's crypto identity so markContactVerified can verify him.
+            val keyServer = CryptoEngineInteropTest.FakeKeyServer()
+            val aliceCrypto = CryptoEngine.open(
+                userId = userId,
+                server = keyServer.clientFor(userId),
+                storage = InMemoryCryptoStorage(),
+                publish = true,
+            )
+            val bobCrypto = CryptoEngine.open(
+                userId = "u-bob",
+                server = keyServer.clientFor("u-bob"),
+                storage = InMemoryCryptoStorage(),
+                publish = true,
+            )
+            val malloryCrypto = CryptoEngine.open(
+                userId = "u-mallory",
+                server = keyServer.clientFor("u-mallory"),
+                storage = InMemoryCryptoStorage(),
+                publish = true,
+            )
+            aliceCrypto.setupIdentity()
+            val bobFp = bobCrypto.setupIdentity().fingerprintHex
+            val malloryFp = malloryCrypto.setupIdentity().fingerprintHex
+            aliceCrypto.encryptRoomMessage("dm-1", listOf(userId, "u-bob"), RoomMessageInner("dm-1", "text", "pin bob"))
+            aliceCrypto.encryptRoomMessage("dm-other", listOf(userId, "u-mallory"), RoomMessageInner("dm-other", "text", "pin mallory"))
+
+            val engine = ChatEngine(
+                userId = userId,
+                chatApi = dynamicApi,
+                crypto = aliceCrypto,
+                storage = storage,
+            )
+
+            // 1. Server omits dm-2 during bootstrap; user opens Verify Keys for dm-1 and verifies Bob.
+            engine.syncBootstrap()
+            assertTrue(engine.isDmPeerUnverified("dm-1"))
+            engine.roomContactKeys("dm-1")
+            assertTrue("dm-1 stays unverified until explicitly verified", engine.isDmPeerUnverified("dm-1"))
+            engine.markContactVerified("u-bob", bobFp, verified = true)
+            assertFalse("verified dm-1 clears its own warning", engine.isDmPeerUnverified("dm-1"))
+
+            // Even if Mallory is also verified earlier, dm-2 has never been verified after key loss.
+            engine.markContactVerified("u-mallory", malloryFp, verified = true)
+
+            // 2. Server now reintroduces omitted dm-2 bound to a DIFFERENT peer (u-mallory instead of u-carol).
+            serverRooms = listOf(dmBob, dmOmitted)
+            serverPeers = mapOf(
+                "dm-1" to listOf(userId, "u-bob"),
+                "dm-2" to listOf(userId, "u-mallory"),
+            )
+            engine.syncBootstrap()
+            assertTrue(
+                "omitted DM returned later must stay unverified after verifying all previously listed DMs",
+                engine.isDmPeerUnverified("dm-2"),
+            )
+            engine.syncRoom("dm-2")
+            assertTrue(
+                "syncing the returned DM with a changed peer must keep dm-2 unverified",
+                engine.isDmPeerUnverified("dm-2"),
+            )
+
+            // 3. Survives restart as unverified until dm-2's peer is explicitly verified while dm-2 is known.
+            val restartedStorage = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val restartedEngine = ChatEngine(
+                userId = userId,
+                chatApi = dynamicApi,
+                crypto = aliceCrypto,
+                storage = restartedStorage,
+            )
+            assertFalse(restartedEngine.isDmPeerUnverified("dm-1"))
+            assertTrue("returned DM remains unverified across restart", restartedEngine.isDmPeerUnverified("dm-2"))
+
+            restartedEngine.roomContactKeys("dm-2")
+            assertTrue("inspecting keys for returned DM keeps it unverified until confirmed", restartedEngine.isDmPeerUnverified("dm-2"))
+            restartedEngine.markContactVerified("u-mallory", malloryFp, verified = true)
+            assertFalse("explicitly verifying the room's peer clears that room's warning", restartedEngine.isDmPeerUnverified("dm-2"))
+
+            aliceCrypto.close()
+            bobCrypto.close()
+            malloryCrypto.close()
         } finally {
             dir.deleteRecursively()
         }

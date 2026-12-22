@@ -314,7 +314,7 @@ class KeyringLockGateInstrumentedTest {
         override fun beginSeal(scope: KeyringSubkeyScope): SubkeySealRequest = error("no saves in this test")
         override fun commit(sealed: SealedSubkey) = error("no saves in this test")
         override fun discard(ownerId: String) = Unit
-        override fun wipe() = Unit
+        override fun wipe(): Boolean = true
         override fun savePendingFlow(flow: PendingNativeFlow) = pending.set(flow)
         override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = pending.get()
         override fun clearPendingFlow() = pending.set(null)

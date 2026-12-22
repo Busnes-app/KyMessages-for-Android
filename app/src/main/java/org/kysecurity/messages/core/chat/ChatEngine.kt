@@ -209,7 +209,7 @@ class ChatEngine(
     override fun listDirectoryUsers(): List<DirectoryUser> = chatApi.listUsers()
 
     override fun roomContactKeys(roomId: String): List<RoomContactKey> {
-        val members = chatApi.getRoom(roomId).memberIds.distinct().filter { it != userId }
+        val members = resolveVerifiedMembers(roomId).filter { it != userId }
         val names = runCatching { chatApi.listUsers().associate { it.id to it.displayName.ifBlank { it.username } } }.getOrDefault(emptyMap())
         val keys = crypto.contactKeys().associateBy { it.userId }
         return members.map { RoomContactKey(it, names[it] ?: it, keys[it]) }
@@ -241,25 +241,25 @@ class ChatEngine(
 
     override fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean) {
         crypto.markContactVerified(contactUserId, fingerprint, verified)
-        if (verified) {
-            runCatching {
-                withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
-                    var dirty = false
-                    val confirmedRooms = snap.dmPeerByRoom
-                        .filterValues { it == contactUserId }
-                        .keys
+        runCatching {
+            withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
+                var dirty = false
+                val confirmedRooms = snap.dmPeerByRoom
+                    .filterValues { it == contactUserId }
+                    .keys
+                if (verified) {
                     for (rid in confirmedRooms) {
                         if (snap.unverifiedDmRoomIds.remove(rid)) dirty = true
                     }
-                    if (snap.dmPinsResetByKeyLoss &&
-                        snap.unverifiedDmRoomIds.isEmpty() &&
-                        snap.rooms.values.filter { it.kind == "dm" }.all { it.id in snap.dmPeerByRoom }
-                    ) {
-                        snap.dmPinsResetByKeyLoss = false
-                        dirty = true
+                    // Keep dmPinsResetByKeyLoss set permanently after key loss so any older DM
+                    // omitted by the server and reintroduced later with a different peer still
+                    // requires explicit per-room peer verification.
+                } else if (snap.dmPinsResetByKeyLoss) {
+                    for (rid in confirmedRooms) {
+                        if (snap.unverifiedDmRoomIds.add(rid)) dirty = true
                     }
-                    Unit to dirty
                 }
+                Unit to dirty
             }
         }
     }
@@ -289,6 +289,9 @@ class ChatEngine(
             localRoomCreations[dm.id] = roomMutationVersion.incrementAndGet()
             snap.rooms[dm.id] = dm
             snap.dmPeerByRoom[dm.id] = targetUserId
+            if (snap.dmPinsResetByKeyLoss && existingPeer == null && dm.lastSeq > 0L) {
+                snap.unverifiedDmRoomIds += dm.id
+            }
         }
         return dm
     }
