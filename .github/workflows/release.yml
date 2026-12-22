@@ -1,91 +1,307 @@
-name: release
+name: Release
 
-# Publishes signed GitHub/F-Droid APKs and Google Play AAB when a v* tag is pushed on main.
-# Kept separate from ci.yml so untrusted pull_request workflows never have access to signing keys.
+# Publishes signed GitHub/F-Droid APKs and Google Play AAB via workflow_dispatch on main.
+# Kept separate from ci.yml so untrusted pull_request workflows never reach signing keys or
+# production google-services.json.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'App versionName on main to build, sign, and release (e.g. 0.1.0)'
+        required: true
+        type: string
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  BUILD_TOOLS_VERSION: 36.0.0
+  RELEASE_CONFIG: |
+    {
+      "min_sdk": 31,
+      "aab_sig_base": "RELEASE",
+      "artifacts": [
+        {
+          "output_key": "play_aab_sha256",
+          "kind": "aab",
+          "app_id": "org.kysecurity.messages",
+          "brand": "krotri",
+          "channel": "play",
+          "unsigned_name": "krotri-chat-{tag}-play-unsigned.aab",
+          "signed_name": "krotri-chat-{tag}-play.aab",
+          "expected_so": [
+            "base/lib/arm64-v8a/libandroidx.graphics.path.so",
+            "base/lib/arm64-v8a/libdatastore_shared_counter.so",
+            "base/lib/arm64-v8a/libjnidispatch.so",
+            "base/lib/arm64-v8a/libkymessages_crypto.so",
+            "base/lib/arm64-v8a/liblivekit_ffi.so",
+            "base/lib/arm64-v8a/liblkjingle_peerconnection_so.so",
+            "base/lib/armeabi-v7a/libandroidx.graphics.path.so",
+            "base/lib/armeabi-v7a/libdatastore_shared_counter.so",
+            "base/lib/armeabi-v7a/libjnidispatch.so",
+            "base/lib/armeabi-v7a/libkymessages_crypto.so",
+            "base/lib/armeabi-v7a/liblivekit_ffi.so",
+            "base/lib/armeabi-v7a/liblkjingle_peerconnection_so.so",
+            "base/lib/x86/libandroidx.graphics.path.so",
+            "base/lib/x86/libdatastore_shared_counter.so",
+            "base/lib/x86/libjnidispatch.so",
+            "base/lib/x86/liblkjingle_peerconnection_so.so",
+            "base/lib/x86_64/libandroidx.graphics.path.so",
+            "base/lib/x86_64/libdatastore_shared_counter.so",
+            "base/lib/x86_64/libjnidispatch.so",
+            "base/lib/x86_64/libkymessages_crypto.so",
+            "base/lib/x86_64/liblivekit_ffi.so",
+            "base/lib/x86_64/liblkjingle_peerconnection_so.so"
+          ]
+        },
+        {
+          "output_key": "github_apk_sha256",
+          "kind": "apk",
+          "app_id": "org.kysecurity.messages",
+          "brand": "krotri",
+          "channel": "github",
+          "unsigned_name": "krotri-chat-{tag}-github-unsigned.apk",
+          "signed_name": "krotri-chat-{tag}-github.apk",
+          "expected_so": [
+            "lib/arm64-v8a/libandroidx.graphics.path.so",
+            "lib/arm64-v8a/libjnidispatch.so",
+            "lib/arm64-v8a/libkymessages_crypto.so",
+            "lib/arm64-v8a/liblivekit_ffi.so",
+            "lib/arm64-v8a/liblkjingle_peerconnection_so.so",
+            "lib/armeabi-v7a/libandroidx.graphics.path.so",
+            "lib/armeabi-v7a/libjnidispatch.so",
+            "lib/armeabi-v7a/libkymessages_crypto.so",
+            "lib/armeabi-v7a/liblivekit_ffi.so",
+            "lib/armeabi-v7a/liblkjingle_peerconnection_so.so",
+            "lib/armeabi/libjnidispatch.so",
+            "lib/mips/libjnidispatch.so",
+            "lib/mips64/libjnidispatch.so",
+            "lib/x86/libandroidx.graphics.path.so",
+            "lib/x86/libjnidispatch.so",
+            "lib/x86/liblkjingle_peerconnection_so.so",
+            "lib/x86_64/libandroidx.graphics.path.so",
+            "lib/x86_64/libjnidispatch.so",
+            "lib/x86_64/libkymessages_crypto.so",
+            "lib/x86_64/liblivekit_ffi.so",
+            "lib/x86_64/liblkjingle_peerconnection_so.so"
+          ]
+        },
+        {
+          "output_key": "fdroid_apk_sha256",
+          "kind": "apk",
+          "app_id": "org.kysecurity.messages",
+          "brand": "krotri",
+          "channel": "fdroid",
+          "unsigned_name": "krotri-chat-{tag}-krotri-fdroid-unsigned.apk",
+          "signed_name": "krotri-chat-{tag}-krotri-fdroid.apk",
+          "expected_so": [
+            "lib/arm64-v8a/libandroidx.graphics.path.so",
+            "lib/arm64-v8a/libjnidispatch.so",
+            "lib/arm64-v8a/libkymessages_crypto.so",
+            "lib/arm64-v8a/liblivekit_ffi.so",
+            "lib/arm64-v8a/liblkjingle_peerconnection_so.so",
+            "lib/armeabi-v7a/libandroidx.graphics.path.so",
+            "lib/armeabi-v7a/libjnidispatch.so",
+            "lib/armeabi-v7a/libkymessages_crypto.so",
+            "lib/armeabi-v7a/liblivekit_ffi.so",
+            "lib/armeabi-v7a/liblkjingle_peerconnection_so.so",
+            "lib/armeabi/libjnidispatch.so",
+            "lib/mips/libjnidispatch.so",
+            "lib/mips64/libjnidispatch.so",
+            "lib/x86/libandroidx.graphics.path.so",
+            "lib/x86/libjnidispatch.so",
+            "lib/x86/liblkjingle_peerconnection_so.so",
+            "lib/x86_64/libandroidx.graphics.path.so",
+            "lib/x86_64/libjnidispatch.so",
+            "lib/x86_64/libkymessages_crypto.so",
+            "lib/x86_64/liblivekit_ffi.so",
+            "lib/x86_64/liblkjingle_peerconnection_so.so"
+          ]
+        }
+      ]
+    }
 
 jobs:
-  publish:
-    name: publish-release
+  validate-and-build:
+    name: validate version and build unsigned artifacts
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    environment: release
-
+    # Separate main-only environment holding only production GOOGLE_SERVICES_JSON (no signing keys).
+    environment: play-build
     permissions:
-      contents: write
+      contents: read
       actions: read
-      id-token: write
-      attestations: write
-
+    timeout-minutes: 35
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      version: ${{ steps.gate.outputs.version }}
+      version_code: ${{ steps.gate.outputs.version_code }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out exact dispatched commit on main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-
-      - name: tag is on main, passed CI and raises versionCode
+          fetch-tags: true
+          persist-credentials: false
+      - name: Validate main ancestry, CI status, monotonic version/versionCode, and tag absence
         id: gate
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          RUN_REF: ${{ github.ref }}
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          sha=$(git rev-parse HEAD)
-          if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/main; then
-            echo "${TAG} (${sha}) is not on main." >&2
+          if [ "${RUN_REF}" != "refs/heads/main" ]; then
+            echo "Release workflow must be dispatched from refs/heads/main (got '${RUN_REF}')." >&2
             exit 1
           fi
-          passed=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${sha}&branch=main&event=push&status=success" \
-            --jq '.total_count')
-          if ! [ "$passed" -ge 1 ]; then
-            echo "No successful ci.yml push run on main for ${sha}. Tag a main commit CI passed." >&2
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Release version '${VERSION}' must match X.Y.Z or X.Y.Z.W (without a leading 'v')." >&2
             exit 1
           fi
-          version_code() {
-            git show "$1:app/build.gradle.kts" \
-              | sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p'
-          }
-          current=$(version_code HEAD) || current=
-          if ! [[ "$current" =~ ^[0-9]+$ ]]; then
-            echo "Cannot read versionCode from app/build.gradle.kts." >&2
-            exit 1
-          fi
-          while read -r tag; do
-            [ "$tag" = "$TAG" ] && continue
-            previous=$(version_code "refs/tags/${tag}") || previous=
-            if ! [[ "$previous" =~ ^[0-9]+$ ]]; then
-              echo "Cannot read versionCode at ${tag}; refusing to guess." >&2
-              exit 1
-            fi
-            if [ "$current" -le "$previous" ]; then
-              echo "versionCode ${current} does not exceed ${previous} at ${tag}." >&2
-              exit 1
-            fi
-          done < <(git tag -l 'v*')
-          echo "versionCode=${current} on main at ${sha}, CI passed"
 
+          compare_status=$(gh api "repos/${REPO}/compare/${GITHUB_SHA}...main" --jq '.status')
+          if [ "${compare_status}" != "identical" ] && [ "${compare_status}" != "ahead" ]; then
+            echo "Dispatched commit ${GITHUB_SHA} is not on main (compare status: ${compare_status})." >&2
+            exit 1
+          fi
+
+          passed=$(gh api \
+            "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&branch=main&event=push&status=success" \
+            --jq '.total_count')
+          if ! [ "${passed}" -ge 1 ]; then
+            echo "No successful ci.yml push run on main for ${GITHUB_SHA}. Dispatch from a main commit CI passed." >&2
+            exit 1
+          fi
+
+          version_name=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p' app/build.gradle.kts)
+          if [ -z "${version_name}" ] || [ "$(printf '%s\n' "${version_name}" | wc -l)" -ne 1 ]; then
+            echo "Cannot read unique versionName from app/build.gradle.kts." >&2
+            exit 1
+          fi
+          if [ "${VERSION}" != "${version_name}" ]; then
+            echo "Release version '${VERSION}' does not match app/build.gradle.kts versionName '${version_name}'." >&2
+            exit 1
+          fi
+
+          version_code=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' app/build.gradle.kts)
+          if ! [[ "${version_code}" =~ ^[0-9]+$ ]] || [ "$(printf '%s\n' "${version_code}" | wc -l)" -ne 1 ]; then
+            echo "Cannot read unique numeric versionCode from app/build.gradle.kts." >&2
+            exit 1
+          fi
+
+          python3 - "${VERSION}" "${version_code}" <<'PY'
+          import re, subprocess, sys
+
+          def norm_ver(s):
+              parts = [int(p) for p in s.split('.')]
+              if len(parts) == 3:
+                  parts.append(0)
+              return tuple(parts)
+
+          cur_ver = norm_ver(sys.argv[1])
+          cur_code = int(sys.argv[2])
+
+          tags_raw = subprocess.check_output(['git', 'tag', '-l', 'v*'], text=True).splitlines()
+          semver_re = re.compile(r'^v([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)$')
+          prior = []
+          for t in tags_raw:
+              m = semver_re.match(t.strip())
+              if m:
+                  prior.append((norm_ver(m.group(1)), t.strip()))
+
+          if not prior:
+              print(f"No prior strict v* tags found; allowing initial release v{sys.argv[1]} (versionCode={cur_code}).")
+              sys.exit(0)
+
+          prior.sort(key=lambda item: item[0])
+          latest_ver, latest_tag = prior[-1]
+          if cur_ver < latest_ver:
+              raise SystemExit(
+                  f"Release version {sys.argv[1]} goes backwards from latest release {latest_tag}."
+              )
+          if any(ver == cur_ver for ver, _ in prior):
+              same = [t for ver, t in prior if ver == cur_ver]
+              raise SystemExit(
+                  f"Release version {sys.argv[1]} is equivalent to existing release tag(s): {same}."
+              )
+
+          max_code = -1
+          max_code_tag = None
+          for _, tag in prior:
+              gradle = subprocess.check_output(['git', 'show', f'refs/tags/{tag}:app/build.gradle.kts'], text=True)
+              codes = re.findall(r'^\s*versionCode\s*=\s*([0-9]+)\s*$', gradle, re.M)
+              if len(codes) != 1:
+                  raise SystemExit(f"Cannot read unique versionCode at {tag}; refusing to guess.")
+              code = int(codes[0])
+              if code > max_code:
+                  max_code = code
+                  max_code_tag = tag
+
+          if cur_code <= max_code:
+              raise SystemExit(
+                  f"versionCode {cur_code} does not exceed previous maximum {max_code} (at {max_code_tag})."
+              )
+          print(f"Monotonic check passed: v{sys.argv[1]} > {latest_tag}, versionCode {cur_code} > {max_code}.")
+          PY
+
+          tag="v${VERSION}"
+          tag_status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/git/ref/tags/${tag}")
+          if [ "${tag_status}" = "200" ]; then
+            echo "Release tag '${tag}' already exists; refusing to rebuild or overwrite." >&2
+            exit 1
+          elif [ "${tag_status}" != "404" ]; then
+            echo "Failed to check existing tag '${tag}' (HTTP ${tag_status})." >&2
+            exit 1
+          fi
+          rel_status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/releases/tags/${tag}")
+          if [ "${rel_status}" = "200" ]; then
+            echo "GitHub release '${tag}' already exists; refusing to overwrite." >&2
+            exit 1
+          elif [ "${rel_status}" != "404" ]; then
+            echo "Failed to check existing release '${tag}' (HTTP ${rel_status})." >&2
+            exit 1
+          fi
+
+          echo "Verified version ${VERSION} (tag ${tag}, versionCode ${version_code}) on commit ${GITHUB_SHA}."
+          {
+            echo "tag=${tag}"
+            echo "version=${VERSION}"
+            echo "version_code=${version_code}"
+          } >> "$GITHUB_OUTPUT"
       - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '25'
-
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+      - name: Tune Gradle memory and parallelism
+        run: >-
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" &&
+          printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\nsystemProp.org.gradle.internal.repository.max.tentatives=6\nsystemProp.org.gradle.internal.repository.initial.backoff=2000\n'
+          > "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
       - name: Build Android vodozemac JNI libraries
         run: ./scripts/build-vodozemac.sh --android
-
       - name: Production google-services.json
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           set -euo pipefail
           if [ -z "${GOOGLE_SERVICES_JSON}" ]; then
-            echo "GOOGLE_SERVICES_JSON is not set on the 'release' environment." >&2
+            echo "GOOGLE_SERVICES_JSON is not set on the 'play-build' environment." >&2
             exit 1
           fi
           printf '%s' "${GOOGLE_SERVICES_JSON}" > app/google-services.json
@@ -97,35 +313,30 @@ jobs:
             echo "GOOGLE_SERVICES_JSON does not name package org.kysecurity.messages." >&2
             exit 1
           fi
-
-      - name: Decode release keystore
-        env:
-          KEYSTORE_B64: ${{ secrets.KY_RELEASE_KEYSTORE_B64 }}
-        run: |
-          set -euo pipefail
-          if [ -z "${KEYSTORE_B64}" ]; then
-            echo "KY_RELEASE_KEYSTORE_B64 is not set on the 'release' environment." >&2
-            exit 1
-          fi
-          printf '%s' "${KEYSTORE_B64}" | base64 -d > "$RUNNER_TEMP/release.jks"
-          chmod 600 "$RUNNER_TEMP/release.jks"
-          echo "KY_RELEASE_STORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-
-      - name: Build signed Play AAB and GitHub/F-Droid APKs
-        env:
-          KY_RELEASE_STORE_PASSWORD: ${{ secrets.KY_RELEASE_STORE_PASSWORD }}
-          KY_RELEASE_KEY_ALIAS: ${{ secrets.KY_RELEASE_KEY_ALIAS }}
-          KY_RELEASE_KEY_PASSWORD: ${{ secrets.KY_RELEASE_KEY_PASSWORD }}
+      - name: Build unsigned Play AAB and GitHub/F-Droid APKs
         run: |
           set -euo pipefail
           ./gradlew \
             :app:bundleKrotriPlayRelease \
             :app:assembleKrotriGithubRelease \
             :app:assembleKrotriFdroidRelease \
+            checkExportedComponentsKrotriPlayRelease \
+            checkExportedComponentsKrotriGithubRelease \
+            checkExportedComponentsKrotriFdroidRelease \
             --no-daemon
-
-      - name: Verify release AAB and APKs (no cert fixtures)
+          git diff --exit-code -- gradle/verification-metadata.xml
+      - name: Verify non-Play Google-free mappings and no cert fixtures
         run: |
+          set -euo pipefail
+          # Play carries Firebase Messaging (call ringing wakeups); non-Play builds stay Google-free.
+          for variant in krotriGithub krotriFdroid; do
+            mapping="app/build/outputs/mapping/${variant}Release/mapping.txt"
+            test -f "$mapping"
+            if grep -qE '^com\.google\.(firebase|android\.gms|mlkit)\.' "$mapping"; then
+              echo "The ${variant} release build contains proprietary Google code." >&2
+              exit 1
+            fi
+          done
           python3 - <<'PY'
           from pathlib import Path
           from zipfile import ZipFile
@@ -135,29 +346,1154 @@ jobs:
           assert len(apks) == 2, f'expected 2 Krotri APKs (github, fdroid), got {apks}'
           for artifact in bundles + apks:
               with ZipFile(artifact) as archive:
-                  fixtures = [p for p in archive.namelist() if Path(p).suffix.lower() in {'.pem', '.key', '.crt', '.p12', '.jks'}]
-                  assert not fixtures, f'{artifact} contains certificate/key fixtures: {fixtures}'
+                  names = archive.namelist()
+                  assert len(names) == len(set(names)), f'{artifact} has duplicate ZIP entries'
+                  fixtures = [p for p in names if Path(p).suffix.lower() in {'.pem', '.key', '.crt', '.p12', '.jks'}]
+                  assert not fixtures, f'{artifact} carries test certificate fixtures: {fixtures}'
           PY
-
-      - name: Collect release artifacts & SHA-256 checksums
+      - name: Stage unsigned artifacts and checksums
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cp app/build/outputs/bundle/krotriPlayRelease/*.aab "dist/krotri-chat-${GITHUB_REF_NAME}-play.aab"
-          cp app/build/outputs/apk/krotriGithub/release/*.apk "dist/krotri-chat-${GITHUB_REF_NAME}-github.apk"
-          cp app/build/outputs/apk/krotriFdroid/release/*.apk "dist/krotri-chat-${GITHUB_REF_NAME}-krotri-fdroid.apk"
-          (cd dist && sha256sum * > SHA256SUMS.txt)
+          mkdir -p unsigned-dist
+          cp app/build/outputs/bundle/krotriPlayRelease/*.aab "unsigned-dist/krotri-chat-${TAG}-play-unsigned.aab"
+          cp app/build/outputs/apk/krotriGithub/release/*.apk "unsigned-dist/krotri-chat-${TAG}-github-unsigned.apk"
+          cp app/build/outputs/apk/krotriFdroid/release/*.apk "unsigned-dist/krotri-chat-${TAG}-krotri-fdroid-unsigned.apk"
+          (cd unsigned-dist && sha256sum -- \
+            "krotri-chat-${TAG}-play-unsigned.aab" \
+            "krotri-chat-${TAG}-github-unsigned.apk" \
+            "krotri-chat-${TAG}-krotri-fdroid-unsigned.apk" \
+            > UNSIGNED_SHA256SUMS.txt)
+      - name: Upload unsigned release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-release-artifacts
+          path: unsigned-dist/
+          if-no-files-found: error
+          retention-days: 1
 
+  inspect-unsigned:
+    name: inspect unsigned artifacts
+    needs: validate-and-build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    env:
+      BUNDLETOOL_VERSION: 1.18.3
+      BUNDLETOOL_SHA256: a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29
+    outputs:
+      play_aab_sha256: ${{ steps.inspect.outputs.play_aab_sha256 }}
+      github_apk_sha256: ${{ steps.inspect.outputs.github_apk_sha256 }}
+      fdroid_apk_sha256: ${{ steps.inspect.outputs.fdroid_apk_sha256 }}
+    steps:
+      - name: Download unsigned release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-release-artifacts
+          path: unsigned-dist
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Ensure pinned Android build-tools (aapt2) and bundletool
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          bt_dir="${sdk_root}/build-tools/${BUILD_TOOLS_VERSION}"
+          if [ ! -d "${bt_dir}" ]; then
+            sdkmanager="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"
+            test -x "${sdkmanager}"
+            printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | "${sdkmanager}" --install "build-tools;${BUILD_TOOLS_VERSION}" >/dev/null
+          fi
+          test -x "${bt_dir}/aapt2"
+
+          bundletool_jar="${RUNNER_TEMP}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+          curl -fsSL \
+            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar" \
+            -o "${bundletool_jar}"
+          printf '%s  %s\n' "${BUNDLETOOL_SHA256}" "${bundletool_jar}" | sha256sum -c -
+      - name: Inspect unsigned artifacts and emit verified SHA-256 digests
+        id: inspect
+        env:
+          TAG: ${{ needs.validate-and-build.outputs.tag }}
+          VERSION: ${{ needs.validate-and-build.outputs.version }}
+          VERSION_CODE: ${{ needs.validate-and-build.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Invalid release version '${VERSION}'." >&2
+            exit 1
+          fi
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "Release tag '${TAG}' does not match version '${VERSION}'." >&2
+            exit 1
+          fi
+          if ! [[ "${VERSION_CODE}" =~ ^[0-9]+$ ]]; then
+            echo "Invalid versionCode '${VERSION_CODE}'." >&2
+            exit 1
+          fi
+
+          bt_dir="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/${BUILD_TOOLS_VERSION}"
+          bundletool_jar="${RUNNER_TEMP}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+          python3 - \
+            unsigned-dist \
+            "${TAG}" \
+            "${VERSION}" \
+            "${VERSION_CODE}" \
+            "${RELEASE_CONFIG}" \
+            "${bt_dir}/aapt2" \
+            "${bundletool_jar}" \
+            "${GITHUB_OUTPUT}" <<'PY'
+          import hashlib
+          import json
+          import re
+          import struct
+          import subprocess
+          import sys
+          import unicodedata
+          import xml.etree.ElementTree as ET
+          import zlib
+          from pathlib import Path
+          # === BEGIN INSPECT_UNSIGNED ===
+          ANDROID_NS = '{http://schemas.android.com/apk/res/android}'
+          FIXTURE_SUFFIXES = {'.pem', '.key', '.crt', '.p12', '.jks'}
+          SIG_ENTRY_RE = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC)$', re.IGNORECASE)
+          BRAND_META_KEY = 'org.kysecurity.release.brand'
+          CHANNEL_META_KEY = 'org.kysecurity.release.channel'
+          XMLTREE_ELEM_RE = re.compile(r'^(\s*)E:\s+([^\s(]+)')
+          XMLTREE_ATTR_STR_RE = re.compile(
+              r'^\s*A:\s+(?:http://schemas\.android\.com/apk/res/android:|android:)(name|value)\([^)]*\)="([^"]*)"'
+          )
+          # `aapt2 optimize` legitimately shortens resource paths under res/ using mixed-case base-62 names
+          # (e.g. res/9N.9.png and res/9n.9.png in real Gradle release APKs); case-only collisions anywhere
+          # else (AndroidManifest.xml, META-INF/, lib/, classes*.dex, assets/, etc.) are refused.
+          AAPT2_OPTIMIZED_RES_RE = re.compile(r'^(?:base/)?res/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9]+)+$')
+
+          MAX_ZIP_ENTRIES = 10_000
+          MAX_ENTRY_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+          MAX_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+          MAX_COMPRESSION_RATIO = 200.0
+          MIN_RATIO_CHECK_BYTES = 64 * 1024
+          MAX_LOCAL_EXTRA_BYTES = 16_384
+
+
+          def load_release_config(raw_or_path: str) -> dict:
+              s = raw_or_path.strip()
+              if s.startswith('{'):
+                  cfg = json.loads(s)
+              else:
+                  cfg = json.loads(Path(s).read_text(encoding='utf-8'))
+              if not isinstance(cfg, dict) or not isinstance(cfg.get('artifacts'), list) or not cfg['artifacts']:
+                  raise SystemExit('Invalid release config: expected non-empty artifacts list')
+              return cfg
+
+
+          def parse_bool_or_int(raw):
+              if raw is None:
+                  return False
+              s = raw.strip().lower()
+              if s in ('', 'false'):
+                  return False
+              if s == 'true':
+                  return True
+              try:
+                  return int(s, 0) != 0
+              except ValueError:
+                  raise SystemExit(f'Unrecognized debuggable attribute value: {raw!r}')
+
+
+          def parse_xmltree_app_metadata(xmltree: str, artifact_label: str):
+              """Extract direct <application>/<meta-data> string entries from `aapt2 dump xmltree`."""
+              stack = []
+              app_count = 0
+              in_app_meta = False
+              meta_indent = None
+              cur_name = None
+              cur_value = None
+              metadata = {}
+
+              def flush_meta():
+                  nonlocal in_app_meta, meta_indent, cur_name, cur_value
+                  if in_app_meta and cur_name in (BRAND_META_KEY, CHANNEL_META_KEY):
+                      if cur_name in metadata:
+                          raise SystemExit(f'{artifact_label} has duplicate <meta-data> for {cur_name}')
+                      if not cur_value:
+                          raise SystemExit(f'{artifact_label} has missing or empty value for {cur_name}')
+                      metadata[cur_name] = cur_value
+                  in_app_meta = False
+                  meta_indent = None
+                  cur_name = None
+                  cur_value = None
+
+              for line in xmltree.splitlines():
+                  em = XMLTREE_ELEM_RE.match(line)
+                  if em:
+                      indent = len(em.group(1))
+                      tag = em.group(2)
+                      if in_app_meta and indent <= meta_indent:
+                          flush_meta()
+                      while stack and stack[-1][0] >= indent:
+                          stack.pop()
+                      parent = stack[-1][1] if stack else None
+                      if tag == 'application' and parent == 'manifest':
+                          app_count += 1
+                      elif tag == 'meta-data' and parent == 'application':
+                          in_app_meta = True
+                          meta_indent = indent
+                          cur_name = None
+                          cur_value = None
+                      stack.append((indent, tag))
+                      continue
+
+                  if in_app_meta:
+                      am = XMLTREE_ATTR_STR_RE.match(line)
+                      if am:
+                          attr_key, attr_val = am.group(1), am.group(2)
+                          if attr_key == 'name':
+                              cur_name = attr_val
+                          elif attr_key == 'value':
+                              cur_value = attr_val
+
+              flush_meta()
+              if app_count != 1:
+                  raise SystemExit(f'{artifact_label} expected exactly 1 <application> element, found {app_count}')
+              return metadata
+
+
+          def validate_canonical_zip(
+              path: Path,
+              *,
+              max_entries: int = MAX_ZIP_ENTRIES,
+              max_entry_bytes: int = MAX_ENTRY_UNCOMPRESSED_BYTES,
+              max_total_bytes: int = MAX_TOTAL_UNCOMPRESSED_BYTES,
+              max_ratio: float = MAX_COMPRESSION_RATIO,
+          ):
+              """Strictly validate unsigned Gradle APK/AAB ZIP structure, names, headers, CRCs, and bounds."""
+              raw = path.read_bytes()
+              if len(raw) < 22:
+                  raise SystemExit(f'{path} is too small to be a valid ZIP archive')
+
+              # Require EOCD directly at EOF with zero archive comment and zero trailing bytes.
+              eocd_pos = len(raw) - 22
+              if raw[eocd_pos:eocd_pos + 4] != b'PK\x05\x06':
+                  if raw.rfind(b'PK\x05\x06') != -1:
+                      raise SystemExit(f'{path} has trailing data or non-empty archive comment after EOCD')
+                  raise SystemExit(f'{path} is missing ZIP End of Central Directory record')
+
+              disk, cd_disk, n_disk, n_tot, cd_size, cd_off, com_len = struct.unpack_from('<HHHHIIH', raw, eocd_pos + 4)
+              if com_len != 0:
+                  raise SystemExit(f'{path} has non-empty ZIP archive comment ({com_len} bytes)')
+              if disk != 0 or cd_disk != 0 or n_disk != n_tot:
+                  raise SystemExit(f'{path} uses unsupported multi-disk ZIP fields')
+              if n_tot == 0xFFFF or cd_size == 0xFFFFFFFF or cd_off == 0xFFFFFFFF:
+                  raise SystemExit(f'{path} uses unsupported ZIP64 EOCD sentinels')
+              if eocd_pos >= 20 and raw[eocd_pos - 20:eocd_pos - 16] == b'PK\x06\x07':
+                  raise SystemExit(f'{path} contains unsupported ZIP64 EOCD locator')
+              if n_tot == 0:
+                  raise SystemExit(f'{path} contains zero ZIP entries')
+              if n_tot > max_entries:
+                  raise SystemExit(f'{path} exceeds max ZIP entry count: {n_tot} > {max_entries}')
+              if cd_off + cd_size != eocd_pos:
+                  raise SystemExit(
+                      f'{path} has gap or overlap between Central Directory and EOCD: '
+                      f'cd_end={cd_off + cd_size} != eocd={eocd_pos}'
+                  )
+
+              cd_entries = []
+              seen_exact = set()
+              seen_nfc = {}
+              seen_lower = {}
+              pos = cd_off
+              for _ in range(n_tot):
+                  if pos + 46 > eocd_pos or raw[pos:pos + 4] != b'PK\x01\x02':
+                      raise SystemExit(f'{path} has invalid Central Directory header at offset {pos}')
+                  (
+                      _ver_made, _ver_need, flags, method, _mtime, _mdate,
+                      crc, comp_size, uncomp_size, name_len, extra_len, comment_len,
+                      disk_start, _iattr, _eattr, local_off,
+                  ) = struct.unpack_from('<HHHHHHIIIHHHHHII', raw, pos + 4)
+                  name_end = pos + 46 + name_len
+                  rec_end = name_end + extra_len + comment_len
+                  if rec_end > eocd_pos:
+                      raise SystemExit(f'{path} Central Directory record overflows CD bounds at offset {pos}')
+                  if comment_len != 0:
+                      raise SystemExit(f'{path} contains non-empty ZIP entry comment ({comment_len} bytes)')
+                  if disk_start != 0:
+                      raise SystemExit(f'{path} Central Directory entry specifies non-zero disk {disk_start}')
+                  if comp_size == 0xFFFFFFFF or uncomp_size == 0xFFFFFFFF or local_off == 0xFFFFFFFF:
+                      raise SystemExit(f'{path} uses unsupported ZIP64 entry sentinel')
+                  if flags & 0x0041:
+                      raise SystemExit(f'{path} contains encrypted ZIP entry (flags=0x{flags:04x})')
+                  if method not in (0, 8):
+                      raise SystemExit(f'{path} uses unsupported ZIP compression method {method}')
+
+                  name_bytes = raw[pos + 46:name_end]
+                  try:
+                      name = name_bytes.decode('utf-8')
+                  except UnicodeDecodeError:
+                      raise SystemExit(f'{path} contains non-UTF-8 ZIP entry name: {name_bytes!r}')
+
+                  if not name:
+                      raise SystemExit(f'{path} contains empty ZIP entry name')
+                  if name.startswith('/'):
+                      raise SystemExit(f'{path} contains absolute ZIP entry name: {name!r}')
+                  if '\\' in name:
+                      raise SystemExit(f'{path} contains backslash in ZIP entry name: {name!r}')
+                  if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+                      raise SystemExit(f'{path} contains control character in ZIP entry name: {name!r}')
+                  segments = name.rstrip('/').split('/') if name != '/' else ['']
+                  if any(seg in ('', '.', '..') for seg in segments):
+                      raise SystemExit(f'{path} contains unsafe path segment in ZIP entry name: {name!r}')
+                  if name in seen_exact:
+                      raise SystemExit(f'{path} contains duplicate ZIP entries: [{name!r}]')
+                  seen_exact.add(name)
+
+                  nfc = unicodedata.normalize('NFC', name)
+                  if nfc in seen_nfc:
+                      raise SystemExit(f'{path} contains Unicode-colliding ZIP entry names: {seen_nfc[nfc]!r} vs {name!r}')
+                  seen_nfc[nfc] = name
+
+                  lower = nfc.lower()
+                  if lower in seen_lower:
+                      prev = seen_lower[lower]
+                      if not (AAPT2_OPTIMIZED_RES_RE.match(name) and AAPT2_OPTIMIZED_RES_RE.match(prev)):
+                          raise SystemExit(f'{path} contains case-colliding ZIP entry names: {prev!r} vs {name!r}')
+                  else:
+                      seen_lower[lower] = name
+
+                  cd_entries.append((local_off, name_bytes, name, flags, method, crc, comp_size, uncomp_size))
+                  pos = rec_end
+
+              if pos != eocd_pos:
+                  raise SystemExit(f'{path} Central Directory trailing bytes before EOCD: {pos} != {eocd_pos}')
+
+              cd_entries.sort(key=lambda item: item[0])
+              if cd_entries[0][0] != 0:
+                  raise SystemExit(f'{path} has prepended data before first ZIP entry ({cd_entries[0][0]} bytes)')
+
+              cursor = 0
+              total_uncomp = 0
+              names = []
+              for local_off, cd_name_bytes, name, cd_flags, cd_method, cd_crc, cd_csize, cd_usize in cd_entries:
+                  if local_off < cursor:
+                      raise SystemExit(f'{path} has overlapping ZIP local entries at offset {local_off} < {cursor}')
+                  if local_off > cursor:
+                      raise SystemExit(f'{path} has unexplained gap of {local_off - cursor} bytes before {name!r}')
+                  if local_off + 30 > cd_off or raw[local_off:local_off + 4] != b'PK\x03\x04':
+                      raise SystemExit(f'{path} has invalid Local File Header for {name!r} at offset {local_off}')
+
+                  (
+                      _lver, lflags, lmethod, _lmtime, _lmdate,
+                      lcrc, lcsize, lusize, lnlen, lelen,
+                  ) = struct.unpack_from('<HHHHHIIIHH', raw, local_off + 4)
+                  if lelen > MAX_LOCAL_EXTRA_BYTES:
+                      raise SystemExit(f'{path} local header extra field too large for {name!r}: {lelen} bytes')
+                  lname_start = local_off + 30
+                  lname_end = lname_start + lnlen
+                  data_start = lname_end + lelen
+                  data_end = data_start + cd_csize
+                  if data_end > cd_off:
+                      raise SystemExit(f'{path} local entry data overflows into Central Directory for {name!r}')
+
+                  lname_bytes = raw[lname_start:lname_end]
+                  if lname_bytes != cd_name_bytes:
+                      raise SystemExit(f'{path} local/central filename mismatch for {name!r}')
+                  if lflags != cd_flags:
+                      raise SystemExit(f'{path} local/central flags mismatch for {name!r}: 0x{lflags:04x} != 0x{cd_flags:04x}')
+                  if lmethod != cd_method:
+                      raise SystemExit(f'{path} local/central method mismatch for {name!r}: {lmethod} != {cd_method}')
+
+                  if lflags & 0x0008:
+                      if lcrc != 0 or lcsize != 0 or lusize != 0:
+                          raise SystemExit(f'{path} bit-3 local header must zero crc/sizes for {name!r}')
+                      if data_end + 16 <= cd_off and raw[data_end:data_end + 4] == b'PK\x07\x08':
+                          dd_crc, dd_csize, dd_usize = struct.unpack_from('<III', raw, data_end + 4)
+                          next_cursor = data_end + 16
+                      elif data_end + 12 <= cd_off:
+                          dd_crc, dd_csize, dd_usize = struct.unpack_from('<III', raw, data_end)
+                          next_cursor = data_end + 12
+                      else:
+                          raise SystemExit(f'{path} truncated data descriptor for {name!r}')
+                      if (dd_crc, dd_csize, dd_usize) != (cd_crc, cd_csize, cd_usize):
+                          raise SystemExit(f'{path} data descriptor/central header mismatch for {name!r}')
+                  else:
+                      if (lcrc, lcsize, lusize) != (cd_crc, cd_csize, cd_usize):
+                          raise SystemExit(f'{path} local/central size or CRC header mismatch for {name!r}')
+                      next_cursor = data_end
+
+                  if cd_usize > max_entry_bytes:
+                      raise SystemExit(f'{path} entry {name!r} exceeds uncompressed limit: {cd_usize} > {max_entry_bytes}')
+                  total_uncomp += cd_usize
+                  if total_uncomp > max_total_bytes:
+                      raise SystemExit(f'{path} exceeds total uncompressed limit: {total_uncomp} > {max_total_bytes}')
+                  if cd_method == 8 and cd_usize > 0 and cd_csize == 0:
+                      raise SystemExit(f'{path} deflated entry {name!r} has zero compressed size')
+                  if cd_method == 8 and cd_usize >= MIN_RATIO_CHECK_BYTES and (cd_usize / cd_csize) > max_ratio:
+                      raise SystemExit(
+                          f'{path} entry {name!r} exceeds compression ratio limit: '
+                          f'{cd_usize / cd_csize:.1f}x > {max_ratio}x'
+                      )
+
+                  comp_bytes = raw[data_start:data_end]
+                  if cd_method == 0:
+                      if cd_csize != cd_usize:
+                          raise SystemExit(f'{path} stored entry {name!r} compressed size != uncompressed size')
+                      uncomp_bytes = comp_bytes
+                  else:
+                      decomp = zlib.decompressobj(-15)
+                      try:
+                          uncomp_bytes = decomp.decompress(comp_bytes, max_entry_bytes + 1)
+                          if not decomp.eof:
+                              tail = decomp.flush(max_entry_bytes + 1 - len(uncomp_bytes))
+                              uncomp_bytes += tail
+                      except zlib.error as exc:
+                          raise SystemExit(f'{path} corrupt deflate stream for {name!r}: {exc}')
+                      if len(uncomp_bytes) > max_entry_bytes:
+                          raise SystemExit(f'{path} decompressed stream exceeded entry limit for {name!r}')
+                      if not decomp.eof or decomp.unused_data:
+                          raise SystemExit(f'{path} incomplete or trailing deflate stream for {name!r}')
+                      if len(uncomp_bytes) != cd_usize:
+                          raise SystemExit(
+                              f'{path} decompressed size mismatch for {name!r}: {len(uncomp_bytes)} != {cd_usize}'
+                          )
+
+                  actual_crc = zlib.crc32(uncomp_bytes) & 0xFFFFFFFF
+                  if actual_crc != cd_crc:
+                      raise SystemExit(f'{path} CRC-32 mismatch for {name!r}: 0x{actual_crc:08x} != 0x{cd_crc:08x}')
+
+                  names.append(name)
+                  cursor = next_cursor
+
+              if cursor != cd_off:
+                  raise SystemExit(f'{path} has unexplained gap before Central Directory: {cd_off - cursor} bytes')
+
+              return names
+
+
+          def check_zip_common(
+              path: Path,
+              expected_so,
+              allowed_top_levels=None,
+              *,
+              max_entry_bytes: int = MAX_ENTRY_UNCOMPRESSED_BYTES,
+              max_total_bytes: int = MAX_TOTAL_UNCOMPRESSED_BYTES,
+          ):
+              names = validate_canonical_zip(
+                  path,
+                  max_entry_bytes=max_entry_bytes,
+                  max_total_bytes=max_total_bytes,
+              )
+              presigned = sorted(n for n in names if SIG_ENTRY_RE.match(n))
+              if presigned:
+                  raise SystemExit(f'{path} already contains signature entries before signing: {presigned}')
+              if allowed_top_levels is not None:
+                  top_levels = {n.split('/', 1)[0] for n in names}
+                  unexpected_tops = sorted(top_levels - set(allowed_top_levels))
+                  if unexpected_tops:
+                      raise SystemExit(f'{path} contains unexpected top-level modules/entries: {unexpected_tops}')
+              native_entries = sorted(
+                  n for n in names
+                  if not n.endswith('/') and (n.endswith('.so') or '/lib/' in f'/{n}')
+              )
+              if native_entries != sorted(expected_so):
+                  raise SystemExit(f'{path} unexpected native library entries: {native_entries} != {sorted(expected_so)}')
+              fixtures = [n for n in names if Path(n).suffix.lower() in FIXTURE_SUFFIXES]
+              if fixtures:
+                  raise SystemExit(f'{path} carries test certificate fixtures: {fixtures}')
+
+
+          def verify_unsigned_dist(
+              dist: Path,
+              tag: str,
+              version: str,
+              version_code: str,
+              config: dict,
+              aapt2: str,
+              bundletool_jar: str,
+          ):
+              """Inspect all configured unsigned artifacts and return their verified SHA-256 digests.
+
+              Note: checking `org.kysecurity.release.brand` and `org.kysecurity.release.channel` is a
+              manifest consistency check that catches mislabelled or swapped files; it does not prove which
+              flavor produced the code against a compromised build dependency (that protection comes from
+              `gradle/verification-metadata.xml`, commit-pinned Actions, and code review).
+              """
+              artifacts = config['artifacts']
+              artifact_keys = {a['output_key']: a['unsigned_name'].format(tag=tag) for a in artifacts}
+              expected_artifacts = list(artifact_keys.values())
+              expected_files = sorted(expected_artifacts + ['UNSIGNED_SHA256SUMS.txt'])
+              actual_entries = sorted(p.name for p in dist.iterdir())
+              if actual_entries != expected_files:
+                  raise SystemExit(f'Unexpected files in {dist}: {actual_entries} != {expected_files}')
+              for name in expected_files:
+                  p = dist / name
+                  if p.is_symlink() or not p.is_file():
+                      raise SystemExit(f'Expected regular file in {dist}: {p}')
+
+              sum_lines = [ln for ln in (dist / 'UNSIGNED_SHA256SUMS.txt').read_text().splitlines() if ln.strip()]
+              recorded = {}
+              for ln in sum_lines:
+                  parts = ln.split(None, 1)
+                  if len(parts) != 2:
+                      raise SystemExit(f'Malformed line in UNSIGNED_SHA256SUMS.txt: {ln!r}')
+                  digest, fname = parts[0].lower(), parts[1].lstrip('*')
+                  if fname in recorded:
+                      raise SystemExit(f'Duplicate entry in UNSIGNED_SHA256SUMS.txt: {fname}')
+                  recorded[fname] = digest
+              if sorted(recorded.keys()) != sorted(expected_artifacts):
+                  raise SystemExit(f'UNSIGNED_SHA256SUMS.txt file mismatch: {sorted(recorded.keys())}')
+              verified_digests = {}
+              for out_key, fname in artifact_keys.items():
+                  actual_digest = hashlib.sha256((dist / fname).read_bytes()).hexdigest()
+                  if actual_digest != recorded[fname]:
+                      raise SystemExit(f'Checksum mismatch for {fname}: {actual_digest} != {recorded[fname]}')
+                  verified_digests[out_key] = actual_digest
+
+              seen_variants = set()
+              expected_variants = set()
+              max_entry_bytes = int(config.get('max_entry_uncompressed_bytes', MAX_ENTRY_UNCOMPRESSED_BYTES))
+              max_total_bytes = int(config.get('max_total_uncompressed_bytes', MAX_TOTAL_UNCOMPRESSED_BYTES))
+
+              for spec in artifacts:
+                  kind = spec['kind']
+                  fname = spec['unsigned_name'].format(tag=tag)
+                  path = dist / fname
+                  app_id = spec['app_id']
+                  expected_brand = spec['brand']
+                  expected_channel = spec['channel']
+                  expected_variants.add((app_id, expected_brand, expected_channel))
+
+                  if kind == 'apk':
+                      check_zip_common(
+                          path,
+                          expected_so=spec['expected_so'],
+                          max_entry_bytes=max_entry_bytes,
+                          max_total_bytes=max_total_bytes,
+                      )
+                      badging = subprocess.check_output([aapt2, 'dump', 'badging', str(path)], text=True)
+                      m = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging, re.M)
+                      if not m:
+                          raise SystemExit(f'Cannot parse aapt2 badging package header for {path}')
+                      if m.group(1) != app_id or m.group(2) != version_code or m.group(3) != version:
+                          raise SystemExit(
+                              f'{path} manifest mismatch: got ({m.group(1)}, {m.group(2)}, {m.group(3)}), '
+                              f'expected ({app_id}, {version_code}, {version})'
+                          )
+                      if re.search(r'^application-debuggable\b', badging, re.M):
+                          raise SystemExit(f'{path} is marked debuggable in badging')
+                      xmltree = subprocess.check_output([aapt2, 'dump', 'xmltree', '--file', 'AndroidManifest.xml', str(path)], text=True)
+                      for dm in re.finditer(r'android:debuggable\([^)]*\)=\s*(?:\(type 0x[0-9a-fA-F]+\))?([^\s]+)', xmltree):
+                          if parse_bool_or_int(dm.group(1)):
+                              raise SystemExit(f'{path} has android:debuggable enabled ({dm.group(1)})')
+                      meta = parse_xmltree_app_metadata(xmltree, str(path))
+                      found_pkg = m.group(1)
+                      found_brand = meta.get(BRAND_META_KEY)
+                      found_channel = meta.get(CHANNEL_META_KEY)
+                  elif kind == 'aab':
+                      check_zip_common(
+                          path,
+                          expected_so=spec['expected_so'],
+                          allowed_top_levels=spec.get('allowed_top_levels', ['BundleConfig.pb', 'BUNDLE-METADATA', 'base']),
+                          max_entry_bytes=max_entry_bytes,
+                          max_total_bytes=max_total_bytes,
+                      )
+                      manifest_xml = subprocess.check_output(
+                          ['java', '-jar', bundletool_jar, 'dump', 'manifest', '--bundle', str(path)],
+                          text=True,
+                      )
+                      root = ET.fromstring(manifest_xml)
+                      if root.tag != 'manifest':
+                          raise SystemExit(f'{path} root manifest tag is {root.tag!r}, expected manifest')
+                      found_pkg = root.attrib.get('package')
+                      found_vc = root.attrib.get(f'{ANDROID_NS}versionCode')
+                      found_vn = root.attrib.get(f'{ANDROID_NS}versionName')
+                      if found_pkg != app_id or found_vc != version_code or found_vn != version:
+                          raise SystemExit(
+                              f'{path} manifest mismatch: got ({found_pkg}, {found_vc}, {found_vn}), '
+                              f'expected ({app_id}, {version_code}, {version})'
+                          )
+                      apps = root.findall('application')
+                      if len(apps) != 1:
+                          raise SystemExit(f'{path} expected exactly 1 <application> element, found {len(apps)}')
+                      if parse_bool_or_int(apps[0].attrib.get(f'{ANDROID_NS}debuggable')):
+                          raise SystemExit(f'{path} has android:debuggable enabled')
+                      aab_meta = {}
+                      for elem in apps[0].findall('meta-data'):
+                          k = elem.attrib.get(f'{ANDROID_NS}name')
+                          v = elem.attrib.get(f'{ANDROID_NS}value')
+                          if k in (BRAND_META_KEY, CHANNEL_META_KEY):
+                              if k in aab_meta:
+                                  raise SystemExit(f'{path} has duplicate <meta-data> for {k}')
+                              if not v:
+                                  raise SystemExit(f'{path} has missing or empty value for {k}')
+                              aab_meta[k] = v
+                      found_brand = aab_meta.get(BRAND_META_KEY)
+                      found_channel = aab_meta.get(CHANNEL_META_KEY)
+                  else:
+                      raise SystemExit(f'Unsupported artifact kind in release config: {kind!r}')
+
+                  if found_brand != expected_brand:
+                      raise SystemExit(f'{path} wrong brand metadata: got {found_brand!r}, expected {expected_brand!r}')
+                  if found_channel != expected_channel:
+                      raise SystemExit(f'{path} wrong channel metadata: got {found_channel!r}, expected {expected_channel!r}')
+                  variant_id = (found_pkg, found_brand, found_channel)
+                  if variant_id in seen_variants:
+                      raise SystemExit(f'Duplicate variant identity encountered: {variant_id}')
+                  seen_variants.add(variant_id)
+
+              if seen_variants != expected_variants:
+                  raise SystemExit(f'Variant set mismatch: {seen_variants} != {expected_variants}')
+
+              print(
+                  f'Verified all {len(artifacts)} unsigned artifacts for {version} ({version_code}): '
+                  f'canonical ZIPs, non-debuggable, expected native libs and manifest labels matched.'
+              )
+              return verified_digests
+
+
+          def run_inspect_unsigned_cli(argv):
+              cfg = load_release_config(argv[4])
+              digests = verify_unsigned_dist(
+                  Path(argv[0]), argv[1], argv[2], argv[3], cfg, argv[5], argv[6]
+              )
+              with open(argv[7], 'a', encoding='utf-8') as out:
+                  for key, val in digests.items():
+                      out.write(f'{key}={val}\n')
+          # === END INSPECT_UNSIGNED ===
+          run_inspect_unsigned_cli(sys.argv[1:])
+          PY
+
+  sign-and-publish:
+    name: sign and publish release artifacts
+    needs:
+      - validate-and-build
+      - inspect-unsigned
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    timeout-minutes: 15
+    steps:
+      - name: Download unsigned release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-release-artifacts
+          path: unsigned-dist
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Ensure pinned Android build-tools (zipalign and apksigner)
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          bt_dir="${sdk_root}/build-tools/${BUILD_TOOLS_VERSION}"
+          if [ ! -d "${bt_dir}" ]; then
+            sdkmanager="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"
+            test -x "${sdkmanager}"
+            printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\ny\n' | "${sdkmanager}" --install "build-tools;${BUILD_TOOLS_VERSION}" >/dev/null
+          fi
+          for tool in zipalign apksigner; do
+            test -x "${bt_dir}/${tool}"
+          done
+      - name: Verify main ancestry, expected cert pin, and inspected SHA-256 digests before loading key
+        id: precheck
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate-and-build.outputs.tag }}
+          VERSION: ${{ needs.validate-and-build.outputs.version }}
+          VERSION_CODE: ${{ needs.validate-and-build.outputs.version_code }}
+          PLAY_AAB_SHA256: ${{ needs.inspect-unsigned.outputs.play_aab_sha256 }}
+          GITHUB_APK_SHA256: ${{ needs.inspect-unsigned.outputs.github_apk_sha256 }}
+          FDROID_APK_SHA256: ${{ needs.inspect-unsigned.outputs.fdroid_apk_sha256 }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Invalid release version '${VERSION}'." >&2
+            exit 1
+          fi
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "Release tag '${TAG}' does not match version '${VERSION}'." >&2
+            exit 1
+          fi
+          if ! [[ "${VERSION_CODE}" =~ ^[0-9]+$ ]]; then
+            echo "Invalid versionCode '${VERSION_CODE}'." >&2
+            exit 1
+          fi
+
+          compare_status=$(gh api "repos/${REPO}/compare/${GITHUB_SHA}...main" --jq '.status')
+          if [ "${compare_status}" != "identical" ] && [ "${compare_status}" != "ahead" ]; then
+            echo "Commit ${GITHUB_SHA} is no longer on main (compare status: ${compare_status})." >&2
+            exit 1
+          fi
+
+          raw_pin=$(gh api \
+            -H "Accept: application/vnd.github.raw+json" \
+            "repos/${REPO}/contents/gradle/release-signing-cert-sha256.txt?ref=${GITHUB_SHA}")
+          expected_sha256=$(printf '%s\n' "${raw_pin}" | sed -e 's/#.*//' -e 's/[[:space:]]//g' | tr -d ':' | tr 'A-F' 'a-f' | awk 'NF')
+          if ! [[ "${expected_sha256}" =~ ^[0-9a-f]{64}$ ]] || [ "$(printf '%s\n' "${expected_sha256}" | wc -l)" -ne 1 ]; then
+            echo "gradle/release-signing-cert-sha256.txt at ${GITHUB_SHA} must contain exactly one 64-hex SHA-256 fingerprint; refusing to sign." >&2
+            exit 1
+          fi
+          echo "expected_cert_sha256=${expected_sha256}" >> "$GITHUB_OUTPUT"
+
+          python3 - \
+            unsigned-dist \
+            verified-unsigned \
+            "${TAG}" \
+            "${RELEASE_CONFIG}" \
+            "play_aab_sha256=${PLAY_AAB_SHA256}" \
+            "github_apk_sha256=${GITHUB_APK_SHA256}" \
+            "fdroid_apk_sha256=${FDROID_APK_SHA256}" <<'PY'
+          import hashlib
+          import json
+          import re
+          import sys
+          from pathlib import Path
+          # === BEGIN STAGE_DIGESTS ===
+          HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+          def _load_stage_config(raw_or_path: str) -> dict:
+              s = raw_or_path.strip()
+              cfg = json.loads(s) if s.startswith('{') else json.loads(Path(s).read_text(encoding='utf-8'))
+              if not isinstance(cfg, dict) or not isinstance(cfg.get('artifacts'), list) or not cfg['artifacts']:
+                  raise SystemExit('Invalid release config: expected non-empty artifacts list')
+              return cfg
+
+
+          def verify_and_stage_inspected_digests(
+              dist: Path,
+              staged: Path,
+              tag: str,
+              config: dict,
+              inspected_digests_by_key: dict,
+          ):
+              artifacts = config['artifacts']
+              expected_keys = {a['output_key'] for a in artifacts}
+              if set(inspected_digests_by_key.keys()) != expected_keys:
+                  raise SystemExit(
+                      f'Inspected digest key mismatch: {sorted(inspected_digests_by_key.keys())} != {sorted(expected_keys)}'
+                  )
+
+              expected_digests = {}
+              for spec in artifacts:
+                  fname = spec['unsigned_name'].format(tag=tag)
+                  digest = inspected_digests_by_key.get(spec['output_key'], '')
+                  if not digest:
+                      raise SystemExit(f'Missing or empty inspected SHA-256 digest for {fname}')
+                  if not HEX64_RE.match(digest):
+                      raise SystemExit(f'Malformed inspected SHA-256 digest for {fname}: {digest!r}')
+                  expected_digests[fname] = digest
+
+              expected_files = sorted(list(expected_digests.keys()) + ['UNSIGNED_SHA256SUMS.txt'])
+              actual_entries = sorted(p.name for p in dist.iterdir())
+              if actual_entries != expected_files:
+                  raise SystemExit(f'Unexpected files in {dist}: {actual_entries} != {expected_files}')
+              for name in expected_files:
+                  p = dist / name
+                  if p.is_symlink() or not p.is_file():
+                      raise SystemExit(f'Expected regular non-symlink file in {dist}: {p}')
+
+              sum_lines = [ln for ln in (dist / 'UNSIGNED_SHA256SUMS.txt').read_text().splitlines() if ln.strip()]
+              recorded = {}
+              for ln in sum_lines:
+                  parts = ln.split(None, 1)
+                  if len(parts) != 2:
+                      raise SystemExit(f'Malformed line in UNSIGNED_SHA256SUMS.txt: {ln!r}')
+                  digest, fname = parts[0].lower(), parts[1].lstrip('*')
+                  if not HEX64_RE.match(digest):
+                      raise SystemExit(f'Malformed digest in UNSIGNED_SHA256SUMS.txt for {fname}: {digest!r}')
+                  if fname in recorded:
+                      raise SystemExit(f'Duplicate entry in UNSIGNED_SHA256SUMS.txt: {fname}')
+                  recorded[fname] = digest
+              if recorded != expected_digests:
+                  raise SystemExit(
+                      f'UNSIGNED_SHA256SUMS.txt does not match inspect-unsigned digests: {recorded} != {expected_digests}'
+                  )
+
+              verified_bytes = {}
+              for fname, expected_digest in expected_digests.items():
+                  data = (dist / fname).read_bytes()
+                  actual_digest = hashlib.sha256(data).hexdigest()
+                  if actual_digest != expected_digest:
+                      raise SystemExit(
+                          f'Refusing to sign {fname}: SHA-256 {actual_digest} != inspected digest {expected_digest}'
+                      )
+                  verified_bytes[fname] = data
+
+              staged.mkdir(parents=True, exist_ok=True)
+              for fname, data in verified_bytes.items():
+                  (staged / fname).write_bytes(data)
+              print(
+                  f'Verified all {len(expected_digests)} unsigned artifacts match inspect-unsigned SHA-256 '
+                  f'digests and staged into {staged}.'
+              )
+
+
+          def run_stage_digests_cli(argv):
+              cfg = _load_stage_config(argv[3])
+              digests = {}
+              for item in argv[4:]:
+                  if '=' not in item:
+                      raise SystemExit(f'Malformed key=digest argument: {item!r}')
+                  k, v = item.split('=', 1)
+                  if k in digests:
+                      raise SystemExit(f'Duplicate digest key argument: {k!r}')
+                  digests[k] = v
+              verify_and_stage_inspected_digests(Path(argv[0]), Path(argv[1]), argv[2], cfg, digests)
+          # === END STAGE_DIGESTS ===
+          run_stage_digests_cli(sys.argv[1:])
+          PY
+      - name: Sign Play bundle and GitHub/F-Droid APKs and verify signatures and certificate fingerprint
+        env:
+          TAG: ${{ needs.validate-and-build.outputs.tag }}
+          EXPECTED_CERT_SHA256: ${{ steps.precheck.outputs.expected_cert_sha256 }}
+          KEYSTORE_B64: ${{ secrets.KY_RELEASE_KEYSTORE_B64 }}
+          KY_RELEASE_STORE_PASSWORD: ${{ secrets.KY_RELEASE_STORE_PASSWORD }}
+          KY_RELEASE_KEY_ALIAS: ${{ secrets.KY_RELEASE_KEY_ALIAS }}
+          KY_RELEASE_KEY_PASSWORD: ${{ secrets.KY_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64}" ] || [ -z "${KY_RELEASE_STORE_PASSWORD}" ] || [ -z "${KY_RELEASE_KEY_ALIAS}" ] || [ -z "${KY_RELEASE_KEY_PASSWORD}" ]; then
+            echo "All signing secrets are required in the release environment." >&2
+            exit 1
+          fi
+          keystore="${RUNNER_TEMP}/release.jks"
+          trap 'rm -f "${keystore}" "${RUNNER_TEMP}"/*.aligned.apk' EXIT
+          printf '%s' "${KEYSTORE_B64}" | base64 -d > "${keystore}"
+          chmod 600 "${keystore}"
+
+          keystore_fp=$(keytool -exportcert \
+            -keystore "${keystore}" \
+            -alias "${KY_RELEASE_KEY_ALIAS}" \
+            -storepass:env KY_RELEASE_STORE_PASSWORD | sha256sum | awk '{print tolower($1)}')
+          if [ "${keystore_fp}" != "${EXPECTED_CERT_SHA256}" ]; then
+            echo "Keystore certificate SHA-256 '${keystore_fp}' does not match expected '${EXPECTED_CERT_SHA256}'; refusing to sign." >&2
+            exit 1
+          fi
+
+          bt_dir="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/${BUILD_TOOLS_VERSION}"
+          zipalign="${bt_dir}/zipalign"
+          apksigner="${bt_dir}/apksigner"
+
+          mkdir -p release-dist
+          aab_out="release-dist/krotri-chat-${TAG}-play.aab"
+          cp "verified-unsigned/krotri-chat-${TAG}-play-unsigned.aab" "${aab_out}"
+          jarsigner \
+            -keystore "${keystore}" \
+            -storepass:env KY_RELEASE_STORE_PASSWORD \
+            -keypass:env KY_RELEASE_KEY_PASSWORD \
+            -digestalg SHA-256 \
+            -sigfile RELEASE \
+            "${aab_out}" \
+            "${KY_RELEASE_KEY_ALIAS}"
+
+          python3 - "${aab_out}" "${EXPECTED_CERT_SHA256}" <<'PY'
+          import re, subprocess, sys
+          from zipfile import ZipFile
+
+          aab_path, expected_fp = sys.argv[1], sys.argv[2]
+          out = subprocess.check_output(['jarsigner', '-verify', '-verbose', aab_path], text=True)
+          lines = out.splitlines()
+          if 'jar verified.' not in [ln.strip() for ln in lines]:
+              raise SystemExit(f'{aab_path} did not report jar verified.')
+          if any('unsigned entries' in ln.lower() or '? = unsigned entry' in ln.lower() for ln in lines):
+              raise SystemExit(f'{aab_path} contains unsigned entries!')
+
+          with ZipFile(aab_path) as zf:
+              names = zf.namelist()
+              if len(names) != len(set(names)):
+                  raise SystemExit(f'Signed {aab_path} contains duplicate ZIP entries')
+              required_signed = {
+                  n for n in names
+                  if not n.endswith('/') and not n.startswith('META-INF/')
+              }
+
+          verified_entries = set()
+          for ln in lines:
+              m = re.match(r'^([a-zA-Z? ]{6})\s+\d+\s+[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\d{4}\s+(.+)$', ln)
+              if not m:
+                  continue
+              flags, entry = m.group(1), m.group(2)
+              if '?' in flags:
+                  raise SystemExit(f'{aab_path} has unsigned entry: {entry}')
+              if 's' in flags and 'm' in flags:
+                  verified_entries.add(entry)
+
+          missing = sorted(required_signed - verified_entries)
+          if missing:
+              raise SystemExit(f'{aab_path} has entries not verified as signed+manifested: {missing}')
+
+          cert_out = subprocess.check_output(['keytool', '-printcert', '-jarfile', aab_path], text=True)
+          fps = [m.group(1).replace(':', '').lower() for m in re.finditer(r'SHA256:\s*([0-9A-Fa-f:]+)', cert_out)]
+          if fps != [expected_fp]:
+              raise SystemExit(f'{aab_path} certificate SHA-256 mismatch: {fps} != [{expected_fp}]')
+          print(f'Verified {aab_path}: {len(required_signed)} entries signed, 0 unsigned, cert SHA-256 matched.')
+          PY
+
+          for suffix in github krotri-fdroid; do
+            unsigned_apk="verified-unsigned/krotri-chat-${TAG}-${suffix}-unsigned.apk"
+            aligned_apk="${RUNNER_TEMP}/krotri-chat-${TAG}-${suffix}.aligned.apk"
+            signed_apk="release-dist/krotri-chat-${TAG}-${suffix}.apk"
+            if "${zipalign}" -c -P 16 4 "${unsigned_apk}" >/dev/null 2>&1; then
+              cp "${unsigned_apk}" "${aligned_apk}"
+            else
+              "${zipalign}" -P 16 -f 4 "${unsigned_apk}" "${aligned_apk}"
+            fi
+            "${apksigner}" sign \
+              --v1-signing-enabled false \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --ks "${keystore}" \
+              --ks-pass env:KY_RELEASE_STORE_PASSWORD \
+              --ks-key-alias "${KY_RELEASE_KEY_ALIAS}" \
+              --key-pass env:KY_RELEASE_KEY_PASSWORD \
+              --in "${aligned_apk}" \
+              --out "${signed_apk}"
+            apk_certs=$("${apksigner}" verify --min-sdk-version 31 --print-certs "${signed_apk}")
+            apk_fps=$(printf '%s\n' "${apk_certs}" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p' | tr 'A-F' 'a-f')
+            if [ "$(printf '%s\n' "${apk_fps}" | awk 'NF' | wc -l)" -ne 1 ] || [ "${apk_fps}" != "${EXPECTED_CERT_SHA256}" ]; then
+              echo "Signed ${suffix} APK certificate SHA-256 '${apk_fps}' does not match expected '${EXPECTED_CERT_SHA256}'." >&2
+              exit 1
+            fi
+          done
+
+          python3 - verified-unsigned release-dist "${TAG}" "${RELEASE_CONFIG}" <<'PY'
+          import hashlib
+          import json
+          import re
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+          # === BEGIN VERIFY_SIGNED_EQUIVALENCE ===
+          ANY_V1_SIG_RE = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC)$', re.IGNORECASE)
+
+
+          def _load_equiv_config(raw_or_path: str) -> dict:
+              s = raw_or_path.strip()
+              cfg = json.loads(s) if s.startswith('{') else json.loads(Path(s).read_text(encoding='utf-8'))
+              if not isinstance(cfg, dict) or not isinstance(cfg.get('artifacts'), list) or not cfg['artifacts']:
+                  raise SystemExit('Invalid release config: expected non-empty artifacts list')
+              return cfg
+
+
+          def _read_decompressed_zip_hashes(path: Path):
+              with ZipFile(path) as zf:
+                  names = zf.namelist()
+                  if len(names) != len(set(names)):
+                      seen = set()
+                      dups = sorted({n for n in names if n in seen or seen.add(n)})
+                      raise SystemExit(f'{path} contains duplicate ZIP entries: {dups}')
+                  file_hashes = {}
+                  non_meta_dirs = set()
+                  for name in names:
+                      if name.endswith('/'):
+                          if not name.startswith('META-INF/'):
+                              non_meta_dirs.add(name)
+                          continue
+                      file_hashes[name] = hashlib.sha256(zf.read(name)).hexdigest()
+              return file_hashes, non_meta_dirs
+
+
+          def verify_signed_zip_equivalence(
+              unsigned_path: Path,
+              signed_path: Path,
+              *,
+              allow_jarsigner_release_sig: bool,
+              aab_sig_base: str = 'RELEASE',
+          ):
+              """Verify every ZIP entry's decompressed content is unchanged between unsigned and signed archives.
+
+              For Play AAB (`allow_jarsigner_release_sig=True`, signed with `jarsigner -sigfile <base>`),
+              allows ONLY the exact added signature files: `META-INF/MANIFEST.MF`, `META-INF/<base>.SF`,
+              and one of `META-INF/<base>.{RSA,EC,DSA}`.
+              For APKs (`allow_jarsigner_release_sig=False`, minSdk >= 24 signed with v2/v3 APK Signing
+              Block only), allows ZERO added ZIP entries.
+              """
+              unsigned_hashes, unsigned_dirs = _read_decompressed_zip_hashes(unsigned_path)
+              signed_hashes, signed_dirs = _read_decompressed_zip_hashes(signed_path)
+
+              presigned = sorted(n for n in unsigned_hashes if ANY_V1_SIG_RE.match(n))
+              if presigned:
+                  raise SystemExit(f'Unsigned archive {unsigned_path} already contains signature entries: {presigned}')
+
+              if signed_dirs != unsigned_dirs:
+                  raise SystemExit(
+                      f'Signed archive {signed_path} directory entries changed: '
+                      f'added={sorted(signed_dirs - unsigned_dirs)}, removed={sorted(unsigned_dirs - signed_dirs)}'
+                  )
+
+              removed = sorted(set(unsigned_hashes) - set(signed_hashes))
+              if removed:
+                  raise SystemExit(f'Signed archive {signed_path} dropped inspected entries: {removed}')
+
+              modified = []
+              for name in sorted(set(unsigned_hashes) & set(signed_hashes)):
+                  if name == 'META-INF/MANIFEST.MF' and allow_jarsigner_release_sig:
+                      continue
+                  if signed_hashes[name] != unsigned_hashes[name]:
+                      modified.append(name)
+              if modified:
+                  raise SystemExit(f'Signed archive {signed_path} modified decompressed content of entries: {modified}')
+
+              added = sorted(set(signed_hashes) - set(unsigned_hashes))
+              if not allow_jarsigner_release_sig:
+                  if added:
+                      raise SystemExit(f'Signed APK {signed_path} contains unexpected added ZIP entries: {added}')
+              else:
+                  exact_blocks = {
+                      f'META-INF/{aab_sig_base}.RSA',
+                      f'META-INF/{aab_sig_base}.EC',
+                      f'META-INF/{aab_sig_base}.DSA',
+                  }
+                  allowed_fixed = {'META-INF/MANIFEST.MF', f'META-INF/{aab_sig_base}.SF'}
+                  unexpected = [n for n in added if n not in allowed_fixed and n not in exact_blocks]
+                  if unexpected:
+                      raise SystemExit(f'Signed AAB {signed_path} contains unexpected added ZIP entries: {unexpected}')
+                  if 'META-INF/MANIFEST.MF' not in signed_hashes:
+                      raise SystemExit(f'Signed AAB {signed_path} missing META-INF/MANIFEST.MF')
+                  if f'META-INF/{aab_sig_base}.SF' not in added:
+                      raise SystemExit(f'Signed AAB {signed_path} missing META-INF/{aab_sig_base}.SF')
+                  blocks = [n for n in added if n in exact_blocks]
+                  if len(blocks) != 1:
+                      raise SystemExit(
+                          f'Signed AAB {signed_path} expected exactly 1 {aab_sig_base} signature block, got {blocks}'
+                      )
+
+              print(
+                  f'Verified decompressed-entry equivalence for {signed_path.name}: '
+                  f'{len(unsigned_hashes)} inspected entries unchanged, {len(added)} expected signature entries added.'
+              )
+
+
+          def verify_all_signed_release_artifacts(unsigned_dir: Path, signed_dir: Path, tag: str, config: dict):
+              """Single entry point verifying decompressed-entry equivalence for all configured artifacts."""
+              min_sdk = int(config.get('min_sdk', 0))
+              aab_sig_base = config.get('aab_sig_base', 'RELEASE')
+              for spec in config['artifacts']:
+                  kind = spec['kind']
+                  if kind == 'apk' and min_sdk < 24:
+                      raise SystemExit(f'Cannot enforce v2/v3-only APK signing for minSdk {min_sdk} < 24')
+                  verify_signed_zip_equivalence(
+                      unsigned_dir / spec['unsigned_name'].format(tag=tag),
+                      signed_dir / spec['signed_name'].format(tag=tag),
+                      allow_jarsigner_release_sig=(kind == 'aab'),
+                      aab_sig_base=aab_sig_base,
+                  )
+
+
+          def run_verify_signed_equivalence_cli(argv):
+              cfg = _load_equiv_config(argv[3])
+              verify_all_signed_release_artifacts(Path(argv[0]), Path(argv[1]), argv[2], cfg)
+          # === END VERIFY_SIGNED_EQUIVALENCE ===
+          run_verify_signed_equivalence_cli(sys.argv[1:])
+          PY
+
+          rm -f "${keystore}"
+          (cd release-dist && sha256sum -- \
+            "krotri-chat-${TAG}-play.aab" \
+            "krotri-chat-${TAG}-github.apk" \
+            "krotri-chat-${TAG}-krotri-fdroid.apk" \
+            > SHA256SUMS.txt)
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: 'dist/*'
-
-      - name: Publish GitHub Release
+          subject-path: release-dist/*
+      - name: Create tag, stage draft release, verify asset digests, and publish
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate-and-build.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --title "Krotri Chat ${GITHUB_REF_NAME}" \
+          compare_status=$(gh api "repos/${REPO}/compare/${GITHUB_SHA}...main" --jq '.status')
+          if [ "${compare_status}" != "identical" ] && [ "${compare_status}" != "ahead" ]; then
+            echo "Commit ${GITHUB_SHA} is no longer on main before publish (compare status: ${compare_status})." >&2
+            exit 1
+          fi
+
+          create_status=$(curl -sS -o "${RUNNER_TEMP}/ref-create.json" -w '%{http_code}' \
+            -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/git/refs" \
+            -d "{\"ref\":\"refs/tags/${TAG}\",\"sha\":\"${GITHUB_SHA}\"}")
+          if [ "${create_status}" != "201" ]; then
+            echo "Failed to create tag refs/tags/${TAG} at ${GITHUB_SHA} (HTTP ${create_status}):" >&2
+            cat "${RUNNER_TEMP}/ref-create.json" >&2
+            exit 1
+          fi
+
+          tag_type=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" --jq '.object.type')
+          tag_sha=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" --jq '.object.sha')
+          if [ "${tag_type}" != "commit" ] || [ "${tag_sha}" != "${GITHUB_SHA}" ]; then
+            echo "Created tag ${TAG} resolved to ${tag_type}:${tag_sha}, expected commit:${GITHUB_SHA}." >&2
+            exit 1
+          fi
+
+          gh release create "${TAG}" \
+            --repo "${REPO}" \
+            --verify-tag \
+            --draft \
+            --title "Krotri Chat ${TAG}" \
             --generate-notes
+          release_id=$(gh release view "${TAG}" --repo "${REPO}" --json databaseId --jq '.databaseId')
+          if ! [[ "${release_id}" =~ ^[0-9]+$ ]]; then
+            echo "Cannot determine numeric release ID for draft release ${TAG}." >&2
+            exit 1
+          fi
+
+          gh release upload "${TAG}" release-dist/* --repo "${REPO}"
+
+          gh api "repos/${REPO}/releases/${release_id}" > "${RUNNER_TEMP}/draft-release.json"
+          python3 - "${RUNNER_TEMP}/draft-release.json" "${TAG}" release-dist <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          rel = json.loads(Path(sys.argv[1]).read_text())
+          tag = sys.argv[2]
+          dist = Path(sys.argv[3])
+          if rel.get('draft') is not True:
+              raise SystemExit(f"Expected draft release before publish, got draft={rel.get('draft')}")
+          if rel.get('tag_name') != tag:
+              raise SystemExit(f"Draft release tag mismatch: {rel.get('tag_name')} != {tag}")
+
+          expected_names = sorted([
+              f'krotri-chat-{tag}-play.aab',
+              f'krotri-chat-{tag}-github.apk',
+              f'krotri-chat-{tag}-krotri-fdroid.apk',
+              'SHA256SUMS.txt',
+          ])
+          expected = {}
+          for name in expected_names:
+              p = dist / name
+              if not p.is_file():
+                  raise SystemExit(f'Missing local release asset {p}')
+              data = p.read_bytes()
+              expected[name] = (len(data), f'sha256:{hashlib.sha256(data).hexdigest()}')
+
+          assets = rel.get('assets', [])
+          actual_names = sorted(a['name'] for a in assets)
+          if actual_names != expected_names:
+              raise SystemExit(f'Draft release asset names mismatch: {actual_names} != {expected_names}')
+          for asset in assets:
+              name = asset['name']
+              if asset.get('state') != 'uploaded':
+                  raise SystemExit(f"Asset {name} state is {asset.get('state')!r}, expected 'uploaded'")
+              exp_size, exp_digest = expected[name]
+              if asset.get('size') != exp_size:
+                  raise SystemExit(f"Asset {name} size {asset.get('size')} != {exp_size}")
+              if asset.get('digest') != exp_digest:
+                  raise SystemExit(f"Asset {name} digest {asset.get('digest')!r} != {exp_digest!r}")
+          print(f'Verified all 4 draft release assets (state=uploaded, exact sizes and sha256 digests).')
+          PY
+
+          gh api -X PATCH "repos/${REPO}/releases/${release_id}" -F draft=false >/dev/null
