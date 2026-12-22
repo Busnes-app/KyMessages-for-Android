@@ -1030,4 +1030,264 @@ class CallManagerTest {
             manager.close()
         }
     }
+
+    @Test
+    fun telecomDisconnectDuringDelayedRingJoinCancelsAndLeavesSeat() = runBlocking {
+        val joinEntered = CompletableDeferred<Unit>()
+        val releaseJoin = CompletableDeferred<Unit>()
+        val leftRooms = CopyOnWriteArrayList<String>()
+        val fakeBackend = FakeBackend()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, iceServers = emptyList(), sfuAvailable = true)
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = error("expected joinCallForRing")
+
+            override fun joinCallForRing(
+                roomId: String,
+                ringId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse {
+                joinEntered.complete(Unit)
+                runBlocking { releaseJoin.await() }
+                return CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_ring_delayed",
+                    roomId = roomId,
+                    peerId = "alice",
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 1,
+                    sfuSticky = true,
+                    iceServers = emptyList(),
+                    livekitUrl = "wss://lk.example",
+                    livekitToken = "tok_delayed",
+                    livekitRoom = roomId,
+                    peers = listOf(alicePeer()),
+                )
+            }
+
+            override fun leaveCall(roomId: String) {
+                leftRooms += roomId
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { fakeBackend },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { _, _ -> },
+        )
+        try {
+            val joinJob = launch(Dispatchers.Default) {
+                manager.startOrJoinCall(
+                    roomId = "room_telecom_cancel",
+                    video = false,
+                    ringId = "ring-delayed-1",
+                )
+            }
+            withTimeout(5_000L) { joinEntered.await() }
+
+            // User disconnects from Telecom while joinCallForRing is still in flight.
+            val disconnectJob = launch(Dispatchers.Default) {
+                manager.leaveCallIfInRoom("room_telecom_cancel")
+            }
+            delay(50L)
+            releaseJoin.complete(Unit)
+
+            withTimeout(5_000L) { joinJob.join() }
+            withTimeout(5_000L) { disconnectJob.join() }
+
+            assertNull("no call may remain active after Telecom disconnect during in-flight join", manager.activeCall.value)
+            assertTrue("server seat must be left after delayed join completes", "room_telecom_cancel" in leftRooms)
+            assertFalse("media must not start after disconnect", fakeBackend.audioPublishedBeforeBlock.get())
+        } finally {
+            releaseJoin.complete(Unit)
+            manager.close()
+        }
+    }
+
+    @Test
+    fun answeredRingKeepsTelecomActiveUntilMediaEndsAndStopsCaptureOnHeadsetHangup() = runBlocking {
+        val settled = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val endedRings = CopyOnWriteArrayList<String>()
+        val leftRooms = CopyOnWriteArrayList<String>()
+        val fakeBackend = FakeBackend()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, iceServers = emptyList(), sfuAvailable = true)
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = error("expected joinCallForRing")
+
+            override fun joinCallForRing(
+                roomId: String,
+                ringId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = CallJoinResponse(
+                callWsPath = null,
+                callId = "call_answered_telecom",
+                roomId = roomId,
+                peerId = "alice",
+                mode = CallMode.SFU_LIVEKIT,
+                epoch = 1,
+                sfuSticky = true,
+                iceServers = emptyList(),
+                livekitUrl = "wss://lk.example",
+                livekitToken = "tok_live",
+                livekitRoom = roomId,
+                peers = listOf(alicePeer()),
+            )
+
+            override fun leaveCall(roomId: String) {
+                leftRooms += roomId
+            }
+
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { fakeBackend },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { _, _ -> },
+        )
+        try {
+            manager.startOrJoinCall(
+                roomId = "room_headset_hangup",
+                video = false,
+                ringId = "ring-live-hangup",
+                onRingJoinSettled = { rid, joined -> settled += rid to joined },
+                onRingCallEnded = { rid -> endedRings += rid },
+            )
+
+            assertEquals(listOf("ring-live-hangup" to true), settled.toList())
+            assertTrue("Telecom must remain active while call is live", endedRings.isEmpty())
+            assertEquals("room_headset_hangup", manager.activeCall.value?.roomId)
+
+            // User hangs up via Bluetooth headset (Telecom disconnect -> leaveCallIfInRoom).
+            manager.leaveCallIfInRoom("room_headset_hangup")
+
+            assertNull("media call must end on headset hang-up", manager.activeCall.value)
+            assertTrue("microphone capture must stop immediately", fakeBackend.immediateStops.get() >= 1)
+            assertTrue("server seat must be left", "room_headset_hangup" in leftRooms)
+            assertEquals(listOf("ring-live-hangup"), endedRings.toList())
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun telecomHangupBeforeJoinStartsCancelsSubsequentRingJoinAndPreventsCapture() = runBlocking {
+        val joinCalls = AtomicInteger(0)
+        val settled = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val fakeBackend = FakeBackend()
+
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String): CallStateResponse =
+                CallStateResponse(call = null, iceServers = emptyList(), sfuAvailable = true)
+
+            override fun joinCall(
+                roomId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse = error("expected joinCallForRing")
+
+            override fun joinCallForRing(
+                roomId: String,
+                ringId: String,
+                audio: Boolean,
+                video: Boolean,
+                screenShare: Boolean,
+                protectIp: Boolean,
+            ): CallJoinResponse {
+                joinCalls.incrementAndGet()
+                return CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_should_not_join",
+                    roomId = roomId,
+                    peerId = "alice",
+                    mode = CallMode.SFU_LIVEKIT,
+                    epoch = 1,
+                    sfuSticky = true,
+                    iceServers = emptyList(),
+                    livekitUrl = "wss://lk.example",
+                    livekitToken = "tok",
+                    livekitRoom = roomId,
+                    peers = listOf(alicePeer()),
+                )
+            }
+
+            override fun leaveCall(roomId: String) = Unit
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+
+        val manager = CallManager(
+            appContext = null,
+            account = testAccount(),
+            callApi = fakeApi,
+            callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { fakeBackend },
+            sharedSocketOverride = NoopTransport(),
+            onForegroundService = { _, _ -> },
+        )
+        try {
+            // Case 1: Telecom hang-up arrives in the gap BEFORE startOrJoinCall sets inFlightRoomId.
+            manager.leaveCallIfInRoom("room_gap_1", ringId = "ring-gap-1")
+            manager.startOrJoinCall(
+                roomId = "room_gap_1",
+                video = false,
+                ringId = "ring-gap-1",
+                isRingStillCurrent = { true },
+                onRingJoinSettled = { rid, joined -> settled += rid to joined },
+            )
+
+            // Case 2: RingController currency check flips false before startOrJoinCall acquires lock.
+            manager.startOrJoinCall(
+                roomId = "room_gap_2",
+                video = false,
+                ringId = "ring-gap-2",
+                isRingStillCurrent = { false },
+                onRingJoinSettled = { rid, joined -> settled += rid to joined },
+            )
+
+            assertEquals("no join RPC may occur after Telecom hang-up", 0, joinCalls.get())
+            assertNull("no call may become active", manager.activeCall.value)
+            assertFalse("microphone capture must never start", fakeBackend.audioPublishedBeforeBlock.get())
+            assertEquals(
+                listOf("ring-gap-1" to false, "ring-gap-2" to false),
+                settled.toList(),
+            )
+        } finally {
+            manager.close()
+        }
+    }
 }

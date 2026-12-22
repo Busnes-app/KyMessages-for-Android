@@ -58,6 +58,9 @@ jobs:
           languages: ${{ matrix.language }}
           queries: security-and-quality
           build-mode: ${{ matrix.build-mode }}
+      - name: Provision placeholder google-services.json for CI
+        if: matrix.build-mode == 'manual'
+        run: bash scripts/ci-google-services.sh
       - name: Build for CodeQL
         if: matrix.build-mode == 'manual'
         run: ./gradlew assembleKrotriPlayDebug --no-build-cache
