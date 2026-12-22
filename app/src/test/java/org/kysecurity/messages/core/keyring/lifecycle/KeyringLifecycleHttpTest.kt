@@ -22,6 +22,7 @@ import org.junit.Test
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.KeyringServerConfig
+import org.kysecurity.messages.core.LogoutAttemptOutcome
 import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.SessionCheckStatus
 import org.kysecurity.messages.core.SignInMode
@@ -413,14 +414,85 @@ class KeyringLifecycleHttpTest {
     }
 
     @Test
-    fun logoutReturnsTrueOnConfirmedOrAlreadyEndedAndFalseOn5xx() {
+    fun logoutAttemptDistinguishesConfirmedExplicitEndedPlain401AndCaptivePortalHtml() {
         logoutResponder = { ex -> respond(ex, 200, """{"ok":true}""") }
+        assertEquals(LogoutAttemptOutcome.CONFIRMED, api.logoutAttempt(origin, "tok-1"))
         assertTrue(api.logout(origin, "tok-1"))
+
+        logoutResponder = { ex -> respond(ex, 204, "") }
+        assertEquals(LogoutAttemptOutcome.CONFIRMED, api.logoutAttempt(origin, "tok-1"))
+
+        logoutResponder = { ex -> respond(ex, 200, "<html><body>Wi-Fi Portal</body></html>") }
+        assertEquals(LogoutAttemptOutcome.RETRY, api.logoutAttempt(origin, "tok-1"))
+        assertFalse(api.logout(origin, "tok-1"))
 
         logoutResponder = { ex -> respond(ex, 401, """{"code":"session_revoked"}""") }
+        assertEquals(LogoutAttemptOutcome.EXPLICITLY_ENDED, api.logoutAttempt(origin, "tok-1"))
         assertTrue(api.logout(origin, "tok-1"))
 
-        logoutResponder = { ex -> respond(ex, 503, """{"error":"unavailable"}""") }
+        logoutResponder = { ex -> respond(ex, 401, """{"error":"unauthorized"}""") }
+        assertEquals(LogoutAttemptOutcome.PLAIN_AUTH_REJECTED, api.logoutAttempt(origin, "tok-1"))
         assertFalse(api.logout(origin, "tok-1"))
+
+        logoutResponder = { ex -> respond(ex, 503, """{"error":"unavailable"}""") }
+        assertEquals(LogoutAttemptOutcome.RETRY, api.logoutAttempt(origin, "tok-1"))
+        assertFalse(api.logout(origin, "tok-1"))
+    }
+
+    @Test
+    fun suiteAppsOnlyCountsAsValidWithAppsArrayAndNeverAuthenticatedFalse() {
+        suiteAppsResponder = { ex -> respond(ex, 200, """{"authenticated":false}""") }
+        assertEquals(
+            SessionCheckStatus.UNAUTHENTICATED,
+            api.checkSessionStatus(origin, "tok-1", path = "/api/v1/suite/apps"),
+        )
+
+        suiteAppsResponder = { ex -> respond(ex, 200, """{"ok":true}""") }
+        assertEquals(
+            SessionCheckStatus.TRANSIENT_ERROR,
+            api.checkSessionStatus(origin, "tok-1", path = "/api/v1/suite/apps"),
+        )
+
+        suiteAppsResponder = { ex -> respond(ex, 200, """{"apps":[]}""") }
+        assertEquals(
+            SessionCheckStatus.VALID,
+            api.checkSessionStatus(origin, "tok-1", path = "/api/v1/suite/apps"),
+        )
+    }
+
+    @Test
+    fun oversizedHtml401DoesNotCrashOrPauseWhileApiJson401PausesLifecycle() = runBlocking {
+        val lc = lifecycle()
+        api.onAuthenticatedRejection = { r ->
+            lc.onRejection(r.origin, r.bearerToken, r.statusCode, r.errorCode, r.path)
+        }
+        lc.beginSignIn(request(hostedSettings().toAdvert()))
+        lc.await { it is KeyringUiState.AwaitingBrowser }
+        lc.deliverCallback(sealPacketForCurrentStart())
+        assertEquals(KeyringUiState.Ready(2), lc.await { it is KeyringUiState.Ready })
+
+        val token = app.persisted!!.token
+        suiteAppsResponder = { ex -> respond(ex, 401, """{"error":"unauthorized"}""") }
+        // Exceed MAX_RESPONSE_BYTES (1 MiB) with a captive-portal / proxy HTML 401 error page:
+        // handled fault-tolerantly without crashing, and treated as an outage (does not pause).
+        val oversizedHtml = "<html><body>" + "x".repeat(1_200_000) + "</body></html>"
+        roomsResponder = { ex -> respond(ex, 401, oversizedHtml) }
+
+        val htmlResp = api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", token)
+        assertEquals(401, htmlResp.first)
+        delay(100)
+        assertEquals("non-API HTML 401 is treated as outage and does not pause", KeyringUiState.Ready(2), lc.state.value)
+        assertNotNull(vault.active)
+        assertTrue(app.wipedStores.isEmpty())
+
+        // Our own API's JSON 401 pauses immediately without wiping subkey or stores.
+        roomsResponder = { ex -> respond(ex, 401, """{"error":"Authentication required"}""") }
+        val apiResp = api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", token)
+        assertEquals(401, apiResp.first)
+        val locked = lc.await { it is KeyringUiState.Locked } as KeyringUiState.Locked
+        assertEquals(KeyringLifecycle.REAUTH_REQUIRED_ERROR_CODE, locked.errorCode)
+        assertTrue(app.persisted?.reauthRequired == true)
+        assertNotNull("API JSON 401 pauses without deleting subkey", vault.active)
+        assertTrue("API JSON 401 pauses without deleting stores", app.wipedStores.isEmpty())
     }
 }

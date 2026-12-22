@@ -49,6 +49,7 @@ class KeyringLifecycleTest {
     private fun TestScope.lifecycle(
         restored: HostedSession? = null,
         staging: Boolean = false,
+        jitterFactor: () -> Double = { 1.0 },
     ): KeyringLifecycle {
         val d = StandardTestDispatcher(testScheduler)
         // Not backgroundScope: advanceUntilIdle() skips background work, and the actor must run.
@@ -65,6 +66,7 @@ class KeyringLifecycleTest {
             sessionPaths = setOf("/api/auth/me"),
             stagingEnabled = staging,
             clockMs = { nowMs },
+            jitterFactor = jitterFactor,
         ).also { advanceUntilIdle() }
     }
 
@@ -353,6 +355,7 @@ class KeyringLifecycleTest {
     fun signOutCancelsAReplacementSignInEvenAfterARevocation() = runTest {
         // Revoked, then a new sign-in starts, then sign-out, then the old sign-in completes.
         vault.seed()
+        server.check = SessionCheck.REVOKED
         val lc = lifecycle(restored = Fx.session("tok-0"))
         lc.reject("tok-0", 401, "session_revoked")
         advanceUntilIdle()
@@ -697,28 +700,105 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun revokedThenNotRevokedLeavesAllKeysAndStoresIntact() = runTest {
-        for (secondAnswer in listOf(SessionCheck.UNAUTHENTICATED, SessionCheck.EXPIRED, SessionCheck.VALID)) {
+    fun revokedThenAmbiguousAnswerKeepsMarkerAndOnlySameUserValidClearsIt() = runTest {
+        for (secondAnswer in listOf(SessionCheck.UNAUTHENTICATED, SessionCheck.EXPIRED, SessionCheck.TRANSIENT_ERROR)) {
             vault.seed()
             app.store.clear()
             app.store += "drafts"
             app.wipedStores.clear()
             server.checkedEndpoints.clear()
-            server.profileError = Exception("keep paused during check")
             server.check = secondAnswer
             val lc = lifecycle(restored = Fx.session("tok-$secondAnswer"))
             lc.reject("tok-$secondAnswer", 401, "session_revoked", path = "/api/v1/rooms")
-            advanceUntilIdle()
+            runCurrent()
             assertEquals(listOf(ConfirmEndpoint.SUITE_APPS), server.checkedEndpoints)
             assertNotNull("unconfirmed revocation ($secondAnswer) keeps subkey", vault.active)
             assertTrue("unconfirmed revocation ($secondAnswer) keeps stores", app.wipedStores.isEmpty())
             assertEquals(listOf("drafts"), app.store)
-            assertNull(
-                "non-transient non-revoked second answer clears pendingRevocationEndpoint",
+            assertEquals(
+                "ambiguous second answer ($secondAnswer) must keep pendingRevocationEndpoint",
+                "/api/v1/rooms",
                 app.persisted?.pendingRevocationEndpoint,
             )
             assertTrue(app.persisted?.reauthRequired == true)
+            scopes.removeAt(scopes.lastIndex).cancel()
         }
+
+        // Valid second endpoint for a DIFFERENT user must NOT clear the revocation marker.
+        vault.seed()
+        app.store.clear()
+        app.store += "drafts"
+        app.wipedStores.clear()
+        server.checkedEndpoints.clear()
+        server.check = SessionCheck.VALID
+        server.profileError = null
+        server.profileResult = Fx.profile.copy(id = "different-user")
+        val lcMismatch = lifecycle(restored = Fx.session("tok-mismatch"))
+        lcMismatch.reject("tok-mismatch", 401, "session_revoked", path = "/api/v1/rooms")
+        runCurrent()
+        assertEquals("/api/v1/rooms", app.persisted?.pendingRevocationEndpoint)
+        assertTrue(app.persisted?.reauthRequired == true)
+        assertTrue(lcMismatch.state.value is KeyringUiState.Locked)
+        scopes.removeAt(scopes.lastIndex).cancel()
+
+        // Valid second endpoint + /api/auth/me confirming the EXACT same user clears the marker and resumes.
+        vault.seed()
+        app.store.clear()
+        app.store += "drafts"
+        app.wipedStores.clear()
+        server.checkedEndpoints.clear()
+        server.check = SessionCheck.VALID
+        server.profileResult = Fx.profile
+        val lcSame = lifecycle(restored = Fx.session("tok-same"))
+        lcSame.reject("tok-same", 401, "session_revoked", path = "/api/v1/rooms")
+        advanceUntilIdle()
+        assertNull("confirmed same-user valid clears pendingRevocationEndpoint", app.persisted?.pendingRevocationEndpoint)
+        assertFalse(app.persisted!!.reauthRequired)
+        assertEquals(KeyringUiState.Ready(2), lcSame.state.value)
+    }
+
+    @Test
+    fun routeBlockedWithPlain401ThenUnblockedLaterWipesWithJitteredBackoff() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        var calls = 0
+        val callTimes = mutableListOf<Long>()
+        val jitters = ArrayDeque(listOf(0.8, 1.25))
+        server.checkHandler = { ep ->
+            assertEquals(ConfirmEndpoint.SUITE_APPS, ep)
+            calls++
+            callTimes += testScheduler.currentTime
+            when (calls) {
+                1 -> SessionCheck.UNAUTHENTICATED // route blocked / ambiguous 401
+                2 -> SessionCheck.TRANSIENT_ERROR // still blocked
+                else -> SessionCheck.REVOKED // route unblocked later -> confirmed revocation
+            }
+        }
+        val lc = lifecycle(
+            restored = Fx.session("tok-blocked"),
+            jitterFactor = { jitters.removeFirstOrNull() ?: 1.0 },
+        )
+        lc.reject("tok-blocked", 401, "session_revoked", path = "/api/v1/rooms")
+        runCurrent()
+        assertEquals(1, calls)
+        assertEquals("/api/v1/rooms", app.persisted?.pendingRevocationEndpoint)
+        assertNotNull(vault.active)
+
+        // First jittered delay = 1000 * 0.8 = 800ms
+        advanceTimeBy(800L)
+        runCurrent()
+        assertEquals(2, calls)
+        assertEquals("/api/v1/rooms", app.persisted?.pendingRevocationEndpoint)
+        assertNotNull(vault.active)
+
+        // Second jittered delay = 2000 * 1.25 = 2500ms -> unblocks and wipes!
+        advanceTimeBy(2_500L)
+        runCurrent()
+        assertEquals(3, calls)
+        assertEquals(listOf(0L, 800L, 3_300L), callTimes)
+        assertNull(vault.active)
+        assertNull(app.persisted)
+        assertEquals(listOf("chat-u1"), app.wipedStores)
     }
 
     @Test

@@ -119,17 +119,40 @@ class AndroidCryptoStorage(
     }
 
     companion object {
-        fun wipe(context: Context, origin: String, userId: String) {
-            val hash = MessageDigest.getInstance("SHA-256")
-                .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
-            val dir = File(context.applicationContext.filesDir, "e2ee")
+        fun accountHash(origin: String, userId: String): String = MessageDigest.getInstance("SHA-256")
+            .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+        fun keyAlias(origin: String, userId: String): String =
+            "org.kysecurity.messages.e2ee.v1.${accountHash(origin, userId)}"
+
+        internal fun wipeAt(
+            filesDir: File,
+            origin: String,
+            userId: String,
+            deleteKeyAlias: (String) -> Unit,
+        ) {
+            val hash = accountHash(origin, userId)
+            val dir = File(filesDir, "e2ee")
             listOf(
-                File(dir, "$hash.state.sealed"),
-                File(dir, "$hash.picklekey.sealed"),
-                File(dir, "$hash.seen.log"),
-            ).forEach { runCatching { if (it.exists()) it.delete() } }
-            runCatching { KeystoreCipher("org.kysecurity.messages.e2ee.v1.$hash").deleteKey() }
+                "$hash.state.sealed",
+                "$hash.state.sealed.new",
+                "$hash.state.sealed.bak",
+                "$hash.picklekey.sealed",
+                "$hash.picklekey.sealed.new",
+                "$hash.picklekey.sealed.bak",
+                "$hash.seen.log",
+            ).forEach { name ->
+                val f = File(dir, name)
+                runCatching { if (f.exists()) f.delete() }
+            }
+            runCatching { deleteKeyAlias("org.kysecurity.messages.e2ee.v1.$hash") }
+        }
+
+        fun wipe(context: Context, origin: String, userId: String) {
+            wipeAt(context.applicationContext.filesDir, origin, userId) { alias ->
+                KeystoreCipher(alias).deleteKey()
+            }
         }
     }
 }

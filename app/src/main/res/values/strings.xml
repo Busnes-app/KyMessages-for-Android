@@ -190,6 +190,11 @@
     <string name="keyring_device_lock_unavailable">Set a device PIN, pattern, password, or biometric lock in Android settings first.</string>
     <string name="keyring_locked_title">Encryption keys locked</string>
     <string name="keyring_unsent_drafts_account_switch_warning">Signing in with a different account will remove unsent drafts.</string>
+    <string name="session_paused_title">Syncing paused</string>
+    <string name="session_paused_banner">Syncing is paused. Sign in again to continue.</string>
+    <string name="session_paused_sign_in_again">Sign in again</string>
+    <string name="ordinary_sign_out_dialog_title">Sign out of this device?</string>
+    <string name="ordinary_sign_out_dialog_body">Signing out ends this session on the server. Encrypted local messages and keys remain on this device so you can still read your history when you sign back in.</string>
     <string name="channel_incoming_calls">Incoming calls</string>
     <string name="channel_missed_calls">Missed calls</string>
     <string name="incoming_call_generic_title">Incoming call</string>

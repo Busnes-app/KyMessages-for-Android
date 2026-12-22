@@ -24,6 +24,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadLocalRandom
 
 /** Opens a Custom Tab; returns false if it could not. */
 typealias BrowserLauncher = (browserPackage: String, authorizeUrl: String) -> Boolean
@@ -75,6 +76,7 @@ class KeyringLifecycle(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     /** Backoff delays (ms) when retrying a second-endpoint revocation confirmation after transient failure. */
     private val confirmationBackoffMs: List<Long> = DEFAULT_CONFIRMATION_BACKOFF_MS,
+    private val jitterFactor: () -> Double = { ThreadLocalRandom.current().nextDouble(0.75, 1.25) },
 ) {
     private val inbox = Channel<Event>(Channel.UNLIMITED)
 
@@ -274,6 +276,7 @@ class KeyringLifecycle(
             is Event.Rejected -> rejected(event)
             is Event.Probed -> probed(event)
             is Event.Confirmed -> confirmed(event)
+            is Event.ConfirmSameUserChecked -> confirmSameUserChecked(event)
             Event.Refresh -> refresh()
             is Event.Profile -> profileFetched(event)
             Event.SignOut -> signOutNow()
@@ -861,37 +864,96 @@ class KeyringLifecycle(
             SessionCheck.REVOKED -> {
                 wipeRevoked(e.identity)
             }
-            SessionCheck.TRANSIENT_ERROR -> {
-                // Keep pendingRevocationEndpoint persisted and retry with growing backoff.
-                val delayMs = confirmationBackoffMs
-                    .getOrElse(confirmationAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
-                confirmationAttempt++
-                val current = session ?: last
-                launchConfirmation(current, e.endpoint, delayMs = delayMs)
-            }
-            SessionCheck.UNAUTHENTICATED, SessionCheck.EXPIRED -> {
-                clearPendingRevocationMemory()
-            }
             SessionCheck.VALID -> {
-                clearPendingRevocationMemory()
-                refresh()
+                // Only a valid answer for the exact same user clears the revocation marker.
+                // Confirm the same user via profile() before clearing pendingRevocationEndpoint.
+                verifySameUserToClearConfirmation(last, e.endpoint)
+            }
+            SessionCheck.TRANSIENT_ERROR,
+            SessionCheck.UNAUTHENTICATED,
+            SessionCheck.EXPIRED,
+            -> {
+                // Keep pendingRevocationEndpoint persisted on any ambiguous or transient answer
+                // and retry with growing jittered backoff.
+                scheduleNextConfirmationRetry(session ?: last, e.endpoint)
             }
         }
     }
 
-    private fun clearPendingRevocationMemory() {
+    private fun scheduleNextConfirmationRetry(s: HostedSession, endpoint: ConfirmEndpoint) {
+        val baseDelayMs = confirmationBackoffMs
+            .getOrElse(confirmationAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
+        confirmationAttempt++
+        val delayMs = jitteredDelay(baseDelayMs)
+        launchConfirmation(s, endpoint, delayMs = delayMs)
+    }
+
+    private fun jitteredDelay(baseDelayMs: Long): Long {
+        if (baseDelayMs <= 0L) return 0L
+        val factor = jitterFactor().coerceIn(0.5, 1.5)
+        return (baseDelayMs * factor).toLong().coerceAtLeast(1L)
+    }
+
+    private fun verifySameUserToClearConfirmation(s: HostedSession, retryEndpoint: ConfirmEndpoint) {
+        val ep = epoch
         confirmationJob?.cancel()
+        confirmationJob = scope.launch(workDispatcher) {
+            val outcome = try {
+                val profile = server.profile(s.origin, s.token, s.pin)
+                if (profile.id.isNotBlank() && profile.id == s.profile.id) {
+                    ConfirmSameUserResult.SameUser(profile)
+                } else {
+                    ConfirmSameUserResult.MismatchOrAmbiguous
+                }
+            } catch (x: KeyringServerException) {
+                if ((x.statusCode == 401 || x.statusCode == 403) &&
+                    (x.errorCode == "session_revoked" || x.errorCode == "device_revoked")
+                ) {
+                    ConfirmSameUserResult.RevokedOnMe
+                } else {
+                    ConfirmSameUserResult.MismatchOrAmbiguous
+                }
+            } catch (x: Exception) {
+                if (x is CancellationException) throw x
+                ConfirmSameUserResult.MismatchOrAmbiguous
+            }
+            post(Event.ConfirmSameUserChecked(ep, s.identity, retryEndpoint, outcome))
+        }
+    }
+
+    private fun confirmSameUserChecked(e: Event.ConfirmSameUserChecked) {
+        val last = lastSession ?: return
+        if (e.identity != last.identity || applied == Severity.REVOKED || e.epoch != epoch) return
         confirmationJob = null
-        confirmationAttempt = 0
-        if (pendingRevocationEndpoint != null) {
-            pendingRevocationEndpoint = null
-            val current = session
-            if (current != null && current.pendingRevocationEndpoint != null) {
-                val updated = current.copy(pendingRevocationEndpoint = null)
-                session = updated
-                lastSession = updated
-                ringSnapshot = updated to epoch
-                runCatching { app.persistSession(updated) }
+        when (val result = e.result) {
+            is ConfirmSameUserResult.SameUser -> {
+                val s = session?.takeIf { it.identity == e.identity } ?: last
+                cancelBackgroundChecks()
+                applied = Severity.NONE
+                pendingRevocationEndpoint = null
+                val resumed = s.copy(
+                    profile = result.profile,
+                    keyringState = result.profile.keyringState ?: s.keyringState,
+                    reauthRequired = false,
+                    pendingRevocationEndpoint = null,
+                )
+                session = resumed
+                lastSession = resumed
+                ringSnapshot = resumed to epoch
+                app.persistSession(resumed)
+                unlock(resumed)
+            }
+            ConfirmSameUserResult.RevokedOnMe -> {
+                val existingPending = pendingRevocationEndpoint
+                if (existingPending != null && normalizePath(existingPending) != ConfirmEndpoint.ME.path) {
+                    wipeRevoked(e.identity)
+                } else {
+                    scheduleNextConfirmationRetry(session ?: last, e.retryEndpoint)
+                }
+            }
+            ConfirmSameUserResult.MismatchOrAmbiguous -> {
+                // Ambiguous or wrong-user response must never clear the pending revocation marker.
+                scheduleNextConfirmationRetry(session ?: last, e.retryEndpoint)
             }
         }
     }
@@ -1295,6 +1357,12 @@ class KeyringLifecycle(
             val endpoint: ConfirmEndpoint,
             val result: SessionCheck,
         ) : Event()
+        class ConfirmSameUserChecked(
+            val epoch: Long,
+            val identity: SessionIdentity,
+            val retryEndpoint: ConfirmEndpoint,
+            val result: ConfirmSameUserResult,
+        ) : Event()
         data object Refresh : Event()
         class Profile(val epoch: Long, val identity: SessionIdentity, val profile: KeyringProfile) : Event()
         data object SignOut : Event()
@@ -1302,6 +1370,12 @@ class KeyringLifecycle(
         class Policy(val apply: () -> Unit) : Event()
         data object Reset : Event()
         class Dropped(val epoch: Long, val cleanup: () -> Unit) : Event()
+    }
+
+    private sealed class ConfirmSameUserResult {
+        class SameUser(val profile: KeyringProfile) : ConfirmSameUserResult()
+        data object RevokedOnMe : ConfirmSameUserResult()
+        data object MismatchOrAmbiguous : ConfirmSameUserResult()
     }
 
     companion object {

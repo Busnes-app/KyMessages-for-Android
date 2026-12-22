@@ -15,6 +15,7 @@ data class PendingLogoutEntry(
     val pin: String?,
     val token: String,
     val queuedAtMs: Long,
+    val firstPlainAuthErrorAtMs: Long? = null,
 )
 
 interface PendingLogoutStorage {
@@ -48,11 +49,13 @@ class PendingLogoutStore(context: Context) : PendingLogoutStorage {
                 val token = o.optString("token", "")
                 val queuedAtMs = o.optLong("queuedAtMs", 0L)
                 if (origin.isNotEmpty() && token.isNotEmpty() && queuedAtMs > 0L) {
+                    val firstPlain = o.optLong("firstPlainAuthErrorAtMs", 0L).takeIf { it > 0L }
                     out += PendingLogoutEntry(
                         origin = origin,
                         pin = o.optString("pin", "").ifBlank { null },
                         token = token,
                         queuedAtMs = queuedAtMs,
+                        firstPlainAuthErrorAtMs = firstPlain,
                     )
                 }
             }
@@ -72,13 +75,13 @@ class PendingLogoutStore(context: Context) : PendingLogoutStorage {
         }
         val arr = JSONArray()
         for (entry in entries) {
-            arr.put(
-                JSONObject()
-                    .put("origin", entry.origin)
-                    .put("pin", entry.pin ?: "")
-                    .put("token", entry.token)
-                    .put("queuedAtMs", entry.queuedAtMs),
-            )
+            val obj = JSONObject()
+                .put("origin", entry.origin)
+                .put("pin", entry.pin ?: "")
+                .put("token", entry.token)
+                .put("queuedAtMs", entry.queuedAtMs)
+            entry.firstPlainAuthErrorAtMs?.let { obj.put("firstPlainAuthErrorAtMs", it) }
+            arr.put(obj)
         }
         val plaintext = arr.toString().toByteArray(StandardCharsets.UTF_8)
         try {

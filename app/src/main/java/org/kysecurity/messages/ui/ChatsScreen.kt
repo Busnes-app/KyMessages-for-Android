@@ -96,6 +96,7 @@ fun ChatsTabContent(
     onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (roomId: String, video: Boolean) -> Unit,
+    syncPaused: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     var rooms by remember(chatEngine) { mutableStateOf<List<RoomSummary>>(emptyList()) }
@@ -114,6 +115,10 @@ fun ChatsTabContent(
     }
 
     fun refresh() {
+        if (syncPaused) {
+            busy = false
+            return
+        }
         busy = true
         error = null
         scope.launch {
@@ -127,9 +132,9 @@ fun ChatsTabContent(
         }
     }
 
-    LaunchedEffect(chatEngine) {
+    LaunchedEffect(chatEngine, syncPaused) {
         rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
-        refresh()
+        if (!syncPaused) refresh()
     }
 
     if (selectedRoomId != null) {
@@ -149,6 +154,7 @@ fun ChatsTabContent(
             onClearPendingAttachment = { onClearPendingAttachment(selectedRoomId) },
             onDownloadAttachment = onDownloadAttachment,
             onStartCall = { video -> onStartCall(selectedRoomId, video) },
+            syncPaused = syncPaused,
         )
         return
     }
@@ -159,7 +165,7 @@ fun ChatsTabContent(
             TopAppBar(
                 title = { Text(stringResource(R.string.nav_chats)) },
                 actions = {
-                    IconButton(onClick = { refresh() }, enabled = !busy) {
+                    IconButton(onClick = { refresh() }, enabled = !busy && !syncPaused) {
                         Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.action_refresh))
                     }
                 },
@@ -170,17 +176,19 @@ fun ChatsTabContent(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    showCreateDialog = true
-                    scope.launch {
-                        directory = runCatching {
-                            withContext(Dispatchers.IO) { chatEngine.listDirectoryUsers() }
-                        }.getOrDefault(emptyList())
-                    }
-                },
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.chat_new_room))
+            if (!syncPaused) {
+                FloatingActionButton(
+                    onClick = {
+                        showCreateDialog = true
+                        scope.launch {
+                            directory = runCatching {
+                                withContext(Dispatchers.IO) { chatEngine.listDirectoryUsers() }
+                            }.getOrDefault(emptyList())
+                        }
+                    },
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.chat_new_room))
+                }
             }
         },
     ) { innerPadding ->
@@ -398,6 +406,7 @@ private fun RoomConversationScreen(
     onClearPendingAttachment: () -> Unit,
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (video: Boolean) -> Unit,
+    syncPaused: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -414,6 +423,10 @@ private fun RoomConversationScreen(
     if (verifying) VerifyKeysDialog(chatEngine, roomId) { verifying = false }
 
     fun sync() {
+        if (syncPaused) {
+            busy = false
+            return
+        }
         busy = true
         error = null
         scope.launch {
@@ -440,8 +453,8 @@ private fun RoomConversationScreen(
         }
     }
     val displayedSyncedSeq = minOf(maxVisibleSeq, syncedSeq)
-    LaunchedEffect(chatEngine, roomId, displayedSyncedSeq, lifecycleOwner) {
-        if (displayedSyncedSeq <= 0L) return@LaunchedEffect
+    LaunchedEffect(chatEngine, roomId, displayedSyncedSeq, lifecycleOwner, syncPaused) {
+        if (syncPaused || displayedSyncedSeq <= 0L) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             var retryDelayMs = 2_000L
             while (isActive) {
@@ -456,7 +469,7 @@ private fun RoomConversationScreen(
     }
 
     fun loadOlder() {
-        if (loadingOlder || !hasMore) return
+        if (syncPaused || loadingOlder || !hasMore) return
         loadingOlder = true
         error = null
         scope.launch {
@@ -485,12 +498,12 @@ private fun RoomConversationScreen(
         onDispose { unsubscribe() }
     }
 
-    LaunchedEffect(roomId) {
+    LaunchedEffect(roomId, syncPaused) {
         val cached = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
         messages = cached.messages
         hasMore = cached.hasMore
         syncedSeq = cached.syncedSeq
-        sync()
+        if (!syncPaused) sync()
     }
 
     LaunchedEffect(roomId, messages, hasMore) {
@@ -526,13 +539,13 @@ private fun RoomConversationScreen(
                     IconButton(onClick = { verifying = true }) {
                         Icon(Icons.Rounded.VerifiedUser, contentDescription = stringResource(R.string.verify_keys_action))
                     }
-                    IconButton(onClick = { onStartCall(false) }) {
+                    IconButton(onClick = { onStartCall(false) }, enabled = !syncPaused) {
                         Icon(Icons.Rounded.Call, contentDescription = stringResource(R.string.call_start_voice))
                     }
-                    IconButton(onClick = { onStartCall(true) }) {
+                    IconButton(onClick = { onStartCall(true) }, enabled = !syncPaused) {
                         Icon(Icons.Rounded.Videocam, contentDescription = stringResource(R.string.call_start_video))
                     }
-                    IconButton(onClick = { sync() }, enabled = !busy) {
+                    IconButton(onClick = { sync() }, enabled = !busy && !syncPaused) {
                         Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.action_refresh))
                     }
                 },
@@ -690,7 +703,7 @@ private fun RoomConversationScreen(
                     )
                     TextButton(
                         onClick = { onRetryPendingAttachment(pendingAttachment) },
-                        enabled = !busy && !isSending,
+                        enabled = !busy && !isSending && !syncPaused,
                     ) {
                         Text(stringResource(R.string.keyring_try_again))
                     }
@@ -703,7 +716,7 @@ private fun RoomConversationScreen(
                 }
             }
 
-            val composerDisabled = busy || isSending
+            val composerDisabled = busy || isSending || syncPaused
             Row(
                 modifier = Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,

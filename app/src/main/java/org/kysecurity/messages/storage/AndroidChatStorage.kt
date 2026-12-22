@@ -200,14 +200,37 @@ class AndroidChatStorage(
         .joinToString("") { "%02x".format(it) }
 
     companion object {
-        fun wipe(context: Context, origin: String, userId: String) {
-            val hash = MessageDigest.getInstance("SHA-256")
-                .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
-            val root = File(context.applicationContext.filesDir, "chat")
+        fun accountHash(origin: String, userId: String): String = MessageDigest.getInstance("SHA-256")
+            .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+        fun keyAlias(origin: String, userId: String): String =
+            "org.kysecurity.messages.chat.v1.${accountHash(origin, userId)}"
+
+        internal fun wipeAt(
+            filesDir: File,
+            origin: String,
+            userId: String,
+            deleteKeyAlias: (String) -> Unit,
+        ) {
+            val hash = accountHash(origin, userId)
+            val root = File(filesDir, "chat")
             runCatching { File(root, hash).deleteRecursively() }
-            runCatching { File(root, "$hash.chat.sealed").delete() }
-            runCatching { KeystoreCipher("org.kysecurity.messages.chat.v1.$hash").deleteKey() }
+            listOf(
+                "$hash.chat.sealed",
+                "$hash.chat.sealed.new",
+                "$hash.chat.sealed.bak",
+            ).forEach { name ->
+                val f = File(root, name)
+                runCatching { if (f.exists()) f.delete() }
+            }
+            runCatching { deleteKeyAlias("org.kysecurity.messages.chat.v1.$hash") }
+        }
+
+        fun wipe(context: Context, origin: String, userId: String) {
+            wipeAt(context.applicationContext.filesDir, origin, userId) { alias ->
+                KeystoreCipher(alias).deleteKey()
+            }
         }
     }
 }

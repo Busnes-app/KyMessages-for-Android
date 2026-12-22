@@ -62,6 +62,13 @@ enum class SessionCheckStatus {
     TRANSIENT_ERROR,
 }
 
+enum class LogoutAttemptOutcome {
+    CONFIRMED,
+    EXPLICITLY_ENDED,
+    PLAIN_AUTH_REJECTED,
+    RETRY,
+}
+
 /**
  * Event emitted by [AuthApi] whenever an authenticated HTTP or WebSocket call (carrying a
  * non-empty Bearer token) receives a `401` or `403` response (excluding `403 reauthentication_required`).
@@ -101,6 +108,7 @@ class AuthApiException(
     val statusCode: Int,
     message: String,
     val errorCode: String? = null,
+    val isApiFormat: Boolean = true,
 ) : IOException(message)
 
 /**
@@ -402,31 +410,40 @@ class AuthApi(
         return extractSessionFromAuthResponse(validOrigin, pin, json, resp.setCookies)
     }
 
-    fun fetchMe(origin: String, sessionToken: String, pin: String? = null): AccountProfile {
+    fun fetchMe(
+        origin: String,
+        sessionToken: String,
+        pin: String? = null,
+        notifyRejection: Boolean = true,
+    ): AccountProfile {
         val validOrigin = requireOrigin(origin)
         val resp = request(
             method = "GET",
             url = "$validOrigin/api/auth/me",
             bearerToken = sessionToken,
             pin = pin,
+            notifyRejection = notifyRejection,
         )
         if (resp.code != 200) {
             throw AuthApiException(
-                resp.code,
-                extractError(resp.body, "Session check failed (${resp.code})"),
-                extractErrorCode(resp.body),
+                statusCode = resp.code,
+                message = extractError(resp.body, "Session check failed (${resp.code})"),
+                errorCode = extractErrorCode(resp.body),
+                isApiFormat = isOwnApiAuthError(resp.body),
             )
         }
         val json = parseObject(resp.body, "Invalid /api/auth/me response")
         if (!json.optBoolean("authenticated", false)) {
-            notifyAuthenticatedRejection(
-                origin = validOrigin,
-                bearerToken = sessionToken,
-                statusCode = 401,
-                errorCode = extractErrorCode(resp.body),
-                path = "/api/auth/me",
-            )
-            throw AuthApiException(401, "Session is not authenticated")
+            if (notifyRejection) {
+                notifyAuthenticatedRejection(
+                    origin = validOrigin,
+                    bearerToken = sessionToken,
+                    statusCode = 401,
+                    errorCode = extractErrorCode(resp.body),
+                    path = "/api/auth/me",
+                )
+            }
+            throw AuthApiException(401, "Session is not authenticated", extractErrorCode(resp.body))
         }
         val user = json.optJSONObject("user")
             ?: throw AuthApiException(resp.code, "Missing user profile in response")
@@ -444,6 +461,7 @@ class AuthApi(
         sessionToken: String,
         pin: String? = null,
         path: String = "/api/v1/suite/apps",
+        expectedUserId: String? = null,
     ): SessionCheckStatus {
         val validOrigin = requireOrigin(origin)
         val normalizedPath = if (path.startsWith("/")) path else "/$path"
@@ -456,8 +474,14 @@ class AuthApi(
                 notifyRejection = false,
             )
             when {
-                resp.code in 200..299 -> classifySuccessStatusBody(normalizedPath, resp.body)
-                resp.code == 401 || resp.code == 403 -> classifyErrorCode(extractErrorCode(resp.body))
+                resp.code in 200..299 -> classifySuccessStatusBody(normalizedPath, resp.body, expectedUserId)
+                resp.code == 401 || resp.code == 403 ->
+                    if (isOwnApiAuthError(resp.body)) {
+                        classifyErrorCode(extractErrorCode(resp.body))
+                    } else {
+                        // Captive portal / proxy HTML 401/403 is not our API's format: treat as outage.
+                        SessionCheckStatus.TRANSIENT_ERROR
+                    }
                 else -> SessionCheckStatus.TRANSIENT_ERROR
             }
         } catch (_: Exception) {
@@ -465,28 +489,41 @@ class AuthApi(
         }
     }
 
-    private fun classifySuccessStatusBody(path: String, body: String): SessionCheckStatus {
-        if (path == "/api/auth/me") {
-            val json = try {
-                JSONObject(body)
-            } catch (_: Exception) {
-                return SessionCheckStatus.TRANSIENT_ERROR
-            }
-            if (json.optBoolean("authenticated", false)) {
-                val userId = json.optJSONObject("user")?.optString("id", "").orEmpty().trim()
-                return if (userId.isNotEmpty()) SessionCheckStatus.VALID else SessionCheckStatus.TRANSIENT_ERROR
-            }
+    private fun classifySuccessStatusBody(
+        path: String,
+        body: String,
+        expectedUserId: String? = null,
+    ): SessionCheckStatus {
+        val json = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            return SessionCheckStatus.TRANSIENT_ERROR
+        }
+        if (json.has("authenticated") && !json.optBoolean("authenticated", true)) {
             return classifyErrorCode(extractErrorCode(body))
         }
-        return try {
-            val parsed = org.json.JSONTokener(body).nextValue()
-            if (parsed is JSONObject || parsed is org.json.JSONArray) {
-                SessionCheckStatus.VALID
-            } else {
-                SessionCheckStatus.TRANSIENT_ERROR
+        return when (path) {
+            "/api/auth/me" -> {
+                if (!json.optBoolean("authenticated", false)) {
+                    return classifyErrorCode(extractErrorCode(body))
+                }
+                val userId = json.optJSONObject("user")?.optString("id", "").orEmpty().trim()
+                if (userId.isEmpty()) {
+                    SessionCheckStatus.TRANSIENT_ERROR
+                } else if (!expectedUserId.isNullOrBlank() && userId != expectedUserId) {
+                    SessionCheckStatus.UNAUTHENTICATED
+                } else {
+                    SessionCheckStatus.VALID
+                }
             }
-        } catch (_: Exception) {
-            SessionCheckStatus.TRANSIENT_ERROR
+            "/api/v1/suite/apps" -> {
+                if (json.optJSONArray("apps") != null) {
+                    SessionCheckStatus.VALID
+                } else {
+                    SessionCheckStatus.TRANSIENT_ERROR
+                }
+            }
+            else -> SessionCheckStatus.TRANSIENT_ERROR
         }
     }
 
@@ -637,11 +674,11 @@ class AuthApi(
     }
 
     /**
-     * Requests server-side session termination (`POST /api/auth/logout`). Returns `true` once the
-     * server confirms (`2xx`) or reports the session is already ended (`401`/`403`), and `false`
-     * on `5xx`, redirects, or network failures so the caller can retry later.
+     * Requests server-side session termination (`POST /api/auth/logout`) and classifies the
+     * outcome for [PendingLogoutQueue] so captive-portal HTML 200s or transient plain 401/403
+     * outage answers are distinguished from confirmed termination.
      */
-    fun logout(origin: String, sessionToken: String, pin: String? = null): Boolean {
+    fun logoutAttempt(origin: String, sessionToken: String, pin: String? = null): LogoutAttemptOutcome {
         val validOrigin = requireOrigin(origin)
         return try {
             val resp = request(
@@ -652,11 +689,57 @@ class AuthApi(
                 pin = pin,
                 notifyRejection = false,
             )
-            resp.code in 200..299 || resp.code == 401 || resp.code == 403
+            when {
+                resp.code == 204 -> LogoutAttemptOutcome.CONFIRMED
+                resp.code in 200..299 -> {
+                    val trimmed = resp.body.trim()
+                    if (trimmed.isEmpty()) {
+                        LogoutAttemptOutcome.CONFIRMED
+                    } else {
+                        val parsed = runCatching { org.json.JSONTokener(trimmed).nextValue() }.getOrNull()
+                        when (parsed) {
+                            is JSONObject -> {
+                                if (parsed.has("authenticated") && !parsed.optBoolean("authenticated", true)) {
+                                    when (extractErrorCode(trimmed)) {
+                                        "session_revoked", "device_revoked", "session_expired", "device_expired" ->
+                                            LogoutAttemptOutcome.EXPLICITLY_ENDED
+                                        else -> LogoutAttemptOutcome.PLAIN_AUTH_REJECTED
+                                    }
+                                } else {
+                                    LogoutAttemptOutcome.CONFIRMED
+                                }
+                            }
+                            is org.json.JSONArray -> LogoutAttemptOutcome.CONFIRMED
+                            else -> LogoutAttemptOutcome.RETRY
+                        }
+                    }
+                }
+                resp.code == 401 || resp.code == 403 -> when (extractErrorCode(resp.body)) {
+                    "session_revoked", "device_revoked", "session_expired", "device_expired" ->
+                        LogoutAttemptOutcome.EXPLICITLY_ENDED
+                    else -> LogoutAttemptOutcome.PLAIN_AUTH_REJECTED
+                }
+                else -> LogoutAttemptOutcome.RETRY
+            }
         } catch (_: Exception) {
-            false
+            LogoutAttemptOutcome.RETRY
         }
     }
+
+    /**
+     * Requests server-side session termination (`POST /api/auth/logout`). Returns `true` once the
+     * server confirms (`2xx` valid JSON/204) or returns an explicit terminal auth code, and `false`
+     * on `5xx`, redirects, HTML `200`, plain `401`/`403`, or network failures.
+     */
+    fun logout(origin: String, sessionToken: String, pin: String? = null): Boolean =
+        when (logoutAttempt(origin, sessionToken, pin)) {
+            LogoutAttemptOutcome.CONFIRMED,
+            LogoutAttemptOutcome.EXPLICITLY_ENDED,
+            -> true
+            LogoutAttemptOutcome.PLAIN_AUTH_REJECTED,
+            LogoutAttemptOutcome.RETRY,
+            -> false
+        }
 
     /**
      * Executes an authenticated JSON request over the single audited [tls] boundary.
@@ -913,7 +996,17 @@ class AuthApi(
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val bytes = stream?.use { readBoundedBytes(it, maxResponseBytes) } ?: ByteArray(0)
+            // For 401/403 responses, read error bodies fault-tolerantly so an oversized or broken
+            // HTML error page cannot throw before the auth rejection callback pauses the session.
+            val bytes = if (code == 401 || code == 403) {
+                try {
+                    stream?.use { readBoundedBytes(it, maxResponseBytes) } ?: ByteArray(0)
+                } catch (_: IOException) {
+                    ByteArray(0)
+                }
+            } else {
+                stream?.use { readBoundedBytes(it, maxResponseBytes) } ?: ByteArray(0)
+            }
             val cookies = conn.headerFields
                 .filterKeys { it.equals("Set-Cookie", ignoreCase = true) }
                 .values
@@ -924,18 +1017,35 @@ class AuthApi(
             conn.disconnect()
         }
         if (notifyRejection && !bearerToken.isNullOrEmpty() && (response.code == 401 || response.code == 403)) {
-            val (reqHost, reqPort) = PairPayload.hostPort(parsedUri) ?: ("" to -1)
-            val reqOrigin = parsedUri.scheme?.lowercase().orEmpty() + "://" + reqHost + if (reqPort != -1) ":$reqPort" else ""
-            val errCode = extractErrorCode(String(response.body, StandardCharsets.UTF_8))
-            notifyAuthenticatedRejection(
-                origin = reqOrigin,
-                bearerToken = bearerToken,
-                statusCode = response.code,
-                errorCode = errCode,
-                path = parsedUri.rawPath.orEmpty(),
-            )
+            val bodyStr = String(response.body, StandardCharsets.UTF_8)
+            // Only a 401/403 in our own API's JSON error format pauses the session; captive-portal
+            // or proxy HTML/plain-text error pages are treated as an outage and retried.
+            if (isOwnApiAuthError(bodyStr)) {
+                val (reqHost, reqPort) = PairPayload.hostPort(parsedUri) ?: ("" to -1)
+                val reqOrigin = parsedUri.scheme?.lowercase().orEmpty() + "://" + reqHost + if (reqPort != -1) ":$reqPort" else ""
+                val errCode = extractErrorCode(bodyStr)
+                notifyAuthenticatedRejection(
+                    origin = reqOrigin,
+                    bearerToken = bearerToken,
+                    statusCode = response.code,
+                    errorCode = errCode,
+                    path = parsedUri.rawPath.orEmpty(),
+                )
+            }
         }
         return response
+    }
+
+    internal fun isOwnApiAuthError(body: String): Boolean {
+        val json = try {
+            JSONObject(body)
+        } catch (_: JSONException) {
+            return false
+        }
+        val hasErrorString = json.opt("error") is String && json.optString("error").isNotBlank()
+        val hasCodeString = json.opt("code") is String && json.optString("code").isNotBlank()
+        val explicitUnauth = json.has("authenticated") && !json.optBoolean("authenticated", true)
+        return hasErrorString || hasCodeString || explicitUnauth
     }
 
     private fun parseObject(body: String, fallbackError: String): JSONObject = try {

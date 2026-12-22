@@ -81,6 +81,9 @@ fun AppShell(
     onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     keyringLockedBanner: String? = null,
+    syncPaused: Boolean = false,
+    onRetrySyncConnection: () -> Unit = {},
+    onReauthenticatePaused: () -> Unit = {},
     deviceReregisteredBanner: String? = null,
     onDismissDeviceReregisteredBanner: () -> Unit = {},
 ) {
@@ -99,6 +102,12 @@ fun AppShell(
                         VerticalDivider(color = MaterialTheme.colorScheme.outline)
                     }
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        if (syncPaused) {
+                            SyncPausedBanner(
+                                onRetry = onRetrySyncConnection,
+                                onSignInAgain = onReauthenticatePaused,
+                            )
+                        }
                         if (!keyringLockedBanner.isNullOrBlank()) {
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -145,6 +154,7 @@ fun AppShell(
                                 onClearPendingAttachment = onClearPendingAttachment,
                                 onDownloadAttachment = onDownloadAttachment,
                                 onStartCall = onStartCall,
+                                syncPaused = syncPaused,
                             )
                         }
                         AccountFooter(
@@ -192,6 +202,12 @@ fun AppShell(
                 },
             ) { innerPadding ->
                 Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    if (syncPaused) {
+                        SyncPausedBanner(
+                            onRetry = onRetrySyncConnection,
+                            onSignInAgain = onReauthenticatePaused,
+                        )
+                    }
                     if (!keyringLockedBanner.isNullOrBlank()) {
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -238,9 +254,40 @@ fun AppShell(
                             onClearPendingAttachment = onClearPendingAttachment,
                             onDownloadAttachment = onDownloadAttachment,
                             onStartCall = onStartCall,
+                            syncPaused = syncPaused,
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncPausedBanner(
+    onRetry: () -> Unit,
+    onSignInAgain: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.session_paused_banner),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onRetry) {
+                Text(stringResource(R.string.keyring_try_again))
+            }
+            TextButton(onClick = onSignInAgain) {
+                Text(stringResource(R.string.session_paused_sign_in_again))
             }
         }
     }
@@ -328,6 +375,7 @@ private fun DestinationContent(
     onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (roomId: String, video: Boolean) -> Unit,
+    syncPaused: Boolean = false,
 ) {
     when (destination) {
         TopDestination.CHATS -> ChatsTabContent(
@@ -344,6 +392,7 @@ private fun DestinationContent(
             onClearPendingAttachment = onClearPendingAttachment,
             onDownloadAttachment = onDownloadAttachment,
             onStartCall = onStartCall,
+            syncPaused = syncPaused,
         )
         TopDestination.SEARCH -> OnDeviceSearchScreen(
             chatEngine = chatSession,

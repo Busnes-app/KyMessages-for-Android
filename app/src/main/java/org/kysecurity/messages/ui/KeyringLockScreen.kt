@@ -55,6 +55,8 @@ fun KeyringLockScreen(
     keyringState: KeyringUiState,
     hasCachedSubkey: Boolean,
     hasUnsentDrafts: Boolean = false,
+    onRetryPausedConnection: () -> Unit = {},
+    onReauthenticatePaused: () -> Unit = {},
     onUnlockWithDeviceLock: () -> Unit,
     onReauthenticate: (fresh: Boolean) -> Unit,
     onPickBrowser: (AllowedBrowser) -> Unit,
@@ -106,7 +108,40 @@ fun KeyringLockScreen(
                         )
                     }
 
-                    if (gate == SessionShellGate.KEYRING_UNLOCKING) {
+                    if (gate == SessionShellGate.SESSION_PAUSED) {
+                        Text(
+                            text = stringResource(R.string.session_paused_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.session_paused_banner),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onReauthenticatePaused,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.session_paused_sign_in_again))
+                        }
+                        OutlinedButton(
+                            onClick = onRetryPausedConnection,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.keyring_try_again))
+                        }
+                        if (hasUnsentDrafts) {
+                            Text(
+                                text = stringResource(R.string.keyring_unsent_drafts_account_switch_warning),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    } else if (gate == SessionShellGate.KEYRING_UNLOCKING) {
                         Text(
                             text = stringResource(R.string.keyring_unlocking_title),
                             style = MaterialTheme.typography.titleLarge,

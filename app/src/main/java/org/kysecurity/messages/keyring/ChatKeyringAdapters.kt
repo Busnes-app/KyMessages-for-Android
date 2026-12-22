@@ -50,7 +50,7 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
     }
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile =
-        api().fetchMe(origin, token, pin).toKeyringProfile()
+        mapped { api().fetchMe(origin, token, pin, notifyRejection = false).toKeyringProfile() }
 
     override suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding? =
         mapped { api().claimKeyringBinding(origin, token, pin) }
