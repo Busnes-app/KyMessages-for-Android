@@ -121,6 +121,8 @@ class RingController(
     private val lock = Any()
     /** Serializes missed-call notification posting against session teardown (`onEpochBump`). */
     private val notifFence = Any()
+    /** Makes counting and storing one step, so concurrent pushes can't pass [MAX_WAKES_PER_WINDOW]. */
+    private val wakeIntakeLock = Any()
     private val taskGenSeq = AtomicLong(0L)
     private val activeTaskGens = ConcurrentHashMap.newKeySet<Long>()
 
@@ -142,7 +144,7 @@ class RingController(
     /** Monotonic counter incremented whenever a new [PendingAnswer] is queued for `MainActivity`. */
     val pendingAnswerSeq: StateFlow<Long> = _pendingAnswerSeq.asStateFlow()
     private val _endedRingEvents = MutableSharedFlow<String>(extraBufferCapacity = 32)
-    /** Emits a `ringId` (or `""` on epoch bump/wipe) whenever a ring ends, is declined, or is invalidated. */
+    /** Emits a `ringId` (or `""` on epoch bump/wipe, covering every ring of that session) whenever a ring ends, is declined, or is invalidated. */
     val endedRingEvents: SharedFlow<String> = _endedRingEvents.asSharedFlow()
     private var retryTimerJob: Job? = null
 
@@ -197,9 +199,12 @@ class RingController(
     }
 
     /** Entry point for FCM (`KyFirebaseMessagingService`) and UnifiedPush (`KyMessagesUnifiedPushService`). */
-    fun onWakeReceived(rawWakeId: String) {
+    fun onWakeReceived(rawWakeId: String): Unit = synchronized(wakeIntakeLock) {
         val wakeHash = RingProtocol.sha256Hex(rawWakeId)
         val now = nowMs()
+        // Every wake taken in the last window counts, whatever became of it. The upper bound skips
+        // rows from before the clock was set back. Refused before anything is sealed or stored.
+        if (store.countWakesWithWindowEnd(now, now + WAKE_WINDOW_MS) >= MAX_WAKES_PER_WINDOW) return
         val sealed = try {
             sealer.seal(rawWakeId, wakeHash)
         } catch (_: Exception) {
@@ -657,6 +662,7 @@ class RingController(
         val started = platform.startRinging(record, handle)
         if (!started) {
             synchronized(lock) { removeActiveLocked(live.ringId) }
+            _endedRingEvents.tryEmit(live.ringId)
             store.releaseReservedSlot(live.ringId, ownerId, taskGen)
             scheduleWakeRetryOrIgnore(row, taskGen)
             return
@@ -930,6 +936,8 @@ class RingController(
         const val LEASE_MS = 15_000L
         const val LEASE_RENEW_MS = 10_000L
         const val WAKE_WINDOW_MS = 60_000L
+        /** A ring uses two wakes (start and end), so this is 16 calls a minute. */
+        const val MAX_WAKES_PER_WINDOW = 32
         const val DECLINE_WINDOW_MS = 60_000L
         const val MAX_WAKE_ATTEMPTS = 3
     }

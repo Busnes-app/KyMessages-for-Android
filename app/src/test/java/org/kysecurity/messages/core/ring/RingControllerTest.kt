@@ -51,6 +51,70 @@ class RingControllerTest {
     }
 
     @Test
+    fun `oversized push content is refused before parsing`() {
+        val padding = RingProtocol.MAX_WAKE_PAYLOAD_BYTES - """{"w":"$validWake1"}""".length
+        val largest = """{"w":"$validWake1"${" ".repeat(padding)}}""".toByteArray()
+        assertEquals(RingProtocol.MAX_WAKE_PAYLOAD_BYTES, largest.size)
+        assertEquals(validWake1, RingProtocol.parseWakePayload("""{"w":"$validWake1"}""".toByteArray()))
+        assertEquals(validWake1, RingProtocol.parseWakePayload(largest))
+        // Still valid JSON around a valid wake, so only the size can refuse it.
+        assertNull(RingProtocol.parseWakePayload("""{"w":"$validWake1"${" ".repeat(padding + 1)}}""".toByteArray()))
+    }
+
+    @Test
+    fun `burst of unique wakes is capped per window before anything is sealed or stored`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val claims = AtomicInteger(0)
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult {
+                claims.incrementAndGet()
+                return RingClaimResult.NotFound
+            }
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+        fun process(owner: String) = RingController(
+            store = store,
+            sealer = sealer,
+            platform = FakePlatformPort(),
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+            ownerId = owner,
+        )
+        fun wake(n: Int) = n.toString().padStart(43, 'W')
+        fun stored(n: Int) = store.snapshotWake(RingProtocol.sha256Hex(wake(n)))
+        val max = RingController.MAX_WAKES_PER_WINDOW
+
+        val first = process("proc-1")
+        repeat(max * 3) { first.onWakeReceived(wake(it)) }
+        assertNotNull(stored(max - 1))
+        assertNull(stored(max), "a wake over the cap must not be stored")
+        advanceTimeBy(100L)
+        assertEquals(max, claims.get(), "a wake over the cap must not reach the server")
+
+        // Finished wakes and a restarted process don't reopen the window.
+        val second = process("proc-2")
+        second.onWakeReceived(wake(max))
+        assertNull(stored(max))
+
+        // The next window does.
+        clock.addAndGet(RingController.WAKE_WINDOW_MS)
+        second.onWakeReceived(wake(max))
+        assertNotNull(stored(max))
+
+        // A clock set back must not leave the old rows blocking calls.
+        clock.set(1_000L)
+        second.onWakeReceived(wake(max + 1))
+        assertNotNull(stored(max + 1))
+    }
+
+    @Test
     fun `registration cache refreshes on session change and after 24h eviction window`() {
         val t0 = 1_700_000_000_000L
         val cache = NativePushRegistrationCache(

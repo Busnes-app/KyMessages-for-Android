@@ -1,7 +1,10 @@
 package org.kysecurity.messages.ring
 
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -26,14 +29,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.flow.MutableStateFlow
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.KyMessagesApp
 import org.kysecurity.messages.MainActivity
 import org.kysecurity.messages.R
-import org.kysecurity.messages.core.ring.ActiveRingRecord
+import org.kysecurity.messages.core.ring.RingScreen
 
 /**
  * Full-screen & Answer UI for incoming calls (`2026-12-11-android-call-ringing-design.md` §5.2, §5.5).
@@ -44,13 +49,23 @@ import org.kysecurity.messages.core.ring.ActiveRingRecord
  * - While `KeyguardManager.isKeyguardLocked()` is true, renders a strictly content-free state:
  *   "Incoming call", Answer, and Decline — NEVER caller name, room, or guest notice.
  * - Caller, room, and guest warning appear ONLY after `requestDismissKeyguard` succeeds or once
- *   the keyguard is unlocked.
+ *   the keyguard is unlocked. The keyguard is re-read on every new intent, start, resume, focus
+ *   change and unlock, and the caller is hidden again when the screen goes off or stops.
+ * - Closes by itself as soon as its ring is over ([RingScreen.awaitRingEnd]).
  */
 class RingActivity : ComponentActivity() {
 
-    private val currentHandle = MutableStateFlow<String?>(null)
-    private val keyguardUnlocked = MutableStateFlow(false)
-    private val activeRecord = MutableStateFlow<ActiveRingRecord?>(null)
+    private val screen = RingScreen(
+        activeRing = { (application as? KyMessagesApp)?.ringController?.activeRingForHandle(it) },
+        isKeyguardLocked = { getSystemService(KeyguardManager::class.java)?.isKeyguardLocked },
+    )
+
+    /** The phone can lock or unlock behind this screen without a lifecycle or focus change. */
+    private val lockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) screen.hideCaller() else screen.refreshKeyguard()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (!BuildConfig.ALLOW_SCREENSHOTS) {
@@ -61,11 +76,9 @@ class RingActivity : ComponentActivity() {
         setTurnScreenOn(true)
         super.onCreate(savedInstanceState)
 
-        updateFromIntent(intent)
         val app = application as? KyMessagesApp
         val initialSnap = app?.sessionOwner?.snapshot?.value
-        if (app == null || activeRecord.value == null || initialSnap == null || !initialSnap.isActive) {
-            activeRecord.value = null
+        if (app == null || initialSnap == null || !initialSnap.isActive || !showRing(intent)) {
             finish()
             return
         }
@@ -73,22 +86,25 @@ class RingActivity : ComponentActivity() {
         lifecycleScope.launch {
             app.sessionOwner.snapshot.collect { snap ->
                 if (!snap.isActive || snap.accessEpoch != startedEpoch) {
-                    activeRecord.value = null
+                    screen.show(null)
                     finish()
                 }
             }
         }
-
-        val km = getSystemService(KeyguardManager::class.java)
-        keyguardUnlocked.value = km?.isKeyguardLocked != true
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                screen.awaitRingEnd(app.ringController.endedRingEvents)
+                finish()
+            }
+        }
 
         if (intent.getBooleanExtra(RingNotificationManager.EXTRA_AUTO_ANSWER, false)) {
             beginAnswerFlow()
         }
 
         setContent {
-            val unlocked by keyguardUnlocked.collectAsState()
-            val record by activeRecord.collectAsState()
+            val unlocked by screen.showCaller.collectAsState()
+            val record by screen.record.collectAsState()
             if (record == null) {
                 finish()
                 return@setContent
@@ -159,41 +175,49 @@ class RingActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        updateFromIntent(intent)
-        if (activeRecord.value == null) {
+        if (!showRing(intent)) {
             finish()
         } else if (intent.getBooleanExtra(RingNotificationManager.EXTRA_AUTO_ANSWER, false)) {
             beginAnswerFlow()
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_USER_PRESENT) }
+        ContextCompat.registerReceiver(this, lockReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        screen.refreshKeyguard()
+    }
+
     override fun onResume() {
         super.onResume()
-        val km = getSystemService(KeyguardManager::class.java)
-        keyguardUnlocked.value = km?.isKeyguardLocked != true
-        val handle = currentHandle.value
-        val app = application as? KyMessagesApp
-        if (handle == null || app?.ringController?.activeRingForHandle(handle) == null) {
-            finish()
-        }
+        screen.refreshKeyguard()
+        if (!screen.recheck()) finish()
     }
 
-    private fun updateFromIntent(incoming: Intent?) {
-        val handle = incoming?.getStringExtra(RingNotificationManager.EXTRA_RING_HANDLE)
-        currentHandle.value = handle
-        val app = application as? KyMessagesApp
-        activeRecord.value = handle?.let { app?.ringController?.activeRingForHandle(it) }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        screen.refreshKeyguard()
     }
+
+    override fun onStop() {
+        unregisterReceiver(lockReceiver)
+        screen.hideCaller()
+        super.onStop()
+    }
+
+    private fun showRing(incoming: Intent?): Boolean =
+        screen.show(incoming?.getStringExtra(RingNotificationManager.EXTRA_RING_HANDLE))
 
     private fun declineCurrentRing() {
-        val handle = currentHandle.value ?: return finish()
+        val handle = screen.handle ?: return finish()
         val app = application as? KyMessagesApp
         app?.ringController?.onDeclineByHandle(handle)
         finish()
     }
 
     private fun beginAnswerFlow() {
-        val handle = currentHandle.value ?: return finish()
+        val handle = screen.handle ?: return finish()
         val app = application as? KyMessagesApp ?: return finish()
         val record = app.ringController.activeRingForHandle(handle) ?: return finish()
 
@@ -203,33 +227,24 @@ class RingActivity : ComponentActivity() {
                 this,
                 object : KeyguardManager.KeyguardDismissCallback() {
                     override fun onDismissSucceeded() {
-                        keyguardUnlocked.value = true
+                        screen.refreshKeyguard()
                         if (app.ringController.onAnswerByHandle(handle) != null) {
                             handOffToMainActivity()
-                        } else {
+                        } else if (!screen.recheck()) {
                             finish()
                         }
                     }
 
-                    override fun onDismissCancelled() {
-                        // Spec §5.4: cancelled unlock keeps ringing and rotates the handle.
-                        val newHandle = app.ringController.onUnlockCancelled(record.ringId)
-                        if (newHandle != null) {
-                            currentHandle.value = newHandle
-                            activeRecord.value = app.ringController.activeRingForHandle(newHandle)
-                        } else {
-                            finish()
-                        }
-                    }
+                    override fun onDismissCancelled() = onNotUnlocked()
 
-                    override fun onDismissError() {
+                    override fun onDismissError() = onNotUnlocked()
+
+                    /** Spec §5.4: cancelled unlock keeps ringing and rotates the handle. */
+                    private fun onNotUnlocked() {
                         val newHandle = app.ringController.onUnlockCancelled(record.ringId)
-                        if (newHandle != null) {
-                            currentHandle.value = newHandle
-                            activeRecord.value = app.ringController.activeRingForHandle(newHandle)
-                        } else {
-                            finish()
-                        }
+                        if (newHandle != null) screen.onHandleRotated(record.ringId, newHandle)
+                        // A second ring may have replaced this one while the unlock prompt was up.
+                        if (!screen.recheck()) finish()
                     }
                 },
             )

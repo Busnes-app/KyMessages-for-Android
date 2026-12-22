@@ -221,6 +221,13 @@ class SqliteRingStore(context: Context) : RingStore {
         }
     }
 
+    override fun countWakesWithWindowEnd(afterMs: Long, untilMs: Long): Int = synchronized(dbLock) {
+        helper.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM ring_wakes WHERE window_end > ? AND window_end <= ?",
+            arrayOf(afterMs.toString(), untilMs.toString()),
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+    }
+
     override fun renewWakeLease(wakeHash: String, owner: String, taskGen: Long, newLeaseUntilMs: Long): Boolean =
         synchronized(dbLock) {
             val cv = ContentValues().apply { put("lease_until", newLeaseUntilMs) }
