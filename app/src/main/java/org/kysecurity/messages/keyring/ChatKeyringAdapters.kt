@@ -120,6 +120,8 @@ fun StoredAccount.toHostedSession() = HostedSession(
     keyringState = keyringState,
     reauthRequired = reauthRequired,
     pendingRevocationEndpoint = pendingRevocationEndpoint,
+    sessionId = sessionId,
+    storageNamespace = storageNamespace,
 )
 
 fun HostedSession.toStoredAccount() = StoredAccount(
@@ -142,6 +144,8 @@ fun HostedSession.toStoredAccount() = StoredAccount(
     keyringState = keyringState,
     reauthRequired = reauthRequired,
     pendingRevocationEndpoint = pendingRevocationEndpoint,
+    sessionId = sessionId,
+    storageNamespace = storageNamespace,
 )
 
 /** A [CryptoStorage] whose every access goes through [fence], so nothing lands after a wipe. */

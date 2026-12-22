@@ -22,15 +22,18 @@ class AndroidChatStorage(
     context: Context,
     origin: String,
     userId: String,
+    storageNamespace: String = "",
 ) : ChatStorage {
     private val rootDir = File(context.applicationContext.filesDir, "chat").apply { mkdirs() }
-    private val accountHash = sha256Hex("$origin\n$userId")
-    private val accountDir = File(rootDir, accountHash).apply { mkdirs() }
+    private val accountHash = accountHash(origin, userId)
+    private val dirName = dirName(origin, userId, storageNamespace)
+    private val accountDir = File(rootDir, dirName).apply { mkdirs() }
     private val metaFile = File(accountDir, "meta.sealed")
-    private val legacyFile = File(rootDir, "$accountHash.chat.sealed")
-    private val cipher = KeystoreCipher("org.kysecurity.messages.chat.v1.$accountHash")
-    private val legacyAad = "org.kysecurity.messages/chat-cache/v1/$accountHash".toByteArray(StandardCharsets.UTF_8)
-    private val metaAad = "org.kysecurity.messages/chat-meta/v2/$accountHash".toByteArray(StandardCharsets.UTF_8)
+    private val legacyFile = File(rootDir, "$dirName.chat.sealed")
+    private val cipher = KeystoreCipher(keyAlias(origin, userId, storageNamespace))
+    private val aadScope = if (storageNamespace.isBlank()) accountHash else "$storageNamespace/$accountHash"
+    private val legacyAad = "org.kysecurity.messages/chat-cache/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
+    private val metaAad = "org.kysecurity.messages/chat-meta/v2/$aadScope".toByteArray(StandardCharsets.UTF_8)
 
     private var lastMetaDigest: String? = null
     private val lastRoomDigestById = HashMap<String, String>()
@@ -152,7 +155,7 @@ class AndroidChatStorage(
     private fun roomFile(roomId: String): File = File(accountDir, "room_${sha256Hex(roomId)}.sealed")
 
     private fun roomAad(roomId: String): ByteArray =
-        "org.kysecurity.messages/chat-room/v2/$accountHash/$roomId".toByteArray(StandardCharsets.UTF_8)
+        "org.kysecurity.messages/chat-room/v2/$aadScope/$roomId".toByteArray(StandardCharsets.UTF_8)
 
     private fun readSealed(file: File, aad: ByteArray): String? {
         val sealed = try {
@@ -204,8 +207,67 @@ class AndroidChatStorage(
             .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
-        fun keyAlias(origin: String, userId: String): String =
-            "org.kysecurity.messages.chat.v1.${accountHash(origin, userId)}"
+        fun dirName(origin: String, userId: String, storageNamespace: String = ""): String {
+            val ns = storageNamespace.trim()
+            val hash = accountHash(origin, userId)
+            return if (ns.isEmpty()) hash else "${ns}_$hash"
+        }
+
+        fun keyAlias(origin: String, userId: String, storageNamespace: String = ""): String {
+            val ns = storageNamespace.trim()
+            val hash = accountHash(origin, userId)
+            return if (ns.isEmpty()) {
+                "org.kysecurity.messages.chat.v1.$hash"
+            } else {
+                "org.kysecurity.messages.chat.$ns.v1.$hash"
+            }
+        }
+
+        fun hasStoredData(
+            filesDir: File,
+            origin: String,
+            userId: String,
+            storageNamespace: String = "",
+        ): Boolean {
+            val name = dirName(origin, userId, storageNamespace)
+            val root = File(filesDir, "chat")
+            return File(File(root, name), "meta.sealed").exists() ||
+                File(root, "$name.chat.sealed").exists()
+        }
+
+        internal fun wipeVerifiedAt(
+            filesDir: File,
+            origin: String,
+            userId: String,
+            storageNamespace: String = "",
+            deleteKeyAlias: (String) -> Unit,
+            hasKeyAlias: (String) -> Boolean,
+        ): Boolean {
+            val name = dirName(origin, userId, storageNamespace)
+            val root = File(filesDir, "chat")
+            val accountDir = File(root, name)
+            var ok = true
+            if (accountDir.exists()) {
+                val deleted = runCatching { accountDir.deleteRecursively() }.getOrDefault(false)
+                if (!deleted || accountDir.exists()) ok = false
+            }
+            val legacyFiles = listOf(
+                "$name.chat.sealed",
+                "$name.chat.sealed.new",
+                "$name.chat.sealed.bak",
+            ).map { File(root, it) }
+            for (f in legacyFiles) {
+                if (f.exists()) {
+                    val deleted = runCatching { f.delete() }.getOrDefault(false)
+                    if (!deleted || f.exists()) ok = false
+                }
+            }
+            val alias = keyAlias(origin, userId, storageNamespace)
+            val aliasDeleted = runCatching { deleteKeyAlias(alias) }.isSuccess
+            val aliasStillPresent = runCatching { hasKeyAlias(alias) }.getOrDefault(true)
+            if (!aliasDeleted || aliasStillPresent) ok = false
+            return ok
+        }
 
         internal fun wipeAt(
             filesDir: File,
@@ -213,24 +275,32 @@ class AndroidChatStorage(
             userId: String,
             deleteKeyAlias: (String) -> Unit,
         ) {
-            val hash = accountHash(origin, userId)
-            val root = File(filesDir, "chat")
-            runCatching { File(root, hash).deleteRecursively() }
-            listOf(
-                "$hash.chat.sealed",
-                "$hash.chat.sealed.new",
-                "$hash.chat.sealed.bak",
-            ).forEach { name ->
-                val f = File(root, name)
-                runCatching { if (f.exists()) f.delete() }
-            }
-            runCatching { deleteKeyAlias("org.kysecurity.messages.chat.v1.$hash") }
+            wipeVerifiedAt(
+                filesDir = filesDir,
+                origin = origin,
+                userId = userId,
+                storageNamespace = "",
+                deleteKeyAlias = deleteKeyAlias,
+                hasKeyAlias = { false },
+            )
         }
 
-        fun wipe(context: Context, origin: String, userId: String) {
-            wipeAt(context.applicationContext.filesDir, origin, userId) { alias ->
-                KeystoreCipher(alias).deleteKey()
-            }
+        fun wipeVerified(
+            context: Context,
+            origin: String,
+            userId: String,
+            storageNamespace: String = "",
+        ): Boolean = wipeVerifiedAt(
+            filesDir = context.applicationContext.filesDir,
+            origin = origin,
+            userId = userId,
+            storageNamespace = storageNamespace,
+            deleteKeyAlias = { alias -> KeystoreCipher(alias).deleteKey() },
+            hasKeyAlias = { alias -> KeystoreCipher(alias).hasKey() },
+        )
+
+        fun wipe(context: Context, origin: String, userId: String, storageNamespace: String = "") {
+            wipeVerified(context, origin, userId, storageNamespace)
         }
     }
 }

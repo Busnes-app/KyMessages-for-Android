@@ -1,13 +1,20 @@
 package org.kysecurity.messages.storage
 
 import android.content.Context
+import androidx.core.util.AtomicFile
 import org.json.JSONObject
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.ui.ThemeMode
 import org.kysecurity.messages.ui.ThemeSelection
 import org.kysecurity.messages.ui.Themes
 import java.io.File
+import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.util.UUID
 
 enum class AuthMode { SESSION, PAIRED_DEVICE, DEMO }
 
@@ -29,31 +36,69 @@ data class StoredAccount(
     val keyringSubject: String = "",
     val keyringClientId: String = "",
     val keyringState: String = "",
-    /** Set once the server's settings showed it is not a keyring server; until then no engine opens. */
+    /** Set once the server's settings confirmed ordinary mode; persisted so offline restart keeps cached chats open. */
     val keyringClassified: Boolean = false,
-    /** Set when the session paused on an unexpected auth answer; keeps keys and local stores intact. */
+    /** Set when the session paused on a definite auth answer; keeps keys and local stores sealed on disk. */
     val reauthRequired: Boolean = false,
-    /** First endpoint that returned an explicit revocation code while awaiting second-endpoint confirmation. */
+    /** First HTTP endpoint that returned an explicit revocation code while awaiting second-endpoint confirmation. */
     val pendingRevocationEndpoint: String? = null,
+    /** Persisted UUID identifying this exact sign-in session across restarts and in the wipe journal. */
+    val sessionId: String = "",
+    /** Local store namespace (`""` for legacy/ordinary installs; `"hosted"` for newly signed-in hosted accounts). */
+    val storageNamespace: String = "",
 )
 
-/** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
-class SessionStore(context: Context) {
-    private val file = File(context.filesDir, "kymessages_session.sealed")
-    private val cipher = KeystoreCipher(KEY_ALIAS)
+/** Typed load result distinguishing absence from an unreadable/corrupt session file. */
+sealed interface SessionLoadResult {
+    data object Empty : SessionLoadResult
+    data class Loaded(val account: StoredAccount, val migrated: Boolean) : SessionLoadResult
+    data class Unreadable(val file: File, val cause: Throwable) : SessionLoadResult
+}
 
+/** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
+class SessionStore(
+    private val file: File,
+    private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
+    private val openBytes: (ByteArray, ByteArray) -> ByteArray,
+    private val mintSessionId: () -> String = { UUID.randomUUID().toString() },
+) {
+    constructor(context: Context) : this(
+        file = File(context.filesDir, FILENAME),
+        cipher = KeystoreCipher(KEY_ALIAS),
+    )
+
+    private constructor(file: File, cipher: KeystoreCipher) : this(
+        file = file,
+        sealBytes = { plaintext, aad -> cipher.seal(plaintext, aad) },
+        openBytes = { sealed, aad -> cipher.open(sealed, aad) },
+    )
+
+    /**
+     * Loads the persisted session without swallowing errors.
+     *
+     * - Absent file → [SessionLoadResult.Empty].
+     * - Corrupt or undecryptable file → [SessionLoadResult.Unreadable] (never treated as signed out
+     *   and never deletes local stores).
+     * - Legacy session missing [StoredAccount.sessionId] or [StoredAccount.keyringClassified] →
+     *   mints a fresh `sessionId`, derives confirmed mode via [deriveLegacyOrdinaryConfirmed], keeps
+     *   its existing [StoredAccount.storageNamespace] (`""`), and persists before returning; if
+     *   saving fails, nothing is deleted.
+     */
     @Synchronized
-    fun load(): StoredAccount? {
-        if (!file.exists()) return null
-        return try {
-            val raw = cipher.open(file.readBytes(), AAD)
+    fun loadResult(
+        deriveLegacyOrdinaryConfirmed: (StoredAccount) -> Boolean = { true },
+    ): SessionLoadResult {
+        if (!file.exists()) return SessionLoadResult.Empty
+        val parsed = try {
+            val sealed = AtomicFile(file).readFully()
+            val raw = openBytes(sealed, AAD)
             val json = try {
                 JSONObject(String(raw, StandardCharsets.UTF_8))
             } finally {
                 raw.fill(0)
             }
             val mode = AuthMode.valueOf(json.getString("authMode"))
-            if (mode == AuthMode.DEMO) return null
+            if (mode == AuthMode.DEMO) return SessionLoadResult.Empty
             StoredAccount(
                 origin = json.getString("origin"),
                 pin = json.optString("pin", "").ifBlank { null },
@@ -75,57 +120,158 @@ class SessionStore(context: Context) {
                 keyringClassified = json.optBoolean("keyringClassified", false),
                 reauthRequired = json.optBoolean("reauthRequired", false),
                 pendingRevocationEndpoint = json.optString("pendingRevocationEndpoint", "").ifBlank { null },
+                sessionId = json.optString("sessionId", "").trim(),
+                storageNamespace = json.optString("storageNamespace", "").trim(),
             )
-        } catch (_: Exception) {
-            null
+        } catch (t: Throwable) {
+            return SessionLoadResult.Unreadable(file, t)
         }
+
+        val needsSessionId = parsed.sessionId.isBlank()
+        val needsModeBackfill = !parsed.hostedKeyring && !parsed.keyringClassified && deriveLegacyOrdinaryConfirmed(parsed)
+        if (!needsSessionId && !needsModeBackfill) {
+            return SessionLoadResult.Loaded(parsed, migrated = false)
+        }
+        val migrated = parsed.copy(
+            sessionId = if (needsSessionId) mintSessionId() else parsed.sessionId,
+            keyringClassified = if (needsModeBackfill) true else parsed.keyringClassified,
+        )
+        // Persist the minted sessionId and derived mode before anything uses it; if saving fails,
+        // nothing is deleted and the migrated account is still returned so offline updates work.
+        saveChecked(migrated)
+        return SessionLoadResult.Loaded(migrated, migrated = true)
     }
 
+    /** Convenience accessor returning the loaded account or `null` when empty/unreadable. */
     @Synchronized
-    fun save(account: StoredAccount) {
+    fun load(): StoredAccount? = (loadResult() as? SessionLoadResult.Loaded)?.account
+
+    /**
+     * Persists [account] atomically (`AtomicFile` + `fd.sync()` + parent dir fsync).
+     * Returns `true` iff the write succeeded durably; never corrupts the previous file on failure.
+     */
+    @Synchronized
+    fun saveChecked(account: StoredAccount): Boolean {
         require(account.authMode != AuthMode.DEMO) { "Demo sessions must never be persisted." }
+        val effective = if (account.sessionId.isBlank()) {
+            account.copy(sessionId = mintSessionId())
+        } else {
+            account
+        }
         val json = JSONObject()
-            .put("origin", account.origin)
-            .put("pin", account.pin ?: "")
-            .put("authMode", account.authMode.name)
-            .put("userId", account.userId)
-            .put("username", account.username)
-            .put("displayName", account.displayName)
-            .put("role", account.role)
-            .put("orgId", account.orgId)
-            .put("sessionToken", account.sessionToken)
-            .put("deviceName", account.deviceName)
-            .put("hostedKeyring", account.hostedKeyring)
-            .put("keyringUnverifiedBuild", account.keyringUnverifiedBuild)
-            .put("keyringIssuer", account.keyringIssuer)
-            .put("keyringOrgId", account.keyringOrgId)
-            .put("keyringSubject", account.keyringSubject)
-            .put("keyringClientId", account.keyringClientId)
-            .put("keyringState", account.keyringState)
-            .put("keyringClassified", account.keyringClassified)
-            .put("reauthRequired", account.reauthRequired)
-            .put("pendingRevocationEndpoint", account.pendingRevocationEndpoint ?: "")
+            .put("origin", effective.origin)
+            .put("pin", effective.pin ?: "")
+            .put("authMode", effective.authMode.name)
+            .put("userId", effective.userId)
+            .put("username", effective.username)
+            .put("displayName", effective.displayName)
+            .put("role", effective.role)
+            .put("orgId", effective.orgId)
+            .put("sessionToken", effective.sessionToken)
+            .put("deviceName", effective.deviceName)
+            .put("hostedKeyring", effective.hostedKeyring)
+            .put("keyringUnverifiedBuild", effective.keyringUnverifiedBuild)
+            .put("keyringIssuer", effective.keyringIssuer)
+            .put("keyringOrgId", effective.keyringOrgId)
+            .put("keyringSubject", effective.keyringSubject)
+            .put("keyringClientId", effective.keyringClientId)
+            .put("keyringState", effective.keyringState)
+            .put("keyringClassified", effective.keyringClassified)
+            .put("reauthRequired", effective.reauthRequired)
+            .put("pendingRevocationEndpoint", effective.pendingRevocationEndpoint ?: "")
+            .put("sessionId", effective.sessionId)
+            .put("storageNamespace", effective.storageNamespace)
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
-        try {
-            val sealed = cipher.seal(plaintext, AAD)
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeBytes(sealed)
-            if (!tmp.renameTo(file)) {
-                file.writeBytes(sealed)
-                tmp.delete()
+        return try {
+            val sealed = sealBytes(plaintext, AAD)
+            file.parentFile?.mkdirs()
+            val atomic = AtomicFile(file)
+            val fos = atomic.startWrite()
+            try {
+                fos.write(sealed)
+                fos.flush()
+                fos.fd.sync()
+                atomic.finishWrite(fos)
+            } catch (t: Throwable) {
+                atomic.failWrite(fos)
+                throw t
             }
+            syncParentDir(file)
+            true
+        } catch (_: Throwable) {
+            false
         } finally {
             plaintext.fill(0)
         }
     }
 
     @Synchronized
+    fun save(account: StoredAccount) {
+        if (!saveChecked(account)) {
+            throw IOException("Failed to persist session.")
+        }
+    }
+
+    /**
+     * Deletes the persisted session file ONLY when it belongs to [expectedSessionId], preventing
+     * a delayed revocation or wipe from deleting a newer replacement session.
+     */
+    @Synchronized
+    fun clearIfSessionMatches(expectedSessionId: String): Boolean {
+        if (!file.exists()) return true
+        val loaded = loadResult()
+        if (loaded is SessionLoadResult.Loaded && loaded.account.sessionId != expectedSessionId) {
+            return false
+        }
+        clear()
+        return true
+    }
+
+    /**
+     * Atomically renames an unreadable session file aside BEFORE any new session file can be
+     * written, preserving the unreadable artifact for diagnostics while keeping local stores intact.
+     */
+    @Synchronized
+    fun setAsideCorrupt(nowMs: Long = System.currentTimeMillis()): File? {
+        if (!file.exists()) return null
+        val target = File(file.parentFile, "${file.name}.corrupt.$nowMs")
+        return try {
+            Files.move(
+                file.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+            syncParentDir(file)
+            target
+        } catch (_: Throwable) {
+            if (file.renameTo(target)) {
+                syncParentDir(file)
+                target
+            } else {
+                null
+            }
+        }
+    }
+
+    @Synchronized
     fun clear() {
-        if (file.exists()) file.delete()
+        AtomicFile(file).delete()
+        syncParentDir(file)
+    }
+
+    private fun syncParentDir(target: File) {
+        val dir = target.parentFile ?: return
+        if (!dir.isDirectory) return
+        runCatching {
+            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
+        }
     }
 
     companion object {
+        const val FILENAME = "kymessages_session.sealed"
+        const val HOSTED_STORAGE_NAMESPACE = "hosted"
         private const val KEY_ALIAS = "org.kysecurity.messages.session.v1"
         private val AAD = "org.kysecurity.messages/session/v1".toByteArray(StandardCharsets.UTF_8)
     }
@@ -163,6 +309,19 @@ class PreferencesStore(context: Context) {
         prefs.edit().putBoolean(KEY_KEYRING_REQUIRE_LOCK, required).apply()
     }
 
+    /** Tiny fallback marker set when full storage prevents persisting a pause to [SessionStore]. */
+    fun markPausePersistPending(sessionId: String): Boolean =
+        if (sessionId.isBlank()) false else prefs.edit().putBoolean("$KEY_PAUSE_PENDING_PREFIX$sessionId", true).commit()
+
+    fun isPausePersistPending(sessionId: String): Boolean =
+        sessionId.isNotBlank() && prefs.getBoolean("$KEY_PAUSE_PENDING_PREFIX$sessionId", false)
+
+    fun clearPausePersistPending(sessionId: String) {
+        if (sessionId.isNotBlank()) {
+            prefs.edit().remove("$KEY_PAUSE_PENDING_PREFIX$sessionId").commit()
+        }
+    }
+
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
         // Stored entries are canonicalized on read too, so an entry saved in an older form still matches.
@@ -187,5 +346,6 @@ class PreferencesStore(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_RAIL_RIGHT = "rail_on_right"
         private const val KEY_KEYRING_REQUIRE_LOCK = "keyring_require_device_lock"
+        private const val KEY_PAUSE_PENDING_PREFIX = "pause_pending_"
     }
 }

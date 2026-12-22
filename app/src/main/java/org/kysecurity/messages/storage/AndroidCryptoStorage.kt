@@ -22,18 +22,19 @@ class AndroidCryptoStorage(
     context: Context,
     origin: String,
     userId: String,
+    storageNamespace: String = "",
 ) : CryptoStorage {
     private val dir = File(context.applicationContext.filesDir, "e2ee").apply { mkdirs() }
-    private val accountHash = MessageDigest.getInstance("SHA-256")
-        .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
-    private val stateFile = File(dir, "$accountHash.state.sealed")
-    private val keyFile = File(dir, "$accountHash.picklekey.sealed")
-    private val seenFile = File(dir, "$accountHash.seen.log")
-    private val cipher = KeystoreCipher("org.kysecurity.messages.e2ee.v1.$accountHash")
-    private val stateAad = "org.kysecurity.messages/e2ee-state/v1/$accountHash".toByteArray(StandardCharsets.UTF_8)
-    private val keyAad = "org.kysecurity.messages/e2ee-pickle-key/v1/$accountHash".toByteArray(StandardCharsets.UTF_8)
-    private val seenAad = "org.kysecurity.messages/e2ee-seen/v1/$accountHash".toByteArray(StandardCharsets.UTF_8)
+    private val accountHash = accountHash(origin, userId)
+    private val filePrefix = filePrefix(origin, userId, storageNamespace)
+    private val stateFile = File(dir, "$filePrefix.state.sealed")
+    private val keyFile = File(dir, "$filePrefix.picklekey.sealed")
+    private val seenFile = File(dir, "$filePrefix.seen.log")
+    private val cipher = KeystoreCipher(keyAlias(origin, userId, storageNamespace))
+    private val aadScope = if (storageNamespace.isBlank()) accountHash else "$storageNamespace/$accountHash"
+    private val stateAad = "org.kysecurity.messages/e2ee-state/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
+    private val keyAad = "org.kysecurity.messages/e2ee-pickle-key/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
+    private val seenAad = "org.kysecurity.messages/e2ee-seen/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
     private val random = SecureRandom()
     private val seenJournal = SealedReplayJournal(
         file = seenFile,
@@ -123,8 +124,66 @@ class AndroidCryptoStorage(
             .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
-        fun keyAlias(origin: String, userId: String): String =
-            "org.kysecurity.messages.e2ee.v1.${accountHash(origin, userId)}"
+        fun filePrefix(origin: String, userId: String, storageNamespace: String = ""): String {
+            val ns = storageNamespace.trim()
+            val hash = accountHash(origin, userId)
+            return if (ns.isEmpty()) hash else "${ns}_$hash"
+        }
+
+        fun keyAlias(origin: String, userId: String, storageNamespace: String = ""): String {
+            val ns = storageNamespace.trim()
+            val hash = accountHash(origin, userId)
+            return if (ns.isEmpty()) {
+                "org.kysecurity.messages.e2ee.v1.$hash"
+            } else {
+                "org.kysecurity.messages.e2ee.$ns.v1.$hash"
+            }
+        }
+
+        fun hasStoredData(
+            filesDir: File,
+            origin: String,
+            userId: String,
+            storageNamespace: String = "",
+        ): Boolean {
+            val prefix = filePrefix(origin, userId, storageNamespace)
+            val dir = File(filesDir, "e2ee")
+            return File(dir, "$prefix.state.sealed").exists() ||
+                File(dir, "$prefix.picklekey.sealed").exists()
+        }
+
+        internal fun wipeVerifiedAt(
+            filesDir: File,
+            origin: String,
+            userId: String,
+            storageNamespace: String = "",
+            deleteKeyAlias: (String) -> Unit,
+            hasKeyAlias: (String) -> Boolean,
+        ): Boolean {
+            val prefix = filePrefix(origin, userId, storageNamespace)
+            val dir = File(filesDir, "e2ee")
+            val targets = listOf(
+                "$prefix.state.sealed",
+                "$prefix.state.sealed.new",
+                "$prefix.state.sealed.bak",
+                "$prefix.picklekey.sealed",
+                "$prefix.picklekey.sealed.new",
+                "$prefix.picklekey.sealed.bak",
+                "$prefix.seen.log",
+            ).map { File(dir, it) }
+            var ok = true
+            for (f in targets) {
+                if (f.exists()) {
+                    val deleted = runCatching { f.delete() }.getOrDefault(false)
+                    if (!deleted || f.exists()) ok = false
+                }
+            }
+            val alias = keyAlias(origin, userId, storageNamespace)
+            val aliasDeleted = runCatching { deleteKeyAlias(alias) }.isSuccess
+            val aliasStillPresent = runCatching { hasKeyAlias(alias) }.getOrDefault(true)
+            if (!aliasDeleted || aliasStillPresent) ok = false
+            return ok
+        }
 
         internal fun wipeAt(
             filesDir: File,
@@ -132,27 +191,32 @@ class AndroidCryptoStorage(
             userId: String,
             deleteKeyAlias: (String) -> Unit,
         ) {
-            val hash = accountHash(origin, userId)
-            val dir = File(filesDir, "e2ee")
-            listOf(
-                "$hash.state.sealed",
-                "$hash.state.sealed.new",
-                "$hash.state.sealed.bak",
-                "$hash.picklekey.sealed",
-                "$hash.picklekey.sealed.new",
-                "$hash.picklekey.sealed.bak",
-                "$hash.seen.log",
-            ).forEach { name ->
-                val f = File(dir, name)
-                runCatching { if (f.exists()) f.delete() }
-            }
-            runCatching { deleteKeyAlias("org.kysecurity.messages.e2ee.v1.$hash") }
+            wipeVerifiedAt(
+                filesDir = filesDir,
+                origin = origin,
+                userId = userId,
+                storageNamespace = "",
+                deleteKeyAlias = deleteKeyAlias,
+                hasKeyAlias = { false },
+            )
         }
 
-        fun wipe(context: Context, origin: String, userId: String) {
-            wipeAt(context.applicationContext.filesDir, origin, userId) { alias ->
-                KeystoreCipher(alias).deleteKey()
-            }
+        fun wipeVerified(
+            context: Context,
+            origin: String,
+            userId: String,
+            storageNamespace: String = "",
+        ): Boolean = wipeVerifiedAt(
+            filesDir = context.applicationContext.filesDir,
+            origin = origin,
+            userId = userId,
+            storageNamespace = storageNamespace,
+            deleteKeyAlias = { alias -> KeystoreCipher(alias).deleteKey() },
+            hasKeyAlias = { alias -> KeystoreCipher(alias).hasKey() },
+        )
+
+        fun wipe(context: Context, origin: String, userId: String, storageNamespace: String = "") {
+            wipeVerified(context, origin, userId, storageNamespace)
         }
     }
 }

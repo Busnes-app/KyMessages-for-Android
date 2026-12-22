@@ -46,6 +46,10 @@ data class HostedSession(
     val reauthRequired: Boolean = false,
     /** Persisted path of the first endpoint that returned an explicit revocation code while awaiting second-endpoint confirmation. */
     val pendingRevocationEndpoint: String? = null,
+    /** Persisted UUID identifying this exact sign-in session across restarts and in the wipe journal. */
+    val sessionId: String = "",
+    /** Local store namespace (`""` for legacy installs; `"hosted"` for newly signed-in hosted accounts). */
+    val storageNamespace: String = "",
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
 }
@@ -114,7 +118,15 @@ sealed class VerifyOutcome {
  */
 interface HostedAppPort {
     fun persistSession(session: HostedSession)
+    fun persistSessionChecked(session: HostedSession): Boolean = runCatching {
+        persistSession(session)
+        true
+    }.getOrDefault(false)
     fun clearSession()
+    fun clearSessionIfMatches(sessionId: String): Boolean {
+        clearSession()
+        return true
+    }
 
     /**
      * Verifies, restores or provisions the app's E2EE identity from [subkey] in an isolated
@@ -137,6 +149,12 @@ interface HostedAppPort {
 
     /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
     fun wipeLocalStores(session: HostedSession)
+
+    /** Verifies local stores and Keystore aliases are absent after deletion; returns `false` if any remain. */
+    fun wipeLocalStoresVerified(session: HostedSession): Boolean = runCatching {
+        wipeLocalStores(session)
+        true
+    }.getOrDefault(false)
 
     /**
      * Queues a sealed server-logout retry after local sign-out has already wiped local data.
