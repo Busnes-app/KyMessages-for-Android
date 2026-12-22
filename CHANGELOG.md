@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
+
 - Refresh serde_json to 1.0.157 and add offline preparation of hosted Android certificate pins.
 
 - Krotri (`play`) operator line now reads "Krotri, built on Ky Technologies." (Krotri is a registered d/b/a; legal pages still name busnes.app LLC).
