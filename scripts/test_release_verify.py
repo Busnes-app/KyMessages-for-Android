@@ -26,7 +26,7 @@ SCRIPT_PATH = REPO_ROOT / 'scripts' / 'release_verify.py'
 CONFIG_PATH = REPO_ROOT / 'scripts' / 'release_config.json'
 
 # Reference SHA-256 of the byte-identical shared scripts/release_verify.py across all Android repos.
-EXPECTED_RELEASE_VERIFY_SHA256 = '9e306bc7f6b4ec500587683350e7e094148566cd54b143013e9075c9fa46f493'
+EXPECTED_RELEASE_VERIFY_SHA256 = 'c2cd1f1834dc25109ccbb64ab7cdb84ada09028e991f2e88b7b357bb3b78d20e'
 
 CONFIG = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
 TAG = 'v0.1.2'
@@ -68,14 +68,47 @@ def assert_workflow_parity(workflow_text: str, script_text: str, expected_config
     if embedded_cfg != expected_config:
         raise AssertionError('release.yml env.RELEASE_CONFIG drifted from scripts/release_config.json')
 
-    expected_calls = {
-        'INSPECT_UNSIGNED': 'run_inspect_unsigned_cli(sys.argv[1:])',
-        'STAGE_DIGESTS': 'run_stage_digests_cli(sys.argv[1:])',
-        'VERIFY_SIGNED_EQUIVALENCE': 'run_verify_signed_equivalence_cli(sys.argv[1:])',
+    expected_blocks = {
+        'INSPECT_UNSIGNED': (
+            'import hashlib\n'
+            'import json\n'
+            'import re\n'
+            'import struct\n'
+            'import subprocess\n'
+            'import sys\n'
+            'import unicodedata\n'
+            'import xml.etree.ElementTree as ET\n'
+            'import zlib\n'
+            'from pathlib import Path',
+            'run_inspect_unsigned_cli(sys.argv[1:])',
+        ),
+        'STAGE_DIGESTS': (
+            'import hashlib\n'
+            'import json\n'
+            'import re\n'
+            'import sys\n'
+            'from pathlib import Path',
+            'run_stage_digests_cli(sys.argv[1:])',
+        ),
+        'VERIFY_SIGNED_EQUIVALENCE': (
+            'import hashlib\n'
+            'import json\n'
+            'import re\n'
+            'import sys\n'
+            'from pathlib import Path\n'
+            'from zipfile import ZipFile',
+            'run_verify_signed_equivalence_cli(sys.argv[1:])',
+        ),
     }
-    for marker, call_line in expected_calls.items():
+    for marker, (header_imports, call_line) in expected_blocks.items():
         script_block = extract_marker_block(script_text, marker)
-        expected_heredoc = f'# === BEGIN {marker} ===\n{script_block}\n# === END {marker} ===\n{call_line}'
+        expected_heredoc = (
+            f'{header_imports}\n'
+            f'# === BEGIN {marker} ===\n'
+            f'{script_block}\n'
+            f'# === END {marker} ===\n'
+            f'{call_line}'
+        )
         actual_heredoc = extract_heredoc_body(workflow_text, marker)
         if actual_heredoc != expected_heredoc:
             raise AssertionError(

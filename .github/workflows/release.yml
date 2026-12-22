@@ -447,7 +447,6 @@ jobs:
             "${bt_dir}/aapt2" \
             "${bundletool_jar}" \
             "${GITHUB_OUTPUT}" <<'PY'
-          # === BEGIN INSPECT_UNSIGNED ===
           import hashlib
           import json
           import re
@@ -458,7 +457,7 @@ jobs:
           import xml.etree.ElementTree as ET
           import zlib
           from pathlib import Path
-
+          # === BEGIN INSPECT_UNSIGNED ===
           ANDROID_NS = '{http://schemas.android.com/apk/res/android}'
           FIXTURE_SUFFIXES = {'.pem', '.key', '.crt', '.p12', '.jks'}
           SIG_ENTRY_RE = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC)$', re.IGNORECASE)
@@ -1053,13 +1052,12 @@ jobs:
             "play_aab_sha256=${PLAY_AAB_SHA256}" \
             "github_apk_sha256=${GITHUB_APK_SHA256}" \
             "fdroid_apk_sha256=${FDROID_APK_SHA256}" <<'PY'
-          # === BEGIN STAGE_DIGESTS ===
           import hashlib
           import json
           import re
           import sys
           from pathlib import Path
-
+          # === BEGIN STAGE_DIGESTS ===
           HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 
 
@@ -1269,14 +1267,13 @@ jobs:
           done
 
           python3 - verified-unsigned release-dist "${TAG}" "${RELEASE_CONFIG}" <<'PY'
-          # === BEGIN VERIFY_SIGNED_EQUIVALENCE ===
           import hashlib
           import json
           import re
           import sys
           from pathlib import Path
           from zipfile import ZipFile
-
+          # === BEGIN VERIFY_SIGNED_EQUIVALENCE ===
           ANY_V1_SIG_RE = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC)$', re.IGNORECASE)
 
 

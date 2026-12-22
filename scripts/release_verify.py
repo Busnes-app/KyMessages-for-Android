@@ -19,18 +19,18 @@ Accepted vs. refused ZIP metadata (unsigned Gradle AAB/APK validation):
   corrupt CRC-32 / deflate streams, and zip bombs (entry count, per-entry size, total size, ratio).
 """
 
-# === BEGIN INSPECT_UNSIGNED ===
 import hashlib
 import json
 import re
 import struct
 import subprocess
-import sys
 import unicodedata
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
+from zipfile import ZipFile
 
+# === BEGIN INSPECT_UNSIGNED ===
 ANDROID_NS = '{http://schemas.android.com/apk/res/android}'
 FIXTURE_SUFFIXES = {'.pem', '.key', '.crt', '.p12', '.jks'}
 SIG_ENTRY_RE = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC)$', re.IGNORECASE)
@@ -539,12 +539,6 @@ def run_inspect_unsigned_cli(argv):
 
 
 # === BEGIN STAGE_DIGESTS ===
-import hashlib
-import json
-import re
-import sys
-from pathlib import Path
-
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 
 
@@ -640,13 +634,6 @@ def run_stage_digests_cli(argv):
 
 
 # === BEGIN VERIFY_SIGNED_EQUIVALENCE ===
-import hashlib
-import json
-import re
-import sys
-from pathlib import Path
-from zipfile import ZipFile
-
 ANY_V1_SIG_RE = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC)$', re.IGNORECASE)
 
 
