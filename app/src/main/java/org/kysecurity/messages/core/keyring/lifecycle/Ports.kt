@@ -1,10 +1,10 @@
 package org.kysecurity.messages.core.keyring.lifecycle
 
+import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
-import org.kysecurity.messages.core.session.ClassifiedAuthResponse
 
 /** What a server's public settings say about keyring sign-in. */
 data class KeyringAdvert(
@@ -148,6 +148,9 @@ interface HostedAppPort {
 
     /** Closes the engine and stops all sync and background work; no write survives the return. */
     fun unpublish()
+
+    /** Records a durable `COMMITTED` wipe journal entry BEFORE clearing the session file. */
+    fun recordWipeCommitted(session: HostedSession): Boolean = true
 
     /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
     fun wipeLocalStores(session: HostedSession)

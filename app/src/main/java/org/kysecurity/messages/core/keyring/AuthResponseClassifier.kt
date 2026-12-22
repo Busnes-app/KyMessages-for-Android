@@ -1,4 +1,4 @@
-package org.kysecurity.messages.core.session
+package org.kysecurity.messages.core.keyring
 
 import org.json.JSONException
 import org.json.JSONObject
@@ -121,6 +121,8 @@ object AuthResponseClassifier {
         val trimmed = body.trim()
         if (!trimmed.startsWith("{")) null else JSONObject(trimmed)
     } catch (_: JSONException) {
+        null
+    } catch (_: Exception) {
         null
     }
 }

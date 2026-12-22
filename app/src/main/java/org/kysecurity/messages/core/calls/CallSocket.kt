@@ -8,8 +8,8 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
-import org.kysecurity.messages.core.session.AuthResponseClassifier
-import org.kysecurity.messages.core.session.ClassifiedAuthResponse
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
+import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.PairPayload
 import java.net.URI
 import java.util.concurrent.Executors

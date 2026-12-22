@@ -1,11 +1,11 @@
 package org.kysecurity.messages.core.session
 
-import androidx.core.util.AtomicFile
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -63,7 +63,7 @@ class WipeJournal(
     fun loadResult(): WipeJournalLoadResult {
         if (!file.exists()) return WipeJournalLoadResult.Loaded(emptyList())
         return try {
-            val raw = AtomicFile(file).readFully()
+            val raw = Files.readAllBytes(file.toPath())
             val text = String(raw, StandardCharsets.UTF_8)
             val root = JSONObject(text)
             val arr = root.getJSONArray("entries")
@@ -192,22 +192,28 @@ class WipeJournal(
             )
         }
         val bytes = JSONObject().put("entries", arr).toString().toByteArray(StandardCharsets.UTF_8)
+        val tmp = File(file.parentFile, "${file.name}.tmp")
         return try {
             file.parentFile?.mkdirs()
-            val atomic = AtomicFile(file)
-            val fos = atomic.startWrite()
-            try {
+            FileOutputStream(tmp).use { fos ->
                 fos.write(bytes)
                 fos.flush()
                 fos.fd.sync()
-                atomic.finishWrite(fos)
-            } catch (t: Throwable) {
-                atomic.failWrite(fos)
-                throw t
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Throwable) {
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
             file.parentFile?.let(syncDir)
             true
         } catch (_: Throwable) {
+            runCatching { tmp.delete() }
             false
         }
     }

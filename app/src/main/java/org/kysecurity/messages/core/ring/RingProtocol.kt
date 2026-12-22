@@ -228,8 +228,8 @@ class HttpRingApiClient(
         wakeId: String,
         pin: String?,
     ): RingClaimResult {
-        val (code, respBody) = try {
-            authApi.sendAuthenticatedJson(
+        val (code, respBody, contentType) = try {
+            authApi.sendAuthenticatedJsonWithContentType(
                 origin = origin,
                 path = "/api/v1/wakes/${enc(wakeId)}/claim",
                 method = "POST",
@@ -247,7 +247,20 @@ class HttpRingApiClient(
         return when {
             code in 200..299 -> parseClaimBody(respBody)
             code == 404 -> RingClaimResult.NotFound
-            code == 401 -> RingClaimResult.Unauthorized(code, parseErrorCode(respBody))
+            code == 401 -> {
+                val parsed = org.kysecurity.messages.core.keyring.AuthResponseClassifier.classifyHttpError(
+                    statusCode = code,
+                    contentType = contentType,
+                    body = respBody,
+                )
+                when (parsed) {
+                    is org.kysecurity.messages.core.keyring.ClassifiedAuthResponse.Revoked ->
+                        RingClaimResult.Unauthorized(code, parsed.code)
+                    is org.kysecurity.messages.core.keyring.ClassifiedAuthResponse.Pause ->
+                        RingClaimResult.Unauthorized(code, parsed.code)
+                    else -> RingClaimResult.TransientError(code)
+                }
+            }
             code == 429 || code in 500..599 -> RingClaimResult.TransientError(code)
             else -> RingClaimResult.NotFound
         }
@@ -259,8 +272,8 @@ class HttpRingApiClient(
         ringId: String,
         pin: String?,
     ): RingDeclineResult {
-        val (code, respBody) = try {
-            authApi.sendAuthenticatedJson(
+        val (code, respBody, contentType) = try {
+            authApi.sendAuthenticatedJsonWithContentType(
                 origin = origin,
                 path = "/api/v1/rings/${enc(ringId)}/decline",
                 method = "POST",
@@ -287,7 +300,20 @@ class HttpRingApiClient(
                     state = obj?.optString("state", "declined").orEmpty().ifBlank { "declined" },
                 )
             }
-            code == 401 -> RingDeclineResult.Unauthorized(code, parseErrorCode(respBody))
+            code == 401 -> {
+                val parsed = org.kysecurity.messages.core.keyring.AuthResponseClassifier.classifyHttpError(
+                    statusCode = code,
+                    contentType = contentType,
+                    body = respBody,
+                )
+                when (parsed) {
+                    is org.kysecurity.messages.core.keyring.ClassifiedAuthResponse.Revoked ->
+                        RingDeclineResult.Unauthorized(code, parsed.code)
+                    is org.kysecurity.messages.core.keyring.ClassifiedAuthResponse.Pause ->
+                        RingDeclineResult.Unauthorized(code, parsed.code)
+                    else -> RingDeclineResult.TransientError(code)
+                }
+            }
             code == 429 || code in 500..599 -> RingDeclineResult.TransientError(code)
             else -> RingDeclineResult.PermanentFailure(code)
         }

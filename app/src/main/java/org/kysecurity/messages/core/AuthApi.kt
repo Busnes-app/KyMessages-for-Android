@@ -4,8 +4,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringProtocol
-import org.kysecurity.messages.core.session.AuthResponseClassifier
-import org.kysecurity.messages.core.session.ClassifiedAuthResponse
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
+import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -779,6 +779,19 @@ class AuthApi(
         pin: String? = null,
         maxResponseBytes: Int = MAX_API_RESPONSE_BYTES,
     ): Pair<Int, String> {
+        val resp = sendAuthenticatedJsonWithContentType(origin, path, method, sessionToken, body, pin, maxResponseBytes)
+        return resp.first to resp.second
+    }
+
+    internal fun sendAuthenticatedJsonWithContentType(
+        origin: String,
+        path: String,
+        method: String,
+        sessionToken: String,
+        body: String? = null,
+        pin: String? = null,
+        maxResponseBytes: Int = MAX_API_RESPONSE_BYTES,
+    ): Triple<Int, String, String?> {
         val validOrigin = requireOrigin(origin)
         requireRelativePath(path)
         val resp = request(
@@ -789,7 +802,7 @@ class AuthApi(
             pin = pin,
             maxResponseBytes = maxResponseBytes,
         )
-        return resp.code to resp.body
+        return Triple(resp.code, resp.body, resp.contentType)
     }
 
     /**

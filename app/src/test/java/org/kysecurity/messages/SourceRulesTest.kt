@@ -90,7 +90,7 @@ class SourceRulesTest {
         assertEquals(listOf("KeyringSubkeyStore.kt", "KyMessagesApp.kt"), builders)
         assertTrue(File("src/main/java/org/kysecurity/messages/KyMessagesApp.kt").readText().contains("val vault = KeyringSubkeyStore("))
         // Tier 1 store wipes happen only in the lifecycle's app port.
-        val wipers = sources.filter { Regex("""Android(Crypto|Chat)Storage\.wipe\(""").containsMatchIn(it.readText()) }.map { it.name }
+        val wipers = sources.filter { Regex("""Android(Crypto|Chat)Storage\.wipe(Verified)?\(""").containsMatchIn(it.readText()) }.map { it.name }
         assertEquals(listOf("KyMessagesApp.kt"), wipers)
     }
 

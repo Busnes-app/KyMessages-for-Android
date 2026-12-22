@@ -81,6 +81,8 @@ fun AppShell(
     onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     keyringLockedBanner: String? = null,
+    serverModeNoticeBanner: String? = null,
+    onServerModeSignIn: () -> Unit = {},
     syncPaused: Boolean = false,
     onRetrySyncConnection: () -> Unit = {},
     onReauthenticatePaused: () -> Unit = {},
@@ -120,6 +122,12 @@ fun AppShell(
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                                 )
                             }
+                        }
+                        if (!serverModeNoticeBanner.isNullOrBlank()) {
+                            ServerModeNoticeBanner(
+                                message = serverModeNoticeBanner,
+                                onSignIn = onServerModeSignIn,
+                            )
                         }
                         if (!deviceReregisteredBanner.isNullOrBlank()) {
                             DeviceReregisteredBanner(
@@ -221,6 +229,12 @@ fun AppShell(
                             )
                         }
                     }
+                    if (!serverModeNoticeBanner.isNullOrBlank()) {
+                        ServerModeNoticeBanner(
+                            message = serverModeNoticeBanner,
+                            onSignIn = onServerModeSignIn,
+                        )
+                    }
                     if (!deviceReregisteredBanner.isNullOrBlank()) {
                         DeviceReregisteredBanner(
                             message = deviceReregisteredBanner,
@@ -288,6 +302,33 @@ private fun SyncPausedBanner(
             }
             TextButton(onClick = onSignInAgain) {
                 Text(stringResource(R.string.session_paused_sign_in_again))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ServerModeNoticeBanner(
+    message: String,
+    onSignIn: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onSignIn) {
+                Text(stringResource(R.string.server_mode_changed_action))
             }
         }
     }

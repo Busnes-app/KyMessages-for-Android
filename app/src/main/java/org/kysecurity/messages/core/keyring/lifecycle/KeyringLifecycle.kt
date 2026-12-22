@@ -22,8 +22,8 @@ import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
+import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
-import org.kysecurity.messages.core.session.ClassifiedAuthResponse
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ThreadLocalRandom
@@ -1027,11 +1027,14 @@ class KeyringLifecycle(
             clearSessionSnapshot = clearingLive,
         )
         if (clearingLive) {
+            app.recordWipeCommitted(last)
             if (last.sessionId.isNotBlank()) {
                 app.clearSessionIfMatches(last.sessionId)
             } else {
                 app.clearSession()
             }
+        } else {
+            app.recordWipeCommitted(last)
         }
         vault.wipe()
         refreshCached()
@@ -1059,6 +1062,7 @@ class KeyringLifecycle(
         pendingRevocationEndpoint = null
         bump(settle = null, clearSessionSnapshot = true)
         applied = Severity.REVOKED
+        accounts.forEach { app.recordWipeCommitted(it) }
         if (live != null) {
             if (live.sessionId.isNotBlank()) {
                 app.clearSessionIfMatches(live.sessionId)

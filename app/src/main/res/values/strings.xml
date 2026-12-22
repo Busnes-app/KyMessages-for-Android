@@ -195,6 +195,11 @@
     <string name="session_paused_sign_in_again">Sign in again</string>
     <string name="ordinary_sign_out_dialog_title">Sign out of this device?</string>
     <string name="ordinary_sign_out_dialog_body">Signing out ends this session on the server. Encrypted local messages and keys remain on this device so you can still read your history when you sign back in.</string>
+    <string name="server_mode_changed_notice">Your server now uses %1$s sign-in.</string>
+    <string name="server_mode_changed_action">Sign in</string>
+    <string name="storage_recovery_title">Local storage needs attention</string>
+    <string name="storage_recovery_retry">Retry</string>
+    <string name="storage_recovery_sign_in_again">Sign in again</string>
     <string name="channel_incoming_calls">Incoming calls</string>
     <string name="channel_missed_calls">Missed calls</string>
     <string name="incoming_call_generic_title">Incoming call</string>
