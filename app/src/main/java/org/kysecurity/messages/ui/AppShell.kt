@@ -86,6 +86,7 @@ fun AppShell(
     syncPaused: Boolean = false,
     onRetrySyncConnection: () -> Unit = {},
     onReauthenticatePaused: () -> Unit = {},
+    cacheRetrySignal: Long = 0L,
     deviceReregisteredBanner: String? = null,
     onDismissDeviceReregisteredBanner: () -> Unit = {},
 ) {
@@ -163,6 +164,7 @@ fun AppShell(
                                 onDownloadAttachment = onDownloadAttachment,
                                 onStartCall = onStartCall,
                                 syncPaused = syncPaused,
+                                cacheRetrySignal = cacheRetrySignal,
                             )
                         }
                         AccountFooter(
@@ -417,6 +419,7 @@ private fun DestinationContent(
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (roomId: String, video: Boolean) -> Unit,
     syncPaused: Boolean = false,
+    cacheRetrySignal: Long = 0L,
 ) {
     when (destination) {
         TopDestination.CHATS -> ChatsTabContent(
@@ -434,6 +437,7 @@ private fun DestinationContent(
             onDownloadAttachment = onDownloadAttachment,
             onStartCall = onStartCall,
             syncPaused = syncPaused,
+            cacheRetrySignal = cacheRetrySignal,
         )
         TopDestination.SEARCH -> OnDeviceSearchScreen(
             chatEngine = chatSession,

@@ -97,18 +97,25 @@ fun ChatsTabContent(
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (roomId: String, video: Boolean) -> Unit,
     syncPaused: Boolean = false,
+    cacheRetrySignal: Long = 0L,
 ) {
     val scope = rememberCoroutineScope()
     var rooms by remember(chatEngine) { mutableStateOf<List<RoomSummary>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var cacheUnreadableError by remember(chatEngine) { mutableStateOf<String?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var directory by remember { mutableStateOf<List<DirectoryUser>>(emptyList()) }
 
     DisposableEffect(chatEngine) {
         val unsubscribe = chatEngine.addCacheListener {
             scope.launch {
-                rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
+                try {
+                    rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
+                    cacheUnreadableError = null
+                } catch (e: org.kysecurity.messages.core.chat.ChatCacheUnreadableException) {
+                    cacheUnreadableError = e.message ?: "Could not open local messages right now."
+                }
             }
         }
         onDispose { unsubscribe() }
@@ -124,6 +131,9 @@ fun ChatsTabContent(
         scope.launch {
             try {
                 rooms = withContext(Dispatchers.IO) { chatEngine.syncBootstrap() }
+                cacheUnreadableError = null
+            } catch (e: org.kysecurity.messages.core.chat.ChatCacheUnreadableException) {
+                cacheUnreadableError = e.message ?: "Could not open local messages right now."
             } catch (e: Exception) {
                 error = e.message ?: "Could not refresh chats."
             } finally {
@@ -133,8 +143,19 @@ fun ChatsTabContent(
     }
 
     LaunchedEffect(chatEngine, syncPaused) {
-        rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
+        try {
+            rooms = withContext(Dispatchers.IO) { chatEngine.cachedRooms() }
+            cacheUnreadableError = null
+        } catch (e: org.kysecurity.messages.core.chat.ChatCacheUnreadableException) {
+            cacheUnreadableError = e.message ?: "Could not open local messages right now."
+        }
         if (!syncPaused) refresh()
+    }
+
+    LaunchedEffect(cacheRetrySignal) {
+        if (cacheRetrySignal > 0L && cacheUnreadableError != null && !syncPaused) {
+            refresh()
+        }
     }
 
     if (selectedRoomId != null) {
@@ -155,6 +176,7 @@ fun ChatsTabContent(
             onDownloadAttachment = onDownloadAttachment,
             onStartCall = { video -> onStartCall(selectedRoomId, video) },
             syncPaused = syncPaused,
+            cacheRetrySignal = cacheRetrySignal,
         )
         return
     }
@@ -207,7 +229,27 @@ fun ChatsTabContent(
                     )
                 }
             }
-            if (rooms.isEmpty() && !busy) {
+            if (cacheUnreadableError != null && rooms.isEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_cache_unreadable_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = stringResource(R.string.chat_cache_unreadable_body),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(onClick = { refresh() }, enabled = !busy) {
+                        Text(stringResource(R.string.keyring_try_again))
+                    }
+                }
+            } else if (rooms.isEmpty() && !busy) {
                 Column(
                     modifier = Modifier.fillMaxSize().padding(24.dp),
                     verticalArrangement = Arrangement.Center,
@@ -225,6 +267,7 @@ fun ChatsTabContent(
                         RoomRow(
                             room = room,
                             activeCall = activeCallsByRoom[room.id],
+                            unreadable = chatEngine.isRoomUnreadable(room.id),
                             onClick = { onSelectRoom(room.id) },
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
@@ -268,7 +311,12 @@ fun ChatsTabContent(
 }
 
 @Composable
-private fun RoomRow(room: RoomSummary, activeCall: CallState?, onClick: () -> Unit) {
+private fun RoomRow(
+    room: RoomSummary,
+    activeCall: CallState?,
+    unreadable: Boolean = false,
+    onClick: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -278,6 +326,13 @@ private fun RoomRow(room: RoomSummary, activeCall: CallState?, onClick: () -> Un
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (unreadable) {
+                Text(
+                    text = stringResource(R.string.chat_room_unreadable_title),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             val prefix = if (room.kind == "dm") "" else "# "
             Text(
                 text = prefix + room.name,
@@ -407,6 +462,7 @@ private fun RoomConversationScreen(
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (video: Boolean) -> Unit,
     syncPaused: Boolean = false,
+    cacheRetrySignal: Long = 0L,
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -419,8 +475,17 @@ private fun RoomConversationScreen(
     var lastLatestMessageId by remember(roomId) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var roomUnreadableError by remember(roomId) { mutableStateOf<String?>(null) }
+    var dmPeerUnverified by remember(roomId) { mutableStateOf(false) }
     var verifying by remember(roomId) { mutableStateOf(false) }
-    if (verifying) VerifyKeysDialog(chatEngine, roomId) { verifying = false }
+    if (verifying) {
+        VerifyKeysDialog(chatEngine, roomId) {
+            verifying = false
+            scope.launch {
+                dmPeerUnverified = withContext(Dispatchers.IO) { chatEngine.isDmPeerUnverified(roomId) }
+            }
+        }
+    }
 
     fun sync() {
         if (syncPaused) {
@@ -435,6 +500,10 @@ private fun RoomConversationScreen(
                 messages = page.messages
                 hasMore = page.hasMore
                 syncedSeq = page.syncedSeq
+                roomUnreadableError = null
+                dmPeerUnverified = withContext(Dispatchers.IO) { chatEngine.isDmPeerUnverified(roomId) }
+            } catch (e: org.kysecurity.messages.core.chat.ChatCacheUnreadableException) {
+                roomUnreadableError = e.message ?: "This conversation can't be opened at the moment."
             } catch (e: Exception) {
                 error = e.message ?: "Could not load messages."
             } finally {
@@ -489,21 +558,39 @@ private fun RoomConversationScreen(
     DisposableEffect(chatEngine, roomId) {
         val unsubscribe = chatEngine.addCacheListener {
             scope.launch {
-                val page = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
-                messages = page.messages
-                hasMore = page.hasMore
-                syncedSeq = page.syncedSeq
+                try {
+                    val page = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
+                    messages = page.messages
+                    hasMore = page.hasMore
+                    syncedSeq = page.syncedSeq
+                    roomUnreadableError = null
+                    dmPeerUnverified = withContext(Dispatchers.IO) { chatEngine.isDmPeerUnverified(roomId) }
+                } catch (e: org.kysecurity.messages.core.chat.ChatCacheUnreadableException) {
+                    roomUnreadableError = e.message ?: "This conversation can't be opened at the moment."
+                }
             }
         }
         onDispose { unsubscribe() }
     }
 
     LaunchedEffect(roomId, syncPaused) {
-        val cached = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
-        messages = cached.messages
-        hasMore = cached.hasMore
-        syncedSeq = cached.syncedSeq
+        try {
+            val cached = withContext(Dispatchers.IO) { chatEngine.cachedRoomPage(roomId) }
+            messages = cached.messages
+            hasMore = cached.hasMore
+            syncedSeq = cached.syncedSeq
+            roomUnreadableError = null
+            dmPeerUnverified = withContext(Dispatchers.IO) { chatEngine.isDmPeerUnverified(roomId) }
+        } catch (e: org.kysecurity.messages.core.chat.ChatCacheUnreadableException) {
+            roomUnreadableError = e.message ?: "This conversation can't be opened at the moment."
+        }
         if (!syncPaused) sync()
+    }
+
+    LaunchedEffect(cacheRetrySignal) {
+        if (cacheRetrySignal > 0L && roomUnreadableError != null && !syncPaused) {
+            sync()
+        }
     }
 
     LaunchedEffect(roomId, messages, hasMore) {
@@ -586,6 +673,50 @@ private fun RoomConversationScreen(
                     }
                 }
             }
+            if (dmPeerUnverified) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.dm_peer_unverified_after_key_loss),
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { verifying = true }) {
+                            Text(stringResource(R.string.verify_keys_action))
+                        }
+                    }
+                }
+            }
+            if (roomUnreadableError != null) {
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_room_unreadable_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = stringResource(R.string.chat_room_unreadable_body),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(onClick = { sync() }, enabled = !busy) {
+                        Text(stringResource(R.string.keyring_try_again))
+                    }
+                }
+            } else {
             if (error != null) {
                 Surface(
                     color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
@@ -649,6 +780,7 @@ private fun RoomConversationScreen(
                     )
                 }
                 item { Spacer(modifier = Modifier.height(6.dp)) }
+            }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
@@ -716,7 +848,7 @@ private fun RoomConversationScreen(
                 }
             }
 
-            val composerDisabled = busy || isSending || syncPaused
+            val composerDisabled = busy || isSending || syncPaused || roomUnreadableError != null
             Row(
                 modifier = Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,

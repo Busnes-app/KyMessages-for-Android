@@ -203,6 +203,11 @@
     <string name="storage_recovery_title">Local storage needs attention</string>
     <string name="storage_recovery_retry">Retry</string>
     <string name="storage_recovery_sign_in_again">Sign in again</string>
+    <string name="chat_cache_unreadable_title">Messages unavailable right now</string>
+    <string name="chat_cache_unreadable_body">Could not open local messages right now. Unlock your device and try again.</string>
+    <string name="chat_room_unreadable_title">Conversation unavailable</string>
+    <string name="chat_room_unreadable_body">This conversation can\'t be opened at the moment. Unlock your device and try again.</string>
+    <string name="dm_peer_unverified_after_key_loss">Local cache keys were reset. This recipient is not yet verified—verify keys to confirm.</string>
     <string name="channel_incoming_calls">Incoming calls</string>
     <string name="channel_missed_calls">Missed calls</string>
     <string name="incoming_call_generic_title">Incoming call</string>

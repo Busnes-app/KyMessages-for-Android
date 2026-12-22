@@ -270,7 +270,10 @@ class KeyringLockGateInstrumentedTest {
                 body = messageBody,
             ),
         )
-        AndroidChatStorage(app, testOrigin, "u-gate").save(snap)
+        AndroidChatStorage(app, testOrigin, "u-gate").apply {
+            load()
+            save(snap)
+        }
     }
 
     private fun hostedAccount(unverifiedBuild: Boolean = false) = StoredAccount(

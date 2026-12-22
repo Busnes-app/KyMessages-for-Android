@@ -175,27 +175,12 @@ class WipeJournal(
      * Atomically renames an unreadable journal file aside BEFORE any new journal can be written.
      */
     @Synchronized
-    fun setAsideCorrupt(nowMs: Long = System.currentTimeMillis()): File? {
-        if (!file.exists()) return null
-        val target = File(file.parentFile, "${file.name}.corrupt.$nowMs")
-        return try {
-            Files.move(
-                file.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-            file.parentFile?.let(syncDir)
-            target
-        } catch (_: Throwable) {
-            if (file.renameTo(target)) {
-                file.parentFile?.let(syncDir)
-                target
-            } else {
-                null
-            }
-        }
-    }
+    fun setAsideCorrupt(nowMs: Long = System.currentTimeMillis()): File? =
+        AtomicFileOps.setAsideUnreadable(
+            file = file,
+            nowMs = nowMs,
+            syncDir = { target -> target.parentFile?.let(syncDir) },
+        )
 
     private fun writeEntriesLocked(entries: List<WipeJournalEntry>): Boolean {
         val arr = JSONArray()
@@ -223,32 +208,11 @@ class WipeJournal(
             target: File,
             bytes: ByteArray,
             syncDir: (File) -> Unit,
-        ): Boolean {
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            return try {
-                target.parentFile?.mkdirs()
-                FileOutputStream(tmp).use { fos ->
-                    fos.write(bytes)
-                    fos.flush()
-                    fos.fd.sync()
-                }
-                try {
-                    Files.move(
-                        tmp.toPath(),
-                        target.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE,
-                    )
-                } catch (_: Throwable) {
-                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                }
-                target.parentFile?.let(syncDir)
-                true
-            } catch (_: Throwable) {
-                runCatching { tmp.delete() }
-                false
-            }
-        }
+        ): Boolean = AtomicFileOps.writeAtomically(
+            target = target,
+            bytes = bytes,
+            syncDir = { f -> f.parentFile?.let(syncDir) },
+        )
 
         private fun defaultSyncDir(dir: File) {
             if (!dir.isDirectory) return

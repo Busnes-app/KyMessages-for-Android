@@ -1296,4 +1296,78 @@ class SessionLifecycleEndToEndTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun failedMoveInPendingLogoutStoreKeepsSignOutInSigningOutUntilMoveSucceeds() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val sessionFile = File(tempDir, org.kysecurity.messages.storage.SessionStore.FILENAME)
+            val sessionStore = org.kysecurity.messages.storage.SessionStore(
+                file = sessionFile,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val queueFile = File(tempDir, org.kysecurity.messages.storage.PendingLogoutStore.FILENAME)
+            var failMove = true
+            val logoutStore = org.kysecurity.messages.storage.PendingLogoutStore(
+                file = queueFile,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+                moveFile = { src, dst ->
+                    if (failMove) throw java.io.IOException("move failed")
+                    org.kysecurity.messages.core.session.AtomicFileOps.moveReplacing(src, dst)
+                },
+            )
+            logoutHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable"}""") }
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val queue = org.kysecurity.messages.core.PendingLogoutQueue(
+                storage = logoutStore,
+                sendLogout = { org.kysecurity.messages.core.LogoutAttemptOutcome.RETRY },
+                scope = scope,
+                dispatcher = dispatcher,
+                backoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            val acct = ordinaryAccount(userId = "u-mv", token = "tok-mv-1", sessionId = "sid-mv-1")
+            assertTrue(sessionStore.saveChecked(acct))
+            val owner = AccountSessionOwner()
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { acct },
+                saveSession = { sessionStore.save(it) },
+                saveSessionChecked = { sessionStore.saveChecked(it) },
+                clearSession = { sessionStore.clear() },
+                clearSessionIfMatches = { sessionStore.clearIfSessionMatches(it) },
+                enqueueServerLogout = { o, p, t -> queue.enqueue(o, p, t) },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                sessionOwner = owner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            runCurrent()
+
+            // Move fails once + server logout 503 -> enqueue returns false and sign-out stays SIGNING_OUT!
+            controller.signOut()
+            runCurrent()
+            assertEquals(AccessState.SIGNING_OUT, owner.snapshot.value.access)
+            assertNotNull(controller.account.value)
+            assertFalse(queueFile.exists())
+
+            // Move now works -> retryPendingSignOut durably queues the token and finishes SIGNING_OUT -> NONE!
+            failMove = false
+            controller.retryPendingSignOut()
+            runCurrent()
+            assertEquals(AccessState.NONE, owner.snapshot.value.access)
+            assertNull(controller.account.value)
+            assertEquals(
+                listOf("tok-mv-1"),
+                (logoutStore.loadResult() as org.kysecurity.messages.storage.PendingLogoutLoadResult.Entries).entries.map { it.token },
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
 }

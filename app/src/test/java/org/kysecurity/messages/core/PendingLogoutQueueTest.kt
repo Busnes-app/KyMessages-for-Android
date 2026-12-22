@@ -396,4 +396,93 @@ class PendingLogoutQueueTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun failedMoveDuringSaveReportsFailureKeepingSignOutPendingThenSucceedsOnceMoveWorks() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("kymessages-logout-movefail-").toFile()
+        val queueFile = java.io.File(dir, org.kysecurity.messages.storage.PendingLogoutStore.FILENAME)
+        var failMove = false
+        val store = org.kysecurity.messages.storage.PendingLogoutStore(
+            file = queueFile,
+            sealBytes = { p, _ -> p },
+            openBytes = { s, _ -> s },
+            moveFile = { src, dst ->
+                if (failMove) throw java.io.IOException("simulated move failure")
+                org.kysecurity.messages.core.session.AtomicFileOps.moveReplacing(src, dst)
+            },
+        )
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queueScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val queue = PendingLogoutQueue(
+                storage = store,
+                sendLogout = { LogoutAttemptOutcome.RETRY },
+                scope = queueScope,
+                dispatcher = dispatcher,
+                backoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            // Seed one existing entry cleanly.
+            assertTrue(queue.enqueue("https://chat.example.test", null, "tok-old"))
+            runCurrent()
+            val originalBytes = queueFile.readBytes()
+
+            // Move fails once -> enqueue MUST return false and leave the original queue file untouched!
+            failMove = true
+            assertEquals(false, queue.enqueue("https://chat.example.test", null, "tok-second"))
+            runCurrent()
+            assertTrue(queueFile.readBytes().contentEquals(originalBytes))
+            assertEquals(
+                listOf("tok-old"),
+                (store.loadResult() as PendingLogoutLoadResult.Entries).entries.map { it.token },
+            )
+
+            // Once the move works -> enqueue succeeds and both tokens are durably persisted!
+            failMove = false
+            assertTrue(queue.enqueue("https://chat.example.test", null, "tok-second"))
+            runCurrent()
+            assertEquals(
+                listOf("tok-old", "tok-second"),
+                (store.loadResult() as PendingLogoutLoadResult.Entries).entries.map { it.token },
+            )
+        } finally {
+            queueScope.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedSetAsideLeavesOriginalUnreadableFileUnchangedAndRefusesOverwrite() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("kymessages-logout-setasidefail-").toFile()
+        val queueFile = java.io.File(dir, org.kysecurity.messages.storage.PendingLogoutStore.FILENAME)
+        val originalCorruptBytes = "unreadable-sealed-bytes".toByteArray(Charsets.UTF_8)
+        queueFile.writeBytes(originalCorruptBytes)
+
+        val store = org.kysecurity.messages.storage.PendingLogoutStore(
+            file = queueFile,
+            sealBytes = { p, _ -> p },
+            openBytes = { _, _ -> throw javax.crypto.AEADBadTagException("permanent key mismatch") },
+            moveFile = { _, _ -> throw java.io.IOException("set-aside move failed") },
+        )
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queueScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val queue = PendingLogoutQueue(
+                storage = store,
+                sendLogout = { LogoutAttemptOutcome.RETRY },
+                scope = queueScope,
+                dispatcher = dispatcher,
+                backoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            // Set-aside fails -> enqueue MUST return false and MUST NOT overwrite or delete the original file!
+            assertEquals(false, queue.enqueue("https://chat.example.test", null, "tok-new"))
+            runCurrent()
+            assertTrue("original unreadable file still exists", queueFile.exists())
+            assertTrue("original file bytes completely unchanged", queueFile.readBytes().contentEquals(originalCorruptBytes))
+        } finally {
+            queueScope.cancel()
+            dir.deleteRecursively()
+        }
+    }
 }

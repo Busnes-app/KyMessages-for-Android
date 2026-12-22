@@ -312,27 +312,8 @@ class SessionStore(
      * written, preserving the unreadable artifact for diagnostics while keeping local stores intact.
      */
     @Synchronized
-    fun setAsideCorrupt(nowMs: Long = System.currentTimeMillis()): File? {
-        if (!file.exists()) return null
-        val target = File(file.parentFile, "${file.name}.corrupt.$nowMs")
-        return try {
-            Files.move(
-                file.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-            syncParentDir(file)
-            target
-        } catch (_: Throwable) {
-            if (file.renameTo(target)) {
-                syncParentDir(file)
-                target
-            } else {
-                null
-            }
-        }
-    }
+    fun setAsideCorrupt(nowMs: Long = System.currentTimeMillis()): File? =
+        org.kysecurity.messages.core.session.AtomicFileOps.setAsideUnreadable(file, nowMs)
 
     @Synchronized
     fun clear() {

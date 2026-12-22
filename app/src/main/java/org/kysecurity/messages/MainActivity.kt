@@ -778,6 +778,7 @@ class MainActivity : ComponentActivity() {
                         }
                         val pendingQrVerification by app.pendingQrVerification.collectAsState()
                         val pendingAnswerSeq by app.ringController.pendingAnswerSeq.collectAsState()
+                        val deviceUnlockedSeq by app.deviceUnlockedSeq.collectAsState()
                         val visibleRoomId = if (!showSettings && destination == TopDestination.CHATS) {
                             selectedRoomId
                         } else {
@@ -1107,6 +1108,7 @@ class MainActivity : ComponentActivity() {
                                 syncPaused = false,
                                 onRetrySyncConnection = { app.signInController.validateRestoredSession() },
                                 onReauthenticatePaused = executeSignOut,
+                                cacheRetrySignal = deviceUnlockedSeq,
                                 deviceReregisteredBanner = if (showDeviceReregisteredNotice) {
                                     stringResource(R.string.e2ee_device_reregistered_banner)
                                 } else {

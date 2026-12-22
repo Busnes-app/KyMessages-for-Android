@@ -188,6 +188,13 @@ class ChatEngine(
                 if (snap.oldestSyncedSeqByRoom.keys.retainAll(activeIds)) dirty = true
                 // Keep dmPeerByRoom trust pins intact across bootstrap refreshes so a compromised
                 // server cannot clear an established DM binding by omitting and re-adding a room.
+                if (snap.dmPinsResetByKeyLoss) {
+                    for (r in nextRooms.values) {
+                        if (r.kind == "dm" && r.id !in snap.dmPeerByRoom) {
+                            if (snap.unverifiedDmRoomIds.add(r.id)) dirty = true
+                        }
+                    }
+                }
                 reconcileOlderCursorByRoom.keys.retainAll(activeIds)
                 if (dirty) {
                     persistSnapshotLocked(snap, dirtyRoomIds = emptySet())
@@ -208,8 +215,54 @@ class ChatEngine(
         return members.map { RoomContactKey(it, names[it] ?: it, keys[it]) }
     }
 
-    override fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean) =
+    private fun ensureRoomReadableLocked(snap: ChatSnapshot, roomId: String) {
+        if (roomId !in snap.unreadableRoomIds) return
+        if (!storage.retryUnreadableRoom(roomId, snap) || roomId in snap.unreadableRoomIds) {
+            throw ChatCacheUnreadableException(
+                "This conversation can't be opened at the moment. Unlock your device and try again.",
+                roomId = roomId,
+            )
+        }
+    }
+
+    override fun isRoomUnreadable(roomId: String): Boolean = runCatching {
+        withCacheRead { snap -> roomId in snap.unreadableRoomIds }
+    }.getOrDefault(false)
+
+    override fun isDmPeerUnverified(roomId: String): Boolean = runCatching {
+        withCacheRead { snap ->
+            val room = snap.rooms[roomId]
+            val isDm = room?.kind == "dm" || roomId in snap.dmPeerByRoom || roomId in snap.unverifiedDmRoomIds
+            if (!isDm) return@withCacheRead false
+            roomId in snap.unverifiedDmRoomIds ||
+                (snap.dmPinsResetByKeyLoss && roomId !in snap.dmPeerByRoom)
+        }
+    }.getOrDefault(false)
+
+    override fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean) {
         crypto.markContactVerified(contactUserId, fingerprint, verified)
+        if (verified) {
+            runCatching {
+                withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
+                    var dirty = false
+                    val confirmedRooms = snap.dmPeerByRoom
+                        .filterValues { it == contactUserId }
+                        .keys
+                    for (rid in confirmedRooms) {
+                        if (snap.unverifiedDmRoomIds.remove(rid)) dirty = true
+                    }
+                    if (snap.dmPinsResetByKeyLoss &&
+                        snap.unverifiedDmRoomIds.isEmpty() &&
+                        snap.rooms.values.filter { it.kind == "dm" }.all { it.id in snap.dmPeerByRoom }
+                    ) {
+                        snap.dmPinsResetByKeyLoss = false
+                        dirty = true
+                    }
+                    Unit to dirty
+                }
+            }
+        }
+    }
 
     override fun createChannel(name: String, topic: String, isPrivate: Boolean, memberIds: List<String>): RoomSummary {
         val created = chatApi.createChannel(name, topic, isPrivate, memberIds)
@@ -243,10 +296,12 @@ class ChatEngine(
     override fun cachedRooms(): List<RoomSummary> = withCacheRead { it.rooms.values.toList() }
 
     override fun cachedMessages(roomId: String): List<CachedMessage> = withCacheRead { snap ->
+        ensureRoomReadableLocked(snap, roomId)
         snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
     }
 
     override fun cachedRoomPage(roomId: String): RoomSyncPage = withCacheRead { snap ->
+        ensureRoomReadableLocked(snap, roomId)
         val msgs = snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
         val oldestBoundary = snap.oldestSyncedSeqByRoom[roomId]
             ?: (msgs.firstOrNull()?.seq ?: 0L)
@@ -293,6 +348,7 @@ class ChatEngine(
     ): RoomSyncPage = roomSyncLock(roomId).withLock {
         runCatching { crypto.receiveToDevice() }
         val (prevSyncedSeq, existingCached) = withCacheRead { snap ->
+            ensureRoomReadableLocked(snap, roomId)
             val synced = snap.syncedSeqByRoom[roomId] ?: 0L
             val existing = snap.messagesByRoom[roomId]?.values?.toList().orEmpty()
             synced to existing
@@ -712,6 +768,11 @@ class ChatEngine(
         withConditionalCacheWrite(dirtyRoomIds = emptySet()) { snap ->
             if (snap.dmPeerByRoom[roomId] == null) {
                 snap.dmPeerByRoom[roomId] = inferredPeer
+                if (snap.dmPinsResetByKeyLoss) {
+                    // Local pins were lost after permanent key loss: never silently treat the
+                    // server-supplied peer as verified until the user confirms keys.
+                    snap.unverifiedDmRoomIds += roomId
+                }
                 Unit to true
             } else {
                 Unit to false
@@ -726,6 +787,7 @@ class ChatEngine(
         val changed = cacheLock.withLock {
             if (closed.get()) return@withLock false
             val snap = cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
+            ensureRoomReadableLocked(snap, roomId)
             val existing = snap.messagesByRoom[roomId]?.get(messageId)
             if (existing != null && existing.state != DecryptState.DELETED) {
                 snap.messagesByRoom[roomId]!![messageId] = existing.copy(

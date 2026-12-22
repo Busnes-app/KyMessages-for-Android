@@ -1,0 +1,364 @@
+package org.kysecurity.messages.storage
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.kysecurity.messages.core.chat.BootstrapPayload
+import org.kysecurity.messages.core.chat.CachedMessage
+import org.kysecurity.messages.core.chat.ChatCacheUnreadableException
+import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.chat.ChatServerClient
+import org.kysecurity.messages.core.chat.ChatSnapshot
+import org.kysecurity.messages.core.chat.DirectoryUser
+import org.kysecurity.messages.core.chat.MessageFreshness
+import org.kysecurity.messages.core.chat.MessagePage
+import org.kysecurity.messages.core.chat.RoomDetail
+import org.kysecurity.messages.core.chat.RoomSummary
+import org.kysecurity.messages.core.chat.WireMessage
+import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.CryptoEngineInteropTest
+import org.kysecurity.messages.core.crypto.InMemoryCryptoStorage
+import java.io.File
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.security.KeyStoreException
+
+/**
+ * Verifies [AndroidChatStorage] and [ChatEngine] durability guarantees against transient Keystore
+ * errors, single-room read failures, permanent key loss, and uninitialized saves.
+ */
+class AndroidChatStorageDurabilityTest {
+    private val origin = "https://chat.example.test"
+    private val userId = "u-alice"
+
+    private fun fakeChatApi(rooms: List<RoomSummary>, dmPeers: Map<String, List<String>> = emptyMap()): ChatServerClient =
+        object : ChatServerClient {
+            override fun bootstrap(): BootstrapPayload = BootstrapPayload(
+                rooms = rooms,
+                attachmentsAvailable = false,
+                maxUploadBytes = 0L,
+            )
+            override fun listRooms(): List<RoomSummary> = rooms
+            override fun listUsers(): List<DirectoryUser> = emptyList()
+            override fun getRoom(roomId: String): RoomDetail {
+                val room = rooms.first { it.id == roomId }
+                return RoomDetail(room = room, memberIds = dmPeers[roomId] ?: listOf(userId))
+            }
+            override fun createChannel(name: String, topic: String, isPrivate: Boolean, memberIds: List<String>): RoomSummary =
+                throw UnsupportedOperationException()
+            override fun getOrCreateDm(targetUserId: String): RoomSummary = throw UnsupportedOperationException()
+            override fun listMessages(roomId: String, beforeSeq: Long, afterSeq: Long, limit: Int): MessagePage =
+                MessagePage(messages = emptyList(), hasMore = false)
+            override fun getMessage(roomId: String, messageId: String): WireMessage =
+                throw UnsupportedOperationException()
+            override fun sendMessage(
+                roomId: String,
+                ciphertextEnvelope: String,
+                replyToId: String?,
+                idempotencyKey: String?,
+                attachmentIds: List<String>,
+            ): WireMessage = throw UnsupportedOperationException()
+            override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage =
+                throw UnsupportedOperationException()
+            override fun deleteMessage(roomId: String, messageId: String) = Unit
+            override fun addReaction(roomId: String, messageId: String, emoji: String) = Unit
+            override fun removeReaction(roomId: String, messageId: String, emoji: String) = Unit
+            override fun markRead(roomId: String, lastReadSeq: Long) = Unit
+            override fun messageStates(ids: List<String>): List<MessageFreshness> = emptyList()
+            override fun uploadEncryptedAttachment(roomId: String, ciphertext: ByteArray): String =
+                throw UnsupportedOperationException()
+            override fun downloadAttachment(attachmentId: String, maxBytes: Int): ByteArray =
+                throw UnsupportedOperationException()
+        }
+
+    private fun testCrypto(): CryptoEngine = CryptoEngine.open(
+        userId = userId,
+        server = CryptoEngineInteropTest.FakeKeyServer().clientFor(userId),
+        storage = InMemoryCryptoStorage(),
+        publish = false,
+    )
+
+    @Test
+    fun transientMetaUnreadableSurvivesSyncBootstrapAndRestoresDmPinsAndRoomsAfterRestart() {
+        val dir = Files.createTempDirectory("kymessages-chat-meta-lock-").toFile()
+        try {
+            val dmRoom = RoomSummary("dm-1", "dm", "Bob", "", true, 10L, 10L, 0, false)
+            val chanRoom = RoomSummary("chan-1", "channel", "General", "", false, 5L, 5L, 0, false)
+            val dmMsg = CachedMessage("m-1", "dm-1", 10L, "u-bob", "Bob", "Hello pinned DM")
+
+            // 1. Seed a real meta.sealed + room_<hash>.sealed with a DM peer trust pin.
+            val seedStorage = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val seedSnap = seedStorage.load()
+            seedSnap.rooms["dm-1"] = dmRoom
+            seedSnap.rooms["chan-1"] = chanRoom
+            seedSnap.dmPeerByRoom["dm-1"] = "u-bob"
+            seedSnap.syncedSeqByRoom["dm-1"] = 10L
+            seedSnap.messagesByRoom["dm-1"] = linkedMapOf("m-1" to dmMsg)
+            seedStorage.save(seedSnap)
+
+            // 2. Simulated restart while Keystore is temporarily locked -> meta.sealed cannot open!
+            var keystoreLocked = true
+            val restartedStorage = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ ->
+                    if (keystoreLocked) throw KeyStoreException("DEVICE_LOCKED")
+                    s
+                },
+            )
+            val crypto = testCrypto()
+            val engine = ChatEngine(
+                userId = userId,
+                chatApi = fakeChatApi(listOf(dmRoom, chanRoom)),
+                crypto = crypto,
+                storage = restartedStorage,
+            )
+
+            // Both cachedRooms() and syncBootstrap() MUST throw ChatCacheUnreadableException and NEVER overwrite meta.sealed!
+            assertThrows(ChatCacheUnreadableException::class.java) { engine.cachedRooms() }
+            assertThrows(ChatCacheUnreadableException::class.java) { engine.syncBootstrap() }
+            assertThrows(ChatCacheUnreadableException::class.java) { restartedStorage.saveMetadata(ChatSnapshot()) }
+
+            // 3. Keystore unlocks -> next syncBootstrap() / load() reads meta.sealed intact with DM pins & rooms unchanged!
+            keystoreLocked = false
+            val roomsAfterUnlock = engine.syncBootstrap()
+            assertEquals(setOf("dm-1", "chan-1"), roomsAfterUnlock.map { it.id }.toSet())
+            assertEquals(listOf("Hello pinned DM"), engine.cachedMessages("dm-1").map { it.body })
+
+            // Verify persisted meta.sealed on disk still holds the exact original DM peer trust pin!
+            val reloadedOnNextRestart = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            ).load()
+            assertEquals("u-bob", reloadedOnNextRestart.dmPeerByRoom["dm-1"])
+            assertEquals(10L, reloadedOnNextRestart.syncedSeqByRoom["dm-1"])
+            assertFalse(reloadedOnNextRestart.dmPinsResetByKeyLoss)
+            crypto.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun singleUnreadableRoomKeepsChatListOpenPreservesFileAndMessageRoomsEntryAndRecoversOnRestart() {
+        val dir = Files.createTempDirectory("kymessages-chat-one-room-lock-").toFile()
+        try {
+            val r1 = RoomSummary("room-ok", "channel", "Open Room", "", false, 2L, 2L, 0, false)
+            val r2 = RoomSummary("room-locked", "channel", "Locked Room", "", false, 4L, 4L, 0, false)
+            val seed = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val snap = seed.load()
+            snap.rooms[r1.id] = r1
+            snap.rooms[r2.id] = r2
+            snap.messagesByRoom[r1.id] = linkedMapOf("m1" to CachedMessage("m1", r1.id, 2L, "u-2", "Bob", "Readable"))
+            snap.messagesByRoom[r2.id] = linkedMapOf("m2" to CachedMessage("m2", r2.id, 4L, "u-2", "Bob", "Preserved Secret"))
+            snap.syncedSeqByRoom[r2.id] = 4L
+            seed.save(snap)
+
+            // Simulate restart where ONLY room-locked's AAD hits a transient Keystore error!
+            var room2Locked = true
+            val storage = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, aad ->
+                    val aadStr = String(aad, StandardCharsets.UTF_8)
+                    if (room2Locked && aadStr.endsWith("/room-locked")) {
+                        throw KeyStoreException("DEVICE_LOCKED")
+                    }
+                    s
+                },
+            )
+            val crypto = testCrypto()
+            val engine = ChatEngine(
+                userId = userId,
+                chatApi = fakeChatApi(listOf(r1, r2)),
+                crypto = crypto,
+                storage = storage,
+            )
+
+            // Chat list and room-ok remain fully open!
+            val rooms = engine.cachedRooms()
+            assertEquals(setOf("room-ok", "room-locked"), rooms.map { it.id }.toSet())
+            assertEquals(listOf("Readable"), engine.cachedMessages("room-ok").map { it.body })
+            assertTrue(engine.isRoomUnreadable("room-locked"))
+            assertFalse(engine.isRoomUnreadable("room-ok"))
+
+            // Opening or syncing room-locked throws ChatCacheUnreadableException without overwriting its file.
+            assertThrows(ChatCacheUnreadableException::class.java) { engine.cachedRoomPage("room-locked") }
+            assertThrows(ChatCacheUnreadableException::class.java) { engine.syncRoomPage("room-locked") }
+
+            // Even after syncBootstrap() writes updated metadata, room-locked's file and message_rooms entry stay intact!
+            val r1Updated = r1.copy(unreadCount = 3)
+            val engineBootstrap = ChatEngine(
+                userId = userId,
+                chatApi = fakeChatApi(listOf(r1Updated, r2)),
+                crypto = crypto,
+                storage = storage,
+            )
+            engineBootstrap.syncBootstrap()
+
+            // Simulated restart after Keystore unlocks -> room-locked is STILL in message_rooms with its original message!
+            room2Locked = false
+            val afterRestart = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            ).load()
+            assertEquals(
+                listOf("Preserved Secret"),
+                afterRestart.messagesByRoom["room-locked"]?.values?.map { it.body },
+            )
+            assertEquals(4L, afterRestart.syncedSeqByRoom["room-locked"])
+            crypto.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun permanentKeyLossSetsAsideMetaFileMarksDmPeersUnverifiedAndFailsClosedIfSetAsideMoveFails() {
+        val dir = Files.createTempDirectory("kymessages-chat-permloss-").toFile()
+        try {
+            val dmRoom = RoomSummary("dm-1", "dm", "Bob", "", true, 10L, 10L, 0, false)
+            val seed = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val snap = seed.load()
+            snap.rooms["dm-1"] = dmRoom
+            snap.dmPeerByRoom["dm-1"] = "u-bob"
+            seed.save(snap)
+
+            val accountDir = File(dir, AndroidChatStorage.dirName(origin, userId))
+            val metaFile = File(accountDir, "meta.sealed")
+            assertTrue(metaFile.exists())
+
+            // 1. If permanent key loss occurs AND setting aside fails -> original file stays untouched & load throws!
+            val failingMoveStorage = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { _, _ -> throw KeystoreKeyMissingException("chat.key") },
+                nowMs = { 555_000L },
+                moveFile = { _, _ -> throw IOException("move denied") },
+            )
+            assertThrows(ChatCacheUnreadableException::class.java) { failingMoveStorage.load() }
+            assertTrue("meta.sealed must stay untouched when set-aside fails", metaFile.exists())
+
+            // 2. When setting aside succeeds -> meta.sealed is renamed to meta.sealed.corrupt.<ts> (NOT deleted!),
+            // and DM rooms are marked unverified until explicitly verified.
+            var keyLost = true
+            val permLossStorage = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ ->
+                    if (keyLost) throw KeystoreKeyMissingException("chat.key")
+                    s
+                },
+                nowMs = { 999_000L },
+            )
+            val recovered = permLossStorage.load()
+            assertTrue("dmPinsResetByKeyLoss flag is set", recovered.dmPinsResetByKeyLoss)
+            val setAsideFile = File(accountDir, "meta.sealed.corrupt.999000")
+            assertTrue("old meta.sealed set aside, not deleted", setAsideFile.exists())
+            assertFalse(metaFile.exists())
+
+            // Next bootstrap & restart: DM room is explicitly flagged as unverified (never silently trusted!).
+            keyLost = false
+            val crypto = testCrypto()
+            val engine = ChatEngine(
+                userId = userId,
+                chatApi = fakeChatApi(listOf(dmRoom), mapOf("dm-1" to listOf(userId, "u-bob"))),
+                crypto = crypto,
+                storage = permLossStorage,
+            )
+            // Load runs via permLossStorage; seed dmPinsResetByKeyLoss back via save then restart.
+            permLossStorage.saveMetadata(recovered)
+            engine.syncBootstrap()
+            assertTrue("DM room must show as unverified after permanent key loss", engine.isDmPeerUnverified("dm-1"))
+
+            // Simulated restart persists the unverified DM flag!
+            val reloadedAfterRestart = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val restartedEngine = ChatEngine(
+                userId = userId,
+                chatApi = fakeChatApi(listOf(dmRoom), mapOf("dm-1" to listOf(userId, "u-bob"))),
+                crypto = crypto,
+                storage = reloadedAfterRestart,
+            )
+            assertTrue("unverified DM state survives restart", restartedEngine.isDmPeerUnverified("dm-1"))
+            crypto.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun saveAttemptWithoutPriorLoadIsRefusedAndNeverOverwritesExistingCache() {
+        val dir = Files.createTempDirectory("kymessages-chat-save-no-load-").toFile()
+        try {
+            val seed = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            val snap = seed.load()
+            snap.dmPeerByRoom["dm-1"] = "u-bob"
+            seed.save(snap)
+
+            // Fresh instance that has NEVER called load() MUST refuse save / saveMetadata / saveRooms!
+            val fresh = AndroidChatStorage(
+                rootDir = dir,
+                origin = origin,
+                userId = userId,
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            assertThrows(ChatCacheUnreadableException::class.java) { fresh.save(ChatSnapshot()) }
+            assertThrows(ChatCacheUnreadableException::class.java) { fresh.saveMetadata(ChatSnapshot()) }
+            assertThrows(ChatCacheUnreadableException::class.java) { fresh.saveRooms(ChatSnapshot(), setOf("dm-1")) }
+
+            // Existing cache and DM pin on disk remain completely intact!
+            val loaded = fresh.load()
+            assertEquals("u-bob", loaded.dmPeerByRoom["dm-1"])
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}

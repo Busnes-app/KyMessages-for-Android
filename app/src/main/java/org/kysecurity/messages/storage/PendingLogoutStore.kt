@@ -6,14 +6,11 @@ import android.security.keystore.UserNotAuthenticatedException
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import org.kysecurity.messages.core.session.AtomicFileOps
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 import java.security.KeyStoreException
 import java.security.ProviderException
 import javax.crypto.AEADBadTagException
@@ -121,6 +118,7 @@ class PendingLogoutStore internal constructor(
     private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,
     private val isPermanentFailure: (Throwable) -> Boolean = SealedStoreErrorClassifier::isPermanentKeyLoss,
+    private val moveFile: (source: File, destination: File) -> Unit = AtomicFileOps::moveReplacing,
 ) : PendingLogoutStorage {
     constructor(context: Context) : this(
         file = File(context.filesDir, FILENAME),
@@ -176,7 +174,7 @@ class PendingLogoutStore internal constructor(
         if (entries.isEmpty()) {
             if (!file.exists()) return true
             val deleted = runCatching { file.delete() }.getOrDefault(false) && !file.exists()
-            if (deleted) syncParentDir(file)
+            if (deleted) AtomicFileOps.syncParentDir(file)
             return deleted
         }
         val arr = JSONArray()
@@ -192,30 +190,7 @@ class PendingLogoutStore internal constructor(
         val plaintext = arr.toString().toByteArray(StandardCharsets.UTF_8)
         return try {
             val sealed = sealBytes(plaintext, AAD)
-            file.parentFile?.mkdirs()
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            FileOutputStream(tmp).use { fos ->
-                fos.write(sealed)
-                fos.flush()
-                fos.fd.sync()
-            }
-            val replaced = try {
-                Files.move(
-                    tmp.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-                true
-            } catch (_: Throwable) {
-                tmp.renameTo(file)
-            }
-            if (!replaced) {
-                runCatching { tmp.delete() }
-                return false
-            }
-            syncParentDir(file)
-            true
+            AtomicFileOps.writeAtomically(file, sealed, moveFile = moveFile)
         } catch (_: Throwable) {
             false
         } finally {
@@ -226,30 +201,7 @@ class PendingLogoutStore internal constructor(
     @Synchronized
     override fun setAsideUnreadable(nowMs: Long): Boolean {
         if (!file.exists()) return true
-        val target = File(file.parentFile, "${file.name}.corrupt.$nowMs")
-        val moved = try {
-            Files.move(
-                file.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-            true
-        } catch (_: Throwable) {
-            file.renameTo(target)
-        }
-        if (moved) {
-            syncParentDir(file)
-        }
-        return moved && !file.exists()
-    }
-
-    private fun syncParentDir(target: File) {
-        val dir = target.parentFile ?: return
-        if (!dir.isDirectory) return
-        runCatching {
-            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
-        }
+        return AtomicFileOps.setAsideUnreadable(file, nowMs, moveFile = moveFile) != null
     }
 
     companion object {

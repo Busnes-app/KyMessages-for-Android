@@ -815,10 +815,15 @@ class KyMessagesApp : Application() {
             isSigningOutPersistPending = { sid -> preferencesStore.isSigningOutPersistPending(sid) },
         )
 
+    private val _deviceUnlockedSeq = MutableStateFlow(0L)
+    /** Monotonic counter incremented on `ACTION_USER_UNLOCKED` so locked-cache screens auto-retry. */
+    val deviceUnlockedSeq: StateFlow<Long> = _deviceUnlockedSeq.asStateFlow()
+
     private fun registerUserUnlockedRecoveryReceiver() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action != Intent.ACTION_USER_UNLOCKED) return
+                _deviceUnlockedSeq.value += 1L
                 appScope.launch {
                     retryUnverifiedWipes()
                     if (::pendingLogoutQueue.isInitialized) {
