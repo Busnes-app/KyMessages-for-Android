@@ -55,6 +55,8 @@ data class WireMessage(
     val reactions: List<WireReaction>,
     /** The envelope an edited message with attachments was first sent in, kept by the server. */
     val originalBody: String? = null,
+    /** File names of uploads from before encrypted files, by attachment ID. The server's word. */
+    val attachmentNames: Map<String, String> = emptyMap(),
 )
 
 data class MessagePage(
@@ -378,6 +380,7 @@ class HttpChatServerClient(
 
     private fun parseMessage(m: JSONObject, fallbackRoomId: String): WireMessage {
         val attIds = ArrayList<String>()
+        val attNames = LinkedHashMap<String, String>()
         val attArr = m.optJSONArray("attachments")
         if (attArr != null) {
             for (i in 0 until attArr.length()) {
@@ -387,7 +390,10 @@ class HttpChatServerClient(
                     is String -> item
                     else -> ""
                 }
-                if (id.isNotBlank()) attIds += id
+                if (id.isBlank()) continue
+                attIds += id
+                (item as? JSONObject)?.optString("filename", "")?.takeIf { it.isNotBlank() }
+                    ?.let { attNames[id] = AttachmentCipher.cleanName(it) }
             }
         }
         val reactions = ArrayList<WireReaction>()
@@ -422,6 +428,7 @@ class HttpChatServerClient(
             attachmentIds = attIds,
             reactions = reactions,
             originalBody = m.optString("original_body", "").takeIf { it.isNotEmpty() && !m.isNull("original_body") },
+            attachmentNames = attNames,
         )
     }
 

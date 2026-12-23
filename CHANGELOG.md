@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- Files stay with a message that was edited on the web. When the server can't show the right first copy of the message, the app says that its files aren't available instead of dropping them.
-- A message is sent also when one member's device has no key left to encrypt to, as in the web app. That device gets the key with the next message.
-- An administrator who signs in is told that administrators sign in in a browser.
+- Files stay with a message that was edited on the web. When the server can't show the right first copy of the message, the app says that its files aren't available instead of dropping them, and asks for it again later.
+- Every file a message names is shown: one that the server doesn't list reads "attachment unavailable", and files the message doesn't name are hidden and counted. Files from before encryption show by name.
+- Messages stored by an earlier version of the app can be edited again.
+- A message is sent also when one member's device has no key left to encrypt to, as in the web app. That device gets the key with the next message. If nobody else in the chat could read the message, it isn't sent and the app says so.
+- An account that can't be used in the app, such as an administrator's, is told to use a browser.
 
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
 

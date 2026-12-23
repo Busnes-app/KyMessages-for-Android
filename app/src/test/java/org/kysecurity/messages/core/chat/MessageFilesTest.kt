@@ -1,10 +1,15 @@
 package org.kysecurity.messages.core.chat
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.fail
 import org.junit.Test
+import org.kysecurity.messages.core.crypto.AttachmentBlobKind
+import org.kysecurity.messages.core.crypto.AttachmentCipher
+import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.core.crypto.RoomMessageInner
 
 /** The rules of `messageFiles` in KyMessages-Native `web/src/crypto/attachments.ts`. */
@@ -18,7 +23,7 @@ class MessageFilesTest {
     fun anEditWithoutFilesNeverOpensAnOriginal() {
         val m = files(edit("""{"kind":"e5","ref":"ref_12345","files":0}"""), listOf("att_1"))!!
         assertEquals(Provenance.E5("ref_12345", 0), m.provenance)
-        assertNull(m.filesJson)
+        assertEquals("[]", m.filesJson)
         assertNull(m.note)
         assertEquals(Provenance.Legacy(listOf("att_1")), files(edit("""{"kind":"legacy","rows":["att_1"]}"""))!!.provenance)
     }
@@ -56,6 +61,74 @@ class MessageFilesTest {
         assertNotNull(of("reply", null, null)!!.provenance)
         assertNull("files without a sender ID", of("text", "[]", null))
         assertNull("a malformed file", of("attachment", "[{}]", "ref_12345"))
+    }
+
+    private fun descriptor(id: String, thumb: String? = null) =
+        AttachmentCipher.encryptBlob("x".toByteArray(), AttachmentBlobKind.FILE).second.let {
+            FileAttachmentDescriptor(it.copy(attachmentId = id), "$id.txt", "text/plain").toJson()
+        }.apply { thumb?.let { put("thumb", JSONObject().put("attachment_id", it)) } }
+
+    private fun message(vararg files: JSONObject, listed: List<String>) = CachedMessage(
+        "m1", "rm_1", 1, "usr_a", "A", "x", filesJson = JSONArray(files.toList()).toString(), serverAttachmentIds = listed,
+    )
+
+    @Test
+    fun aFileIsShownOnlyWithItsServerRowAndSaidToBeMissingWithoutOne() {
+        val two = arrayOf(descriptor("att_1", thumb = "att_t"), descriptor("att_2"))
+        fun view(vararg listed: String) = message(*two, listed = listed.toList()).files()
+        fun names(files: List<FileAttachmentDescriptor>) = files.map { it.name }
+
+        view("att_1", "att_t", "att_2").let {
+            assertEquals(listOf("att_1.txt", "att_2.txt"), names(it.sealed))
+            assertEquals(FilesView(sealed = it.sealed), it)
+        }
+        view("att_2").let {
+            assertEquals(listOf("att_2.txt"), names(it.sealed))
+            assertEquals(listOf("att_1.txt"), names(it.missing))
+        }
+        // An empty list is no permission to show them all.
+        assertEquals(listOf("att_1.txt", "att_2.txt"), names(view().missing))
+        assertEquals(emptyList<FileAttachmentDescriptor>(), message(*two, listed = emptyList()).attachments())
+        assertEquals(2, view("att_1", "att_2", "att_x", "att_y").unnamed)
+        assertEquals(2, message(listed = listOf("att_x", "att_y")).files().unnamed)
+    }
+
+    @Test
+    fun aPreviewThatRepeatsAnotherUploadDamagesTheMessage() {
+        val raw = JSONArray().put(descriptor("att_1", thumb = "att_2")).put(descriptor("att_2")).toString()
+        assertNull(files(RoomMessageInner("rm_1", "attachment", "x", ref = "ref_12345", filesJson = raw)))
+    }
+
+    @Test
+    fun anOlderMessagesEditShowsTheUploadsItNamesAndCountsTheOthers() {
+        fun view(rows: String, vararg listed: String): FilesView {
+            val f = files(edit("""{"kind":"legacy","rows":$rows}"""), listed.toList())!!
+            return CachedMessage(
+                "m1", "rm_1", 1, "usr_a", "A", "new", filesJson = f.filesJson, filesNote = f.note, plainIds = f.plainIds,
+                serverAttachmentIds = listed.toList(), serverAttachmentNames = mapOf("att_1" to "plan.pdf"),
+            ).files()
+        }
+        assertEquals(FilesView(plain = listOf("plan.pdf")), view("""["att_1"]""", "att_1"))
+        assertEquals(
+            FilesView(plain = listOf("plan.pdf"), unnamed = 1, unreadable = MessageFiles.GONE, unreadableCount = 2),
+            view("""["att_1","att_2","att_3"]""", "att_1", "att_x"),
+        )
+        assertEquals(FilesView(unnamed = 1), view("[]", "att_1"))
+    }
+
+    @Test
+    fun aDeletedMessageKeepsNothingOfItsUploads() {
+        val m = message(descriptor("att_1"), listed = listOf("att_1"))
+            .copy(plainIds = listOf("att_1"), serverAttachmentNames = mapOf("att_1" to "plan.pdf"))
+        val gone = m.tombstone()
+        assertEquals(CachedMessage("m1", "rm_1", 1, "usr_a", "A", "", state = DecryptState.DELETED), gone)
+        // One an earlier version of the app stored.
+        val snap = ChatSnapshot().apply {
+            messagesByRoom["rm_1"] = linkedMapOf("m1" to gone.copy(serverAttachmentIds = listOf("att_1")), "m2" to m.copy(id = "m2"))
+        }
+        val read = ChatSnapshot.fromJsonString(snap.toJsonString()).messagesByRoom.getValue("rm_1")
+        assertEquals(gone, read["m1"])
+        assertEquals(m.copy(id = "m2"), read["m2"])
     }
 
     @Test

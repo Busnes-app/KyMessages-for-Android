@@ -22,8 +22,9 @@ object OnDeviceSearch {
                 if (msg.state != DecryptState.DECRYPTED) continue
                 val haystack = buildString {
                     append(msg.body.lowercase())
-                    for (att in msg.attachments()) {
-                        append(' ').append(att.name.lowercase())
+                    val files = msg.files()
+                    for (name in (files.sealed + files.missing).map { it.name } + files.plain) {
+                        append(' ').append(name.lowercase())
                     }
                 }
                 if (terms.all { it in haystack }) {

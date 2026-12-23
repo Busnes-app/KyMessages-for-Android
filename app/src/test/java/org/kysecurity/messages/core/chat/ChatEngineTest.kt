@@ -751,6 +751,14 @@ class ChatEngineTest {
         }
 
         fun synced() = engine.syncRoom(room.id).single { it.id == sent.id }
+
+        /** Changes how the reader's cache holds the message, and opens the cache in a new engine. */
+        fun reopened(clock: () -> Long = System::currentTimeMillis, change: (CachedMessage) -> CachedMessage = { it }): ChatEngine {
+            val snap = storage.load()
+            snap.messagesByRoom.getValue(room.id).let { it[sent.id] = change(it.getValue(sent.id)) }
+            storage.save(snap)
+            return ChatEngine("usr_alice", chatApi, crypto, storage, clockMs = clock)
+        }
     }
 
     @Test
@@ -818,6 +826,89 @@ class ChatEngineTest {
         val m = reopened.syncRoom(w.room.id).single()
         assertNull(m.filesNote)
         assertEquals("spec.pdf", m.attachments().single().name)
+    }
+
+    @Test
+    fun filesWithheldOnceAppearWhenTheServerSendsThemWithoutAskingAllTheTime() {
+        val withhold = listOf<(WireMessage) -> WireMessage>(
+            { it.copy(originalBody = null) },
+            { it.copy(originalBody = "not an envelope") },
+            { it.copy(attachmentIds = emptyList()) },
+        )
+        for ((n, change) in withhold.withIndex()) {
+            val w = WebEdit()
+            val honest = w.chatApi.getMessage(w.room.id, w.sent.id)
+            w.tamper(change)
+            assertTrue("$n", w.synced().filesIncomplete())
+            var now = 1_000_000L
+            val engine = w.reopened({ now })
+            assertTrue(engine.syncRoom(w.room.id).single().attachments().isEmpty())
+            w.tamper { honest }
+            // Asked a moment ago: not again yet.
+            assertTrue(engine.syncRoom(w.room.id).single().attachments().isEmpty())
+            now += ChatEngine.FILES_REFETCH_MS
+            val m = engine.syncRoom(w.room.id).single()
+            assertEquals("$n", "spec.pdf", m.attachments().single().name)
+            assertFalse(m.filesIncomplete())
+        }
+    }
+
+    @Test
+    fun askingAgainNeverGivesUpAFirstEnvelopeThatStillWaitsForItsKey() {
+        val w = WebEdit()
+        w.tamper { it.copy(originalBody = JSONObject(w.first).put("session_id", "not-here-yet").toString()) }
+        val waiting = w.synced()
+        assertNotNull(waiting.rawOriginal)
+        w.tamper { it.copy(originalBody = null) }
+        val after = w.reopened().syncRoom(w.room.id).single()
+        assertEquals(waiting.rawOriginal, after.rawOriginal)
+        assertEquals(MessageFiles.WAITING, after.filesNote)
+    }
+
+    @Test
+    fun aMessageCachedByAnEarlierVersionIsFetchedAgainToBeEdited() {
+        val w = WebEdit()
+        w.synced()
+        val old: (CachedMessage) -> CachedMessage = {
+            it.copy(filesJson = null, filesNote = null, provenanceJson = null, rawOriginal = null, plainIds = null)
+        }
+        val edited = w.reopened(change = old).editMessage(w.room.id, w.sent.id, "edited after the update")
+        assertEquals("edited after the update", edited.body)
+        assertEquals("spec.pdf", edited.attachments().single().name)
+        // And its files come back without an edit.
+        assertEquals("spec.pdf", w.reopened(change = old).syncRoom(w.room.id).single().attachments().single().name)
+        // Offline it says what is wrong, not that the message can't be edited.
+        val offline = object : ChatServerClient by w.chatApi {
+            override fun getMessage(roomId: String, messageId: String): WireMessage = throw java.io.IOException("offline")
+        }
+        w.reopened(change = old)
+        val engine = ChatEngine("usr_alice", offline, w.crypto, w.storage)
+        assertThrows(java.io.IOException::class.java) { engine.editMessage(w.room.id, w.sent.id, "lost") }
+    }
+
+    @Test
+    fun aMessageNobodyElseCouldReadIsNotSentAndSaysWhy() {
+        // The key server knows no device of Bob's.
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        val chatApi = FakeChatServer()
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val dm = engine.startDm("usr_bob")
+        val group = chatApi.createChannel("group", memberIds = listOf("usr_bob", "usr_carol"))
+        engine.syncBootstrap()
+        for ((room, who) in listOf(dm to "dm-usr_bob's devices can't", group to "Nobody else in this room can")) {
+            for (send in listOf(
+                { engine.sendTextMessage(room.id, "hello") },
+                { engine.sendEncryptedAttachment(room.id, "a.txt", "text/plain", "x".toByteArray()) },
+            )) {
+                val e = assertThrows(IllegalStateException::class.java) { send() }
+                assertEquals("$who receive encrypted messages right now. Try again later.", e.message)
+            }
+            assertTrue(chatApi.messagesByRoom[room.id].isNullOrEmpty())
+            assertTrue(engine.cachedMessages(room.id).isEmpty())
+        }
+        // A room with only you in it is not affected.
+        val own = chatApi.createChannel("own")
+        assertEquals("note", engine.sendTextMessage(own.id, "note").body)
     }
 
     @Test
@@ -1401,7 +1492,9 @@ class ChatEngineTest {
 
         // Start a DM bound to usr_bob and send one legitimate message while membership matches.
         val dm = engine.startDm("usr_bob")
-        val original = engine.sendTextMessage(dm.id, "legit dm message")
+        val inner = RoomMessageInner(dm.id, "text", "legit dm message", ref = "ref_legit_1", filesJson = "[]")
+        val original = chatApi.sendMessage(dm.id, crypto.encryptRoomMessage(dm.id, listOf("usr_alice"), inner), null, "ref_legit_1", emptyList())
+        engine.syncRoom(dm.id)
 
         // Server omits the DM during bootstrap, then re-adds the same room ID; the established
         // DM peer binding must survive both bootstrap omission and engine reopening.

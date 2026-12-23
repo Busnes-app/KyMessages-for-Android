@@ -56,10 +56,12 @@ sealed interface Provenance {
  */
 data class MessageFiles(
     val filesJson: String? = null,
+    /** Uploads from before encrypted files that the message vouches for; the server must still list them. */
+    val plainIds: List<String>? = null,
     /** Why the message's files can't be shown. */
     val note: String? = null,
-    /** The key for the first envelope hasn't arrived: try it again later. */
-    val waiting: Boolean = false,
+    /** The first envelope didn't open, and may later: its key or an earlier one can still arrive. */
+    val retry: Boolean = false,
     /** What an edit of this message must carry; null when it can't be edited safely. */
     val provenance: Provenance? = null,
 ) {
@@ -85,21 +87,21 @@ data class MessageFiles(
                 val raw = inner.filesJson
                     // From before encrypted files. A reply's envelope didn't say whether it carried any.
                     ?: return if (inner.type == "reply" && attached.isNotEmpty()) {
-                        MessageFiles()
+                        MessageFiles(plainIds = attached)
                     } else {
                         val rows = if (inner.type == "attachment") attached else emptyList()
-                        MessageFiles(provenance = Provenance.Legacy(rows).takeIf { rows.size <= MAX_FILES })
+                        MessageFiles(plainIds = attached, provenance = Provenance.Legacy(rows).takeIf { rows.size <= MAX_FILES })
                     }
                 val ref = inner.ref?.takeIf(REF::matches) ?: return null
                 val count = countFiles(raw) ?: return null
                 return MessageFiles(filesJson = raw, provenance = Provenance.E5(ref, count))
             }
-            val unverified = MessageFiles(note = UNVERIFIED.takeIf { attached.isNotEmpty() })
+            val unverified = if (attached.isEmpty()) MessageFiles(filesJson = "[]") else MessageFiles(note = UNVERIFIED)
             if (inner.originalJson == null) return unverified
             return when (val prov = Provenance.parse(inner.originalJson) ?: return null) {
-                is Provenance.Legacy -> if (prov.rows == null) unverified else MessageFiles(provenance = prov)
+                is Provenance.Legacy -> if (prov.rows == null) unverified else MessageFiles(plainIds = prov.rows, provenance = prov)
                 is Provenance.E5 ->
-                    if (prov.files == 0) MessageFiles(provenance = prov) else fromOriginal(prov, openOriginal(prov))
+                    if (prov.files == 0) MessageFiles(filesJson = "[]", provenance = prov) else fromOriginal(prov, openOriginal(prov))
             }
         }
 
@@ -108,8 +110,8 @@ data class MessageFiles(
             val none = MessageFiles(provenance = prov)
             return when (original) {
                 null -> none.copy(note = GONE)
-                is DecryptedMessageResult.WaitingForKey -> none.copy(note = WAITING, waiting = true)
-                is DecryptedMessageResult.Failed -> none.copy(note = original.reason)
+                is DecryptedMessageResult.WaitingForKey -> none.copy(note = WAITING, retry = true)
+                is DecryptedMessageResult.Failed -> none.copy(note = original.reason, retry = original.reason != REPLACED)
                 is DecryptedMessageResult.Decrypted ->
                     if (refuseOriginal(prov, original.inner) == null) {
                         none.copy(filesJson = original.inner.filesJson)
@@ -133,6 +135,7 @@ data class MessageFiles(
             for (i in 0 until arr.length()) {
                 val file = arr.optJSONObject(i)?.let(AttachmentCipher::parseFileDescriptor) ?: return null
                 if (!ids.add(file.blob.attachmentId)) return null
+                if (file.thumbAttachmentId?.let(ids::add) == false) return null
             }
             return arr.length()
         }

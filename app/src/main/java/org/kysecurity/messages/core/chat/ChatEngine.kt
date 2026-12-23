@@ -7,6 +7,7 @@ import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.DecryptedMessageResult
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
+import org.kysecurity.messages.core.crypto.NoReachableDeviceException
 import org.kysecurity.messages.core.crypto.RoomMessageInner
 import org.kysecurity.messages.core.crypto.SealedRoomMessage
 import java.util.UUID
@@ -47,12 +48,14 @@ class ChatEngine(
     val crypto: CryptoEngine,
     private val storage: ChatStorage,
     private val cacheLock: ReentrantLock = ReentrantLock(),
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) : ChatSession {
     private val closed = AtomicBoolean(false)
     private var cachedSnapshot: ChatSnapshot? = null
     private val cacheListeners = CopyOnWriteArrayList<() -> Unit>()
     private val locallyDeletedMessages = ConcurrentHashMap.newKeySet<String>()
     private val roomMutationVersion = AtomicLong(0L)
+    private val filesRefetchedAt = ConcurrentHashMap<String, Long>()
     private val localRoomCreations = ConcurrentHashMap<String, Long>()
     private val bootstrapGeneration = AtomicLong(0L)
     private var lastCommittedBootstrapGen = 0L
@@ -369,6 +372,13 @@ class ChatEngine(
             }
         }
 
+        // Ask again for messages whose files were withheld or didn't open, a few at a time.
+        existingCached.sortedByDescending { it.seq }
+            .map { updates[it.id] ?: it }
+            .filter { it.filesIncomplete() && filesRefetchDue(it) }
+            .take(MAX_FILES_REFETCH_PER_SYNC)
+            .forEach { cached -> refetchFiles(cached)?.let { updates[cached.id] = it } }
+
         val fetchedMinSeq = fetched.minOfOrNull { it.seq } ?: 0L
         val fetchedMaxSeq = fetched.maxOfOrNull { it.seq } ?: 0L
         val writeResult = withConditionalCacheWrite(
@@ -562,7 +572,7 @@ class ChatEngine(
             ref = ref,
             filesJson = "[]",
         )
-        val envelope = crypto.encryptRoomMessage(roomId, members, inner)
+        val envelope = encryptForRoom(roomId, members, inner)
         val wire = chatApi.sendMessage(
             roomId = roomId,
             ciphertextEnvelope = envelope,
@@ -612,7 +622,7 @@ class ChatEngine(
             ref = ref,
             filesJson = filesJson,
         )
-        val envelope = crypto.encryptRoomMessage(roomId, members, inner)
+        val envelope = encryptForRoom(roomId, members, inner)
         val wire = chatApi.sendMessage(
             roomId = roomId,
             ciphertextEnvelope = envelope,
@@ -647,10 +657,12 @@ class ChatEngine(
     fun editMessage(roomId: String, messageId: String, newBody: String): CachedMessage {
         val clean = newBody.trim()
         require(clean.isNotEmpty()) { "Message cannot be empty." }
+        // Fetched again when the cache doesn't say what an edit must carry: an earlier version of the
+        // app didn't record it.
         val existing = withCacheRead { snap -> snap.messagesByRoom[roomId]?.get(messageId) }
-            ?: runCatching { chatApi.getMessage(roomId, messageId) }
-                .getOrNull()
-                ?.takeIf { it.roomId == roomId && it.id == messageId }
+            ?.takeIf { it.provenanceJson != null || it.state == DecryptState.DELETED }
+            ?: chatApi.getMessage(roomId, messageId)
+                .takeIf { it.roomId == roomId && it.id == messageId }
                 ?.let { openWireMessage(roomId, it) }
         // An edit names the files the message was sent with, never their keys: it goes to whoever is
         // in the room now.
@@ -665,7 +677,7 @@ class ChatEngine(
             messageId = messageId,
             originalJson = original,
         )
-        val envelope = crypto.encryptRoomMessage(roomId, members, inner)
+        val envelope = encryptForRoom(roomId, members, inner)
         val wire = chatApi.editMessage(roomId, messageId, envelope)
         if (wire.roomId != roomId || wire.id != messageId) {
             throw IllegalStateException("Server returned an unexpected edit response for room ${wire.roomId}, message ${wire.id}.")
@@ -676,6 +688,21 @@ class ChatEngine(
             applyCachedUpdate(roomId, map, wire.id, cached)
         }
         return cached
+    }
+
+    /** [CryptoEngine.encryptRoomMessage], saying in plain words when nobody else could read the message. */
+    private fun encryptForRoom(roomId: String, members: List<String>, inner: RoomMessageInner): String = try {
+        crypto.encryptRoomMessage(roomId, members, inner)
+    } catch (e: NoReachableDeviceException) {
+        val dm = withCacheRead { snap -> snap.rooms[roomId]?.takeIf { it.kind == "dm" } }
+        val name = dm?.name?.takeIf { it.isNotBlank() && it != dm.id }
+        val text = when {
+            e.identityChanged && name != null -> "$name's encryption key changed. Check it in Settings before you send."
+            e.identityChanged -> "The encryption keys in this room changed. Check them in Settings before you send."
+            name != null -> "$name's devices can't receive encrypted messages right now. Try again later."
+            else -> "Nobody else in this room can receive encrypted messages right now. Try again later."
+        }
+        throw IllegalStateException(text, e)
     }
 
     /**
@@ -917,6 +944,7 @@ class ChatEngine(
                 createdAtMs = w.createdAtMs,
                 editedAtMs = w.editedAtMs,
                 serverAttachmentIds = w.attachmentIds,
+                serverAttachmentNames = w.attachmentNames,
             ),
             envelope = w.body,
             original = w.originalBody,
@@ -972,15 +1000,37 @@ class ChatEngine(
 
     private fun CachedMessage.withFiles(files: MessageFiles, original: String?) = copy(
         filesJson = files.filesJson,
+        plainIds = files.plainIds,
         filesNote = files.note,
         provenanceJson = files.provenance?.toJson()?.toString(),
-        rawOriginal = original.takeIf { files.waiting },
+        rawOriginal = original.takeIf { files.retry },
     )
+
+    private fun filesRefetchDue(cached: CachedMessage): Boolean {
+        val last = filesRefetchedAt[deletedKey(cached.roomId, cached.id)] ?: return true
+        return clockMs() - last !in 0 until FILES_REFETCH_MS
+    }
+
+    /** The server's current copy of [cached], or null when it can't be read. Nothing already kept is given up. */
+    private fun refetchFiles(cached: CachedMessage): CachedMessage? {
+        val wire = runCatching { chatApi.getMessage(cached.roomId, cached.id) }.getOrNull() ?: return null
+        filesRefetchedAt[deletedKey(cached.roomId, cached.id)] = clockMs()
+        if (wire.roomId != cached.roomId || wire.id != cached.id || wire.senderId != cached.senderId) return null
+        val fresh = openWireMessage(cached.roomId, wire)
+        if (fresh.state != DecryptState.DECRYPTED) return null
+        val keepsLess = cached.rawOriginal != null && fresh.rawOriginal == null && fresh.filesNote != null &&
+            fresh.provenanceJson == cached.provenanceJson
+        return if (keepsLess) fresh.copy(filesNote = cached.filesNote, rawOriginal = cached.rawOriginal) else fresh
+    }
 
     companion object {
         private const val MAX_CATCHUP_PAGES = 20
         private const val STATE_BATCH_SIZE = 100
         internal const val MAX_RECONCILE_PER_SYNC = 100
+        internal const val MAX_FILES_REFETCH_PER_SYNC = 5
+
+        /** How long a message whose files are still unavailable isn't asked for again. */
+        internal const val FILES_REFETCH_MS = 5 * 60_000L
         private const val RECENT_RECONCILE_WINDOW = 50
 
         /**

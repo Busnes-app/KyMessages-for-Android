@@ -90,6 +90,17 @@
     <string name="chat_message_deleted">Message deleted</string>
     <string name="chat_waiting_key">Waiting for decryption key…</string>
     <string name="chat_decrypt_failed">Could not decrypt message</string>
+    <string name="chat_file_missing">%1$s: attachment unavailable</string>
+    <string name="chat_file_not_encrypted">%1$s: file not encrypted. Open it in a browser.</string>
+    <string name="chat_files_unavailable_unknown">Attachments unavailable.</string>
+    <plurals name="chat_files_unavailable">
+        <item quantity="one">Attachment unavailable.</item>
+        <item quantity="other">%1$d attachments unavailable.</item>
+    </plurals>
+    <plurals name="chat_files_hidden">
+        <item quantity="one">An attachment this message does not include was hidden: the server may have added it.</item>
+        <item quantity="other">%1$d attachments this message does not include were hidden: the server may have added them.</item>
+    </plurals>
     <string name="chat_attachment_upload_failed">Could not encrypt and upload attachment.</string>
     <string name="chat_attachment_download_failed">Could not download and decrypt attachment.</string>
     <string name="chat_attachment_saved">Saved %1$s</string>

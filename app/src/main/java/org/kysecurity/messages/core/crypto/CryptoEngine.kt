@@ -12,6 +12,13 @@ class NotVerifiedException(
     message: String = "Set up encryption or verify this device before sending encrypted messages.",
 ) : Exception(message)
 
+/**
+ * No device of anyone else in the room can be given the message's key, so nothing was sent.
+ * [identityChanged]: it is because every one of them has a changed identity that isn't accepted yet.
+ */
+class NoReachableDeviceException(val identityChanged: Boolean) :
+    Exception("No other device in this room can receive encrypted messages right now.")
+
 class IdentityMismatchException(message: String) : Exception(message)
 
 /**
@@ -1666,6 +1673,19 @@ class CryptoEngine private constructor(
             }
 
             val need = targets.filter { t -> out.shared[devKey(t.userId, t.deviceId)] != sharedTag(t) }
+            openOlmSessions(snap, need)
+            // One device without a usable key is skipped, but a message nobody else could read is not
+            // sent at all. Checked before anything is handed out; your own devices don't count.
+            val others = memberSet - userId
+            val reachesSomeone = targets.any { t ->
+                t.userId != userId &&
+                    (out.shared[devKey(t.userId, t.deviceId)] == sharedTag(t) || hasOlmSession(snap, t.curve25519))
+            }
+            if (others.isNotEmpty() && !reachesSomeone) {
+                // Kept, so that Settings shows an identity change found just now.
+                saveSnapshotLocked(snap)
+                throw NoReachableDeviceException(others.all { it in snap.trustState.pendingChanges })
+            }
             if (need.isNotEmpty()) {
                 val sent = shareRoomKey(snap, roomId, session, need)
                 for (t in sent) {
@@ -2202,13 +2222,13 @@ class CryptoEngine private constructor(
         }
     }
 
+    /** Hands the room key to [targets] this device has an Olm session with ([openOlmSessions]), and returns those. */
     private fun shareRoomKey(
         snap: CryptoSnapshot,
         roomId: String,
         session: VodozemacGroupSession,
         targets: List<TrustedTarget>,
     ): List<TrustedTarget> {
-        openOlmSessions(snap, targets)
         val sessionKey = session.sessionKey
         val messages = ArrayList<OutboundToDeviceMessage>()
         val sent = ArrayList<TrustedTarget>()
@@ -2288,7 +2308,7 @@ class CryptoEngine private constructor(
     }
 
     private fun openOlmSessions(snap: CryptoSnapshot, targets: List<TrustedTarget>) {
-        val missing = targets.filter { t -> snap.olmSessions.keys.none { it.startsWith("olm:${t.curve25519}:") } }
+        val missing = targets.filterNot { hasOlmSession(snap, it.curve25519) }
         if (missing.isEmpty()) return
         val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
         try {
@@ -2323,6 +2343,9 @@ class CryptoEngine private constructor(
             acct.close()
         }
     }
+
+    private fun hasOlmSession(snap: CryptoSnapshot, curve: String): Boolean =
+        snap.olmSessions.keys.any { it.startsWith("olm:$curve:") }
 
     private fun latestOlmSession(snap: CryptoSnapshot, curve: String): Pair<String, VodozemacSession>? {
         val prefix = "olm:$curve:"

@@ -40,6 +40,8 @@ data class FileAttachmentDescriptor(
     val mimeType: String,
     val width: Int? = null,
     val height: Int? = null,
+    /** The upload that holds the web's small preview of this file. The app doesn't show it. */
+    val thumbAttachmentId: String? = null,
 ) {
     fun toJson(): JSONObject = blob.toJson()
         .put("name", AttachmentCipher.cleanName(name))
@@ -198,12 +200,18 @@ object AttachmentCipher {
 
         val width = if (obj.has("width")) obj.optInt("width", -1).takeIf { it in 1..65535 } ?: return null else null
         val height = if (obj.has("height")) obj.optInt("height", -1).takeIf { it in 1..65535 } ?: return null else null
+        val thumbId = if (obj.has("thumb")) {
+            obj.optJSONObject("thumb")?.optString("attachment_id", "")?.takeIf(ID_REGEX::matches) ?: return null
+        } else {
+            null
+        }
         return FileAttachmentDescriptor(
             blob = SealedBlobDescriptor(id, keyB64, prefixB64, chunkSize, sha256, ctSize, ptSize),
             name = cleanName(name),
             mimeType = mime,
             width = width,
             height = height,
+            thumbAttachmentId = thumbId,
         )
     }
 
