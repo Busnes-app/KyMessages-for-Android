@@ -146,11 +146,11 @@ async function main() {
     await page.goto('/');
 
     // Set up E3 encryption identity on the PWA if not yet verified.
-    const statusBanner = page.getByRole('status').filter({ hasText: /Set up encryption|Verify this device/ });
+    const statusBanner = page.getByRole('status').filter({ hasText: /Set up encryption|first time using|Verify this device/ });
     const verifyBtn = page.getByRole('button', { name: 'Verify a device' }).filter({ visible: true });
     await statusBanner.or(verifyBtn).first().waitFor({ state: 'visible', timeout: 20_000 });
     if ((await statusBanner.count()) > 0) {
-      await statusBanner.getByRole('button').click();
+      await statusBanner.getByRole('button', { name: /^(Set up encryption|Yes, set up|Verify this device)/ }).click();
       const dialog = page.getByRole('dialog');
       if (await dialog.getByRole('heading', { name: 'Verify this device' }).isVisible().catch(() => false)) {
         await dialog.getByRole('button', { name: 'I lost my recovery key and every other device' }).click();
