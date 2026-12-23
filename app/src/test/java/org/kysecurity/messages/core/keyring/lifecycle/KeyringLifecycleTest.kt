@@ -17,6 +17,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -1556,5 +1557,80 @@ class KeyringLifecycleTest {
         testScheduler.runCurrent()
         scopes.forEach { it.cancel() }
         assertEquals(2, attempts)
+    }
+
+    @Test
+    fun aSignInNeverReplacesASessionThatIsStillSigningOut() = runTest {
+        for (atTheLock in listOf(false, true)) {
+            val vault = FakeVault().apply { seed(subkey = ByteArray(32) { 0x11 }) }
+            val cached = vault.active
+            val app = FakeApp()
+            var isSigningOut = !atTheLock
+            val port = object : HostedAppPort by app {
+                override fun hasUnfinishedSignOut() = isSigningOut
+                override fun <T> withPersistenceLock(block: () -> T): T {
+                    isSigningOut = true // it got the lock first
+                    return block()
+                }
+            }
+            val d = StandardTestDispatcher(testScheduler)
+            val lc = KeyringLifecycle(
+                server = server, vault = vault, app = port, restored = null,
+                scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
+                actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+            )
+            val before = server.logouts.size
+            signIn(lc)
+            assertTrue("$atTheLock", isSigningOut)
+            assertNull("$atTheLock", app.persisted)
+            // Refused before anything is replaced: the cached key stays. At the lock the new one is there already.
+            assertEquals("$atTheLock: no key of a session that is not saved", if (atTheLock) null else cached, vault.active)
+            assertEquals("$atTheLock: the new session is ended", before + 1, server.logouts.size)
+            val state = lc.state.value as KeyringUiState.Locked
+            assertEquals("$atTheLock", KeyringLifecycle.SIGN_OUT_PENDING_REASON, state.reason)
+            lc.retire()
+        }
+    }
+
+    @Test
+    fun aRefusedAdoptionIsReportedOnceAndAnAcceptedOneNever() = runTest {
+        for (refusedAt in listOf("never", "start", "lock")) {
+            val app = FakeApp()
+            var accepted = refusedAt != "start"
+            val port = object : HostedAppPort by app {
+                override fun <T> withPersistenceLock(block: () -> T): T {
+                    if (refusedAt == "lock") accepted = false
+                    return block()
+                }
+            }
+            val d = StandardTestDispatcher(testScheduler)
+            val lc = KeyringLifecycle(
+                server = server, vault = vault, app = port, restored = null,
+                scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
+                actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+            )
+            var refused = 0
+            lc.adoptSession(Fx.session("tok-1"), onRefused = { refused++ }) { accepted }
+            advanceUntilIdle()
+            assertEquals(refusedAt, if (refusedAt == "never") 0 else 1, refused)
+            assertEquals(refusedAt, refusedAt == "never", app.persisted != null)
+            lc.retire()
+        }
+    }
+
+    @Test
+    fun anAdoptionWhileSigningOutIsRefused() = runTest {
+        val port = object : HostedAppPort by app {
+            override fun persistSessionChecked(session: HostedSession): Boolean = false
+        }
+        val lc = readyWith(port, Fx.session("tok-1").copy(sessionId = "sid-1"))
+        lc.signOut()
+        testScheduler.runCurrent()
+        var refused = 0
+        lc.adoptSession(Fx.session("tok-2").copy(sessionId = "sid-2"), onRefused = { refused++ }) { true }
+        testScheduler.runCurrent()
+        lc.retire() // first: the sign-out keeps retrying, and a failed check would never end
+        assertEquals(1, refused)
+        assertNotEquals("tok-2", app.persisted?.token)
     }
 }

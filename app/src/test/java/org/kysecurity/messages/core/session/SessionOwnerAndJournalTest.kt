@@ -1050,4 +1050,98 @@ class SessionOwnerAndJournalTest {
         override fun schedulePendingDeclineJob() {}
         override fun cancelPendingDeclineJob() {}
     }
+
+    /** Deletes what a wipe of [entry] deletes, as the app does. */
+    private fun wipeSeeded(
+        entry: WipeJournalEntry,
+        stores: Map<String, List<File>>,
+        aliases: MutableSet<String>,
+    ): Boolean {
+        entry.wipedNamespaceKeys.forEach { key ->
+            stores.getValue(key.storageNamespace).forEach { it.delete() }
+            aliases -= AndroidCryptoStorage.keyAlias(key.origin, key.userId, key.storageNamespace)
+            aliases -= AndroidChatStorage.keyAlias(key.origin, key.userId, key.storageNamespace)
+        }
+        return true
+    }
+
+    private fun inspect(store: SessionStore): StoredSessionCheck = when (val peeked = store.peekResult()) {
+        SessionLoadResult.Empty -> StoredSessionCheck.Absent
+        is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
+        is SessionLoadResult.Loaded ->
+            StoredSessionCheck.Present(peeked.account.sessionId, AccountNamespaceKey.of(peeked.account))
+    }
+
+    @Test
+    fun anUnfinishedHostedWipeKeepsTheOrdinaryStoresOfANewerSession() {
+        val origin = "https://chat.example.test"
+        val userId = "u-overlap"
+        val store = SessionStore(File(tempDir, SessionStore.FILENAME), { p, _ -> p }, { s, _ -> s })
+        assertTrue(store.saveChecked(sampleAccount(origin = origin, userId = userId, sessionId = "sid-new")))
+        for (isFallback in listOf(false, true)) {
+            val journal = WipeJournal(File(tempDir, "journal-$isFallback"))
+            val aliases = mutableSetOf<String>()
+            val stores = listOf("", "hosted").associateWith { seedStores(origin, userId, it, aliases) }
+            val entry = WipeJournalEntry("sid-old", origin, userId, "hosted", true, WipeStage.COMMITTED, "hosted_wipe", 100L)
+            if (!isFallback) {
+                assertTrue(journal.recordIntended(entry))
+                assertTrue(journal.promoteToCommitted("sid-old"))
+            }
+
+            val drain = WipeJournalExecutor.drainOnStartup(
+                journal = journal,
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                wipeStoresVerified = { wipeSeeded(it, stores, aliases) },
+                inspectStoredSession = { inspect(store) },
+                loadFallbackPendingWipes = { if (isFallback) listOf(entry) else emptyList() },
+            ) as WipeDrainResult.Completed
+
+            assertTrue(drain.remainingCommitted.isEmpty())
+            assertTrue(journal.committedEntries().isEmpty())
+            assertTrue("ordinary stores kept", stores.getValue("").all { it.exists() })
+            assertTrue("hosted stores deleted", stores.getValue("hosted").none { it.exists() })
+            assertEquals(
+                setOf(
+                    AndroidCryptoStorage.keyAlias(origin, userId, ""),
+                    AndroidChatStorage.keyAlias(origin, userId, ""),
+                ),
+                aliases,
+            )
+            assertEquals("sid-new", (store.peekResult() as SessionLoadResult.Loaded).account.sessionId)
+        }
+    }
+
+    @Test
+    fun aHostedWipeIsFinishedBeforeAnOrdinarySessionOfTheSameUserIsSaved() {
+        val origin = "https://chat.example.test"
+        val userId = "u-overlap"
+        val ordinary = AccountNamespaceKey.of(origin, userId, "")
+        val entry = WipeJournalEntry("sid-old", origin, userId, "hosted", true, WipeStage.COMMITTED, "hosted_wipe", 100L)
+        for (isFallback in listOf(false, true)) {
+            val journal = WipeJournal(File(tempDir, "journal-before-$isFallback"))
+            if (!isFallback) {
+                assertTrue(journal.recordIntended(entry))
+                assertTrue(journal.promoteToCommitted("sid-old"))
+            }
+            val wiped = mutableListOf<List<String>>()
+            var works = false
+            fun ensure(key: AccountNamespaceKey) = WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
+                journal = journal,
+                key = key,
+                wipeStoresVerified = { e ->
+                    wiped += e.wipedNamespaceKeys.map { it.storageNamespace }
+                    works
+                },
+                loadFallbackPendingWipes = { if (isFallback) listOf(entry) else emptyList() },
+            )
+
+            assertTrue("another user is not held up", ensure(AccountNamespaceKey.of(origin, "u-other", "")))
+            assertTrue(wiped.isEmpty())
+            assertFalse("no sign-in while the wipe is unfinished", ensure(ordinary))
+            works = true
+            assertTrue(ensure(ordinary))
+            assertEquals(listOf(listOf("hosted", ""), listOf("hosted", "")), wiped)
+            assertTrue(journal.committedEntries().isEmpty())
+        }
+    }
 }

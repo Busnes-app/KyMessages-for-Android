@@ -798,6 +798,7 @@ class KyMessagesApp : Application() {
             userId = entry.userId,
             storageNamespace = entry.storageNamespace,
             hostedKeyring = entry.hostedKeyring,
+            keepOrdinaryStores = entry.keepOrdinaryStores,
         )
         return vaultOk && storesOk
     }
@@ -818,9 +819,10 @@ class KyMessagesApp : Application() {
         userId: String,
         storageNamespace: String,
         hostedKeyring: Boolean = false,
+        keepOrdinaryStores: Boolean = false,
     ): Boolean {
         var allOk = true
-        for (ns in WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring)) {
+        for (ns in WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring, keepOrdinaryStores)) {
             val locks = storeLocksFor(origin, userId, ns)
             val nsOk = locks.withCryptoThenCache {
                 val cryptoOk = AndroidCryptoStorage.wipeVerified(this, origin, userId, ns)
@@ -1203,6 +1205,7 @@ class KyMessagesApp : Application() {
             wipeOrdinaryLocalStoresVerified = { revoked ->
                 wipeAccountStoresVerified(revoked.origin, revoked.userId, revoked.storageNamespace)
             },
+            wipeJournalEntryStoresVerified = ::wipeJournalEntryStoresVerified,
             markPausePersistPending = { sid -> preferencesStore.markPausePersistPending(sid) },
             clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
             markSigningOutPersistPending = { sid -> preferencesStore.markSigningOutPersistPending(sid) },
@@ -1234,20 +1237,20 @@ class KyMessagesApp : Application() {
 
         override fun triggerSessionCheck() = keyring.triggerSessionCheck()
 
-        override fun adopt(account: StoredAccount) = adopt(account) { true }
+        override fun adopt(account: StoredAccount) = adopt(account, canCommit = { true }, onRefused = {})
 
-        override fun adopt(account: StoredAccount, canCommit: () -> Boolean) {
-            if (!canCommit()) return
+        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: () -> Unit) {
+            if (!canCommit()) return onRefused()
             // Leaving ordinary mode without deleting ordinary stores: remember the origin as
             // keyring, close the ordinary engine cleanly, and adopt the hosted session in its own
             // isolated hosted namespace so ordinary stores stay sealed on disk until deleted.
             ordinary.closeForKeyring { preferencesStore.keyringOrigins.remember(account.origin) }
-            if (!canCommit()) return
+            if (!canCommit()) return onRefused()
             val hostedAccount = account.copy(
                 hostedKeyring = true,
                 storageNamespace = account.storageNamespace.ifBlank { SessionStore.HOSTED_STORAGE_NAMESPACE },
             )
-            keyring.adoptSession(hostedAccount.toHostedSession(), canCommit = canCommit)
+            keyring.adoptSession(hostedAccount.toHostedSession(), canCommit = canCommit, onRefused = onRefused)
         }
     }
 
@@ -1263,6 +1266,8 @@ class KyMessagesApp : Application() {
         }
 
         override fun <T> withPersistenceLock(block: () -> T): T = synchronized(sessionOwner.persistenceLock) { block() }
+
+        override fun hasUnfinishedSignOut(): Boolean = sessionOwner.hasUnfinishedSignOut()
 
         override fun recordPendingSignOut(sessionId: String) = sessionOwner.recordPendingSignOut(sessionId)
 
@@ -1514,6 +1519,7 @@ class KyMessagesApp : Application() {
                 userId = session.profile.id,
                 storageNamespace = session.storageNamespace,
                 hostedKeyring = true,
+                keepOrdinaryStores = WipeJournalExecutor.ordinaryStoresInUse(nsKey, session.sessionId, storedCheck),
             )
             if (!verified) {
                 sessionOwner.publishStorageError(

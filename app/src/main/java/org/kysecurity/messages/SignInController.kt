@@ -69,9 +69,12 @@ interface HostedSessionOwner {
     /** A hosted session obtained another way (QR pairing or mode flip). */
     fun adopt(account: StoredAccount)
 
-    /** Adopts [account] only if [canCommit] still holds when handed to the hosted lifecycle. */
-    fun adopt(account: StoredAccount, canCommit: () -> Boolean) {
-        if (canCommit()) adopt(account)
+    /**
+     * Adopts [account] only if [canCommit] still holds when the hosted lifecycle saves it, and
+     * calls [onRefused] otherwise.
+     */
+    fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: () -> Unit = {}) {
+        if (canCommit()) adopt(account) else onRefused()
     }
 }
 
@@ -115,6 +118,26 @@ class SignInController(
     },
     private val wipeOrdinaryLocalStoresVerified: (StoredAccount) -> Boolean = { acct ->
         runCatching { wipeOrdinaryLocalStores(acct); true }.getOrDefault(false)
+    },
+    /** Deletes everything a journal entry names, for a hosted one also its cached key. */
+    private val wipeJournalEntryStoresVerified: (WipeJournalEntry) -> Boolean = { entry ->
+        wipeOrdinaryLocalStoresVerified(
+            StoredAccount(
+                origin = entry.origin,
+                pin = null,
+                authMode = AuthMode.SESSION,
+                userId = entry.userId,
+                username = "",
+                displayName = "",
+                role = "",
+                orgId = "",
+                sessionToken = "",
+                deviceName = "",
+                hostedKeyring = entry.hostedKeyring,
+                sessionId = entry.sessionId,
+                storageNamespace = entry.storageNamespace,
+            ),
+        )
     },
     private val markPausePersistPending: (String) -> Boolean = { false },
     private val clearPausePersistPending: (String) -> Boolean = { true },
@@ -1692,9 +1715,8 @@ class SignInController(
         failIfRetired()
         // A new sign-in must NEVER overwrite an unfinished SIGNING_OUT session: run the exact same
         // sign-out end check first, and refuse the new sign-in if the old session cannot finish.
-        val currentSnap = sessionOwner.snapshot.value
-        val signOutUnsaved = sessionOwner.hasPendingSignOut()
-        if (currentSnap.access == AccessState.SIGNING_OUT || signOutUnsaved) {
+        if (sessionOwner.hasUnfinishedSignOut()) {
+            val currentSnap = sessionOwner.snapshot.value
             val pendingSignOut = currentSnap.account
             val finished = if (currentSnap.access != AccessState.SIGNING_OUT) {
                 retryPendingSignOut()
@@ -1706,36 +1728,25 @@ class SignInController(
                 sessionOwner.snapshot.value.access == AccessState.NONE
             }
             if (!finished || sessionOwner.snapshot.value.access == AccessState.SIGNING_OUT) {
-                val ended = runCatching { authApi.logout(session.origin, session.sessionToken, session.pin) }.getOrDefault(false)
-                if (!ended) {
-                    val queued = enqueueServerLogout?.invoke(session.origin, session.pin, session.sessionToken) ?: false
-                    if (!queued) {
-                        // Best-effort cleanup of refused new session token.
-                    }
-                }
-                throw IllegalStateException(SIGN_OUT_PENDING_REASON)
+                refuseForUnfinishedSignOut(session)
             }
         }
         val pinned = session.paired && isHostedKeyringOrigin(session.origin)
         val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(session.origin, session.pin)
         if (mode == ServerMode.DENIED) {
             pendingPairing = null
-            val ended = runCatching { authApi.logout(session.origin, session.sessionToken, session.pin) }.getOrDefault(false)
-            if (!ended) {
-                val queued = enqueueServerLogout?.invoke(session.origin, session.pin, session.sessionToken) ?: false
-                if (!queued) {
-                    // Best-effort cleanup of denied-origin token.
-                }
-            }
+            endUnusedSession(session)
             throw DeniedOriginException()
         }
         val hostedKeyring = mode == ServerMode.KEYRING
         val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val namespace = if (hostedKeyring) SessionStore.HOSTED_STORAGE_NAMESPACE else ""
         val namespaceKey = AccountNamespaceKey.of(session.origin, session.user.id, namespace)
-        sessionOwner.transitionMutex.withLock {
+        val committed = sessionOwner.transitionMutex.withLock {
             // [retire] runs under this lock, so this holds until the end of the block.
             failIfRetired()
+            // A sign-out may have begun while the server was asked for its mode.
+            if (sessionOwner.hasUnfinishedSignOut()) return@withLock false
             // If an earlier confirmed wipe for this exact namespace failed verification, finish & verify it
             // before opening stores for the same user; other accounts are never blocked.
             val journal = wipeJournal
@@ -1743,25 +1754,7 @@ class SignInController(
                 val clean = WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
                     journal = journal,
                     key = namespaceKey,
-                    wipeStoresVerified = { entry ->
-                        wipeOrdinaryLocalStoresVerified(
-                            StoredAccount(
-                                origin = entry.origin,
-                                pin = null,
-                                authMode = AuthMode.SESSION,
-                                userId = entry.userId,
-                                username = "",
-                                displayName = "",
-                                role = "",
-                                orgId = "",
-                                sessionToken = "",
-                                deviceName = "",
-                                hostedKeyring = entry.hostedKeyring,
-                                sessionId = entry.sessionId,
-                                storageNamespace = entry.storageNamespace,
-                            ),
-                        )
-                    },
+                    wipeStoresVerified = wipeJournalEntryStoresVerified,
                     inspectStoredSession = inspectStoredSession,
                     clearSessionIfMatches = clearSessionIfMatches,
                     loadFallbackPendingWipes = loadFallbackPendingWipes,
@@ -1805,17 +1798,54 @@ class SignInController(
             }
             if (hostedKeyring && hosted != null) {
                 onBeforeAccountChange(previous, stored)
-                hosted.adopt(stored)
-                return@withLock
+                hosted.adopt(
+                    account = stored,
+                    canCommit = { !sessionOwner.hasUnfinishedSignOut() },
+                    onRefused = {
+                        onBeforeAccountChange(stored, null)
+                        retryPendingSignOut()
+                        scope.launch(ioDispatcher) {
+                            runCatching { refuseForUnfinishedSignOut(session) }
+                                .onFailure { _error.value = it.message }
+                        }
+                    },
+                )
+                return@withLock true
             }
             onBeforeAccountChange(previous, stored)
             // Persist BEFORE publishing to the owner/UI so observers never read stale disk state.
-            synchronized(sessionPersistenceLock) {
+            val saved = synchronized(sessionPersistenceLock) {
                 failIfRetired()
+                // A sign-out takes this lock too: it comes wholly before or wholly after.
+                if (sessionOwner.hasUnfinishedSignOut()) return@synchronized false
                 saveSession(stored)
                 val nextAccess = if (stored.keyringClassified) AccessState.ACTIVE else AccessState.CLASSIFYING
                 sessionOwner.publishSession(stored, nextAccess)
                 _account.value = stored
+                true
+            }
+            if (!saved) onBeforeAccountChange(stored, null)
+            saved
+        }
+        if (!committed) {
+            retryPendingSignOut()
+            refuseForUnfinishedSignOut(session)
+        }
+    }
+
+    /** Ends the new [session], so that it never replaces the one still signing out, and says why. */
+    private fun refuseForUnfinishedSignOut(session: SignedInSession): Nothing {
+        endUnusedSession(session)
+        throw IllegalStateException(SIGN_OUT_PENDING_REASON)
+    }
+
+    /** Tells the server, now or later, that nobody will use [session]. */
+    private fun endUnusedSession(session: SignedInSession) {
+        val ended = runCatching { authApi.logout(session.origin, session.sessionToken, session.pin) }.getOrDefault(false)
+        if (!ended) {
+            val queued = enqueueServerLogout?.invoke(session.origin, session.pin, session.sessionToken) ?: false
+            if (!queued) {
+                // Best-effort: the queue is full or can't be read.
             }
         }
     }

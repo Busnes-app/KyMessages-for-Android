@@ -1452,10 +1452,10 @@ class SealFailureMatrixAndLockOrderTest {
             val hostedOwner = object : HostedSessionOwner {
                 override fun onRejection(rejection: AuthenticatedRejection) = Unit
                 override fun signOut() = lc.signOut()
-                override fun adopt(account: StoredAccount) = adopt(account) { true }
-                override fun adopt(account: StoredAccount, canCommit: () -> Boolean) {
-                    if (!canCommit()) return
-                    lc.adoptSession(account.toHostedSession(), canCommit = canCommit)
+                override fun adopt(account: StoredAccount) = adopt(account, { true }, {})
+                override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: () -> Unit) {
+                    if (!canCommit()) return onRefused()
+                    lc.adoptSession(account.toHostedSession(), onRefused, canCommit)
                 }
             }
             val controller = SignInController(

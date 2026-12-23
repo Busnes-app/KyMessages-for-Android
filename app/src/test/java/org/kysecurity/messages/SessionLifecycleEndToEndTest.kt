@@ -1487,4 +1487,105 @@ class SessionLifecycleEndToEndTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun aSignOutThatBeginsDuringASignInIsNeverReplacedByTheNewSession() = runTest {
+        data class Case(val name: String, val mode: ServerMode, val at: String)
+        val cases = listOf(
+            Case("during discovery", ServerMode.ORDINARY, at = "discovery"),
+            Case("during discovery, hosted", ServerMode.KEYRING, at = "discovery"),
+            Case("just before saving", ServerMode.ORDINARY, at = "save"),
+            Case("while earlier wipes are finished", ServerMode.ORDINARY, at = "wipes"),
+            Case("just before adopting", ServerMode.KEYRING, at = "save"),
+        )
+        for ((index, case) in cases.withIndex()) {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val loggedOut = CopyOnWriteArrayList<String>()
+                logoutHandler = { ex ->
+                    loggedOut += ex.requestHeaders.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+                    respondJson(ex, 503, """{"code":"unavailable"}""")
+                }
+                val old = ordinaryAccount(sessionId = "sid-old")
+                val store = org.kysecurity.messages.storage.SessionStore(File(tempDir, "session-$index"), { p, _ -> p }, { s, _ -> s })
+                assertTrue(store.saveChecked(old))
+                val owner = AccountSessionOwner()
+                val adopted = CopyOnWriteArrayList<StoredAccount>()
+                var isSigningIn = false
+                var shown: String? = null
+                var wasShown = false
+                lateinit var controller: SignInController
+                controller = SignInController(
+                    authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                    loadSession = { old },
+                    saveSession = { store.save(it) },
+                    saveSessionChecked = { store.saveChecked(it) },
+                    clearSession = { store.clear() },
+                    clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                    enqueueServerLogout = { _, _, _ -> false },
+                    wipeJournal = WipeJournal(File(tempDir, "wipes-$index")),
+                    loadFallbackPendingWipes = {
+                        if (isSigningIn && case.at == "wipes") controller.signOut()
+                        emptyList()
+                    },
+                    hosted = object : HostedSessionOwner {
+                        override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                        override fun signOut() = Unit
+                        override fun adopt(account: StoredAccount) {
+                            adopted += account
+                        }
+                    },
+                    onBeforeAccountChange = { _, next ->
+                        if (isSigningIn && next != null && case.at == "save") controller.signOut()
+                        if (isSigningIn) shown = next?.sessionId
+                        wasShown = wasShown || shown != null
+                    },
+                    advertisesKeyring = { _, _ ->
+                        if (isSigningIn && case.at == "discovery") controller.signOut()
+                        if (isSigningIn) case.mode else ServerMode.ORDINARY
+                    },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = owner,
+                    confirmationBackoffMs = listOf(60_000L),
+                    jitterFactor = { 1.0 },
+                )
+                runCurrent()
+                assertEquals(case.name, AccessState.ACTIVE, owner.snapshot.value.access)
+
+                isSigningIn = true
+                controller.pairDevice(
+                    PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"),
+                    deviceName = "Phone",
+                )
+                runCurrent()
+
+                assertEquals(case.name, AccessState.SIGNING_OUT, owner.snapshot.value.access)
+                assertEquals(case.name, "sid-old", owner.snapshot.value.sessionId)
+                assertEquals(case.name, "sid-old", controller.account.value?.sessionId)
+                val saved = (store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded).account
+                assertEquals(case.name, "sid-old", saved.sessionId)
+                assertEquals(
+                    case.name,
+                    org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT,
+                    saved.sessionState,
+                )
+                assertTrue("${case.name}: nothing adopted", adopted.isEmpty())
+                assertNull("${case.name}: the refused account is not left on screen", shown)
+                assertEquals("${case.name}: shown at all", case.at != "discovery", wasShown)
+                assertTrue("${case.name}: the new session is ended: $loggedOut", "tok-new" in loggedOut)
+                assertEquals(case.name, SignInController.SIGN_OUT_PENDING_REASON, controller.error.value)
+
+                // The sign-out goes on by itself and ends once the server answers.
+                logoutHandler = null
+                testScheduler.advanceTimeBy(60_001)
+                runCurrent()
+                assertEquals(case.name, AccessState.NONE, owner.snapshot.value.access)
+                assertEquals(case.name, org.kysecurity.messages.storage.SessionLoadResult.Empty, store.peekResult())
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
 }

@@ -201,6 +201,10 @@ class AccountSessionOwner {
 
     fun hasPendingSignOut(): Boolean = pendingSignOuts.isNotEmpty()
 
+    /** A sign-out has begun and is not finished yet: no new session may be saved over it. */
+    fun hasUnfinishedSignOut(): Boolean =
+        hasPendingSignOut() || snapshot.value.access == AccessState.SIGNING_OUT
+
     /** The sign-out of [sessionId] is on disk now, or done. Null: no session is saved any more. */
     fun clearPendingSignOut(sessionId: String?) {
         if (sessionId == null) pendingSignOuts.clear() else pendingSignOuts -= sessionId

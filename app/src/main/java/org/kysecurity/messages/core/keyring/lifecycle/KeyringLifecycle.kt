@@ -252,11 +252,15 @@ class KeyringLifecycle(
     /** Explicit sign-out: Tier 1 locally, then a best-effort server logout. */
     fun signOut() = post(Event.SignOut)
 
-    /** A hosted session that arrived some other way (QR pairing or mode flip): locked until re-auth. */
+    /**
+     * A hosted session that arrived some other way (QR pairing or mode flip): locked until re-auth.
+     * [onRefused] is called if a sign-out or another session came first and nothing was saved.
+     */
     fun adoptSession(
         session: HostedSession,
+        onRefused: () -> Unit = {},
         canCommit: () -> Boolean = { true },
-    ) = post(Event.Adopt(session, canCommit))
+    ) = post(Event.Adopt(session, canCommit, onRefused))
 
     /** D1 toggle: [apply] stores the new policy, then the old cache is wiped. */
     fun changeDeviceLockPolicy(apply: () -> Unit) = post(Event.Policy(apply))
@@ -376,8 +380,10 @@ class KeyringLifecycle(
             is Event.Adopt -> {
                 if (applied == Severity.SIGNING_OUT) {
                     signOutNow()
+                    event.onRefused()
                 } else if (!event.canCommit()) {
-                    // Stale adoption from a mode check that started before sign-out or replacement.
+                    // Stale adoption that started before a sign-out or replacement.
+                    event.onRefused()
                 } else if (!app.ensureNamespaceCleanBeforeSignIn(event.session)) {
                     app.publishStorageError(event.session, STORAGE_ERROR_REASON)
                     setState(storageErrorLocked(event.session.origin))
@@ -391,7 +397,7 @@ class KeyringLifecycle(
                     } else {
                         bump(settle = null)
                         setState(KeyringUiState.Idle)
-                        commitSession(event.session, event.canCommit)
+                        if (!commitSession(event.session, event.canCommit)) event.onRefused()
                     }
                 }
             }
@@ -778,6 +784,13 @@ class KeyringLifecycle(
                     )
                     return
                 }
+                if (app.hasUnfinishedSignOut()) {
+                    sealed.record.fill(0)
+                    vault.discard(e.ownerId)
+                    logout(e.session)
+                    setState(locked(SIGN_OUT_PENDING_REASON, origin))
+                    return
+                }
                 val previous = lastSession
                 if (previous != null && !sameAccount(previous, e.session)) {
                     if (!wipePreviousAccountBeforeReplace(previous)) {
@@ -799,7 +812,18 @@ class KeyringLifecycle(
                 }
                 vault.commit(sealed)
                 refreshCached()
-                commitSession(e.session)
+                if (!commitSession(e.session, canCommit = { !app.hasUnfinishedSignOut() })) {
+                    // The new key belongs to a session that is not saved.
+                    val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
+                    refreshCached()
+                    logout(e.session)
+                    if (vaultWiped) {
+                        setState(locked(SIGN_OUT_PENDING_REASON, origin))
+                    } else {
+                        handleVaultOnlyWipeFailure(null, origin)
+                    }
+                    return
+                }
                 goReady(o.restoredSessions)
             }
             else -> {
@@ -1658,8 +1682,8 @@ class KeyringLifecycle(
         return false
     }
 
-    /** Nothing changes if [canCommit] fails: a sign-out or another session came first. */
-    private fun commitSession(next: HostedSession, canCommit: () -> Boolean = { true }) {
+    /** Returns `false`, with nothing changed, if [canCommit] fails: a sign-out or another session came first. */
+    private fun commitSession(next: HostedSession, canCommit: () -> Boolean = { true }): Boolean {
         val cleanNext = next.copy(
             reauthRequired = false,
             pendingRevocationEndpoint = null,
@@ -1669,7 +1693,7 @@ class KeyringLifecycle(
         val saved = app.withPersistenceLock {
             canCommit().also { if (it) app.persistSession(cleanNext) }
         }
-        if (!saved) return
+        if (!saved) return false
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
         lastConfirmedRefresh = 0L
@@ -1678,6 +1702,7 @@ class KeyringLifecycle(
         lastSession = cleanNext
         ringSnapshot = cleanNext to epoch
         applied = Severity.NONE
+        return true
     }
 
     private fun goReady(restored: Int) {
@@ -1989,6 +2014,7 @@ class KeyringLifecycle(
         class Adopt(
             val session: HostedSession,
             val canCommit: () -> Boolean = { true },
+            val onRefused: () -> Unit = {},
         ) : Event()
         class Policy(val apply: () -> Unit) : Event()
         data object Reset : Event()
