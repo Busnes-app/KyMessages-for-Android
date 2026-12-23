@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets
 
 /**
  * ky-primitives' shared v1 safety number. `kt/safety-number.json` is a byte-for-byte copy of
- * ky-primitives `kt/testdata/safety-number.json`; CI fails when it drifts from upstream.
+ * ky-primitives `kt/testdata/safety-number.json`; CI compares it with the commit pinned in `ci.yml`.
  */
 class SafetyNumberTest {
     private val vectors = JSONObject(
