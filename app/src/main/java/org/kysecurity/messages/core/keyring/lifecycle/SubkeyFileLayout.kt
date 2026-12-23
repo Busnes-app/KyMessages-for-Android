@@ -12,6 +12,7 @@ interface SubkeyAliases {
     fun delete(ownerId: String)
     fun ownerIds(): List<String>
     fun deleteLegacy()
+    fun hasLegacyAlias(): Boolean = false
 }
 
 /**
@@ -62,12 +63,23 @@ class SubkeyFileLayout(
         deleteOwner(ownerId)
     }
 
-    fun wipe() {
-        activeFile.delete()
+    /**
+     * Deletes every subkey cache file and Keystore alias (current, orphan, and legacy) and
+     * verifies that none remain. Returns `true` only when every file and alias is confirmed gone.
+     */
+    fun wipe(): Boolean {
+        runCatching { activeFile.delete() }
         syncDir()
         ownedFileIds().forEach(::deleteOwner)
-        aliases.ownerIds().forEach { runCatching { aliases.delete(it) } }
+        runCatching { aliases.ownerIds() }.getOrDefault(emptyList()).forEach { runCatching { aliases.delete(it) } }
         deleteLegacy()
+        val activeGone = !activeFile.exists()
+        val remainingFiles = listOwnedFileIdsOrNull()
+        val ownedFilesGone = remainingFiles != null && remainingFiles.isEmpty()
+        val legacyFilesGone = LEGACY_FILES.none { File(dir, it).exists() }
+        val aliasesGone = runCatching { aliases.ownerIds().isEmpty() }.getOrDefault(false)
+        val legacyAliasGone = runCatching { !aliases.hasLegacyAlias() }.getOrDefault(false)
+        return activeGone && ownedFilesGone && legacyFilesGone && aliasesGone && legacyAliasGone
     }
 
     /** Startup recovery. Runs before any save can be in flight. */
@@ -94,12 +106,18 @@ class SubkeyFileLayout(
         runCatching { aliases.deleteLegacy() }
     }
 
-    private fun ownedFileIds(): Set<String> = dir.listFiles().orEmpty()
-        .map { it.name }
-        .filter { it.startsWith(PREFIX) && (it.endsWith(".json") || it.endsWith(".bin")) }
-        .map { it.removePrefix(PREFIX).removeSuffix(".json").removeSuffix(".bin") }
-        .filter { OWNER_ID.matches(it) }
-        .toSet()
+    private fun ownedFileIds(): Set<String> = listOwnedFileIdsOrNull().orEmpty()
+
+    private fun listOwnedFileIdsOrNull(): Set<String>? {
+        if (!dir.exists()) return emptySet()
+        val files = dir.listFiles() ?: return null
+        return files
+            .map { it.name }
+            .filter { it.startsWith(PREFIX) && (it.endsWith(".json") || it.endsWith(".bin")) }
+            .map { it.removePrefix(PREFIX).removeSuffix(".json").removeSuffix(".bin") }
+            .filter { OWNER_ID.matches(it) }
+            .toSet()
+    }
 
     private fun metaFile(ownerId: String) = File(dir, "$PREFIX$ownerId.json")
     private fun recordFile(ownerId: String) = File(dir, "$PREFIX$ownerId.bin")

@@ -1,0 +1,302 @@
+package org.kysecurity.messages.core.session
+
+import org.kysecurity.messages.core.keyring.SavedSessionState
+import org.kysecurity.messages.storage.SessionLoadResult
+import org.kysecurity.messages.storage.StoredAccount
+
+/**
+ * Typed result of loading the startup session after draining [WipeJournal].
+ *
+ * Replaces nullable `StoredAccount?` so a locked Keystore, corrupt session/journal, unverified
+ * wipe, or build-rejected session (e.g., production session on a staging build) can NEVER be
+ * mistaken for an absent session (`Empty`).
+ */
+sealed interface StartupAccountLoadResult {
+    /** Journal drained cleanly AND the session file is genuinely absent. */
+    data object Empty : StartupAccountLoadResult
+
+    /** Journal drained cleanly AND the saved session loaded and is restorable in this build. */
+    data class Restored(val account: StoredAccount) : StartupAccountLoadResult
+
+    /** A valid session file exists on disk, but is rejected for this build (e.g., prod session in staging). */
+    data class RejectedForBuild(val reason: String) : StartupAccountLoadResult
+
+    /** The wipe journal file on disk is unreadable. */
+    data class JournalUnreadable(val reason: String) : StartupAccountLoadResult
+
+    /** The session file exists on disk but cannot be read or decrypted (e.g., Keystore locked). */
+    data class SessionUnreadable(val reason: String) : StartupAccountLoadResult
+
+    /** A committed wipe for the loaded account's namespace could not be verified or removed. */
+    data class UnverifiedWipe(
+        val reason: String,
+        val sealedAccount: AccountNamespaceKey,
+    ) : StartupAccountLoadResult
+
+    /** A legacy session file could not durably save its newly minted session ID; stays sealed until retry succeeds. */
+    data class MigrationSaveFailed(
+        val reason: String,
+        val sealedAccount: AccountNamespaceKey,
+    ) : StartupAccountLoadResult
+}
+
+/**
+ * Pure, testable coordinator for startup journal drain, session loading, and storage-error retry.
+ *
+ * Invariant: [AccountSessionOwner.finishToNone] is called ONLY when the reload genuinely returns
+ * [StartupAccountLoadResult.Empty] — never when the Keystore is locked, the session or journal is
+ * unreadable, a wipe is unverified, or a saved session belongs to another build environment.
+ */
+object StartupSessionLoader {
+    const val JOURNAL_UNREADABLE_REASON =
+        "Could not read local cleanup journal. Tap Retry or Sign in again."
+    const val SESSION_UNREADABLE_REASON =
+        "Could not read saved session. Unlock your device and tap Retry, or Sign in again."
+    const val UNVERIFIED_WIPE_REASON =
+        "Could not verify local data cleanup. Unlock your device and tap Retry."
+    const val SESSION_MIGRATION_FAILED_REASON =
+        "Could not save migrated session ID to storage. Free space or unlock your device and tap Retry."
+    const val REJECTED_FOR_BUILD_REASON =
+        "A session for another server environment is saved on this device and cannot be opened in this build."
+
+    /**
+     * Deletes the saved session file only if it matches [sessionId], and invokes [onMatchedCleared]
+     * ONLY after matching deletion succeeds (or when [sessionId] matches the live session while the
+     * file is already absent). A stale [sessionId] belonging to another session never triggers
+     * runtime teardown or draft clearing for the live signed-in account.
+     */
+    fun clearSessionIfMatchesGuarded(
+        sessionId: String,
+        peekStoredSession: () -> SessionLoadResult,
+        liveSessionId: () -> String?,
+        clearFileIfMatches: (String) -> Boolean,
+        onMatchedCleared: (StoredAccount?) -> Unit,
+    ): Boolean {
+        val peeked = peekStoredSession()
+        val fileAccount = (peeked as? SessionLoadResult.Loaded)?.account
+        val fileMatched = fileAccount?.sessionId == sessionId
+        val liveMatched = liveSessionId() == sessionId
+        val cleared = clearFileIfMatches(sessionId)
+        if (cleared && (fileMatched || liveMatched)) {
+            onMatchedCleared(fileAccount)
+        }
+        return cleared
+    }
+
+    /** Drains a pending vault-only wipe; returns `true` iff none was pending or wipe + marker clear both succeeded. */
+    fun drainPendingVaultWipe(
+        isVaultWipePending: () -> Boolean,
+        wipeHostedVaultVerified: () -> Boolean,
+        clearVaultWipePending: () -> Boolean,
+    ): Boolean {
+        if (!isVaultWipePending()) return true
+        val vaultCleared = runCatching { wipeHostedVaultVerified() }.getOrDefault(false)
+        return vaultCleared && runCatching { clearVaultWipePending() }.getOrDefault(false)
+    }
+
+    fun loadAfterJournalDrain(
+        sessionOwner: AccountSessionOwner,
+        wipeJournal: WipeJournal,
+        clearSessionIfMatches: (String) -> Boolean,
+        wipeStoresVerified: (WipeJournalEntry) -> Boolean,
+        inspectStoredSession: () -> StoredSessionCheck,
+        loadSessionResult: () -> SessionLoadResult,
+        restorableForBuild: (StoredAccount) -> StoredAccount?,
+        isPausePersistPending: (String) -> Boolean,
+        isSigningOutPersistPending: (String) -> Boolean,
+        clearPausePersistPending: (String) -> Boolean = { true },
+        clearSigningOutPersistPending: (String) -> Boolean = { true },
+        isDeniedPersistPending: (String) -> Boolean = { false },
+        clearDeniedPersistPending: (String) -> Boolean = { true },
+        loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
+        clearFallbackPendingWipe: (String) -> Boolean = { true },
+        isVaultWipePending: () -> Boolean = { false },
+        wipeHostedVaultVerified: () -> Boolean = { true },
+        clearVaultWipePending: () -> Boolean = { true },
+    ): StartupAccountLoadResult {
+        val drain = WipeJournalExecutor.drainOnStartup(
+            journal = wipeJournal,
+            clearSessionIfMatches = clearSessionIfMatches,
+            wipeStoresVerified = wipeStoresVerified,
+            inspectStoredSession = inspectStoredSession,
+            loadFallbackPendingWipes = loadFallbackPendingWipes,
+            clearFallbackPendingWipe = clearFallbackPendingWipe,
+            persistenceLock = sessionOwner.persistenceLock,
+        )
+        if (drain is WipeDrainResult.JournalUnreadable) {
+            sessionOwner.publishStorageError(
+                reason = JOURNAL_UNREADABLE_REASON,
+                sealedAccount = null,
+            )
+            return StartupAccountLoadResult.JournalUnreadable(JOURNAL_UNREADABLE_REASON)
+        }
+        val remaining = (drain as WipeDrainResult.Completed).remainingCommitted
+        sessionOwner.setUnverifiedWipeSealedAccount(remaining.firstOrNull()?.namespaceKey)
+
+        if (!drainPendingVaultWipe(isVaultWipePending, wipeHostedVaultVerified, clearVaultWipePending)) {
+            val sealedNs = sessionOwner.snapshot.value.unverifiedWipeSealedAccount
+                ?: AccountNamespaceKey.of("", "", "")
+            sessionOwner.publishStorageError(
+                reason = UNVERIFIED_WIPE_REASON,
+                sealedAccount = sealedNs,
+            )
+            return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, sealedNs)
+        }
+
+        return when (val loaded = loadSessionResult()) {
+            SessionLoadResult.Empty -> StartupAccountLoadResult.Empty
+            is SessionLoadResult.Unreadable -> {
+                sessionOwner.publishStorageError(
+                    reason = SESSION_UNREADABLE_REASON,
+                    sealedAccount = null,
+                )
+                StartupAccountLoadResult.SessionUnreadable(SESSION_UNREADABLE_REASON)
+            }
+            is SessionLoadResult.Loaded -> {
+                val restorable = restorableForBuild(loaded.account)
+                if (restorable == null) {
+                    return StartupAccountLoadResult.RejectedForBuild(REJECTED_FOR_BUILD_REASON)
+                }
+                val nsKey = AccountNamespaceKey.of(restorable)
+                if (remaining.any { it.namespaceKey == nsKey }) {
+                    sessionOwner.publishStorageError(
+                        reason = UNVERIFIED_WIPE_REASON,
+                        sealedAccount = nsKey,
+                    )
+                    return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, nsKey)
+                }
+                // Never publish an account whose minted session ID failed to persist durably on disk.
+                if (!loaded.persisted || restorable.sessionId.isBlank()) {
+                    sessionOwner.publishStorageError(
+                        reason = SESSION_MIGRATION_FAILED_REASON,
+                        sealedAccount = nsKey,
+                    )
+                    return StartupAccountLoadResult.MigrationSaveFailed(SESSION_MIGRATION_FAILED_REASON, nsKey)
+                }
+                if (isDeniedPersistPending(restorable.sessionId)) {
+                    val cleared = runCatching { clearSessionIfMatches(restorable.sessionId) }.getOrDefault(false)
+                    val markerCleared = if (cleared) clearDeniedPersistPending(restorable.sessionId) else false
+                    if (cleared && markerCleared) {
+                        return StartupAccountLoadResult.Empty
+                    }
+                    sessionOwner.publishStorageError(
+                        reason = UNVERIFIED_WIPE_REASON,
+                        sealedAccount = nsKey,
+                    )
+                    return StartupAccountLoadResult.UnverifiedWipe(UNVERIFIED_WIPE_REASON, nsKey)
+                }
+                // Clear any leftover redundant fallback markers once the primary SessionStore file
+                // already durably records the protective state.
+                val signingOutMarkerPresent = isSigningOutPersistPending(restorable.sessionId) ||
+                    sessionOwner.isSignOutPending(restorable.sessionId)
+                if (restorable.sessionState == SavedSessionState.SIGNING_OUT && signingOutMarkerPresent) {
+                    val clearedRedundant = clearSigningOutPersistPending(restorable.sessionId)
+                    if (!clearedRedundant) {
+                        // Safe: session restores as SIGNING_OUT and retries clearing the marker.
+                    }
+                }
+                val pauseMarkerPresent = isPausePersistPending(restorable.sessionId)
+                if (restorable.sessionState == SavedSessionState.PAUSED && pauseMarkerPresent) {
+                    val clearedRedundant = clearPausePersistPending(restorable.sessionId)
+                    if (!clearedRedundant) {
+                        // Safe: session restores as PAUSED and retries clearing the marker.
+                    }
+                }
+                val effective = when {
+                    restorable.sessionState == SavedSessionState.SIGNING_OUT ||
+                        signingOutMarkerPresent ->
+                        restorable.copy(
+                            sessionState = SavedSessionState.SIGNING_OUT,
+                            reauthRequired = true,
+                        )
+                    restorable.sessionState == SavedSessionState.PAUSED ||
+                        restorable.reauthRequired ||
+                        !restorable.pendingRevocationEndpoint.isNullOrBlank() ||
+                        pauseMarkerPresent ->
+                        restorable.copy(
+                            sessionState = SavedSessionState.PAUSED,
+                            reauthRequired = true,
+                        )
+                    else -> restorable
+                }
+                StartupAccountLoadResult.Restored(effective)
+            }
+        }
+    }
+
+    /**
+     * Retries draining unverified wipes and recovering from [AccessState.STORAGE_ERROR].
+     * Calls [AccountSessionOwner.finishToNone] ONLY when [loadAfterJournalDrain] returns
+     * [StartupAccountLoadResult.Empty]. Outside [AccessState.STORAGE_ERROR], as on every device
+     * unlock, it only finishes pending wipes: the live session is neither read nor restored.
+     */
+    fun retryRecovery(
+        sessionOwner: AccountSessionOwner,
+        wipeJournal: WipeJournal,
+        clearSessionIfMatches: (String) -> Boolean,
+        wipeStoresVerified: (WipeJournalEntry) -> Boolean,
+        inspectStoredSession: () -> StoredSessionCheck,
+        loadSessionResult: () -> SessionLoadResult,
+        restorableForBuild: (StoredAccount) -> StoredAccount?,
+        isPausePersistPending: (String) -> Boolean,
+        isSigningOutPersistPending: (String) -> Boolean,
+        clearPausePersistPending: (String) -> Boolean = { true },
+        clearSigningOutPersistPending: (String) -> Boolean = { true },
+        isDeniedPersistPending: (String) -> Boolean = { false },
+        clearDeniedPersistPending: (String) -> Boolean = { true },
+        loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
+        clearFallbackPendingWipe: (String) -> Boolean = { true },
+        isVaultWipePending: () -> Boolean = { false },
+        wipeHostedVaultVerified: () -> Boolean = { true },
+        clearVaultWipePending: () -> Boolean = { true },
+        onRestored: (StoredAccount) -> Unit,
+    ): StartupAccountLoadResult {
+        val snapBefore = sessionOwner.snapshot.value
+        val recovering = snapBefore.access == AccessState.STORAGE_ERROR
+        val result = loadAfterJournalDrain(
+            sessionOwner = sessionOwner,
+            wipeJournal = wipeJournal,
+            clearSessionIfMatches = clearSessionIfMatches,
+            wipeStoresVerified = wipeStoresVerified,
+            inspectStoredSession = inspectStoredSession,
+            // A session that is open isn't read again: one failed read would close it.
+            loadSessionResult = { if (recovering) loadSessionResult() else SessionLoadResult.Empty },
+            restorableForBuild = restorableForBuild,
+            isPausePersistPending = isPausePersistPending,
+            isSigningOutPersistPending = isSigningOutPersistPending,
+            clearPausePersistPending = clearPausePersistPending,
+            clearSigningOutPersistPending = clearSigningOutPersistPending,
+            isDeniedPersistPending = isDeniedPersistPending,
+            clearDeniedPersistPending = clearDeniedPersistPending,
+            loadFallbackPendingWipes = loadFallbackPendingWipes,
+            clearFallbackPendingWipe = clearFallbackPendingWipe,
+            isVaultWipePending = isVaultWipePending,
+            wipeHostedVaultVerified = wipeHostedVaultVerified,
+            clearVaultWipePending = clearVaultWipePending,
+        )
+        if (!recovering) return result
+        when (result) {
+            StartupAccountLoadResult.Empty -> {
+                sessionOwner.clearPendingSignOut(null)
+                if (sessionOwner.snapshot.value.unverifiedWipeSealedAccount == null) {
+                    sessionOwner.finishToNone(null)
+                }
+            }
+            is StartupAccountLoadResult.Restored -> {
+                // A sign-in may have ended the error meanwhile.
+                if (sessionOwner.snapshot.value.access == AccessState.STORAGE_ERROR) onRestored(result.account)
+            }
+            is StartupAccountLoadResult.RejectedForBuild -> {
+                // Saved session belongs to another environment: stay in STORAGE_ERROR instead of
+                // clearing to NONE so a new sign-in cannot silently overwrite it.
+                sessionOwner.publishStorageError(reason = result.reason, sealedAccount = null)
+            }
+            is StartupAccountLoadResult.JournalUnreadable,
+            is StartupAccountLoadResult.SessionUnreadable,
+            is StartupAccountLoadResult.UnverifiedWipe,
+            is StartupAccountLoadResult.MigrationSaveFailed,
+            -> Unit // Already published STORAGE_ERROR inside loadAfterJournalDrain; NEVER call finishToNone!
+        }
+        return result
+    }
+}

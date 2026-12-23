@@ -2029,4 +2029,92 @@ class ChatEngineTest {
             reader.acknowledgeRoomReadUpToSynced(room.id, maxSeq = m2.seq),
         )
     }
+
+    @Test
+    fun bootstrapFailureFromMissingRoomsNeverPrunesCachedRoomsOrMessages() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val inner = FakeChatServer()
+        val room = inner.createChannel("general")
+        var failBootstrap = false
+        val chatApi = object : ChatServerClient by inner {
+            override fun bootstrap(): BootstrapPayload {
+                if (failBootstrap) {
+                    throw org.kysecurity.messages.core.AuthApiException(
+                        502,
+                        "Invalid /api/v1/bootstrap response: missing rooms array",
+                    )
+                }
+                return inner.bootstrap()
+            }
+        }
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        engine.syncBootstrap()
+        val sent = engine.sendTextMessage(room.id, "must not be pruned")
+        assertEquals(listOf(room.id), engine.cachedRooms().map { it.id })
+        assertEquals(listOf(sent.id), engine.cachedMessages(room.id).map { it.id })
+
+        failBootstrap = true
+        assertThrows(org.kysecurity.messages.core.AuthApiException::class.java) {
+            engine.syncBootstrap()
+        }
+        assertEquals("cached rooms survive malformed bootstrap", listOf(room.id), engine.cachedRooms().map { it.id })
+        assertEquals("cached messages survive malformed bootstrap", listOf(sent.id), engine.cachedMessages(room.id).map { it.id })
+    }
+
+    @Test
+    fun retryingInterruptedTextAndAttachmentSendsWithSameIdempotencyKeyPreventsDuplicates() {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
+        crypto.setupIdentity()
+        val inner = FakeChatServer()
+        val byKey = HashMap<String, WireMessage>()
+        val dedupApi = object : ChatServerClient by inner {
+            override fun sendMessage(
+                roomId: String,
+                ciphertextEnvelope: String,
+                replyToId: String?,
+                idempotencyKey: String?,
+                attachmentIds: List<String>,
+            ): WireMessage {
+                if (idempotencyKey != null) {
+                    byKey[idempotencyKey]?.let { existing ->
+                        inner.sentIdempotencyKeys += idempotencyKey
+                        return existing
+                    }
+                }
+                val sent = inner.sendMessage(roomId, ciphertextEnvelope, replyToId, idempotencyKey, attachmentIds)
+                if (idempotencyKey != null) byKey[idempotencyKey] = sent
+                return sent
+            }
+        }
+        val room = inner.createChannel("retry-dedup")
+        val engine = ChatEngine("usr_alice", dedupApi, crypto, InMemoryChatStorage())
+        engine.syncBootstrap()
+
+        val textKey = "idem-text-1"
+        val firstText = engine.sendTextMessage(room.id, "hello after pause", idempotencyKey = textKey)
+        val retryText = engine.sendTextMessage(room.id, "hello after pause", idempotencyKey = textKey)
+        assertEquals(firstText.id, retryText.id)
+        assertEquals(1, engine.cachedMessages(room.id).count { it.body == "hello after pause" })
+
+        val attKey = "idem-att-1"
+        val payload = "attachment bytes".toByteArray()
+        val firstAtt = engine.sendEncryptedAttachment(
+            roomId = room.id,
+            filename = "doc.txt",
+            mimeType = "text/plain",
+            plaintextBytes = payload,
+            idempotencyKey = attKey,
+        )
+        val retryAtt = engine.sendEncryptedAttachment(
+            roomId = room.id,
+            filename = "doc.txt",
+            mimeType = "text/plain",
+            plaintextBytes = payload,
+            idempotencyKey = attKey,
+        )
+        assertEquals(firstAtt.id, retryAtt.id)
+        assertEquals(2, engine.cachedMessages(room.id).size)
+        assertEquals(listOf(textKey, textKey, attKey, attKey), inner.sentIdempotencyKeys)
+    }
 }

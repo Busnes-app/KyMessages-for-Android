@@ -32,7 +32,10 @@ import org.kysecurity.messages.core.ring.ActiveRingRecord
  * - Full-screen intent attached ONLY when phone is locked or non-interactive AND API 34+
  *   `canUseFullScreenIntent()` is granted.
  */
-class RingNotificationManager(private val context: Context) {
+class RingNotificationManager(
+    private val context: Context,
+    private val isSessionActive: () -> Boolean = { true },
+) {
 
     private val nm: NotificationManager =
         context.getSystemService(NotificationManager::class.java)
@@ -162,22 +165,26 @@ class RingNotificationManager(private val context: Context) {
         record: ActiveRingRecord,
         localHandle: String,
         onlyAlertOnce: Boolean = false,
-    ): Boolean = runCatching {
-        val notification = buildIncomingCallNotification(
-            record = record,
-            localHandle = localHandle,
-            onlyAlertOnce = onlyAlertOnce,
-        )
-        // Use a null tag so updates share the exact notification slot owned by
-        // RingForegroundService.startForeground(record.notificationId, ...) without duplicating.
-        nm.notify(record.notificationId, notification)
-    }.isSuccess
+    ): Boolean {
+        if (!isSessionActive()) return false
+        return runCatching {
+            val notification = buildIncomingCallNotification(
+                record = record,
+                localHandle = localHandle,
+                onlyAlertOnce = onlyAlertOnce,
+            )
+            // Use a null tag so updates share the exact notification slot owned by
+            // RingForegroundService.startForeground(record.notificationId, ...) without duplicating.
+            nm.notify(record.notificationId, notification)
+        }.isSuccess
+    }
 
     fun cancelIncomingCall(ringId: String, notificationId: Int) {
         nm.cancel(notificationId)
     }
 
     fun postMissedCall(ringId: String, callerName: String?, roomId: String?) {
+        if (!isSessionActive()) return
         ensureChannels()
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP

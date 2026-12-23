@@ -270,7 +270,10 @@ class KeyringLockGateInstrumentedTest {
                 body = messageBody,
             ),
         )
-        AndroidChatStorage(app, testOrigin, "u-gate").save(snap)
+        AndroidChatStorage(app, testOrigin, "u-gate").apply {
+            load()
+            save(snap)
+        }
     }
 
     private fun hostedAccount(unverifiedBuild: Boolean = false) = StoredAccount(
@@ -311,7 +314,7 @@ class KeyringLockGateInstrumentedTest {
         override fun beginSeal(scope: KeyringSubkeyScope): SubkeySealRequest = error("no saves in this test")
         override fun commit(sealed: SealedSubkey) = error("no saves in this test")
         override fun discard(ownerId: String) = Unit
-        override fun wipe() = Unit
+        override fun wipe(): Boolean = true
         override fun savePendingFlow(flow: PendingNativeFlow) = pending.set(flow)
         override fun loadPendingFlow(nowMs: Long): PendingNativeFlow? = pending.get()
         override fun clearPendingFlow() = pending.set(null)
@@ -742,7 +745,7 @@ class KeyringLockGateInstrumentedTest {
     )
 
     @Test
-    fun forgedCallbackIntentNeitherForegroundsTheAppNorKillsARealSignIn() = runBlocking {
+    fun forgedCallbackIntentNeitherForegroundsTheAppNorKillsARealSignIn(): Unit = runBlocking {
         val port = RecordingPort()
         val vault = KeyringSubkeyStore(app, requireDeviceLockProvider = { false })
         vault.wipe()
@@ -811,7 +814,7 @@ class KeyringLockGateInstrumentedTest {
         val done = app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
         assertEquals(KeyringUiState.Ready(2), done)
         assertEquals("tok-native-gate", port.persisted?.token)
-        vault.wipe()
+        assertTrue(vault.wipe())
     }
 
     @Test

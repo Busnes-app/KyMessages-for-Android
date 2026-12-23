@@ -18,13 +18,18 @@ class SubkeyFileLayoutTest {
     private class Aliases : SubkeyAliases {
         val live = LinkedHashSet<String>()
         var legacyDeleted = 0
+        var legacyPresent = false
+        var failDelete = false
+        var failLegacyDelete = false
         override fun delete(ownerId: String) {
-            live.remove(ownerId)
+            if (!failDelete) live.remove(ownerId)
         }
         override fun ownerIds(): List<String> = live.toList()
         override fun deleteLegacy() {
             legacyDeleted++
+            if (!failLegacyDelete) legacyPresent = false
         }
+        override fun hasLegacyAlias(): Boolean = legacyPresent
     }
 
     private class Crash : RuntimeException()
@@ -124,10 +129,29 @@ class SubkeyFileLayoutTest {
         save(layout, 1)
         aliases.live += id()
         File(dir(), "keyring-subkey.bin").writeBytes(byteArrayOf(1))
-        layout.wipe()
+        assertTrue(layout.wipe())
         assertNull(layout.activeOwner())
         assertTrue(aliases.live.isEmpty())
         assertTrue(names().isEmpty())
         assertTrue(aliases.legacyDeleted > 0)
+    }
+
+    @Test
+    fun wipeReturnsFalseWhenAliasOrLegacyAliasSurvives() {
+        val layout = SubkeyFileLayout(dir(), aliases)
+        save(layout, 1)
+        aliases.legacyPresent = true
+        aliases.failDelete = true
+        org.junit.Assert.assertFalse("surviving owner alias must fail wipe verification", layout.wipe())
+
+        aliases.failDelete = false
+        aliases.legacyPresent = true
+        aliases.failLegacyDelete = true
+        org.junit.Assert.assertFalse("surviving legacy alias must fail wipe verification", layout.wipe())
+
+        aliases.failLegacyDelete = false
+        assertTrue("once all aliases and files are deleted, wipe returns true", layout.wipe())
+        assertTrue(aliases.live.isEmpty())
+        assertTrue(names().isEmpty())
     }
 }

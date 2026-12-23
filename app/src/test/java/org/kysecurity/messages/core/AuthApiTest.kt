@@ -261,8 +261,12 @@ class AuthApiTest {
         suiteAppsBody = """{"code":"session_expired","error":"expired"}"""
         assertEquals(SessionCheckStatus.EXPIRED, api.checkSessionStatus(origin, "tok"))
 
-        suiteAppsBody = """{"error":"unauthorized"}"""
+        suiteAppsBody = """{"error":"Authentication required"}"""
         assertEquals(SessionCheckStatus.UNAUTHENTICATED, api.checkSessionStatus(origin, "tok"))
+
+        // Proxy/unknown 401 JSON is treated as transient outage, never as a definite pause.
+        suiteAppsBody = """{"error":"unauthorized"}"""
+        assertEquals(SessionCheckStatus.TRANSIENT_ERROR, api.checkSessionStatus(origin, "tok"))
     }
 
     private fun respond(ex: com.sun.net.httpserver.HttpExchange, code: Int, body: String) {

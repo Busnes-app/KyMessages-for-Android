@@ -4,6 +4,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
+import java.io.IOException
+
+/**
+ * Thrown by [ChatStorage] when an existing sealed chat cache (`meta.sealed`, legacy cache, or a
+ * single `room_<hash>.sealed` file) cannot be decrypted or read due to a transient Keystore/I/O
+ * error, or when a write is attempted before a successful [ChatStorage.load].
+ */
+class ChatCacheUnreadableException(
+    message: String,
+    cause: Throwable? = null,
+    val roomId: String? = null,
+) : IOException(message, cause)
 
 enum class DecryptState {
     DECRYPTED,
@@ -120,6 +132,12 @@ class ChatSnapshot(
     val syncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
     val oldestSyncedSeqByRoom: MutableMap<String, Long> = LinkedHashMap(),
     val dmPeerByRoom: MutableMap<String, String> = LinkedHashMap(),
+    /** Rooms whose `room_<hash>.sealed` file hit a transient read/decrypt error; kept in `message_rooms` and never overwritten. */
+    val unreadableRoomIds: MutableSet<String> = LinkedHashSet(),
+    /** DM rooms whose peer binding must be re-verified after permanent local cache key loss. */
+    val unverifiedDmRoomIds: MutableSet<String> = LinkedHashSet(),
+    /** Set when `meta.sealed` was set aside due to permanent key loss so inferred DM pins are never silently trusted. */
+    var dmPinsResetByKeyLoss: Boolean = false,
 ) {
     fun metadataToJsonString(): String {
         val roomsObj = JSONObject()
@@ -155,8 +173,12 @@ class ChatSnapshot(
             dmPeersObj.put(roomId, peerId)
         }
         val roomMessageIds = JSONArray()
-        for (roomId in messagesByRoom.keys.sorted()) {
+        for (roomId in (messagesByRoom.keys + unreadableRoomIds).sorted()) {
             roomMessageIds.put(roomId)
+        }
+        val unverifiedDmArr = JSONArray()
+        for (roomId in unverifiedDmRoomIds.sorted()) {
+            unverifiedDmArr.put(roomId)
         }
         return JSONObject()
             .put("v", 2)
@@ -166,6 +188,8 @@ class ChatSnapshot(
             .put("oldest_synced_seq", oldestSyncedSeqObj)
             .put("dm_peers", dmPeersObj)
             .put("message_rooms", roomMessageIds)
+            .put("unverified_dm_rooms", unverifiedDmArr)
+            .put("dm_pins_reset", dmPinsResetByKeyLoss)
             .toString()
     }
 
@@ -369,6 +393,13 @@ class ChatSnapshot(
                     }
                 }
             }
+            root.optJSONArray("unverified_dm_rooms")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val rid = arr.optString(i, "")
+                    if (rid.isNotEmpty()) snap.unverifiedDmRoomIds += rid
+                }
+            }
+            snap.dmPinsResetByKeyLoss = root.optBoolean("dm_pins_reset", false)
         }
 
         fun fromJsonString(raw: String): ChatSnapshot {
@@ -403,6 +434,13 @@ interface ChatStorage {
      * serialization of unrelated cached rooms while the cache lock is held.
      */
     fun saveRooms(snapshot: ChatSnapshot, dirtyRoomIds: Set<String>) = save(snapshot)
+
+    /**
+     * Retries reading a single room file that previously failed with a transient error during
+     * [load]. Returns `true` if the room is now readable (or absent / permanently set aside),
+     * or `false` if it is still transiently unreadable.
+     */
+    fun retryUnreadableRoom(roomId: String, snapshot: ChatSnapshot): Boolean = true
 
     fun clear()
 }
