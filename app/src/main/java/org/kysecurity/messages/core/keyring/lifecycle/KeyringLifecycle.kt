@@ -138,6 +138,17 @@ class KeyringLifecycle(
     }
     private val probing = HashSet<SessionIdentity>()
     private var confirmationJob: Job? = null
+
+    /** The epoch [confirmationJob] belongs to; an answer from another one is dropped. */
+    private var confirmationEpoch = -1L
+
+    /** [confirmationJob] waits for its next try and has sent nothing yet. */
+    @Volatile
+    private var confirmationWaits = false
+
+    /** The one profile request under way, for [refreshEpoch]. */
+    private var refreshJob: Job? = null
+    private var refreshEpoch = -1L
     private var orgRecheckJob: Job? = null
     private var confirmationAttempt = 0
     private var signOutRetryJob: Job? = null
@@ -291,8 +302,7 @@ class KeyringLifecycle(
                     } else if (current != null && applied == Severity.PAUSED && !_state.value.inProgress()) {
                         val pendingFrom = pendingRevocationEndpoint
                         if (pendingFrom != null) {
-                            confirmationAttempt = 0
-                            launchConfirmation(current, confirmEndpointFor(pendingFrom), delayMs = 0L)
+                            confirmNow(current, confirmEndpointFor(pendingFrom))
                         } else {
                             refresh()
                         }
@@ -941,9 +951,7 @@ class KeyringLifecycle(
         val triggerPath = normalizePath(e.path)
         when (val classified = e.rejection.classification) {
             is ClassifiedAuthResponse.Revoked -> {
-                if (e.refreshGeneration != null && e.refreshGeneration > lastRefusedRefresh) {
-                    lastRefusedRefresh = e.refreshGeneration
-                }
+                noteRefusal(e)
                 val existingPending = pendingRevocationEndpoint
                 if (existingPending != null && normalizePath(existingPending) != triggerPath) {
                     // Two distinct endpoints have now returned explicit revocation codes.
@@ -962,9 +970,7 @@ class KeyringLifecycle(
                 // been answered with a confirmed valid same-user profile. Never let a newer
                 // outage/offline failure suppress an earlier confirmed refusal.
                 if (e.refreshGeneration != null && e.refreshGeneration < lastConfirmedRefresh) return
-                if (e.refreshGeneration != null && e.refreshGeneration > lastRefusedRefresh) {
-                    lastRefusedRefresh = e.refreshGeneration
-                }
+                noteRefusal(e)
                 val paused = pauseSession(e.identity, pendingRevocationFrom = null, pauseReason = classified.code) ?: return
                 if (classified.code == null && pendingRevocationEndpoint == null && probing.add(e.identity)) {
                     launchProbe(paused, confirmEndpointFor(triggerPath), resourceOnly = false)
@@ -974,6 +980,11 @@ class KeyringLifecycle(
             ClassifiedAuthResponse.Outage,
             -> Unit
         }
+    }
+
+    /** A refusal of any other request is newer than every profile request sent so far. */
+    private fun noteRefusal(e: Event.Rejected) {
+        lastRefusedRefresh = maxOf(lastRefusedRefresh, e.refreshGeneration ?: (refreshGeneration + 1))
     }
 
     private fun launchProbe(s: HostedSession, endpoint: ConfirmEndpoint, resourceOnly: Boolean) {
@@ -1020,11 +1031,23 @@ class KeyringLifecycle(
         }
     }
 
+    /** Asks at once, instead of after the present wait. A confirmation already asking is left to finish. */
+    private fun confirmNow(s: HostedSession, endpoint: ConfirmEndpoint) {
+        if (confirmationJob?.isActive == true && confirmationEpoch == epoch && !confirmationWaits) return
+        confirmationAttempt = 0
+        launchConfirmation(s, endpoint, delayMs = 0L)
+    }
+
     private fun launchConfirmation(s: HostedSession, endpoint: ConfirmEndpoint, delayMs: Long) {
         confirmationJob?.cancel()
         val ep = epoch
+        confirmationEpoch = ep
+        confirmationWaits = delayMs > 0L
         confirmationJob = scope.launch(workDispatcher) {
-            if (delayMs > 0L) delay(delayMs)
+            if (delayMs > 0L) {
+                delay(delayMs)
+                confirmationWaits = false
+            }
             val check = try {
                 server.checkSession(s.origin, s.token, s.pin, endpoint)
             } catch (x: Exception) {
@@ -1076,6 +1099,8 @@ class KeyringLifecycle(
     private fun verifySameUserToClearConfirmation(s: HostedSession, retryEndpoint: ConfirmEndpoint) {
         val ep = epoch
         confirmationJob?.cancel()
+        confirmationEpoch = ep
+        confirmationWaits = false
         confirmationJob = scope.launch(workDispatcher) {
             val outcome = try {
                 val profile = server.profile(s.origin, s.token, s.pin)
@@ -1292,6 +1317,8 @@ class KeyringLifecycle(
         confirmationJob?.cancel()
         confirmationJob = null
         confirmationAttempt = 0
+        refreshJob?.cancel()
+        refreshJob = null
         orgRecheckJob?.cancel()
         orgRecheckJob = null
         signOutRetryJob?.cancel()
@@ -1530,12 +1557,17 @@ class KeyringLifecycle(
 
     // -- Profile refresh & automatic resume --
 
+    /** The timer and every tap on "Try again" share one request. */
     private fun refresh() {
         val s = session ?: return
         if (applied >= Severity.SIGNING_OUT) return
         val ep = epoch
+        // An answer from another epoch, or older than a refusal, is dropped: that request is no use here.
+        if (refreshJob?.isActive == true && refreshEpoch == ep && refreshGeneration >= lastRefusedRefresh) return
+        refreshJob?.cancel()
+        refreshEpoch = ep
         val gen = ++refreshGeneration
-        scope.launch(workDispatcher) {
+        refreshJob = scope.launch(workDispatcher) {
             val profile = try {
                 server.profile(s.origin, s.token, s.pin)
             } catch (x: KeyringServerException) {
@@ -1582,8 +1614,7 @@ class KeyringLifecycle(
                 } else {
                     ConfirmEndpoint.SUITE_APPS
                 }
-                confirmationAttempt = 0
-                launchConfirmation(updatedProfile, confirmEndpoint, delayMs = 0L)
+                confirmNow(updatedProfile, confirmEndpoint)
                 return
             }
             cancelBackgroundChecks()

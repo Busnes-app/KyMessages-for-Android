@@ -1228,6 +1228,78 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun tapsAndTheTimerShareOneSlowProfileRequest() = runSuspended {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        server.profileError = orgInactive
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        val before = server.profileCalls
+        val slow = CompletableDeferred<Unit>()
+        server.profileGate = slow
+        repeat(10) {
+            lc.refreshProfile()
+            runCurrent()
+        }
+        advanceTimeBy(24 * 3_600_000L) // the timer ticks many times meanwhile
+        runCurrent()
+        assertEquals(before + 1, server.profileCalls)
+
+        server.profileError = null
+        slow.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(before + 1, server.profileCalls)
+    }
+
+    @Test
+    fun aRequestFromBeforeAPauseDoesNotStandInForOneAfterIt() = runSuspended {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        server.profileGate = CompletableDeferred() // never answers
+        lc.refreshProfile()
+        runCurrent()
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        server.profileGate = null
+        lc.refreshProfile()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun aConfirmationUnderWayIsNotReplacedByAValidProfile() = runSuspended {
+        vault.seed()
+        val asking = CompletableDeferred<Unit>()
+        server.checkGate = asking
+        server.check = SessionCheck.TRANSIENT_ERROR
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, "session_revoked")
+        runCurrent()
+        assertEquals(1, server.checkCalls)
+        repeat(10) {
+            lc.refreshProfile()
+            lc.onHostActivityResumed()
+            runCurrent()
+        }
+        assertEquals("the confirmation under way goes on", 1, server.checkCalls)
+
+        // It ends without an answer; a tap then doesn't wait for the next try.
+        asking.complete(Unit)
+        runCurrent()
+        lc.refreshProfile()
+        runCurrent()
+        assertEquals(2, server.checkCalls)
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        server.check = SessionCheck.REVOKED
+        lc.refreshProfile()
+        runCurrent()
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
     fun aSuspensionNeverHidesARevocationThatWaitsForItsSecondAnswer() = runSuspended {
         vault.seed()
         server.check = SessionCheck.UNAUTHENTICATED
