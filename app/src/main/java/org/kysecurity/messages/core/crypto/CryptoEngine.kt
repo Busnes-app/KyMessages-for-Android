@@ -28,7 +28,7 @@ class IdentityMissingException :
 
 /** The server lists no identity, this device remembers none, and the person says that there was one. */
 class IdentityNotFoundException :
-    Exception("No Chat identity was found for this account, so nothing new was created. A new one could not open your earlier messages. Try again later, or ask your administrator.")
+    Exception("Nothing was changed. Chat couldn't find the key for your earlier messages. Open Chat in a browser or on a device where it still works, then try again here. If it doesn't work anywhere, ask your administrator or support.")
 
 /**
  * Spec #422 D2: thrown when a hosted keyring-mode server holds a pre-keyring legacy

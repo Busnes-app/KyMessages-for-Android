@@ -105,7 +105,7 @@ class ChatKeyringCryptoTest {
         val storage = InMemoryCryptoStorage()
         var asked = 0
         val refused = verifyAsking(storage, WriteFence()) { asked++; true } as VerifyOutcome.Failed
-        assertTrue(refused.message, refused.message!!.startsWith("No Chat identity was found"))
+        assertTrue(refused.message, refused.message!!.startsWith("Nothing was changed."))
         assertNull(server.masterFor("chat-u1"))
         assertEquals("no device is announced either", emptyList<Any>(), server.clientFor("chat-u1").queryKeys(listOf("chat-u1")).devices.values.flatten())
 

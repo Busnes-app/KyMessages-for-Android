@@ -15,10 +15,10 @@ fun FirstUseDialog(onAnswer: (usedBefore: Boolean) -> Unit, onDismiss: () -> Uni
         title = { Text(stringResource(R.string.e2ee_first_use_title)) },
         text = { Text(stringResource(R.string.e2ee_first_use_body)) },
         confirmButton = {
-            TextButton(onClick = { onAnswer(true) }) { Text(stringResource(R.string.e2ee_first_use_yes)) }
+            TextButton(onClick = { onAnswer(false) }) { Text(stringResource(R.string.e2ee_first_use_setup)) }
         },
         dismissButton = {
-            TextButton(onClick = { onAnswer(false) }) { Text(stringResource(R.string.e2ee_first_use_no)) }
+            TextButton(onClick = { onAnswer(true) }) { Text(stringResource(R.string.e2ee_first_use_used_before)) }
         },
     )
 }
