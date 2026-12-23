@@ -1,5 +1,6 @@
 package org.kysecurity.messages.core.chat
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -12,6 +13,7 @@ import org.kysecurity.messages.core.crypto.BackupPageResponse
 import org.kysecurity.messages.core.crypto.BackupPutResponse
 import org.kysecurity.messages.core.crypto.ClaimedOneTimeKey
 import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.DecryptedMessageResult
 import org.kysecurity.messages.core.crypto.DeviceKeyRecord
 import org.kysecurity.messages.core.crypto.GetMasterResponse
 import org.kysecurity.messages.core.crypto.InboundToDeviceMessage
@@ -27,6 +29,8 @@ import org.kysecurity.messages.core.crypto.PairingStartResponse
 import org.kysecurity.messages.core.crypto.PairingStateResponse
 import org.kysecurity.messages.core.crypto.ReserveDeviceListResponse
 import org.kysecurity.messages.core.crypto.ServerMasterIdentity
+import org.kysecurity.messages.core.crypto.RoomMessageInner
+import org.kysecurity.messages.core.crypto.SealedRoomMessage
 import org.kysecurity.messages.core.crypto.SignedDeviceList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -292,6 +296,9 @@ class ChatEngineTest {
             val idx = list.indexOfFirst { it.id == messageId }
             val updated = list[idx].copy(
                 body = ciphertextEnvelope,
+                // As the server: only a never edited message with attachments keeps its first envelope.
+                originalBody = list[idx].originalBody
+                    ?: list[idx].body.takeIf { list[idx].editedAtMs == null && list[idx].attachmentIds.isNotEmpty() },
                 editedAtMs = (list[idx].editedAtMs ?: list[idx].createdAtMs) + 5000L,
             )
             list[idx] = updated
@@ -706,6 +713,132 @@ class ChatEngineTest {
         assertEquals(parent.id, edited.replyToId)
         assertEquals(1, edited.attachments().size)
         assertEquals("spec.pdf", edited.attachments().single().name)
+        // A second edit names the same files.
+        val again = engine.editMessage(room.id, withAtt.id, "third caption")
+        assertEquals("spec.pdf", again.attachments().single().name)
+    }
+
+    /** What the web client seals for a message and for its edit, in this account's own room. */
+    private class WebEdit(withOriginal: Boolean = true) {
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        val chatApi = FakeChatServer()
+        val room = chatApi.createChannel("web-edit")
+        val storage = InMemoryChatStorage()
+        val engine = ChatEngine("usr_alice", chatApi, crypto, storage)
+        val sent = engine.sendEncryptedAttachment(room.id, "spec.pdf", "application/pdf", "pdf-bytes".toByteArray(), "caption")
+        val first = chatApi.getMessage(room.id, sent.id).body
+
+        init {
+            edit("edited on the web", """{"kind":"e5","ref":"${ref()}","files":1}""".takeIf { withOriginal })
+        }
+
+        fun ref() = chatApi.sentIdempotencyKeys.last()!!
+
+        fun edit(body: String, original: String?) {
+            chatApi.editMessage(room.id, sent.id, seal(body, original))
+        }
+
+        fun seal(body: String, original: String?) = crypto.encryptRoomMessage(
+            room.id,
+            listOf("usr_alice"),
+            RoomMessageInner(room.id, "edit", body, messageId = sent.id, originalJson = original),
+        )
+
+        /** The server's copy of the message, changed. */
+        fun tamper(change: (WireMessage) -> WireMessage) {
+            val list = chatApi.messagesByRoom.getValue(room.id)
+            list[0] = change(list[0])
+        }
+
+        fun synced() = engine.syncRoom(room.id).single { it.id == sent.id }
+    }
+
+    @Test
+    fun filesSurviveAnEditMadeOnTheWeb() {
+        val w = WebEdit()
+        val m = w.synced()
+        assertEquals("edited on the web", m.body)
+        assertNull(m.filesNote)
+        val file = m.attachments().single()
+        assertEquals("spec.pdf", file.name)
+        assertEquals("pdf-bytes", String(w.engine.downloadAndDecryptAttachment(file)))
+        // And after a restart, from the stored cache.
+        val reopened = ChatEngine("usr_alice", w.chatApi, w.crypto, w.storage)
+        assertEquals("spec.pdf", reopened.cachedMessages(w.room.id).single().attachments().single().name)
+    }
+
+    @Test
+    fun aWithheldOrReplacedFirstEnvelopeReadsAsUnavailableAndTheTextStays() {
+        val withheld = WebEdit().apply { tamper { it.copy(originalBody = null) } }.synced()
+        assertEquals("edited on the web", withheld.body)
+        assertEquals(MessageFiles.GONE, withheld.filesNote)
+        assertTrue(withheld.attachments().isEmpty())
+
+        // Another message of the same sender in its place is refused, and can still be read as itself.
+        val w = WebEdit()
+        val other = w.engine.sendEncryptedAttachment(w.room.id, "other.pdf", "application/pdf", "other".toByteArray())
+        val otherEnvelope = w.chatApi.getMessage(w.room.id, other.id).body
+        val reader = ChatEngine("usr_alice", w.chatApi, w.crypto, InMemoryChatStorage())
+        w.tamper { it.copy(originalBody = otherEnvelope) }
+        val list = reader.syncRoom(w.room.id)
+        assertEquals(MessageFiles.REPLACED, list.single { it.id == w.sent.id }.filesNote)
+        assertTrue(list.single { it.id == w.sent.id }.attachments().isEmpty())
+        assertEquals("other.pdf", list.single { it.id == other.id }.attachments().single().name)
+    }
+
+    @Test
+    fun anEditThatDoesNotSayWhatItsFilesAreShowsNone() {
+        val m = WebEdit(withOriginal = false).synced()
+        assertEquals("edited on the web", m.body)
+        assertEquals(MessageFiles.UNVERIFIED, m.filesNote)
+        assertTrue(m.attachments().isEmpty())
+    }
+
+    @Test
+    fun filesAppearOnceTheKeyOfTheFirstEnvelopeArrives() {
+        val w = WebEdit()
+        w.tamper { m ->
+            val env = JSONObject(w.first).put("session_id", "not-here-yet").toString()
+            m.copy(originalBody = env)
+        }
+        val waiting = w.synced()
+        assertEquals("edited on the web", waiting.body)
+        assertEquals(MessageFiles.WAITING, waiting.filesNote)
+        assertTrue(waiting.attachments().isEmpty())
+        // The kept envelope is tried again on the next sync without the server sending it again.
+        w.storage.load().let { snap ->
+            val room = snap.messagesByRoom.getValue(w.room.id)
+            val cached = room.getValue(w.sent.id)
+            // The key arrives: here the kept envelope names it by its real ID again.
+            val kept = JSONObject(cached.rawOriginal!!).put("session_id", JSONObject(w.first).getString("session_id"))
+            room[w.sent.id] = cached.copy(rawOriginal = kept.toString())
+            w.storage.save(snap)
+        }
+        val reopened = ChatEngine("usr_alice", w.chatApi, w.crypto, w.storage)
+        val m = reopened.syncRoom(w.room.id).single()
+        assertNull(m.filesNote)
+        assertEquals("spec.pdf", m.attachments().single().name)
+    }
+
+    @Test
+    fun whatTheAppSealsNamesItsFilesAsTheWebDoes() {
+        val w = WebEdit()
+        val text = w.engine.sendTextMessage(w.room.id, "hello")
+        val textRef = w.chatApi.sentIdempotencyKeys.last()!!
+        fun inner(id: String) = w.chatApi.getMessage(w.room.id, id).let {
+            (w.crypto.decryptRoomMessage(SealedRoomMessage(id, w.room.id, "usr_alice", it.body)) as DecryptedMessageResult.Decrypted).inner
+        }
+        assertEquals("[]", inner(text.id).filesJson)
+        assertEquals(textRef, inner(text.id).ref)
+
+        w.engine.editMessage(w.room.id, text.id, "hello again")
+        assertNull(inner(text.id).filesJson)
+        assertEquals(Provenance.E5(textRef, 0), Provenance.parse(inner(text.id).originalJson))
+
+        w.synced()
+        w.engine.editMessage(w.room.id, w.sent.id, "edited in the app")
+        assertNull("an edit never carries file keys", inner(w.sent.id).filesJson)
+        assertEquals(1, (Provenance.parse(inner(w.sent.id).originalJson) as Provenance.E5).files)
     }
 
     @Test

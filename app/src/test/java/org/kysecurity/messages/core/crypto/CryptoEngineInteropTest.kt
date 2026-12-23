@@ -566,28 +566,30 @@ class CryptoEngineInteropTest {
     }
 
     @Test
-    fun encryptRefusesWhenRequiredRecipientHasNoClaimableKeys() {
+    fun aDeviceWithNoClaimableKeysIsSkippedAndGetsTheKeyOnTheNextSend() {
         val server = FakeKeyServer()
         val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
         val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
-        alice.setupIdentity()
-        bob.setupIdentity()
+        val carol = CryptoEngine.open("usr_carol", server.clientFor("usr_carol"), InMemoryCryptoStorage())
+        listOf(alice, bob, carol).forEach { it.setupIdentity() }
+        val members = listOf("usr_alice", "usr_bob", "usr_carol")
+        fun send(text: String) = alice.encryptRoomMessage("rm_nokey", members, RoomMessageInner("rm_nokey", "text", text))
+        fun CryptoEngine.read(id: String, env: String) = decryptRoomMessage(SealedRoomMessage(id, "rm_nokey", "usr_alice", env))
 
         server.clearClaimableKeys("usr_bob", bob.deviceId)
-        try {
-            alice.encryptRoomMessage("rm_nokey", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_nokey", "text", "must not drop"))
-            fail("Expected MissingRecipientKeysException")
-        } catch (e: MissingRecipientKeysException) {
-            assertEquals(listOf("usr_bob" to bob.deviceId), e.missingDevices)
-        }
+        val first = send("first")
+        assertTrue(carol.receiveToDevice().isNotEmpty())
+        assertEquals("first", (carol.read("m0", first) as DecryptedMessageResult.Decrypted).inner.body)
+        // Bob sees that a message is there and that its key is not.
+        bob.receiveToDevice()
+        assertTrue(bob.read("m0", first) is DecryptedMessageResult.WaitingForKey)
 
-        // Once Bob republishes keys, retry succeeds and Bob decrypts the very first message (index 0).
         bob.publishKeys()
-        val env = alice.encryptRoomMessage("rm_nokey", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_nokey", "text", "delivered cleanly"))
+        val second = send("second")
         assertTrue(bob.receiveToDevice().isNotEmpty())
-        val dec = bob.decryptRoomMessage(SealedRoomMessage("m0", "rm_nokey", "usr_alice", env))
-        assertTrue(dec is DecryptedMessageResult.Decrypted)
-        assertEquals("delivered cleanly", (dec as DecryptedMessageResult.Decrypted).inner.body)
+        assertEquals("second", (bob.read("m1", second) as DecryptedMessageResult.Decrypted).inner.body)
+        // The key travels from its current index on: the message before it stays closed.
+        assertTrue(bob.read("m0", first) is DecryptedMessageResult.Failed)
     }
 
     @Test

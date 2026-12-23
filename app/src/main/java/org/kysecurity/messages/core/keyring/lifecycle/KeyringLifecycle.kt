@@ -475,7 +475,7 @@ class KeyringLifecycle(
             minted = ex
             // Spec §2.3, §8.1: a keyring sign-in always expects a handoff. Anything else fails closed.
             if (!ex.handoffExpected) {
-                return Event.Failed(ep, locked("Server did not confirm keyring handoff for this sign-in. Sign in again.", origin))
+                return Event.Failed(ep, locked(ADMIN_IN_BROWSER, origin))
             }
             val profile = try {
                 server.profile(origin, ex.token, flow.pin)
@@ -486,7 +486,7 @@ class KeyringLifecycle(
             val binding = server.claimBinding(origin, ex.token, flow.pin)
                 ?: return Event.Failed(ep, locked("Keyring handoff expired before binding could be claimed. Sign in again.", origin))
             if (!binding.handoffExpected) {
-                return Event.Failed(ep, locked("Server declined keyring handoff for this sign-in. Sign in again.", origin))
+                return Event.Failed(ep, locked(ADMIN_IN_BROWSER, origin))
             }
             if (listOf(binding.issuer, binding.orgId, binding.userId, binding.clientId).any { it.isBlank() }) {
                 return Event.Failed(ep, locked("Server returned an incomplete keyring scope. Sign in again.", origin))
@@ -1060,6 +1060,8 @@ class KeyringLifecycle(
 
     companion object {
         const val LEGACY_KEY_ERROR_CODE = "legacy_key"
+        /** The server hands no key to administrator accounts, by design; an ordinary member always gets one. */
+        const val ADMIN_IN_BROWSER = "This account can't be used in the app. Administrators sign in in a browser."
         const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."
         const val LEGACY_KEY_LOCKED_REASON =
             "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."

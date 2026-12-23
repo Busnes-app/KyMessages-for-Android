@@ -811,6 +811,14 @@ private fun MessageBubble(
                 )
             }
 
+            message.filesNote?.let { note ->
+                Text(
+                    text = note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             for (att in message.attachments()) {
                 OutlinedButton(
                     onClick = { onDownloadAttachment(att) },

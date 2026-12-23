@@ -29,7 +29,25 @@ data class CachedMessage(
     val filesJson: String? = null,
     val serverAttachmentIds: List<String> = emptyList(),
     val rawEnvelope: String? = null,
+    /** Why the message's files can't be shown ([MessageFiles.note]). */
+    val filesNote: String? = null,
+    /** What an edit of this message must carry ([MessageFiles.provenance]); null: not editable. */
+    val provenanceJson: String? = null,
+    /** An edited message's first envelope, kept while the message or its files wait for a key. */
+    val rawOriginal: String? = null,
 ) {
+    /** What stays of the message once it is deleted. */
+    fun tombstone(): CachedMessage = copy(
+        body = "",
+        replyToId = null,
+        state = DecryptState.DELETED,
+        filesJson = null,
+        rawEnvelope = null,
+        filesNote = null,
+        provenanceJson = null,
+        rawOriginal = null,
+    )
+
     fun attachments(): List<FileAttachmentDescriptor> {
         val raw = filesJson ?: return emptyList()
         val arr = try {
@@ -184,6 +202,9 @@ class ChatSnapshot(
             .put("files_json", m.filesJson ?: JSONObject.NULL)
             .put("server_att_ids", JSONArray(m.serverAttachmentIds))
             .put("raw_envelope", m.rawEnvelope ?: JSONObject.NULL)
+            .put("files_note", m.filesNote ?: JSONObject.NULL)
+            .put("provenance", m.provenanceJson ?: JSONObject.NULL)
+            .put("raw_original", m.rawOriginal ?: JSONObject.NULL)
 
         fun parseRoomMessages(roomId: String, rawArray: String): MutableMap<String, CachedMessage> {
             val arr = JSONArray(rawArray)
@@ -223,6 +244,9 @@ class ChatSnapshot(
                     filesJson = if (m.isNull("files_json")) null else m.optString("files_json"),
                     serverAttachmentIds = attIds,
                     rawEnvelope = if (m.isNull("raw_envelope")) null else m.optString("raw_envelope"),
+                    filesNote = if (m.isNull("files_note")) null else m.optString("files_note"),
+                    provenanceJson = if (m.isNull("provenance")) null else m.optString("provenance"),
+                    rawOriginal = if (m.isNull("raw_original")) null else m.optString("raw_original"),
                 )
             }
             return map

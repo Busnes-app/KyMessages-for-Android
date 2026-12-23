@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Files stay with a message that was edited on the web. When the server can't show the right first copy of the message, the app says that its files aren't available instead of dropping them.
+- A message is sent also when one member's device has no key left to encrypt to, as in the web app. That device gets the key with the next message.
+- An administrator who signs in is told that administrators sign in in a browser.
+
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
 
 - Refresh serde_json to 1.0.157 and add offline preparation of hosted Android certificate pins.

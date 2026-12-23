@@ -53,6 +53,8 @@ data class WireMessage(
     val deleted: Boolean,
     val attachmentIds: List<String>,
     val reactions: List<WireReaction>,
+    /** The envelope an edited message with attachments was first sent in, kept by the server. */
+    val originalBody: String? = null,
 )
 
 data class MessagePage(
@@ -419,6 +421,7 @@ class HttpChatServerClient(
             deleted = m.optBoolean("deleted", false) || (!m.isNull("deleted_at") && m.optString("deleted_at", "").isNotBlank()),
             attachmentIds = attIds,
             reactions = reactions,
+            originalBody = m.optString("original_body", "").takeIf { it.isNotEmpty() && !m.isNull("original_body") },
         )
     }
 
