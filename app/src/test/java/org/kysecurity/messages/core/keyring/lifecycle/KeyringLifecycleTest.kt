@@ -1514,22 +1514,23 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun aSignInIsNotEndedByTheOldSessionsTime() = runTest {
+    fun aSignInIsNotEndedByTheOldSessionsTime() = runSuspended {
         vault.seed()
         server.profileError = Exception("offline")
         val lc = lifecycle(restored = Fx.session("tok-0"))
         app.verifyGate = CompletableDeferred()
         lc.beginSignIn(request())
-        advanceUntilIdle()
+        runCurrent()
         nowMs += 60_000
         lc.deliverCallback(server.callback())
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(KeyringUiState.Unlocking, lc.state.value)
         phone = Fx.at(nowMs).copy(elapsedMs = Fx.at(Fx.START_MS + KeyringLifecycle.CONFIRM_LIMIT_MS).elapsedMs)
         lc.checkAccess()
-        advanceUntilIdle()
+        runCurrent()
+        assertEquals("the sign-in was ended", KeyringUiState.Unlocking, lc.state.value)
         app.verifyGate!!.complete(Unit)
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
         assertEquals("counted from the exchange, not from when it was saved", Fx.at(nowMs), app.persisted!!.verified)
     }
