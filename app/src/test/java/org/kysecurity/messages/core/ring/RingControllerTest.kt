@@ -115,6 +115,67 @@ class RingControllerTest {
         assertNotNull(stored(max + 1))
     }
 
+    @Test
+    fun `wakes a day old are deleted while new ones arrive, but never while a call rings`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val purges = AtomicInteger(0)
+        val memory = InMemoryRingStore()
+        val store = object : RingStore by memory {
+            override fun purge(owner: String, activeTaskGens: Set<Long>, nowMs: Long): PurgeReport {
+                purges.incrementAndGet()
+                return memory.purge(owner, activeTaskGens, nowMs)
+            }
+        }
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = when {
+                wakeId.startsWith("S") -> RingClaimResult.LiveRing("ring-1", "room-1", "u-1", "Caller", false, clock.get() + 60_000L, false)
+                wakeId.startsWith("E") -> RingClaimResult.FinalState("ring_end", "ring-1", "answered_elsewhere")
+                else -> RingClaimResult.NotFound
+            }
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+        val controller = RingController(
+            store = store,
+            sealer = FakeWakeSealer(),
+            platform = FakePlatformPort(),
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+        fun wake(name: String) = name.padStart(43, name[0])
+        fun stored(name: String) = memory.snapshotWake(RingProtocol.sha256Hex(wake(name))) != null
+        fun receive(name: String) {
+            controller.onWakeReceived(wake(name))
+            runCurrent()
+        }
+
+        repeat(5) { receive("W$it") }
+        assertEquals(1, purges.get(), "at most one purge a minute")
+        val day = 24L * 60 * 60 * 1000
+        clock.addAndGet(day - 1)
+        receive("X1")
+        assertEquals(2, purges.get())
+        assertTrue(stored("W0"), "not a day old yet")
+
+        receive("S1")
+        assertTrue(controller.hasActiveRings())
+        // The phone's clock jumps ahead while it rings.
+        clock.addAndGet(2 * day)
+        receive("X2")
+        assertTrue(stored("S1") && stored("W0"), "nothing goes while a call rings")
+
+        receive("E1")
+        assertFalse(controller.hasActiveRings())
+        clock.addAndGet(RingController.PURGE_EVERY_MS)
+        receive("X3")
+        assertFalse(stored("W0") || stored("X1") || stored("S1"), "a day old, without a restart")
+        assertTrue(stored("X2"))
+    }
+
     /** 20 rings an hour with an end each (design §4.5), for several accounts, all in one minute. */
     @Test
     fun `everything the server may send in an hour gets through at once`() = runTest {

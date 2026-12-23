@@ -3,6 +3,7 @@ package org.kysecurity.messages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -180,6 +181,10 @@ class SignInController(
     private var ordinaryConfirmJob: Job? = null
     private var ordinaryProbeJob: Job? = null
     private var orgRecheckJob: Job? = null
+
+    /** The one [validateRestoredSession] under way, for this session and access epoch. */
+    private var validationJob: Job? = null
+    private var validationFor: Pair<String?, Long>? = null
     private var pausePersistRetryJob: Job? = null
     private var ordinarySignOutJob: Job? = null
     private val activeValidationJobs = java.util.concurrent.CopyOnWriteArrayList<Job>()
@@ -380,13 +385,26 @@ class SignInController(
             }
             return
         }
-        val job = scope.launch(ioDispatcher) { validation.withLock { validateNow() } }
+        val snap = sessionOwner.snapshot.value
+        val job = synchronized(stateLock) {
+            // The timer and every tap on "Try again" share one. After a pause or a new sign-in its
+            // answer would be dropped, so then a new one takes its place.
+            val wanted = snap.sessionId to snap.accessEpoch
+            if (validationJob?.isActive == true && validationFor == wanted) return
+            validationJob?.cancel()
+            validationFor = wanted
+            scope.launch(ioDispatcher, CoroutineStart.LAZY) { validation.withLock { validateNow(snap.sessionId) } }
+                .also { validationJob = it }
+        }
         activeValidationJobs.add(job)
         job.invokeOnCompletion { activeValidationJobs.remove(job) }
+        job.start()
     }
 
-    private suspend fun validateNow() {
+    /** Only for the session it was asked for: another account may have signed in since. */
+    private suspend fun validateNow(askedFor: String?) {
         val startSnap = sessionOwner.snapshot.value
+        if (startSnap.sessionId != askedFor) return
         val restored = startSnap.account ?: return
         val sessionId = startSnap.sessionId ?: return
         val startEpoch = startSnap.accessEpoch
@@ -1158,6 +1176,8 @@ class SignInController(
         ordinaryProbeJob = null
         orgRecheckJob?.cancel()
         orgRecheckJob = null
+        validationJob?.cancel()
+        validationJob = null
         pausePersistRetryJob?.cancel()
         pausePersistRetryJob = null
         ordinarySignOutJob?.cancel()

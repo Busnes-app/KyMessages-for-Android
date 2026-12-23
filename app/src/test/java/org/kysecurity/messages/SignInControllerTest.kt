@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -43,6 +44,7 @@ class SignInControllerTest {
     @Volatile
     private var meRefusal: Pair<Int, String>? = null
     private val meCalls = AtomicInteger(0)
+    private val meTokens = CopyOnWriteArrayList<String>()
     @Volatile
     private var suiteAppsStatus = 200
     @Volatile
@@ -119,6 +121,7 @@ class SignInControllerTest {
         server.createContext("/api/auth/me") { ex ->
             ex.responseHeaders.set("Content-Type", "application/json")
             meCalls.incrementAndGet()
+            meTokens += ex.requestHeaders.getFirst("Authorization").orEmpty()
             meRefusal?.let { (status, text) ->
                 val err = text.toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(status, err.size.toLong())
@@ -395,6 +398,52 @@ class SignInControllerTest {
         until("opens by itself") { persisted?.reauthRequired == false }
         assertNull(persisted?.pauseReason)
         assertEquals(0, clears.get())
+    }
+
+    @Test
+    fun tapsOnTryAgainShareOneCheckAndNeverReachTheNextAccount() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        settingsGate = { n ->
+            if (n == 1) {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { account("tok-live", hosted = false).copy(sessionId = "sid-1") },
+            saveSession = {},
+            clearSession = {},
+            hosted = RecordingOwner(),
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+        )
+        assertTrue("the startup check is asking", entered.await(5, TimeUnit.SECONDS))
+        repeat(10) { controller.validateRestoredSession() }
+        controller.signOut()
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (controller.account.value != null && System.nanoTime() < end) Thread.sleep(5)
+        assertNull(controller.account.value)
+        controller.pairDevice(PairPayload(origin, "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        while (controller.account.value == null && System.nanoTime() < end) Thread.sleep(5)
+        assertEquals("tok-pair-1", controller.account.value?.sessionToken)
+        val (settingsBefore, meBefore) = settingsCalls.get() to meTokens.toList()
+
+        release.countDown()
+        runBlocking { controller.joinActiveValidationsForTest() }
+        Thread.sleep(300)
+        assertEquals("the first account's checks go on with the second", meBefore, meTokens.toList())
+        assertEquals(settingsBefore, settingsCalls.get())
+
+        // The new account's own check works, and ten taps at once are one request or two.
+        repeat(10) { controller.validateRestoredSession() }
+        runBlocking { controller.joinActiveValidationsForTest() }
+        assertTrue("${settingsCalls.get() - settingsBefore}", settingsCalls.get() - settingsBefore in 1..2)
+        assertTrue(meTokens.last().endsWith("tok-pair-1"))
     }
 
     @Test
@@ -933,7 +982,7 @@ class SignInControllerTest {
                 scope = ioScope,
             )
             assertTrue("the startup check is asking", entered[0].await(5, TimeUnit.SECONDS))
-            controller.validateRestoredSession() // the UI asks too, while the startup check is open
+            controller.validateRestoredSession() // the UI asks too, and shares the startup check
 
             release[0].countDown() // startup check: "ordinary", so an engine may open
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -941,7 +990,10 @@ class SignInControllerTest {
             assertTrue(controller.account.value!!.keyringClassified)
 
             release[1].countDown() // the next answer: "keyring"
-            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) Thread.sleep(10)
+            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) {
+                controller.validateRestoredSession()
+                Thread.sleep(10)
+            }
             assertEquals("the keyring answer takes the session to the lifecycle", 1, owner.adopted.size)
             assertTrue(owner.adopted.single().hostedKeyring)
         } finally {
