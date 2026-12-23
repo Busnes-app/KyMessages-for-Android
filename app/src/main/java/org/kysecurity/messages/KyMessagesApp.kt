@@ -765,7 +765,9 @@ class KyMessagesApp : Application() {
             }
         }
         reinstallWithVault = { account ->
+            // Reached only from retryUnverifiedWipes, on appScope (never the main thread).
             keyring.retire()
+            signInController.retire()
             install(vault, account)
         }
         val startupLoad = loadStartupAccountAfterJournalDrain()

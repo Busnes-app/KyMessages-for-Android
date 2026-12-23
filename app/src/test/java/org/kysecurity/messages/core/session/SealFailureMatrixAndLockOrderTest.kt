@@ -3013,6 +3013,87 @@ class SealFailureMatrixAndLockOrderTest {
     }
 
     @Test
+    fun aRetiredControllerLeavesItsUnsavedSignOutToTheNextOne() = runTest {
+        val env = FaultablePersistence(File(tempDir, "ord-retired").apply { mkdirs() })
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val queued = mutableListOf<String>()
+        val seen = mutableListOf<AccessState>()
+        fun controller(restored: StoredAccount) = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { restored },
+            saveSession = { if (!env.saveSessionChecked(it)) throw java.io.IOException("disk full") },
+            saveSessionChecked = env::saveSessionChecked,
+            clearSession = { env.sessionStore.clear() },
+            clearSessionIfMatches = env::clearSessionIfMatches,
+            enqueueServerLogout = { _, _, token -> queued += token; true },
+            markSigningOutPersistPending = env::markSignOut,
+            clearSigningOutPersistPending = env::clearSignOut,
+            destroySessionKey = env::destroySessionKey,
+            advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+            ioDispatcher = dispatcher,
+            scope = testScope,
+            sessionOwner = owner,
+            confirmationBackoffMs = listOf(60_000L),
+            jitterFactor = { 1.0 },
+        )
+        try {
+            val acct = ordinaryAccount("sid-pending")
+            assertTrue(env.sessionStore.saveChecked(acct))
+            val first = controller(acct)
+            owner.publishSession(acct, AccessState.ACTIVE)
+            env.failEverySeal(true)
+            first.signOut()
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+
+            // Retry, unlock or resume: the file is readable and still says active.
+            assertEquals(SavedSessionState.ACTIVE, (env.sessionStore.peekResult() as SessionLoadResult.Loaded).account.sessionState)
+            var restored: StoredAccount? = null
+            env.recover(owner) { restored = it }
+            assertEquals(SavedSessionState.SIGNING_OUT, restored!!.sessionState)
+            // Retired, as the app does before it builds the next one: nothing of it runs or writes any more.
+            first.retire()
+            env.failEverySeal(false)
+            testScheduler.advanceTimeBy(120_000)
+            testScheduler.runCurrent()
+            first.signOut()
+            first.retryPendingSignOut()
+            testScheduler.runCurrent()
+            assertEquals(emptyList<String>(), queued)
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+            assertTrue(owner.isSignOutPending("sid-pending"))
+            assertEquals(SavedSessionState.ACTIVE, (env.sessionStore.peekResult() as SessionLoadResult.Loaded).account.sessionState)
+
+            env.failEverySeal(true)
+            controller(restored!!)
+            seen += owner.snapshot.value.access
+            testScheduler.runCurrent()
+            seen += owner.snapshot.value.access
+            assertEquals("nothing is sent before it is saved", emptyList<String>(), queued)
+            assertTrue(owner.isSignOutPending("sid-pending"))
+
+            env.failEverySeal(false)
+            testScheduler.advanceTimeBy(60_001)
+            testScheduler.runCurrent()
+            assertEquals(listOf(AccessState.SIGNING_OUT, AccessState.SIGNING_OUT), seen)
+            assertEquals(listOf("tok-ord-1"), queued)
+            assertEquals(AccessState.NONE, owner.snapshot.value.access)
+            assertEquals(SessionLoadResult.Empty, env.sessionStore.peekResult())
+            assertFalse(owner.hasPendingSignOut())
+
+            // The first controller's own retry must not write the old session again, also not in a later error.
+            owner.publishStorageError("another problem")
+            first.retryPendingSignOut()
+            testScheduler.advanceTimeBy(120_000)
+            testScheduler.runCurrent()
+            assertEquals(SessionLoadResult.Empty, env.sessionStore.peekResult())
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
     fun recoveryRestoresAnUnsavedHostedSignOutOnlyAsSigningOut() = runTest {
         val env = FaultablePersistence(File(tempDir, "host-pending").apply { mkdirs() })
         val owner = AccountSessionOwner()

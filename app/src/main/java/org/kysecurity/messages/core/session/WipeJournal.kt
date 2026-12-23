@@ -504,11 +504,13 @@ object WipeJournalExecutor {
         markWipePersistPending: (WipeJournalEntry) -> Boolean = { false },
         clearWipePersistPending: (sessionId: String) -> Boolean = { true },
         destroySessionKey: () -> Boolean = { false },
+        /** Checked once the transition lock is held: false when the caller was replaced meanwhile. */
+        stillWanted: () -> Boolean = { true },
         afterStageForTest: ((WipeStage) -> Unit)? = null,
         afterInspectForTest: ((WipeJournalEntry) -> Unit)? = null,
     ): Boolean = owner.transitionMutex.withLock {
         val live = owner.snapshot.value
-        if (live.sessionId != entry.sessionId) {
+        if (live.sessionId != entry.sessionId || !stillWanted()) {
             return@withLock true
         }
         // Seal the confirmed wipe durably BEFORE teardown so process death at INTENDED still
