@@ -339,4 +339,15 @@ class KeyringProtocolAndPolicyTest {
         assertTrue("Expected FragmentRejected, got $badFrag", badFrag is CallbackParseResult.FragmentRejected)
         assertEquals(KeyringErrorCode.INVALID_FRAGMENT, (badFrag as CallbackParseResult.FragmentRejected).code)
     }
+
+    @Test
+    fun onlyAnAccountOnTheHostedServerLinksToItsAccountPage() {
+        val hosted = "https://chat.krotri.app"
+        fun page(origin: String) = KeyringOriginPolicy.accountPageFor(origin, stagingEnabled = false)
+        val url = page(hosted)
+        assertEquals("https://id.krotri.app/#/settings/account", url)
+        assertEquals("the browser opens exactly that page", url, KeyringOriginPolicy.browserUrlFor(url!!, stagingEnabled = false))
+        assertNull(page("https://example.test"))
+        assertNull(page(""))
+    }
 }

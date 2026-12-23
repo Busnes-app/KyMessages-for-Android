@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
+
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
 
 - Refresh serde_json to 1.0.157 and add offline preparation of hosted Android certificate pins.
