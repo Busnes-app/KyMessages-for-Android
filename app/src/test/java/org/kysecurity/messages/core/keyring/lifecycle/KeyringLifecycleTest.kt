@@ -1552,7 +1552,9 @@ class KeyringLifecycleTest {
         assertEquals("it tries again by itself", 2, attempts)
         lc.retire()
         lc.signOut()
-        advanceUntilIdle()
+        testScheduler.advanceTimeBy(60_000) // bounded: without retire() it would go on forever
+        testScheduler.runCurrent()
+        scopes.forEach { it.cancel() }
         assertEquals(2, attempts)
     }
 }
