@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sign-out and local storage recovery: a sign-out that could not be saved yet is retried and finished before the account opens again, chats are deleted only after everything that writes to them has ended, and a reset of saved contact keys stays visible after a restart.
+
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
 
 - Refresh serde_json to 1.0.157 and add offline preparation of hosted Android certificate pins.

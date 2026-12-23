@@ -1437,4 +1437,122 @@ class KeyringLifecycleTest {
         assertTrue(lc.state.value is KeyringUiState.Locked)
         assertNotNull("cancellation never wipes", vault.active)
     }
+
+    // ---- The engine ends before anything it could write to is deleted ----
+
+    /** Notes whether the engine was still published at each deletion, and which ones happened. */
+    private class WipeOrder(val base: FakeApp) : HostedAppPort by base {
+        val openAt = mutableListOf<String>()
+        val removed = mutableListOf<String>()
+        var closeFails = false
+        private fun at(step: String) {
+            if (base.published != null) openAt += step
+        }
+        override fun unpublish() {
+            if (closeFails) error("still writing")
+            base.unpublish()
+        }
+        override fun clearSessionIfMatches(sessionId: String): Boolean = true.also { at("session"); base.clearSession() }
+        override fun wipeLocalStoresVerified(session: HostedSession): Boolean = true.also { at("stores"); base.wipeLocalStores(session) }
+        override fun removeWipeJournalEntry(sessionId: String): Boolean = true.also { at("journal"); removed += sessionId }
+        override fun enqueueServerLogoutResult(origin: String, pin: String?, token: String) = HostedAppPort.LogoutEnqueueResult.QUEUED
+    }
+
+    private fun TestScope.readyWith(port: HostedAppPort, session: HostedSession): KeyringLifecycle {
+        vault.seed()
+        val d = StandardTestDispatcher(testScheduler)
+        val lc = KeyringLifecycle(
+            server = server, vault = vault, app = port, restored = session,
+            scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
+            actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+            sessionPaths = setOf("/api/auth/me"), clockMs = { nowMs }, jitterFactor = { 1.0 },
+        )
+        lc.unlock()
+        advanceUntilIdle()
+        assertTrue(lc.state.value is KeyringUiState.Ready)
+        return lc
+    }
+
+    @Test
+    fun theEngineEndsBeforeASignOutARevocationOrAnotherAccountDeletesItsStores() = runTest {
+        val mine = Fx.session("tok-1").copy(sessionId = "sid-1")
+        val ways = mapOf<String, (KeyringLifecycle) -> Unit>(
+            "sign-out" to { it.signOut() },
+            "revocation" to {
+                server.check = SessionCheck.REVOKED
+                it.reject("tok-1", 401, "session_revoked")
+            },
+            "another account" to { it.adoptSession(Fx.session("tok-2", userId = "chat-u2").copy(sessionId = "sid-2")) },
+        )
+        for ((name, act) in ways) {
+            val port = WipeOrder(FakeApp())
+            val lc = readyWith(port, mine)
+            act(lc)
+            advanceUntilIdle()
+            assertEquals("$name: open while deleting", emptyList<String>(), port.openAt)
+            assertEquals(name, listOf("sid-1"), port.removed)
+            assertEquals(name, listOf("chat-u1"), port.base.wipedStores)
+            lc.retire()
+        }
+    }
+
+    @Test
+    fun aWipeIsNotFinishedWhileTheEngineCannotBeClosed() = runTest {
+        for (revoked in listOf(false, true)) {
+            val port = WipeOrder(FakeApp()).apply { closeFails = true }
+            val lc = readyWith(port, Fx.session("tok-1").copy(sessionId = "sid-1"))
+            if (revoked) {
+                server.check = SessionCheck.REVOKED
+                lc.reject("tok-1", 401, "session_revoked")
+            } else {
+                lc.signOut()
+            }
+            testScheduler.runCurrent()
+            assertEquals("revoked=$revoked", emptyList<String>(), port.removed)
+            assertEquals("revoked=$revoked ${lc.state.value}", KeyringLifecycle.STORAGE_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+            lc.retire()
+        }
+    }
+
+    @Test
+    fun adoptionChecksOnceMoreUnderTheLockThatASignOutTakes() = runTest {
+        var signedOut = false
+        val port = object : HostedAppPort by app {
+            override fun <T> withPersistenceLock(block: () -> T): T {
+                signedOut = true // it got the lock first
+                return block()
+            }
+        }
+        val d = StandardTestDispatcher(testScheduler)
+        val lc = KeyringLifecycle(
+            server = server, vault = vault, app = port, restored = null,
+            scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
+            actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+        )
+        lc.adoptSession(Fx.session("tok-1")) { !signedOut }
+        advanceUntilIdle()
+        assertTrue(signedOut)
+        assertNull(app.persisted)
+        assertNull(lc.currentRingSession().first)
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
+    fun aReplacedLifecycleWritesNothingMore() = runTest {
+        var attempts = 0
+        val port = object : HostedAppPort by app {
+            override fun persistSessionChecked(session: HostedSession): Boolean = false.also { attempts++ }
+        }
+        val lc = readyWith(port, Fx.session("tok-1").copy(sessionId = "sid-1"))
+        lc.signOut()
+        testScheduler.runCurrent()
+        assertEquals(1, attempts)
+        testScheduler.advanceTimeBy(1_001)
+        testScheduler.runCurrent()
+        assertEquals("it tries again by itself", 2, attempts)
+        lc.retire()
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(2, attempts)
+    }
 }

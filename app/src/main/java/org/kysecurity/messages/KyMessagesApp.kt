@@ -764,7 +764,10 @@ class KyMessagesApp : Application() {
                 true
             }
         }
-        reinstallWithVault = { account -> install(vault, account) }
+        reinstallWithVault = { account ->
+            keyring.retire()
+            install(vault, account)
+        }
         val startupLoad = loadStartupAccountAfterJournalDrain()
         val restoredForInstall = (startupLoad as? org.kysecurity.messages.core.session.StartupAccountLoadResult.Restored)?.account
         install(vault, restoredForInstall)
@@ -978,6 +981,12 @@ class KyMessagesApp : Application() {
      * with a fresh `sessionId` and zero local stores are deleted.
      */
     fun recoverUnreadableFilesForSignIn() {
+        if (sessionOwner.hasPendingSignOut()) {
+            // The saved session may still say active: finish that sign-out before a new sign-in.
+            retryUnverifiedWipes()
+            signInController.retryPendingSignOut()
+            return
+        }
         appScope.launch {
             val journalCleared = if (wipeJournal.loadResult() is org.kysecurity.messages.core.session.WipeJournalLoadResult.Unreadable) {
                 wipeJournal.setAsideCorrupt() != null
@@ -1250,6 +1259,12 @@ class KyMessagesApp : Application() {
                 signInController.publishHostedAccount(stored, hostedReady = keyring.state.value is KeyringUiState.Ready)
             }
         }
+
+        override fun <T> withPersistenceLock(block: () -> T): T = synchronized(sessionOwner.persistenceLock) { block() }
+
+        override fun recordPendingSignOut(sessionId: String) = sessionOwner.recordPendingSignOut(sessionId)
+
+        override fun clearPendingSignOut(sessionId: String) = sessionOwner.clearPendingSignOut(sessionId)
 
         override fun persistSessionChecked(session: HostedSession): Boolean =
             synchronized(sessionOwner.persistenceLock) {
@@ -1673,8 +1688,11 @@ class KyMessagesApp : Application() {
      * never see an engine that is not Ready or that unpublish has started to close.
      */
     private val hosted = PublishedEngine<HostedEngine> { h ->
-        h.callManager?.close()
-        h.engine.close()
+        try {
+            h.callManager?.close()
+        } finally {
+            h.engine.close()
+        }
         clearInFlightUiState(clearDrafts = false)
     }
 

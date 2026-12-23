@@ -1404,7 +1404,7 @@ class SealFailureMatrixAndLockOrderTest {
 
             // All three seal methods fail: must stay locked in SIGNING_OUT and NOT queue or send logout.
             lc.signOut()
-            advanceUntilIdle()
+            testScheduler.runCurrent() // not advanceUntilIdle: it goes on trying
             assertTrue(lc.state.value is KeyringUiState.Locked)
             assertEquals(KeyringLifecycle.SIGNING_OUT_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
             assertEquals("storage error must be published when all seals fail", 1, storageErrors.get())
@@ -2919,5 +2919,203 @@ class SealFailureMatrixAndLockOrderTest {
         val current = store.peekResult() as SessionLoadResult.Loaded
         assertEquals("sid-newer", current.account.sessionId)
         assertFalse(bakFile.exists())
+    }
+
+    // -------------------------------------------------------------------------
+    // A sign-out of which nothing could be written survives recovery in the same process
+    // -------------------------------------------------------------------------
+
+    private fun FaultablePersistence.failEverySeal(fail: Boolean) {
+        failSessionSave = fail
+        failSignOutMarker = fail
+        failKeyDestroy = fail
+    }
+
+    private fun FaultablePersistence.recover(owner: AccountSessionOwner, onRestored: (StoredAccount) -> Unit) =
+        StartupSessionLoader.retryRecovery(
+            sessionOwner = owner,
+            wipeJournal = journal,
+            clearSessionIfMatches = ::clearSessionIfMatches,
+            wipeStoresVerified = { e -> wipeStoresVerified(e.origin, e.userId, e.storageNamespace) },
+            inspectStoredSession = ::inspectStored,
+            loadSessionResult = { sessionStore.loadResult() },
+            restorableForBuild = { it },
+            isPausePersistPending = { it in pauseMarkers },
+            isSigningOutPersistPending = { it in signOutMarkers },
+            onRestored = onRestored,
+        )
+
+    @Test
+    fun recoveryRestoresAnUnsavedOrdinarySignOutOnlyAsSigningOut() = runTest {
+        val env = FaultablePersistence(File(tempDir, "ord-pending").apply { mkdirs() })
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val queued = mutableListOf<String>()
+        val seen = mutableListOf<AccessState>()
+        fun controller(restored: StoredAccount) = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { restored },
+            saveSession = { if (!env.saveSessionChecked(it)) throw java.io.IOException("disk full") },
+            saveSessionChecked = env::saveSessionChecked,
+            clearSession = { env.sessionStore.clear() },
+            clearSessionIfMatches = env::clearSessionIfMatches,
+            enqueueServerLogout = { _, _, token -> queued += token; true },
+            markSigningOutPersistPending = env::markSignOut,
+            clearSigningOutPersistPending = env::clearSignOut,
+            destroySessionKey = env::destroySessionKey,
+            advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+            ioDispatcher = dispatcher,
+            scope = testScope,
+            sessionOwner = owner,
+            confirmationBackoffMs = listOf(60_000L),
+            jitterFactor = { 1.0 },
+        )
+        try {
+            val acct = ordinaryAccount("sid-pending")
+            assertTrue(env.sessionStore.saveChecked(acct))
+            val first = controller(acct)
+            owner.publishSession(acct, AccessState.ACTIVE)
+            env.failEverySeal(true)
+            first.signOut()
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+
+            // Retry, unlock or resume: the file is readable and still says active.
+            assertEquals(SavedSessionState.ACTIVE, (env.sessionStore.peekResult() as SessionLoadResult.Loaded).account.sessionState)
+            var restored: StoredAccount? = null
+            env.recover(owner) { restored = it }
+            assertEquals(SavedSessionState.SIGNING_OUT, restored!!.sessionState)
+            controller(restored!!)
+            seen += owner.snapshot.value.access
+            testScheduler.runCurrent()
+            seen += owner.snapshot.value.access
+            assertEquals("nothing is sent before it is saved", emptyList<String>(), queued)
+            assertTrue(owner.isSignOutPending("sid-pending"))
+
+            env.failEverySeal(false)
+            testScheduler.advanceTimeBy(60_001)
+            testScheduler.runCurrent()
+            assertEquals(listOf(AccessState.SIGNING_OUT, AccessState.SIGNING_OUT), seen)
+            assertEquals(listOf("tok-ord-1"), queued)
+            assertEquals(AccessState.NONE, owner.snapshot.value.access)
+            assertEquals(SessionLoadResult.Empty, env.sessionStore.peekResult())
+            assertFalse(owner.hasPendingSignOut())
+
+            // The first controller's own retry must not write the old session again, also not in a later error.
+            owner.publishStorageError("another problem")
+            first.retryPendingSignOut()
+            testScheduler.advanceTimeBy(120_000)
+            testScheduler.runCurrent()
+            assertEquals(SessionLoadResult.Empty, env.sessionStore.peekResult())
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun recoveryRestoresAnUnsavedHostedSignOutOnlyAsSigningOut() = runTest {
+        val env = FaultablePersistence(File(tempDir, "host-pending").apply { mkdirs() })
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        val vault = FakeVault().apply { seed(Fx.scope, Fx.subkey) }
+        val base = FakeApp()
+        val queued = mutableListOf<String>()
+        val port = object : HostedAppPort by base {
+            override fun persistSessionChecked(session: HostedSession) = env.saveSessionChecked(session.toStoredAccount())
+            override fun clearSessionIfMatches(sessionId: String) = env.clearSessionIfMatches(sessionId)
+            override fun markSigningOutPersistPending(sessionId: String) = env.markSignOut(sessionId)
+            override fun clearSigningOutPersistPending(sessionId: String) = env.clearSignOut(sessionId)
+            override fun destroySessionKey() = env.destroySessionKey()
+            override fun recordPendingSignOut(sessionId: String) = owner.recordPendingSignOut(sessionId)
+            override fun clearPendingSignOut(sessionId: String) = owner.clearPendingSignOut(sessionId)
+            override fun publishStorageError(session: HostedSession, reason: String) {
+                owner.publishStorageError(reason)
+            }
+            override fun enqueueServerLogoutResult(origin: String, pin: String?, token: String): HostedAppPort.LogoutEnqueueResult {
+                queued += token
+                return HostedAppPort.LogoutEnqueueResult.QUEUED
+            }
+        }
+        fun lifecycle(restored: HostedSession) = KeyringLifecycle(
+            server = FakeServer(), vault = vault, app = port, restored = restored, scope = scope,
+            actorDispatcher = dispatcher, workDispatcher = dispatcher, callbackHosts = setOf("chat.example.test"),
+            confirmationBackoffMs = listOf(60_000L), jitterFactor = { 1.0 },
+        )
+        try {
+            val sess = hostedSession("sid-host-pending")
+            assertTrue(env.sessionStore.saveChecked(sess.toStoredAccount()))
+            val first = lifecycle(sess)
+            first.unlock()
+            testScheduler.runCurrent()
+            assertTrue(first.state.value is KeyringUiState.Ready)
+            env.failEverySeal(true)
+            first.signOut()
+            testScheduler.runCurrent()
+            assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+
+            var restored: StoredAccount? = null
+            env.recover(owner) { restored = it }
+            assertEquals(SavedSessionState.SIGNING_OUT, restored!!.sessionState)
+            first.retire()
+            val published = base.publishCount
+            val second = lifecycle(restored!!.toHostedSession())
+            second.unlock()
+            testScheduler.runCurrent()
+            assertTrue(second.state.value is KeyringUiState.Locked)
+            assertEquals(emptyList<String>(), queued)
+
+            env.failEverySeal(false)
+            testScheduler.advanceTimeBy(60_001)
+            testScheduler.runCurrent()
+            assertEquals(KeyringUiState.Idle, second.state.value)
+            assertEquals("never opened again", published, base.publishCount)
+            assertEquals(listOf("tok-host-1"), queued)
+            assertFalse(vault.hasCachedSubkey())
+            assertEquals(SessionLoadResult.Empty, env.sessionStore.peekResult())
+            assertFalse(owner.hasPendingSignOut())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun anOrdinarySignOutRightAfterTheHandoverGoesToTheKeyringLifecycle() = runTest {
+        val env = FaultablePersistence(File(tempDir, "handover").apply { mkdirs() })
+        val owner = AccountSessionOwner()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val acct = ordinaryAccount("sid-handover")
+            var hostedSignOuts = 0
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { acct },
+                saveSession = { env.saveSessionChecked(it) },
+                saveSessionChecked = env::saveSessionChecked,
+                clearSession = { env.sessionStore.clear() },
+                clearSessionIfMatches = env::clearSessionIfMatches,
+                hosted = object : HostedSessionOwner {
+                    override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                    override fun signOut() {
+                        hostedSignOuts++
+                    }
+                    override fun adopt(account: StoredAccount) = Unit
+                },
+                ioDispatcher = dispatcher,
+                scope = testScope,
+                sessionOwner = owner,
+            )
+            // The adoption has published, the controller's own copy is still the ordinary one.
+            val adopted = acct.copy(hostedKeyring = true)
+            assertTrue(env.sessionStore.saveChecked(adopted))
+            owner.publishSession(adopted, AccessState.CLASSIFYING)
+            controller.signOut()
+            assertEquals(1, hostedSignOuts)
+            assertEquals(AccessState.CLASSIFYING, owner.snapshot.value.access)
+            assertEquals(SavedSessionState.ACTIVE, (env.sessionStore.peekResult() as SessionLoadResult.Loaded).account.sessionState)
+        } finally {
+            testScope.cancel()
+        }
     }
 }

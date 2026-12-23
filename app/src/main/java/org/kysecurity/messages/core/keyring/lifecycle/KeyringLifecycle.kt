@@ -102,6 +102,9 @@ class KeyringLifecycle(
     private var epoch = 0L
     private var session: HostedSession? = restored
     private var published = false
+
+    /** Closing the engine failed since the last [endEngine], so a wipe can't rely on it being closed. */
+    private var engineCloseFailed = false
     private var fence: WriteFence? = null
     private var pendingFlow: PendingNativeFlow? = null
     private var picker: Picker? = null
@@ -144,6 +147,10 @@ class KeyringLifecycle(
     private var lastRefusedRefresh = 0L
     private val started = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    /** Held for one [step]; [retire] takes it, so no step of a replaced lifecycle runs after that. */
+    private val stepLock = Any()
+    private var retired = false
+
     init {
         if (autoStart) start()
     }
@@ -154,16 +161,30 @@ class KeyringLifecycle(
         scope.launch(actorDispatcher) {
             for (event in inbox) {
                 try {
-                    step(event)
+                    synchronized(stepLock) { if (retired) dispose(event) else step(event) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     runCatching { dispose(event) }
-                    runCatching { fail(e.message ?: "Unexpected keyring error.", lastOrigin()) }
+                    synchronized(stepLock) {
+                        if (!retired) runCatching { fail(e.message ?: "Unexpected keyring error.", lastOrigin()) }
+                    }
                 }
             }
         }
         post(Event.Init)
+    }
+
+    /**
+     * Ends this lifecycle before another one takes its place. A late retry of this one must never
+     * write its session over what the new one has saved or removed.
+     */
+    fun retire() = synchronized(stepLock) {
+        if (retired) return@synchronized
+        retired = true
+        epoch++
+        cancelBackgroundChecks()
+        endEngine(KeyringUiState.Idle)
     }
 
     // ---- Public commands. Each only enqueues. ----
@@ -362,15 +383,15 @@ class KeyringLifecycle(
                     setState(storageErrorLocked(event.session.origin))
                 } else {
                     val prev = lastSession
-                    if (prev != null && !sameAccount(prev, event.session) && !wipePreviousAccountBeforeReplace(prev)) {
+                    val replaces = prev != null && !sameAccount(prev, event.session)
+                    if (replaces) bump(settle = null)
+                    if (replaces && !wipePreviousAccountBeforeReplace(prev)) {
                         app.publishStorageError(prev, STORAGE_ERROR_REASON)
                         setState(storageErrorLocked(event.session.origin))
                     } else {
                         bump(settle = null)
                         setState(KeyringUiState.Idle)
-                        if (event.canCommit()) {
-                            commitSession(event.session)
-                        }
+                        commitSession(event.session, event.canCommit)
                     }
                 }
             }
@@ -1214,6 +1235,7 @@ class KeyringLifecycle(
             settle = if (clearingLive) null else "Your previous session ended. Sign in again.",
             clearSessionSnapshot = false,
         )
+        val engineEnded = endEngine(locked("Your session ended. Sign in again.", last.origin))
         val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
         refreshCached()
         if (!journalCommitted) {
@@ -1238,7 +1260,7 @@ class KeyringLifecycle(
         } else {
             false
         }
-        val journalRemoved = if (vaultWiped && sessionCleared && storesWiped) {
+        val journalRemoved = if (engineEnded && vaultWiped && sessionCleared && storesWiped) {
             if (last.sessionId.isNotBlank()) {
                 runCatching { app.removeWipeJournalEntry(last.sessionId) }.getOrDefault(false)
             } else {
@@ -1324,10 +1346,13 @@ class KeyringLifecycle(
             bump(settle = null, clearSessionSnapshot = false)
         }
         if (sealOutcome is SealOutcome.Failed) {
+            app.recordPendingSignOut(signingOut.sessionId)
             setState(signingOutLocked(signingOut.origin))
             app.publishStorageError(signingOut, STORAGE_ERROR_REASON)
+            scheduleSignOutRetry()
             return
         }
+        app.clearPendingSignOut(signingOut.sessionId)
 
         val alreadySettled = live.sessionId.isNotBlank() && signOutServerSettledForId == live.sessionId
         val enqueueResult = if (alreadySettled) {
@@ -1377,6 +1402,7 @@ class KeyringLifecycle(
         val accounts = listOfNotNull(live ?: lastSession, verifying).distinctBy { KeyringOriginPolicy.normalizeOrigin(it.origin) to it.profile.id }
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
+        val engineEnded = endEngine(signingOutLocked(accounts.firstOrNull()?.origin.orEmpty()))
         // Step 1: seal every account durably via WipeJournal (with fallback marker & Keystore key destruction).
         var allJournalCommitted = true
         for (acct in accounts) {
@@ -1415,7 +1441,7 @@ class KeyringLifecycle(
         val allStoresWiped = accounts.all { acct ->
             runCatching { app.wipeLocalStoresVerified(acct) }.getOrDefault(false)
         }
-        val allJournalRemoved = if (vaultWiped && allStoresWiped) {
+        val allJournalRemoved = if (engineEnded && vaultWiped && allStoresWiped) {
             accounts.all { acct ->
                 acct.sessionId.isBlank() || runCatching { app.removeWipeJournalEntry(acct.sessionId) }.getOrDefault(false)
             }
@@ -1472,7 +1498,13 @@ class KeyringLifecycle(
         if (forceStorageError || sealOutcome is SealOutcome.Failed) {
             app.publishStorageError(signingOut, STORAGE_ERROR_REASON)
         }
+        if (sealOutcome is SealOutcome.Failed) app.recordPendingSignOut(signingOut.sessionId) else app.clearPendingSignOut(signingOut.sessionId)
         setState(if (forceStorageError) storageErrorLocked(signingOut.origin) else signingOutLocked(signingOut.origin))
+        scheduleSignOutRetry()
+    }
+
+    private fun scheduleSignOutRetry() {
+        signOutRetryJob?.cancel()
         val ep = epoch
         val baseDelayMs = confirmationBackoffMs
             .getOrElse(signOutRetryAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
@@ -1593,6 +1625,7 @@ class KeyringLifecycle(
      * removal, store deletion, and journal cleanup are all verified.
      */
     private fun wipePreviousAccountBeforeReplace(previous: HostedSession): Boolean {
+        if (!endEngine(locked("Signing in to another account.", previous.origin))) return false
         val journaled = runCatching { app.recordWipeCommitted(previous) }.getOrDefault(false)
         val fallbackMarked = if (!journaled) {
             runCatching { app.markWipePersistPending(previous) }.getOrDefault(false)
@@ -1625,18 +1658,22 @@ class KeyringLifecycle(
         return false
     }
 
-    private fun commitSession(next: HostedSession) {
+    /** Nothing changes if [canCommit] fails: a sign-out or another session came first. */
+    private fun commitSession(next: HostedSession, canCommit: () -> Boolean = { true }) {
         val cleanNext = next.copy(
             reauthRequired = false,
             pendingRevocationEndpoint = null,
             sessionState = SavedSessionState.ACTIVE,
             pauseReason = null,
         )
+        val saved = app.withPersistenceLock {
+            canCommit().also { if (it) app.persistSession(cleanNext) }
+        }
+        if (!saved) return
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
         lastConfirmedRefresh = 0L
         lastRefusedRefresh = 0L
-        app.persistSession(cleanNext)
         session = cleanNext
         lastSession = cleanNext
         ringSnapshot = cleanNext to epoch
@@ -1669,8 +1706,21 @@ class KeyringLifecycle(
         _state.value = next
         if (leaving) {
             published = false
-            app.unpublish()
+            // A failed close must not stop the step that is leaving Ready; [endEngine] reports it.
+            if (runCatching { app.unpublish() }.isFailure) engineCloseFailed = true
         }
+    }
+
+    /**
+     * Ends every writer to the local stores before they are deleted: the verification's fence and
+     * the published engine, whose close waits for a write that is running. [next] is the state left
+     * for Ready. False if the engine could not be closed; then this wipe isn't finished and the
+     * next attempt deletes everything again.
+     */
+    private fun endEngine(next: KeyringUiState): Boolean {
+        closeFence()
+        if (published) setState(next)
+        return !engineCloseFailed.also { engineCloseFailed = false }
     }
 
     /**

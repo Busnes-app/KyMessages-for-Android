@@ -210,7 +210,11 @@ class SignInController(
                     !restored.pendingRevocationEndpoint.isNullOrBlank() -> AccessState.PAUSED
                 else -> AccessState.CLASSIFYING
             }
-            sessionOwner.publishSession(restored, initialAccess)
+            sessionOwner.publishSession(
+                restored,
+                initialAccess,
+                signingOutPersistPending = sessionOwner.isSignOutPending(restored.sessionId),
+            )
             onBeforeAccountChange(null, restored)
             if (!restored.hostedKeyring && restored.authMode != AuthMode.DEMO) {
                 when (initialAccess) {
@@ -1386,6 +1390,11 @@ class SignInController(
             val snap = sessionOwner.snapshot.value
             val live = snap.account ?: return null
             if (snap.sessionId != account.sessionId) return null
+            if (live.hostedKeyring && hosted != null) {
+                // The keyring lifecycle took this session over just before: only it can end it.
+                hosted.signOut()
+                return null
+            }
             val updated = live.copy(
                 sessionState = SavedSessionState.SIGNING_OUT,
                 reauthRequired = true,
@@ -1400,6 +1409,7 @@ class SignInController(
             if (sealOutcome is SealOutcome.Failed) {
                 sealFailed = true
                 synchronized(stateLock) { pendingFailedSignOutSeal = updated }
+                sessionOwner.recordPendingSignOut(updated.sessionId)
                 sessionOwner.publishStorageError(
                     reason = SIGN_OUT_PENDING_REASON,
                     sealedAccount = AccountNamespaceKey.of(updated),
@@ -1409,6 +1419,7 @@ class SignInController(
                 _account.value = null
                 updated
             } else {
+                sessionOwner.clearPendingSignOut(updated.sessionId)
                 synchronized(stateLock) {
                     if (pendingFailedSignOutSeal?.sessionId == updated.sessionId) {
                         pendingFailedSignOutSeal = null
@@ -1447,7 +1458,10 @@ class SignInController(
                 val sealedNow = synchronized(sessionPersistenceLock) {
                     val pending = synchronized(stateLock) { pendingFailedSignOutSeal }
                     val snap = sessionOwner.snapshot.value
-                    if (pending?.sessionId != account.sessionId || snap.access != AccessState.STORAGE_ERROR) {
+                    if (pending?.sessionId != account.sessionId ||
+                        snap.access != AccessState.STORAGE_ERROR ||
+                        !sessionOwner.isSignOutPending(account.sessionId)
+                    ) {
                         return@synchronized null
                     }
                     val sealOutcome = SessionSeal.sealBeforeChange(
@@ -1461,6 +1475,7 @@ class SignInController(
                         _error.value = SIGN_OUT_PENDING_REASON
                         return@synchronized false
                     }
+                    sessionOwner.clearPendingSignOut(pending.sessionId)
                     synchronized(stateLock) {
                         if (pendingFailedSignOutSeal?.sessionId == pending.sessionId) {
                             pendingFailedSignOutSeal = null
@@ -1564,6 +1579,11 @@ class SignInController(
         if (snap.sessionId != account.sessionId || snap.access != AccessState.SIGNING_OUT) {
             return true
         }
+        // Nothing on disk says so yet: seal first, as in [enterOrdinarySigningOut], then go on.
+        if (sessionOwner.isSignOutPending(account.sessionId) && !sealRestoredSignOut(account.sessionId)) {
+            _error.value = SIGN_OUT_PENDING_REASON
+            return false
+        }
         // If persisting `signing_out` had previously failed (e.g. full disk), retry saving it too.
         if (snap.signingOutPersistPending) {
             synchronized(sessionPersistenceLock) {
@@ -1601,13 +1621,34 @@ class SignInController(
         return tryCompleteOrdinarySignOutLocalRemoval(account.sessionId)
     }
 
+    private fun sealRestoredSignOut(sessionId: String): Boolean = synchronized(sessionPersistenceLock) {
+        val live = sessionOwner.snapshot.value
+        val signingOut = live.account
+        if (live.sessionId != sessionId || live.access != AccessState.SIGNING_OUT || signingOut == null) return true
+        val outcome = SessionSeal.sealBeforeChange(
+            intent = SealIntent.SIGNING_OUT,
+            persistPrimary = { saveSessionChecked(signingOut) },
+            clearFallbackMarker = { clearSigningOutPersistPending(sessionId) },
+            persistFallbackMarker = { markSigningOutPersistPending(sessionId) },
+            destroySessionKey = destroySessionKey,
+        )
+        if (outcome is SealOutcome.Failed) return false
+        sessionOwner.clearPendingSignOut(sessionId)
+        if (outcome is SealOutcome.SealedPrimary && !outcome.fallbackMarkerLeft) sessionOwner.markSigningOutPersisted(sessionId)
+        true
+    }
+
     private suspend fun commitSession(session: SignedInSession) {
         // A new sign-in must NEVER overwrite an unfinished SIGNING_OUT session: run the exact same
         // sign-out end check first, and refuse the new sign-in if the old session cannot finish.
         val currentSnap = sessionOwner.snapshot.value
-        if (currentSnap.access == AccessState.SIGNING_OUT) {
+        val signOutUnsaved = sessionOwner.hasPendingSignOut()
+        if (currentSnap.access == AccessState.SIGNING_OUT || signOutUnsaved) {
             val pendingSignOut = currentSnap.account
-            val finished = if (pendingSignOut != null && !pendingSignOut.hostedKeyring) {
+            val finished = if (currentSnap.access != AccessState.SIGNING_OUT) {
+                retryPendingSignOut()
+                false
+            } else if (pendingSignOut != null && !pendingSignOut.hostedKeyring) {
                 tryFinishPendingOrdinarySignOut(pendingSignOut)
             } else {
                 hosted?.signOut()

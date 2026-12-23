@@ -31,6 +31,7 @@ import java.security.MessageDigest
  * - Permanent key loss ([SealedStoreErrorClassifier.isPermanentKeyLoss]) atomically renames the
  *   unrecoverable file aside (`*.corrupt.<ts>`) instead of deleting it, and marks
  *   [ChatSnapshot.dmPinsResetByKeyLoss] so DM peers are shown as unverified until confirmed.
+ *   The set-aside file is the durable proof of that reset until metadata carrying the flag is saved.
  */
 class AndroidChatStorage internal constructor(
     private val rootDir: File,
@@ -111,12 +112,7 @@ class AndroidChatStorage internal constructor(
                 } catch (e: Exception) {
                     // Metadata JSON is structurally corrupt: set aside instead of deleting and
                     // surface that DM pins were reset. If setting aside fails, stay unreadable.
-                    if (setAsideUnreadable(metaFile) == null) {
-                        throw ChatCacheUnreadableException(
-                            "Could not open or set aside local messages right now.",
-                            e,
-                        )
-                    }
+                    setAsideMetadata(e)
                     loadSucceeded = true
                     return ChatSnapshot().apply { dmPinsResetByKeyLoss = true }
                 }
@@ -168,13 +164,7 @@ class AndroidChatStorage internal constructor(
             }
             is SealedRead.Unreadable -> {
                 if (metaRead.permanentKeyLoss) {
-                    if (setAsideUnreadable(metaFile) == null) {
-                        throw ChatCacheUnreadableException(
-                            "Could not set aside unreadable local messages right now.",
-                            metaRead.cause,
-                        )
-                    }
-                    if (legacyFile.exists()) setAsideUnreadable(legacyFile)
+                    setAsideMetadata(metaRead.cause)
                     loadSucceeded = true
                     return ChatSnapshot().apply { dmPinsResetByKeyLoss = true }
                 }
@@ -186,6 +176,8 @@ class AndroidChatStorage internal constructor(
             SealedRead.Absent -> Unit
         }
 
+        // The reset may not have reached a saved metadata file yet: the set-aside file proves it.
+        val pinsWereReset = hasSetAsidePins()
         return when (
             val legacyRead = readSealedResult(legacyFile, legacyAad) {
                 runCatching { ChatSnapshot.fromJsonString(it) }.isSuccess
@@ -194,6 +186,7 @@ class AndroidChatStorage internal constructor(
             is SealedRead.Present -> {
                 try {
                     ChatSnapshot.fromJsonString(legacyRead.json).also {
+                        if (pinsWereReset) it.dmPinsResetByKeyLoss = true
                         needsFullRoomMigration = true
                         loadSucceeded = true
                     }
@@ -227,7 +220,7 @@ class AndroidChatStorage internal constructor(
             }
             SealedRead.Absent -> {
                 loadSucceeded = true
-                ChatSnapshot()
+                ChatSnapshot().apply { dmPinsResetByKeyLoss = pinsWereReset }
             }
         }
     }
@@ -357,7 +350,7 @@ class AndroidChatStorage internal constructor(
         unreadableRooms.clear()
         needsFullRoomMigration = false
         accountDir.listFiles()?.forEach { deleteFile(it) }
-        deleteFile(legacyFile)
+        rootDir.listFiles { f -> f.name.startsWith(legacyFile.name) }?.forEach { deleteFile(it) }
     }
 
     private fun clearRoomSyncState(snap: ChatSnapshot, roomId: String) {
@@ -379,7 +372,8 @@ class AndroidChatStorage internal constructor(
      * `<name>.new` and atomically renames `<name>.new` -> `<name>`, never creating `.bak` (it only
      * migrates a pre-1.5 `.bak`). Trying `<name>` first ensures a newer, authenticated base file
      * is never rolled back to an older `.bak`, while a missing or damaged/cut-off base file falls
-     * back to a valid `.bak` and promotes it atomically.
+     * back to a valid `.bak` and promotes it atomically. A base file that can't be read right now is
+     * neither: it stays, with its `.bak`, and the read is reported as unreadable.
      */
     private fun readSealedResult(
         file: File,
@@ -392,6 +386,7 @@ class AndroidChatStorage internal constructor(
             if (backupFile.exists()) deleteFile(backupFile)
             return primary
         }
+        if (primary is SealedRead.Unreadable && !primary.permanentKeyLoss) return primary
         if (backupFile.exists()) {
             val backup = readSingleSealedFile(backupFile, aad)
             if (backup is SealedRead.Present && validate(backup.json)) {
@@ -460,6 +455,28 @@ class AndroidChatStorage internal constructor(
     private fun setAsideUnreadable(file: File): File? =
         AtomicFileOps.setAsideUnreadable(file, nowMs(), moveFile = moveFile)
 
+    /**
+     * Sets the metadata, and with it the DM pins, aside. An older legacy file goes first: if the app
+     * ends in between, its older pins must not be what the next [load] finds.
+     */
+    private fun setAsideMetadata(cause: Throwable) {
+        val done = (!legacyFile.exists() || setAsideUnreadable(legacyFile) != null) &&
+            setAsideUnreadable(metaFile) != null
+        if (!done) {
+            throw ChatCacheUnreadableException("Could not set aside unreadable local messages right now.", cause)
+        }
+    }
+
+    /** True once this account's pins were set aside. The files go only with the account ([clear], [wipeVerified]). */
+    private fun hasSetAsidePins(): Boolean {
+        fun has(dir: File, name: String): Boolean {
+            if (!dir.exists()) return false
+            val names = dir.list() ?: throw ChatCacheUnreadableException("Could not open local messages right now.")
+            return names.any { it.startsWith("$name.corrupt.") }
+        }
+        return has(accountDir, metaFile.name) || has(rootDir, legacyFile.name)
+    }
+
     private fun deleteFile(file: File) {
         if (file.exists()) {
             file.delete()
@@ -521,12 +538,10 @@ class AndroidChatStorage internal constructor(
                 val deleted = runCatching { accountDir.deleteRecursively() }.getOrDefault(false)
                 if (!deleted || accountDir.exists()) ok = false
             }
-            val legacyFiles = listOf(
-                "$name.chat.sealed",
-                "$name.chat.sealed.new",
-                "$name.chat.sealed.bak",
-            ).map { File(root, it) }
-            for (f in legacyFiles) {
+            // The legacy cache with its `.new`, `.bak` and set-aside `.corrupt.<ts>` files.
+            val legacyFiles = root.listFiles { f -> f.name.startsWith("$name.chat.sealed") }
+            if (legacyFiles == null && root.exists()) ok = false
+            for (f in legacyFiles.orEmpty()) {
                 if (f.exists()) {
                     val deleted = runCatching { f.delete() }.getOrDefault(false)
                     if (!deleted || f.exists()) ok = false

@@ -187,7 +187,8 @@ object StartupSessionLoader {
                 }
                 // Clear any leftover redundant fallback markers once the primary SessionStore file
                 // already durably records the protective state.
-                val signingOutMarkerPresent = isSigningOutPersistPending(restorable.sessionId)
+                val signingOutMarkerPresent = isSigningOutPersistPending(restorable.sessionId) ||
+                    sessionOwner.isSignOutPending(restorable.sessionId)
                 if (restorable.sessionState == SavedSessionState.SIGNING_OUT && signingOutMarkerPresent) {
                     val clearedRedundant = clearSigningOutPersistPending(restorable.sessionId)
                     if (!clearedRedundant) {
@@ -276,6 +277,7 @@ object StartupSessionLoader {
         if (!recovering) return result
         when (result) {
             StartupAccountLoadResult.Empty -> {
+                sessionOwner.clearPendingSignOut(null)
                 if (sessionOwner.snapshot.value.unverifiedWipeSealedAccount == null) {
                     sessionOwner.finishToNone(null)
                 }
