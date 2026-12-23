@@ -68,6 +68,10 @@ object KeyringOriginPolicy {
         return "$scheme://$host$port"
     }
 
+    /** Where the owner of a Krotri account deletes it; null on every other server. */
+    fun accountPageFor(origin: String, stagingEnabled: Boolean): String? =
+        pinnedIssuerForOrigin(origin, stagingEnabled)?.let { "$it/#/settings/account" }
+
     /** By canonical host, whatever the scheme, port or path: origins, browser URLs and call URLs alike. */
     fun isProductionOriginBlockedInStaging(origin: String, stagingEnabled: Boolean): Boolean {
         if (!stagingEnabled) return false
