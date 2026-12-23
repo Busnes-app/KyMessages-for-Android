@@ -121,13 +121,15 @@ class SqliteRingStore(context: Context) : RingStore {
                 )
                 """.trimIndent(),
             )
-            db.execSQL(WAKE_WINDOW_INDEX)
             db.execSQL("INSERT INTO ring_counters(name, value) VALUES ('notif_id', 7000)")
             db.execSQL("INSERT INTO ring_counters(name, value) VALUES ('req_code', 20000)")
         }
 
-        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            if (oldVersion < 2) db.execSQL(WAKE_WINDOW_INDEX)
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+        /** Not a new version: an earlier build must still be able to open the database. */
+        override fun onOpen(db: SQLiteDatabase) {
+            if (!db.isReadOnly) db.execSQL(WAKE_WINDOW_INDEX)
         }
     }
 
@@ -736,9 +738,9 @@ class SqliteRingStore(context: Context) : RingStore {
 
     companion object {
         private const val DB_NAME = "kymessages_ring_state.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 1
 
         /** Every push counts the wakes of the last window ([countWakesWithWindowEnd]). */
-        private const val WAKE_WINDOW_INDEX = "CREATE INDEX ring_wakes_window_end ON ring_wakes(window_end)"
+        private const val WAKE_WINDOW_INDEX = "CREATE INDEX IF NOT EXISTS ring_wakes_window_end ON ring_wakes(window_end)"
     }
 }
