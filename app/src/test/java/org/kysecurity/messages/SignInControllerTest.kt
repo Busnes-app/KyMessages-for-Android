@@ -45,6 +45,12 @@ class SignInControllerTest {
     private var meRefusal: Pair<Int, String>? = null
     @Volatile
     private var meGate: (() -> Unit)? = null
+
+    /** Called with the token on each `/api/auth/me`; a status and body refuse it. */
+    @Volatile
+    private var meFor: ((String) -> Pair<Int, String>?)? = null
+    @Volatile
+    private var holdSecond = false
     private val meCalls = AtomicInteger(0)
     private val meTokens = CopyOnWriteArrayList<String>()
     @Volatile
@@ -125,7 +131,7 @@ class SignInControllerTest {
             meCalls.incrementAndGet()
             meTokens += ex.requestHeaders.getFirst("Authorization").orEmpty()
             meGate?.invoke()
-            meRefusal?.let { (status, text) ->
+            (meFor?.invoke(ex.requestHeaders.getFirst("Authorization").orEmpty()) ?: meRefusal)?.let { (status, text) ->
                 val err = text.toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(status, err.size.toLong())
                 ex.responseBody.use { it.write(err) }
@@ -462,6 +468,135 @@ class SignInControllerTest {
             controller.validateRestoredSession()
             until("a check sent after the refusal ends the pause") { persisted?.reauthRequired == false }
         }
+    }
+
+    /** A plain 401 on another route pauses and probes; each later answer must leave a way back in. */
+    @Test
+    fun aRefusalThatFollowsAProbeIsNeverLeftWithoutAnotherCheck() {
+        fun until(what: String, met: () -> Boolean) {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!met()) {
+                assertTrue(what, System.nanoTime() < end)
+                Thread.sleep(5)
+            }
+        }
+        val suspended = 403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+        val revoked = 401 to """{"code":"session_revoked","error":"Session revoked"}"""
+        // What /suite/apps and then /me answer.
+        for ((apps, me) in listOf(null to suspended, suspended to suspended, null to revoked)) {
+            val case = "$apps, $me"
+            suiteAppsStatus = 200
+            suiteAppsBody = """{"apps":[]}"""
+            meRefusal = null
+            var persisted: StoredAccount? = account("tok-live", hosted = false).copy(sessionId = "sid-1", keyringClassified = true)
+            val clears = AtomicInteger(0)
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { persisted },
+                saveSession = { persisted = it },
+                clearSession = {
+                    clears.incrementAndGet()
+                    persisted = null
+                },
+                ioDispatcher = Dispatchers.IO,
+                scope = scope,
+                jitterFactor = { 1.0 },
+                confirmationBackoffMs = listOf(20L),
+                orgRecheckBackoffMs = listOf(20L),
+            )
+            runBlocking { controller.joinActiveValidationsForTest() }
+            meRefusal = me
+            if (apps != null) {
+                suiteAppsStatus = apps.first
+                suiteAppsBody = apps.second
+            }
+            val plain = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"error":"Authentication required"}""",
+            )!!
+            api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-live", plain, "/api/v1/rooms/r1"))
+            if (me == suspended) {
+                until("$case: the reason is kept") { persisted?.pauseReason == "org_not_active" }
+            } else {
+                until("$case: the revocation waits for its second answer") { persisted?.pendingRevocationEndpoint == "/api/auth/me" }
+            }
+            assertEquals(case, true, persisted?.reauthRequired)
+            suiteAppsStatus = 200
+            suiteAppsBody = """{"apps":[]}"""
+            meRefusal = null
+            until("$case: opens by itself") { persisted?.reauthRequired == false }
+            assertEquals(case, 0, clears.get())
+        }
+    }
+
+    @Test
+    fun aLateRefusalOfTheFirstAccountLeavesTheSecondOnesCheckValid() {
+        fun until(what: String, met: () -> Boolean) {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!met()) {
+                assertTrue(what, System.nanoTime() < end)
+                Thread.sleep(5)
+            }
+        }
+        val firstAsks = CountDownLatch(1)
+        val firstRefused = CountDownLatch(1)
+        val secondAsks = CountDownLatch(1)
+        val secondAnswered = CountDownLatch(1)
+        fun refusal(code: String) = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"code":"$code","error":"Refused"}""",
+        )!!
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        meFor = { token ->
+            if (token.endsWith("tok-live")) {
+                firstAsks.countDown()
+                firstRefused.await(5, TimeUnit.SECONDS)
+                401 to """{"code":"session_expired","error":"Session expired"}"""
+            } else {
+                if (holdSecond) {
+                    secondAsks.countDown()
+                    secondAnswered.await(5, TimeUnit.SECONDS)
+                }
+                null
+            }
+        }
+        val controller = SignInController(
+            authApi = api,
+            loadSession = {
+                account("tok-live", hosted = false).copy(
+                    sessionId = "sid-1",
+                    keyringClassified = true,
+                    reauthRequired = true,
+                    sessionState = org.kysecurity.messages.core.keyring.SavedSessionState.PAUSED,
+                    pendingRevocationEndpoint = "/api/v1/rooms",
+                )
+            },
+            saveSession = {},
+            clearSession = {},
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+            confirmationBackoffMs = listOf(3_600_000L),
+        )
+        assertTrue("the first account's /me is asking", firstAsks.await(5, TimeUnit.SECONDS))
+        controller.signOut()
+        until("signed out") { controller.account.value == null }
+        controller.pairDevice(PairPayload(origin, "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        until("the second account is in") { controller.account.value?.sessionToken == "tok-pair-1" }
+        runBlocking { controller.joinActiveValidationsForTest() }
+
+        api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-pair-1", refusal("session_expired"), "/api/v1/rooms/r1"))
+        until("the second account is paused") { controller.account.value?.reauthRequired == true }
+        holdSecond = true
+        controller.validateRestoredSession()
+        assertTrue("its check is asking", secondAsks.await(5, TimeUnit.SECONDS))
+        firstRefused.countDown()
+        Thread.sleep(300)
+        secondAnswered.countDown()
+        until("its good answer counts") { controller.account.value?.reauthRequired == false }
     }
 
     @Test

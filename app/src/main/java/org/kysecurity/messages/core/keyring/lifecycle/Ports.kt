@@ -93,7 +93,7 @@ data class NativeExchange(
     val handoffExpected: Boolean,
 )
 
-enum class SessionCheck { VALID, REVOKED, EXPIRED, UNAUTHENTICATED, TRANSIENT_ERROR }
+enum class SessionCheck { VALID, REVOKED, EXPIRED, UNAUTHENTICATED, ORG_NOT_ACTIVE, TRANSIENT_ERROR }
 
 class KeyringServerException(
     val statusCode: Int,

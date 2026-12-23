@@ -1032,7 +1032,8 @@ class KeyringLifecycle(
     }
 
     private fun SessionCheck.refuses() =
-        this == SessionCheck.REVOKED || this == SessionCheck.UNAUTHENTICATED || this == SessionCheck.EXPIRED
+        this == SessionCheck.REVOKED || this == SessionCheck.UNAUTHENTICATED ||
+            this == SessionCheck.EXPIRED || this == SessionCheck.ORG_NOT_ACTIVE
 
     private fun launchProbe(s: HostedSession, endpoint: ConfirmEndpoint, resourceOnly: Boolean) {
         val ep = epoch
@@ -1075,6 +1076,8 @@ class KeyringLifecycle(
                     pauseSession(e.identity, pendingRevocationFrom = null)
                 }
             }
+            SessionCheck.ORG_NOT_ACTIVE ->
+                pauseSession(e.identity, pendingRevocationFrom = null, pauseReason = AuthResponseClassifier.ORG_NOT_ACTIVE)
             SessionCheck.TRANSIENT_ERROR -> Unit
         }
     }
@@ -1128,6 +1131,7 @@ class KeyringLifecycle(
             SessionCheck.TRANSIENT_ERROR,
             SessionCheck.UNAUTHENTICATED,
             SessionCheck.EXPIRED,
+            SessionCheck.ORG_NOT_ACTIVE,
             -> {
                 // Keep pendingRevocationEndpoint persisted on any ambiguous or transient answer
                 // and retry with growing jittered backoff.
