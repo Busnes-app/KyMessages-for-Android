@@ -604,12 +604,12 @@ class KyMessagesApp : Application() {
         messageNotifier = MessageNotifier(
             context = this,
             isEpochActive = sessionOwner::isActive,
-            isSessionActive = { sessionOwner.snapshot.value.isActive },
+            isSessionActive = { sessionOwner.current().isActive },
         )
         ringStore = SqliteRingStore(this)
         ringNotificationManager = RingNotificationManager(
             context = this,
-            isSessionActive = { sessionOwner.snapshot.value.isActive },
+            isSessionActive = { sessionOwner.current().isActive },
         )
         ringTelecomAdapter = RingTelecomAdapter(
             context = this,
@@ -775,7 +775,7 @@ class KyMessagesApp : Application() {
         ringController.onStart()
         val restored = signInController.account.value
         if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring &&
-            sessionOwner.snapshot.value.isActive
+            sessionOwner.current().isActive
         ) {
             UnreadPollScheduler.schedule(this)
             if (restored.keyringClassified) {
@@ -999,7 +999,7 @@ class KyMessagesApp : Application() {
 
     /** Lock-free read of the current active session identity & access epoch; safe under `RingController.lock`. */
     private fun currentRingSessionAndEpoch(): Pair<SessionIdentity, Long>? {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return null
         val acct = snap.account ?: return null
         if (acct.authMode == AuthMode.DEMO || acct.sessionToken.isBlank()) return null
@@ -1008,7 +1008,7 @@ class KyMessagesApp : Application() {
 
     /** Lock-free authorization lookup for call wakes and declines, backed solely by [sessionOwner]. */
     private fun resolveRingAuthContext(ringApi: RingApiClient): RingAuthContext {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (snap.access == AccessState.CLASSIFYING) {
             return RingAuthContext.TransientUnavailable
         }
@@ -1209,12 +1209,13 @@ class KyMessagesApp : Application() {
         )
         // Start the keyring actor only after both `keyring` and `signInController` are assigned so
         // `Event.Init` (e.g., resuming a restored SIGNING_OUT session) never hits uninitialized fields.
+        sessionOwner.hostedConfirmed = keyring::isConfirmed
         keyring.start()
         if (restored?.hostedKeyring == true) keyring.refreshProfile()
         val lifecycle = keyring
         appScope.launch {
             while (true) {
-                delay(KeyringLifecycle.CONFIRM_EVERY_MS)
+                delay(lifecycle.nextCheckMs())
                 lifecycle.checkAccess()
             }
         }
@@ -1603,7 +1604,7 @@ class KyMessagesApp : Application() {
      */
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
-            val snap = sessionOwner.snapshot.value
+            val snap = sessionOwner.current()
             val active = snap.account
             if (active == null || active.authMode == AuthMode.DEMO) {
                 if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
@@ -1648,7 +1649,7 @@ class KyMessagesApp : Application() {
      * stale pre-pause [StoredAccount] copy from rebuilding an engine after pause or sign-out.
      */
     private fun ordinaryEngineAllowed(account: StoredAccount, expectedEpoch: Long? = null): Boolean {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return false
         if (expectedEpoch != null && snap.accessEpoch != expectedEpoch) return false
         val live = snap.account ?: return false
@@ -1670,7 +1671,7 @@ class KyMessagesApp : Application() {
      */
     fun isSessionAccessAllowed(account: StoredAccount, expectedEpoch: Long? = null): Boolean {
         if (account.authMode == AuthMode.DEMO) return true
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return false
         if (expectedEpoch != null && snap.accessEpoch != expectedEpoch) return false
         val live = snap.account ?: return false

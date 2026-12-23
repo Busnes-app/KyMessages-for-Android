@@ -115,6 +115,23 @@ class SessionOwnerAndJournalTest {
         return files
     }
 
+    /** [AccountSessionOwner.snapshot] changes only once something runs; what opens a thing asks the clock. */
+    @Test
+    fun aHostedSessionIsNotActiveOnceItsConfirmationRanOut() {
+        for (hosted in listOf(true, false)) {
+            val owner = AccountSessionOwner()
+            var confirmed = true
+            owner.hostedConfirmed = { confirmed }
+            val account = sampleAccount(hostedKeyring = hosted)
+            val epoch = owner.publishSession(account, AccessState.ACTIVE).accessEpoch
+            fun open() = listOf(owner.current().isActive, owner.isActive(epoch), owner.isActiveFor(account.origin, account.userId))
+            assertEquals(listOf(true, true, true), open())
+            confirmed = false
+            assertEquals(List(3) { !hosted }, open())
+            assertEquals("the ring then waits for the server", if (hosted) AccessState.CLASSIFYING else AccessState.ACTIVE, owner.current().access)
+        }
+    }
+
     @Test
     fun strictClassifierMatchesKyMessagesNativeAndTreatsUnknownOrProxyAsOutage() {
         // Explicit server revocation

@@ -189,9 +189,26 @@ class AccountSessionOwner {
     /** Immutable, lock-free stream of the current session state and access epoch. */
     val snapshot: StateFlow<SessionSnapshot> = _snapshot.asStateFlow()
 
+    /**
+     * Whether the server's confirmation of the hosted session still counts, read from the phone's
+     * clock on each call. Must take no lock.
+     */
+    @Volatile
+    var hostedConfirmed: () -> Boolean = { true }
+
+    /**
+     * The state right now, for every check that opens something. [snapshot] can lag behind the
+     * 24-hour limit, because no timer runs while the phone sleeps.
+     */
+    fun current(): SessionSnapshot {
+        val snap = _snapshot.value
+        val expired = snap.isActive && snap.account?.hostedKeyring == true && !hostedConfirmed()
+        return if (expired) snap.copy(access = AccessState.CLASSIFYING) else snap
+    }
+
     /** Returns `true` iff the session is [AccessState.ACTIVE] in the exact [expectedEpoch]. */
     fun isActive(expectedEpoch: Long): Boolean {
-        val current = _snapshot.value
+        val current = current()
         return current.access == AccessState.ACTIVE &&
             current.accessEpoch == expectedEpoch &&
             current.account != null
@@ -199,7 +216,7 @@ class AccountSessionOwner {
 
     /** Returns `true` iff the active session belongs to `(origin, userId)`. */
     fun isActiveFor(origin: String, userId: String): Boolean {
-        val current = _snapshot.value
+        val current = current()
         val acct = current.account ?: return false
         return current.access == AccessState.ACTIVE &&
             KeyringOriginPolicy.normalizeOrigin(acct.origin) == KeyringOriginPolicy.normalizeOrigin(origin) &&

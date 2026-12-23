@@ -184,7 +184,14 @@ class SignInController(
 
     /** The one [validateRestoredSession] under way, for this session and access epoch. */
     private var validationJob: Job? = null
-    private var validationFor: Pair<String?, Long>? = null
+    private var validationFor: Triple<String?, Long, Long>? = null
+
+    /**
+     * Verified refusals so far, also those during a pause; it goes up under [sessionPersistenceLock].
+     * A check ends a pause only if none came since it was sent.
+     */
+    @Volatile
+    private var ordinaryRefusals = 0L
     private var pausePersistRetryJob: Job? = null
     private var ordinarySignOutJob: Job? = null
     private val activeValidationJobs = java.util.concurrent.CopyOnWriteArrayList<Job>()
@@ -387,9 +394,9 @@ class SignInController(
         }
         val snap = sessionOwner.snapshot.value
         val job = synchronized(stateLock) {
-            // The timer and every tap on "Try again" share one. After a pause or a new sign-in its
+            // The timer and every tap on "Try again" share one. After a refusal or a new sign-in its
             // answer would be dropped, so then a new one takes its place.
-            val wanted = snap.sessionId to snap.accessEpoch
+            val wanted = Triple(snap.sessionId, snap.accessEpoch, ordinaryRefusals)
             if (validationJob?.isActive == true && validationFor == wanted) return
             validationJob?.cancel()
             validationFor = wanted
@@ -450,7 +457,7 @@ class SignInController(
 
         val pendingFrom = current.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
         if (pendingFrom != null) {
-            val pausedSnap = pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = pendingFrom) ?: return
+            val pausedSnap = pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = pendingFrom, refused = false) ?: return
             val pausedAcct = pausedSnap.account ?: return
             launchOrdinaryConfirmation(
                 sessionId = sessionId,
@@ -463,6 +470,7 @@ class SignInController(
             return
         }
 
+        val seen = ordinaryRefusals
         try {
             val profile = authApi.fetchMe(current.origin, current.sessionToken, current.pin, notifyRejection = false)
             if (profile.id.isBlank() || (current.userId.isNotBlank() && profile.id != current.userId)) {
@@ -480,6 +488,7 @@ class SignInController(
                 clearPendingRevocation = false,
                 promoteToActiveIfClassifying = false,
                 requireSaveSuccess = true,
+                refusalsSeen = seen,
             ) { latest ->
                 latest.copy(
                     userId = profile.id,
@@ -601,6 +610,8 @@ class SignInController(
         account: StoredAccount,
         pendingRevocationFrom: String?,
         pauseReason: String? = null,
+        /** False when no answer of the server is behind this. */
+        refused: Boolean = true,
     ): org.kysecurity.messages.core.session.SessionSnapshot? {
         val (published, saved, updatedAccount) = synchronized(sessionPersistenceLock) {
             val currentSnap = sessionOwner.snapshot.value
@@ -609,6 +620,7 @@ class SignInController(
             if (currentSnap.access == AccessState.SIGNING_OUT || live.sessionState == SavedSessionState.SIGNING_OUT) {
                 return null
             }
+            if (refused) ordinaryRefusals++
             val mergedPending = live.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
                 ?: pendingRevocationFrom?.let(::normalizePath)
             val reason = AuthResponseClassifier.pauseReasonAfter(
@@ -699,6 +711,8 @@ class SignInController(
         clearPendingRevocation: Boolean,
         promoteToActiveIfClassifying: Boolean,
         requireSaveSuccess: Boolean,
+        /** [ordinaryRefusals] when the check behind this was sent; needed to end a pause. */
+        refusalsSeen: Long? = null,
         transform: (StoredAccount) -> StoredAccount,
     ): org.kysecurity.messages.core.session.SessionSnapshot? = synchronized(sessionPersistenceLock) {
         if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return@synchronized null
@@ -714,6 +728,7 @@ class SignInController(
         }
         if (snap.access == AccessState.PAUSED) {
             if (!allowResumeFromPaused) return@synchronized null
+            if (refusalsSeen != ordinaryRefusals) return@synchronized null
             if (!clearPendingRevocation && !latest.pendingRevocationEndpoint.isNullOrBlank()) {
                 return@synchronized null
             }
@@ -770,6 +785,9 @@ class SignInController(
         }
     }
 
+    /** For a refusal that changes nothing else; [pauseOrdinaryAccount] counts its own. */
+    private fun noteOrdinaryRefusal() = synchronized(sessionPersistenceLock) { ordinaryRefusals++ }
+
     private fun launchOrdinaryProbe(
         sessionId: String,
         startAccessEpoch: Long,
@@ -779,6 +797,7 @@ class SignInController(
         synchronized(stateLock) {
             if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch) || ordinaryProbeJob?.isActive == true) return
             ordinaryProbeJob = scope.launch(ioDispatcher) {
+                val seen = ordinaryRefusals
                 val status = try {
                     authApi.checkSessionStatus(
                         origin = account.origin,
@@ -792,7 +811,7 @@ class SignInController(
                 } catch (_: Exception) {
                     SessionCheckStatus.TRANSIENT_ERROR
                 }
-                handleOrdinaryProbeResult(sessionId, startAccessEpoch, account, probePath, status)
+                handleOrdinaryProbeResult(sessionId, startAccessEpoch, account, probePath, status, seen)
             }
         }
     }
@@ -803,6 +822,7 @@ class SignInController(
         account: StoredAccount,
         probePath: String,
         status: SessionCheckStatus,
+        seen: Long,
     ) {
         synchronized(stateLock) { ordinaryProbeJob = null }
         if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
@@ -828,13 +848,13 @@ class SignInController(
             }
             SessionCheckStatus.VALID -> {
                 if (live.reauthRequired && live.pendingRevocationEndpoint.isNullOrBlank()) {
-                    tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live)
+                    tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live, seen)
                 }
             }
             SessionCheckStatus.UNAUTHENTICATED,
             SessionCheckStatus.EXPIRED,
-            SessionCheckStatus.TRANSIENT_ERROR,
-            -> Unit
+            -> noteOrdinaryRefusal()
+            SessionCheckStatus.TRANSIENT_ERROR -> Unit
         }
     }
 
@@ -853,6 +873,7 @@ class SignInController(
             ordinaryConfirmJob = scope.launch(ioDispatcher) {
                 if (delayMs > 0L) delay(delayMs)
                 if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return@launch
+                val seen = ordinaryRefusals
                 val status = try {
                     authApi.checkSessionStatus(
                         origin = account.origin,
@@ -866,7 +887,7 @@ class SignInController(
                 } catch (_: Exception) {
                     SessionCheckStatus.TRANSIENT_ERROR
                 }
-                handleOrdinaryConfirmResult(sessionId, startAccessEpoch, account, confirmPath, status)
+                handleOrdinaryConfirmResult(sessionId, startAccessEpoch, account, confirmPath, status, seen)
             }
         }
     }
@@ -877,6 +898,7 @@ class SignInController(
         account: StoredAccount,
         confirmPath: String,
         status: SessionCheckStatus,
+        seen: Long,
     ) {
         synchronized(stateLock) { ordinaryConfirmJob = null }
         if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
@@ -887,7 +909,7 @@ class SignInController(
                 wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, live)
             }
             SessionCheckStatus.VALID -> {
-                when (tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live)) {
+                when (tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live, seen)) {
                     OrdinaryResumeOutcome.RESUMED,
                     OrdinaryResumeOutcome.TERMINATED,
                     -> Unit
@@ -902,6 +924,7 @@ class SignInController(
             SessionCheckStatus.UNAUTHENTICATED,
             SessionCheckStatus.EXPIRED,
             -> {
+                if (status != SessionCheckStatus.TRANSIENT_ERROR) noteOrdinaryRefusal()
                 scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, confirmPath)
             }
         }
@@ -976,6 +999,7 @@ class SignInController(
         sessionId: String,
         startAccessEpoch: Long,
         account: StoredAccount,
+        seen: Long,
     ): OrdinaryResumeOutcome {
         return try {
             val profile = authApi.fetchMe(account.origin, account.sessionToken, account.pin, notifyRejection = false)
@@ -1014,6 +1038,7 @@ class SignInController(
                 clearPendingRevocation = true,
                 promoteToActiveIfClassifying = false,
                 requireSaveSuccess = true,
+                refusalsSeen = seen,
             ) { cur ->
                 cur.copy(
                     userId = profile.id,
@@ -1035,6 +1060,9 @@ class SignInController(
                 OrdinaryResumeOutcome.RETRY_LATER
             }
         } catch (e: AuthApiException) {
+            if (e.classification is ClassifiedAuthResponse.Revoked || e.classification is ClassifiedAuthResponse.Pause) {
+                noteOrdinaryRefusal()
+            }
             if (e.classification is ClassifiedAuthResponse.Revoked &&
                 sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)
             ) {
