@@ -47,7 +47,9 @@ jobs:
       - name: safety-number vectors match ky-primitives
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 https://raw.githubusercontent.com/Busnes-app/ky-primitives/master/kt/testdata/safety-number.json \
+          # A pinned commit, so that a change there cannot fail pull requests here.
+          # To take over new vectors, raise the commit and copy the file.
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/Busnes-app/ky-primitives/5b951d94d65b25ca6d512070059217c894212f48/kt/testdata/safety-number.json \
             | cmp - app/src/test/resources/kt/safety-number.json
       - name: Check hosted certificate pin generation
         run: python3 scripts/test-chat-pins.py
