@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
 
@@ -22,6 +23,20 @@ class StoredStateChecksTest {
         var pinsAnswer: ((Long) -> Long)? = null
         var masterPuts = 0
         var deviceSignings = 0
+
+        val sharing = mutableListOf<String>()
+        var pairingRefusal: AuthApiException? = null
+
+        override fun startPairing(deviceId: String): PairingStartResponse {
+            pairingRefusal?.let { throw it }
+            sharing += "start"
+            return real.startPairing(deviceId)
+        }
+        override fun sealPairing(pairingId: String, deviceId: String, sealed: String) {
+            pairingRefusal?.let { throw it }
+            sharing += "seal"
+            real.sealPairing(pairingId, deviceId, sealed)
+        }
 
         override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
             real.signDevice(deviceId, version, signature, xwingKey)
@@ -234,6 +249,56 @@ class StoredStateChecksTest {
         aliceServer.query = { it }
         assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
         assertEquals(real, server.masterFor("usr_alice"))
+    }
+
+    @Test
+    fun aDeviceIsCheckedAgainRightBeforeItSharesKeysOrSignsAMark() {
+        setUpBoth()
+        alice.send("pins bob")
+        val bobFp = aliceStorage.load().pinRecords.getValue("usr_bob").fingerprint
+        val tablet = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        val offer = alice.offerQrVerification()
+        tablet.joinQrVerification(offer.qrText)
+        val peer = alice.pollQrVerification(offer)!!
+        val actions = mapOf(
+            "offer" to { alice.offerQrVerification(); Unit },
+            "approve" to { alice.approveQrVerification(offer, peer) },
+            "accept" to { alice.acceptIdentityChange("usr_bob", bobFp, "ab".repeat(32)) },
+            "mark" to { alice.markContactVerified("usr_bob", bobFp, true) },
+        )
+        aliceServer.sharing.clear()
+        val before = server.masterFor("usr_alice")
+
+        for ((name, action) in actions) {
+            aliceServer.query = { b -> b.copy(devices = b.devices.mapValues { (_, l) -> l.map { it.copy(masterSignature = "", xwingKey = "") } }) }
+            assertEquals(name, CryptoEngine.NO_LONGER_VERIFIED, assertThrows(name, NotVerifiedException::class.java) { action() }.message)
+            aliceServer.query = { throw java.io.IOException("offline") }
+            assertThrows(name, VerificationCheckFailedException::class.java) { action() }
+            aliceServer.query = { it }
+        }
+        assertEquals("nothing was sent", emptyList<String>(), aliceServer.sharing)
+        assertEquals("nothing was signed", before, server.masterFor("usr_alice"))
+
+        actions.getValue("approve")()
+        actions.getValue("mark")()
+        assertEquals(listOf("seal"), aliceServer.sharing)
+    }
+
+    @Test
+    fun aPairingTheServerRefusesSaysThatThisDeviceIsNotVerified() {
+        setUpBoth()
+        val offer = alice.offerQrVerification()
+        CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage()).joinQrVerification(offer.qrText)
+        val peer = alice.pollQrVerification(offer)!!
+        val actions = listOf({ alice.offerQrVerification(); Unit }, { alice.approveQrVerification(offer, peer) })
+        for (action in actions) {
+            aliceServer.pairingRefusal = AuthApiException(403, "Only a verified device can verify another")
+            assertEquals(CryptoEngine.NO_LONGER_VERIFIED, assertThrows(NotVerifiedException::class.java) { action() }.message)
+            for (other in listOf(AuthApiException(403, "Suspended", "org_not_active"), AuthApiException(503, "Unavailable"))) {
+                aliceServer.pairingRefusal = other
+                assertEquals(other, assertThrows(AuthApiException::class.java) { action() })
+            }
+        }
     }
 
     /** What an app from before the X-Wing key left on the server: a valid signature over the two older keys only. */

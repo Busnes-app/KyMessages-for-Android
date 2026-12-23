@@ -12,6 +12,10 @@ class NotVerifiedException(
     message: String = "Set up encryption or verify this device before sending encrypted messages.",
 ) : Exception(message)
 
+/** Whether this device is verified could not be found out right before something that needs it. */
+class VerificationCheckFailedException(cause: Exception) :
+    Exception("Could not check whether this device is still verified, so nothing was changed. Try again.", cause)
+
 /**
  * No device of anyone else in the room can be given the message's key, so nothing was sent.
  * [changedUserIds]: those of them with a changed identity that isn't accepted yet;
@@ -439,6 +443,27 @@ class CryptoEngine private constructor(
         return isTrustedSelf(TrustEvaluator.evaluate(batches.first().tenantId, listOf(userId), batches, snap.trustState))
     }
 
+    /**
+     * [identityStatus] once more, right before this device signs a mark or shares its keys: the screen
+     * that offers it may have been open for long.
+     */
+    private fun requireStillVerified() {
+        val state = try {
+            identityStatus().state
+        } catch (e: Exception) {
+            throw VerificationCheckFailedException(e)
+        }
+        if (state != IdentityState.VERIFIED) throw NotVerifiedException(NO_LONGER_VERIFIED)
+    }
+
+    /** For a pairing, a plain 403 is the server's word for "this device isn't verified". */
+    private fun <T> unlessNotVerified(call: () -> T): T = try {
+        call()
+    } catch (e: AuthApiException) {
+        if (e.statusCode == 403 && e.errorCode == null) throw NotVerifiedException(NO_LONGER_VERIFIED)
+        throw e
+    }
+
     /** All three keys must be this device's own; a record without the X-Wing key is not enough. */
     private fun isTrustedSelf(evaluation: TrustEvaluation): Boolean = signedAs(evaluation, xwingPublicBase64)
 
@@ -825,9 +850,10 @@ class CryptoEngine private constructor(
     }
 
     fun offerQrVerification(): QrVerificationOffer = lock.withLock {
+        requireStillVerified()
         val snap = readSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
-        val started = server.startPairing(deviceId)
+        val started = unlessNotVerified { server.startPairing(deviceId) }
         val secret = E2eeId.newSecret()
         val qr = E2eeId.QrCode(
             pairingId = E2eeId.decodeBase64Url(started.pairingId),
@@ -866,6 +892,7 @@ class CryptoEngine private constructor(
      * enforced locally once observed.
      */
     fun approveQrVerification(offer: QrVerificationOffer, peer: QrVerificationPeer) = lock.withLock {
+        requireStillVerified()
         val snap = readSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val epPub = XWing.parsePublicKey(E2eeId.decodeBase64(peer.ephemeralKeyBase64))
@@ -879,7 +906,7 @@ class CryptoEngine private constructor(
             newDevice = peer.newDeviceId,
             keys = E2eeId.encodeTransferKeys(masterSeed, backupSeed),
         )
-        server.sealPairing(offer.pairingId, deviceId, E2eeId.encodeBase64(sealed))
+        unlessNotVerified { server.sealPairing(offer.pairingId, deviceId, E2eeId.encodeBase64(sealed)) }
     }
 
     fun cancelQrVerification(pairingId: String, unsealedOnly: Boolean = true) {
@@ -1087,6 +1114,7 @@ class CryptoEngine private constructor(
         previousFingerprint: String,
         newFingerprint: String,
     ) = lock.withLock {
+        requireStillVerified()
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
@@ -1124,6 +1152,7 @@ class CryptoEngine private constructor(
      * too) see it; it is stored here only once the signed shared write took it.
      */
     fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean) = lock.withLock {
+        requireStillVerified()
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
@@ -2654,6 +2683,8 @@ class CryptoEngine private constructor(
         const val CALL_KEY_TYPE_V2 = "kymessages.call_key.v2"
         const val OLD_CALL_CLIENT =
             "Someone in this call has an older version of the app, so you cannot hear or see each other. They need to update or reload it."
+        internal const val NO_LONGER_VERIFIED =
+            "This device is not on your list of verified devices any more, so nothing was changed. Verify it again in Settings."
         private const val MAX_CALL_GONE = 64
         private val CALL_KEY_REGEX = Regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$")
         const val ROTATE_AFTER_MESSAGES = 100L
