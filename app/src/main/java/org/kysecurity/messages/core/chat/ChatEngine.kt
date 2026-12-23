@@ -148,9 +148,18 @@ class ChatEngine(
         return result
     }
 
+    /**
+     * Takes in the room keys that wait on the server and backs them up at once, so that somebody
+     * who only reads can restore those messages too. Neither step ever stops a sync.
+     */
+    private fun receiveKeys() {
+        runCatching { crypto.receiveToDevice() }
+        runCatching { crypto.flushBackup() }
+    }
+
     override fun syncBootstrap(): List<RoomSummary> {
         // Drain any pending to-device room keys before updating room summaries.
-        runCatching { crypto.receiveToDevice() }
+        receiveKeys()
         val myBootstrapGen = bootstrapGeneration.incrementAndGet()
         val startedAtVersion = roomMutationVersion.get()
         val boot = chatApi.bootstrap()
@@ -352,7 +361,7 @@ class ChatEngine(
         limit: Int,
         markRead: Boolean,
     ): RoomSyncPage = roomSyncLock(roomId).withLock {
-        runCatching { crypto.receiveToDevice() }
+        receiveKeys()
         val (prevSyncedSeq, existingCached) = withCacheRead { snap ->
             ensureRoomReadableLocked(snap, roomId)
             val synced = snap.syncedSeqByRoom[roomId] ?: 0L
@@ -585,7 +594,7 @@ class ChatEngine(
                 }
                 return@withLock RoomSyncPage(messages = existing, hasMore = false, syncedSeq = synced)
             }
-            runCatching { crypto.receiveToDevice() }
+            receiveKeys()
             val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
             val matched = page.messages.filter { it.roomId == roomId }
             val decrypted = matched.map { it.id to openWireMessage(roomId, it) }

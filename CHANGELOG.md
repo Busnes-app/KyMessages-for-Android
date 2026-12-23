@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Message keys that arrive are backed up right away, not only when you send a message, so a new device can read what you only received.
 - When your key backup is full, the app says so, and it asks before a sign-out that would delete message keys stored only on this device. Keys the backup didn't take are offered again later.
 - Files stay with a message that was edited on the web. When the server can't show the right first copy of the message, the app says that its files aren't available instead of dropping them, and asks for it again later.
 - Every file a message names is shown: one that the server doesn't list reads "attachment unavailable", and files the message doesn't name are hidden and counted. Files from before encryption show by name.

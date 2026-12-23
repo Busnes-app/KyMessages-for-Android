@@ -13,6 +13,7 @@ import org.kysecurity.messages.core.crypto.BackupPageResponse
 import org.kysecurity.messages.core.crypto.BackupPutResponse
 import org.kysecurity.messages.core.crypto.ClaimedOneTimeKey
 import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.CryptoEngineInteropTest
 import org.kysecurity.messages.core.crypto.DecryptedMessageResult
 import org.kysecurity.messages.core.crypto.DeviceKeyRecord
 import org.kysecurity.messages.core.crypto.GetMasterResponse
@@ -656,6 +657,38 @@ class ChatEngineTest {
         assertEquals(DecryptState.DECRYPTED, retried.state)
         assertEquals("arrived before key", retried.body)
         assertNull(retried.rawEnvelope)
+    }
+
+    @Test
+    fun aKeyThatArrivesIsBackedUpWithoutSendingAnything() {
+        val keyServer = CryptoEngineInteropTest.FakeKeyServer()
+        val (alice, bob) = listOf("usr_alice", "usr_bob").map { user ->
+            CryptoEngine.open(user, keyServer.clientFor(user), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        }
+        val chatApi = FakeChatServer()
+        val reader = ChatEngine("usr_alice", chatApi, alice, InMemoryChatStorage())
+        fun bobWrites(room: String) =
+            bob.encryptRoomMessage(room, listOf("usr_alice", "usr_bob"), RoomMessageInner(room, "text", "hello"))
+
+        val first = chatApi.createChannel("first").id
+        bobWrites(first)
+        reader.syncBootstrap()
+        assertEquals("the room list takes the key in", 1, keyServer.backedUp("usr_alice"))
+
+        // A backup that can't be reached never stops a sync, and the key goes up with the next one.
+        val second = chatApi.createChannel("second").id
+        reader.syncBootstrap()
+        bobWrites(second)
+        keyServer.failBackupPuts = true
+        reader.syncRoomPage(second)
+        assertEquals(1, keyServer.backedUp("usr_alice"))
+        keyServer.failBackupPuts = false
+        reader.syncRoomPage(second)
+        assertEquals(2, keyServer.backedUp("usr_alice"))
+
+        val puts = keyServer.backupPuts
+        reader.syncRoomPage(second)
+        assertEquals("nothing new, nothing sent", puts, keyServer.backupPuts)
     }
 
     @Test
