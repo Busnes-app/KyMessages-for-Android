@@ -11,6 +11,7 @@ import org.json.JSONObject
 import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import org.kysecurity.messages.core.PairPayload
+import org.kysecurity.messages.core.RetryDelay
 import java.net.URI
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -53,6 +54,7 @@ class CallSocket(
     private val onReconnect: () -> Unit = {},
     private val onAuthRejected: (VerifiedAuthRejection) -> Unit = {},
     private val onSessionCheckRequested: () -> Unit = {},
+    private val reconnectDelay: RetryDelay = RetryDelay(firstMs = 1_000L, capMs = 15_000L),
 ) : CallSignalTransport {
 
     private val lock = ReentrantLock()
@@ -278,8 +280,7 @@ class CallSocket(
         lock.withLock {
             if (closed.get() || revoked.get()) return
             reconnectFuture?.cancel(false)
-            val delayMs = minOf(1_000L shl minOf(attempt, 4), 15_000L)
-            attempt++
+            val delayMs = reconnectDelay.forAttempt(attempt++)
             reconnectFuture = scheduler.schedule(
                 { if (!closed.get() && !revoked.get()) connect() },
                 delayMs,

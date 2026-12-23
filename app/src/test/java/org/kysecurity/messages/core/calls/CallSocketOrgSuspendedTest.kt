@@ -4,6 +4,7 @@ import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.kysecurity.messages.core.RetryDelay
 import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
@@ -14,6 +15,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /** A suspended organization: the server closes the live socket with 1013, then refuses the next one. */
@@ -36,6 +38,7 @@ class CallSocketOrgSuspendedTest {
                     }
                 }
             }
+            val spread = AtomicInteger()
             val socket = CallSocket(
                 client = OkHttpClient(),
                 origin = "http://127.0.0.1:${server.localPort}",
@@ -43,6 +46,10 @@ class CallSocketOrgSuspendedTest {
                 allowLoopbackHttp = true,
                 onEvent = {},
                 onAuthRejected = { rejections += it },
+                reconnectDelay = RetryDelay(firstMs = 1_000L, capMs = 15_000L) {
+                    spread.incrementAndGet()
+                    0.0
+                },
             )
             try {
                 socket.connect()
@@ -52,6 +59,7 @@ class CallSocketOrgSuspendedTest {
                     rejection?.classification,
                 )
                 assertEquals("the closed socket, then one reconnect", 2, connections.size)
+                assertEquals("the wait is spread", 1, spread.get())
                 assertNull("the refused socket does not keep trying", rejections.poll(3, TimeUnit.SECONDS))
                 assertEquals(2, connections.size)
             } finally {
