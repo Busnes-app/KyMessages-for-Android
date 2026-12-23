@@ -1361,6 +1361,19 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun aProbeThatFindsTheOrganizationSuspendedKeepsAskingAndOpensAgain() = runSuspended {
+        vault.seed()
+        server.check = SessionCheck.ORG_NOT_ACTIVE
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, null)
+        runCurrent()
+        assertEquals("org_not_active", app.persisted!!.pauseReason)
+        advanceTimeBy(60_000L)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
     fun aSuspensionNeverHidesARevocationThatWaitsForItsSecondAnswer() = runSuspended {
         vault.seed()
         server.check = SessionCheck.UNAUTHENTICATED

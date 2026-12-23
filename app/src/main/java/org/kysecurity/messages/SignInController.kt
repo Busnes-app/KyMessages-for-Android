@@ -612,11 +612,14 @@ class SignInController(
         pauseReason: String? = null,
         /** False when no answer of the server is behind this. */
         refused: Boolean = true,
+        /** The access epoch the refused request was sent in, when only that one may be paused by it. */
+        askedInEpoch: Long? = null,
     ): org.kysecurity.messages.core.session.SessionSnapshot? {
         val (published, saved, updatedAccount) = synchronized(sessionPersistenceLock) {
             val currentSnap = sessionOwner.snapshot.value
             val live = currentSnap.account ?: return null
             if (currentSnap.sessionId != sessionId || !sameSession(live, account)) return null
+            if (askedInEpoch != null && currentSnap.accessEpoch != askedInEpoch) return null
             if (currentSnap.access == AccessState.SIGNING_OUT || live.sessionState == SavedSessionState.SIGNING_OUT) {
                 return null
             }
@@ -785,8 +788,13 @@ class SignInController(
         }
     }
 
-    /** For a refusal that changes nothing else; [pauseOrdinaryAccount] counts its own. */
-    private fun noteOrdinaryRefusal() = synchronized(sessionPersistenceLock) { ordinaryRefusals++ }
+    /**
+     * For a refusal that changes nothing else; [pauseOrdinaryAccount] counts its own. A late one,
+     * for a session or a pause that is over, says nothing about the present one.
+     */
+    private fun noteOrdinaryRefusal(sessionId: String, startAccessEpoch: Long) = synchronized(sessionPersistenceLock) {
+        if (sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) ordinaryRefusals++
+    }
 
     private fun launchOrdinaryProbe(
         sessionId: String,
@@ -851,9 +859,16 @@ class SignInController(
                     tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live, seen)
                 }
             }
+            SessionCheckStatus.ORG_NOT_ACTIVE -> pauseOrdinaryAccount(
+                sessionId,
+                live,
+                pendingRevocationFrom = null,
+                pauseReason = AuthResponseClassifier.ORG_NOT_ACTIVE,
+                askedInEpoch = startAccessEpoch,
+            )
             SessionCheckStatus.UNAUTHENTICATED,
             SessionCheckStatus.EXPIRED,
-            -> noteOrdinaryRefusal()
+            -> noteOrdinaryRefusal(sessionId, startAccessEpoch)
             SessionCheckStatus.TRANSIENT_ERROR -> Unit
         }
     }
@@ -923,8 +938,9 @@ class SignInController(
             SessionCheckStatus.TRANSIENT_ERROR,
             SessionCheckStatus.UNAUTHENTICATED,
             SessionCheckStatus.EXPIRED,
+            SessionCheckStatus.ORG_NOT_ACTIVE, // the revocation that waits for its answer stays the reason
             -> {
-                if (status != SessionCheckStatus.TRANSIENT_ERROR) noteOrdinaryRefusal()
+                if (status != SessionCheckStatus.TRANSIENT_ERROR) noteOrdinaryRefusal(sessionId, startAccessEpoch)
                 scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, confirmPath)
             }
         }
@@ -1060,17 +1076,44 @@ class SignInController(
                 OrdinaryResumeOutcome.RETRY_LATER
             }
         } catch (e: AuthApiException) {
-            if (e.classification is ClassifiedAuthResponse.Revoked || e.classification is ClassifiedAuthResponse.Pause) {
-                noteOrdinaryRefusal()
-            }
-            if (e.classification is ClassifiedAuthResponse.Revoked &&
-                sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)
-            ) {
-                val pending = account.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
-                if (pending != null && normalizePath(pending) != PATH_ME) {
-                    wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, account)
-                    return OrdinaryResumeOutcome.TERMINATED
+            when (val refusal = e.classification) {
+                is ClassifiedAuthResponse.Pause -> pauseOrdinaryAccount(
+                    sessionId,
+                    account,
+                    pendingRevocationFrom = null,
+                    pauseReason = refusal.code,
+                    askedInEpoch = startAccessEpoch,
+                )
+                is ClassifiedAuthResponse.Revoked -> {
+                    val pending = account.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
+                    if (pending != null && normalizePath(pending) != PATH_ME) {
+                        noteOrdinaryRefusal(sessionId, startAccessEpoch)
+                        wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, account)
+                        return OrdinaryResumeOutcome.TERMINATED
+                    }
+                    val paused = pauseOrdinaryAccount(
+                        sessionId,
+                        account,
+                        pendingRevocationFrom = PATH_ME,
+                        askedInEpoch = startAccessEpoch,
+                    )
+                    // With one pending already, the caller asks again.
+                    if (pending == null) {
+                        paused?.account?.let {
+                            launchOrdinaryConfirmation(
+                                sessionId = sessionId,
+                                startAccessEpoch = paused.accessEpoch,
+                                account = it,
+                                confirmPath = PATH_SUITE_APPS,
+                                delayMs = 0L,
+                                resetAttempt = true,
+                            )
+                        }
+                    }
                 }
+                ClassifiedAuthResponse.NonSessionForbidden,
+                ClassifiedAuthResponse.Outage,
+                -> Unit
             }
             OrdinaryResumeOutcome.RETRY_LATER
         } catch (e: CancellationException) {

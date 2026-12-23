@@ -62,6 +62,9 @@ enum class SessionCheckStatus {
     REVOKED,
     EXPIRED,
     UNAUTHENTICATED,
+
+    /** The organization is suspended or inactive; the session itself goes on. */
+    ORG_NOT_ACTIVE,
     TRANSIENT_ERROR,
 }
 
@@ -506,6 +509,7 @@ class AuthApi(
                         is ClassifiedAuthResponse.Revoked -> SessionCheckStatus.REVOKED
                         is ClassifiedAuthResponse.Pause -> when (classified.code) {
                             "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
+                            AuthResponseClassifier.ORG_NOT_ACTIVE -> SessionCheckStatus.ORG_NOT_ACTIVE
                             else -> SessionCheckStatus.UNAUTHENTICATED
                         }
                         ClassifiedAuthResponse.NonSessionForbidden,
