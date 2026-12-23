@@ -1446,7 +1446,8 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release-dist/*
-      # Before the release is public: a version whose bundle never reached Play would be used up.
+      # Stored before the release is public, so that a failed Play upload can be repeated: a version
+      # can't be released twice. The upload itself runs after that, in publish-play.
       - name: Hand the signed Play bundle to publish-play
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
