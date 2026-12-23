@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -409,6 +410,43 @@ class SignInControllerTest {
         assertEquals(0, clears.get())
     }
 
+    @Test
+    fun aBackgroundCheckErasesAPausedAccountOnceItsEndIsConfirmed() {
+        var persisted: StoredAccount? = account("tok-live", hosted = false).copy(
+            sessionId = "sid-bg-1",
+            keyringClassified = true,
+            reauthRequired = true,
+            pauseReason = "session_expired",
+        )
+        val expired = 401 to """{"code":"session_expired","error":"Session expired"}"""
+        meRefusal = expired
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+        )
+        fun check() = runBlocking { withTimeout(10_000) { controller.checkAccess() } }
+        check()
+        val asked = meCalls.get()
+        check()
+        assertEquals("asks once each time", asked + 1, meCalls.get())
+        assertEquals("tok-live", persisted?.sessionToken)
+
+        val revoked = 401 to """{"code":"device_revoked","error":"Revoked"}"""
+        meRefusal = revoked
+        check()
+        assertEquals("one endpoint is no confirmation", "tok-live", persisted?.sessionToken)
+        suiteAppsStatus = revoked.first
+        suiteAppsBody = revoked.second
+        check()
+        assertNull("nothing left when the check returns", persisted)
+        assertNull(controller.account.value)
+    }
+
     /** The check may be the older of the two answers, so it doesn't end the pause. */
     @Test
     fun aRefusalDuringACheckOutlivesItsValidAnswer() {
@@ -460,7 +498,7 @@ class SignInControllerTest {
             val asked = meCalls.get()
             release.countDown()
             if (pending != null) until("goes on to ask who this is") { meCalls.get() > asked }
-            runBlocking { controller.joinActiveValidationsForTest() }
+            runBlocking { controller.awaitChecks() }
             Thread.sleep(300)
             assertEquals("pending: $pending", true, persisted?.reauthRequired)
             meGate = null
@@ -505,7 +543,7 @@ class SignInControllerTest {
                 confirmationBackoffMs = listOf(20L),
                 orgRecheckBackoffMs = listOf(20L),
             )
-            runBlocking { controller.joinActiveValidationsForTest() }
+            runBlocking { controller.awaitChecks() }
             meRefusal = me
             if (apps != null) {
                 suiteAppsStatus = apps.first
@@ -586,7 +624,7 @@ class SignInControllerTest {
         until("signed out") { controller.account.value == null }
         controller.pairDevice(PairPayload(origin, "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
         until("the second account is in") { controller.account.value?.sessionToken == "tok-pair-1" }
-        runBlocking { controller.joinActiveValidationsForTest() }
+        runBlocking { controller.awaitChecks() }
 
         api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-pair-1", refusal("session_expired"), "/api/v1/rooms/r1"))
         until("the second account is paused") { controller.account.value?.reauthRequired == true }
@@ -633,14 +671,14 @@ class SignInControllerTest {
         val (settingsBefore, meBefore) = settingsCalls.get() to meTokens.toList()
 
         release.countDown()
-        runBlocking { controller.joinActiveValidationsForTest() }
+        runBlocking { controller.awaitChecks() }
         Thread.sleep(300)
         assertEquals("the first account's checks go on with the second", meBefore, meTokens.toList())
         assertEquals(settingsBefore, settingsCalls.get())
 
         // The new account's own check works, and ten taps at once are one request or two.
         repeat(10) { controller.validateRestoredSession() }
-        runBlocking { controller.joinActiveValidationsForTest() }
+        runBlocking { controller.awaitChecks() }
         assertTrue("${settingsCalls.get() - settingsBefore}", settingsCalls.get() - settingsBefore in 1..2)
         assertTrue(meTokens.last().endsWith("tok-pair-1"))
     }

@@ -140,6 +140,14 @@ interface HostedAppPort {
         persistSession(session)
         true
     }.getOrDefault(false)
+    /** Runs [block] under the lock that every session write and every sign-out takes. */
+    fun <T> withPersistenceLock(block: () -> T): T = block()
+
+    /** Remembers for the life of the process a sign-out of which nothing could be written. */
+    fun recordPendingSignOut(sessionId: String) = Unit
+
+    /** That sign-out is on disk now, or done. */
+    fun clearPendingSignOut(sessionId: String) = Unit
     fun clearSession()
     fun clearSessionChecked(): Boolean = runCatching {
         clearSession()

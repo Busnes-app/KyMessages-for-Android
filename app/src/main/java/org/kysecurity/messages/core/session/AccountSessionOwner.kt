@@ -184,6 +184,28 @@ class AccountSessionOwner {
     /** Level 3 short synchronous monitor protecting snapshot transitions and epoch checks. */
     private val gateLock = Any()
 
+    /**
+     * Sign-outs of which nothing could be written: neither the session file, nor a marker, nor the
+     * Keystore key deletion. Kept here because recovery replaces the controller and the lifecycle.
+     *
+     * Limit: it lasts as long as the process. If that ends before any of the three succeeds, nothing
+     * on the device knows about the sign-out, and the saved session opens again.
+     */
+    private val pendingSignOuts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun recordPendingSignOut(sessionId: String) {
+        if (sessionId.isNotBlank()) pendingSignOuts += sessionId
+    }
+
+    fun isSignOutPending(sessionId: String): Boolean = sessionId in pendingSignOuts
+
+    fun hasPendingSignOut(): Boolean = pendingSignOuts.isNotEmpty()
+
+    /** The sign-out of [sessionId] is on disk now, or done. Null: no session is saved any more. */
+    fun clearPendingSignOut(sessionId: String?) {
+        if (sessionId == null) pendingSignOuts.clear() else pendingSignOuts -= sessionId
+    }
+
     private val _snapshot = MutableStateFlow(SessionSnapshot())
 
     /** Immutable, lock-free stream of the current session state and access epoch. */

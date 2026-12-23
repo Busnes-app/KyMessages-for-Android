@@ -197,7 +197,7 @@ class SessionLifecycleEndToEndTest {
             // explicitly JOIN the background validation job so assertions run strictly AFTER
             // validateNow() finishes processing the late response.
             meRelease.countDown()
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
 
             // Confirm pause & revocation marker stayed intact after the late /me completed.
             assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
@@ -291,6 +291,109 @@ class SessionLifecycleEndToEndTest {
             assertEquals(newAccount.sessionId, persisted?.sessionId)
         } finally {
             suiteRelease.countDown()
+            ioScope.cancel()
+        }
+    }
+
+    private fun joinJobs(scope: CoroutineScope) = kotlinx.coroutines.runBlocking {
+        kotlinx.coroutines.withTimeout(5_000) {
+            scope.coroutineContext[kotlinx.coroutines.Job]!!.children.forEach { it.join() }
+        }
+    }
+
+    @Test
+    fun aRetiredControllersLateRevocationAnswerWritesNothing() {
+        val suiteEntered = CountDownLatch(1)
+        val suiteRelease = CountDownLatch(1)
+        suiteAppsHandler = { ex ->
+            suiteEntered.countDown()
+            suiteRelease.await(5, TimeUnit.SECONDS)
+            respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""")
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            var persisted: StoredAccount? = ordinaryAccount()
+            val writes = CopyOnWriteArrayList<String>()
+            val owner = AccountSessionOwner()
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { persisted },
+                saveSession = { writes += "save"; persisted = it },
+                clearSession = { writes += "clear"; persisted = null },
+                clearSessionIfMatches = { writes += "clear"; persisted = null; true },
+                wipeOrdinaryLocalStoresVerified = { writes += "wipe"; true },
+                markWipePersistPending = { writes += "mark"; true },
+                destroySessionKey = { writes += "key"; true },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = Dispatchers.IO,
+                scope = ioScope,
+                sessionOwner = owner,
+                wipeJournal = WipeJournal(File(tempDir, WipeJournal.FILENAME)),
+            )
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            assertTrue(suiteEntered.await(5, TimeUnit.SECONDS))
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
+
+            controller.retire()
+            writes.clear()
+            val before = owner.snapshot.value
+            val saved = persisted
+            suiteRelease.countDown()
+            joinJobs(ioScope)
+            // A second rejection still reaches the old callback until the next controller replaces it.
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+
+            assertEquals(emptyList<String>(), writes.toList())
+            assertEquals(before, owner.snapshot.value)
+            assertEquals(saved, persisted)
+            assertTrue("the caller's scope goes on", ioScope.coroutineContext[kotlinx.coroutines.Job]!!.isActive)
+        } finally {
+            suiteRelease.countDown()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aSignInThatEndsAfterItsControllerWasRetiredIsNotSavedAndEndsOnTheServer() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        pairVerifyHandler = { ex ->
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            respondJson(ex, 200, """{"paired":true,"session_token":"tok-new","device_name":"Phone"}""")
+        }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            var persisted: StoredAccount? = null
+            val queued = CopyOnWriteArrayList<String>()
+            val owner = AccountSessionOwner()
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { null },
+                saveSession = { persisted = it },
+                clearSession = { persisted = null },
+                enqueueServerLogout = { _, _, token -> queued += token; true },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = Dispatchers.IO,
+                scope = ioScope,
+                sessionOwner = owner,
+            )
+            controller.pairDevice(
+                PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"),
+                deviceName = "Phone",
+            )
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            controller.retire()
+            release.countDown()
+            joinJobs(ioScope)
+
+            assertNull(persisted)
+            assertEquals(AccessState.NONE, owner.snapshot.value.access)
+            assertEquals(listOf("tok-new"), queued.toList())
+        } finally {
+            release.countDown()
             ioScope.cancel()
         }
     }
@@ -858,7 +961,7 @@ class SessionLifecycleEndToEndTest {
             // has completely executed (and refused the stale save) before asserting disk state!
             releaseHeldThread.countDown()
             assertTrue(staleAttemptFinished.await(5, TimeUnit.SECONDS))
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
             val reloaded = store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded
             assertTrue("reloaded session on disk MUST still have reauthRequired=true", reloaded.account.reauthRequired)
             assertEquals("/api/v1/rooms", reloaded.account.pendingRevocationEndpoint)

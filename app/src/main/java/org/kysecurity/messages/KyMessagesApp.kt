@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.PendingLogoutQueue
@@ -764,7 +765,12 @@ class KyMessagesApp : Application() {
                 true
             }
         }
-        reinstallWithVault = { account -> install(vault, account) }
+        reinstallWithVault = { account ->
+            // Reached only from retryUnverifiedWipes, on appScope (never the main thread).
+            keyring.retire()
+            signInController.retire()
+            install(vault, account)
+        }
         val startupLoad = loadStartupAccountAfterJournalDrain()
         val restoredForInstall = (startupLoad as? org.kysecurity.messages.core.session.StartupAccountLoadResult.Restored)?.account
         install(vault, restoredForInstall)
@@ -772,11 +778,9 @@ class KyMessagesApp : Application() {
         registerNetworkRecoveryCallback()
         ringController.onStart()
         val restored = signInController.account.value
-        if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring &&
-            sessionOwner.snapshot.value.isActive
-        ) {
+        if (restored != null && restored.authMode != AuthMode.DEMO) {
             UnreadPollScheduler.schedule(this)
-            if (restored.keyringClassified) {
+            if (!restored.hostedKeyring && sessionOwner.snapshot.value.isActive && restored.keyringClassified) {
                 nativePushRegistrar.ensureRegistered(restored, isHostedReady = false)
             }
         }
@@ -978,6 +982,12 @@ class KyMessagesApp : Application() {
      * with a fresh `sessionId` and zero local stores are deleted.
      */
     fun recoverUnreadableFilesForSignIn() {
+        if (sessionOwner.hasPendingSignOut()) {
+            // The saved session may still say active: finish that sign-out before a new sign-in.
+            retryUnverifiedWipes()
+            signInController.retryPendingSignOut()
+            return
+        }
         appScope.launch {
             val journalCleared = if (wipeJournal.loadResult() is org.kysecurity.messages.core.session.WipeJournalLoadResult.Unreadable) {
                 wipeJournal.setAsideCorrupt() != null
@@ -1071,10 +1081,8 @@ class KyMessagesApp : Application() {
             loadSession = { restored },
             saveSession = {
                 sessionStore.save(it)
-                if (it.reauthRequired) {
-                    UnreadPollScheduler.cancel(this)
-                } else {
-                    UnreadPollScheduler.schedule(this)
+                UnreadPollScheduler.schedule(this)
+                if (!it.reauthRequired) {
                     if (::nativePushRegistrar.isInitialized && !it.hostedKeyring && it.keyringClassified) {
                         nativePushRegistrar.ensureRegistered(it, isHostedReady = false)
                     }
@@ -1103,7 +1111,6 @@ class KyMessagesApp : Application() {
                 pendingLogoutQueue.enqueue(origin, pin, token)
             },
             onOrdinaryPaused = { paused ->
-                UnreadPollScheduler.cancel(this)
                 PendingDeclineJobService.cancel(this)
                 if (::messageNotifier.isInitialized) {
                     messageNotifier.showUnreadSummary(0)
@@ -1156,10 +1163,8 @@ class KyMessagesApp : Application() {
             saveSessionChecked = { acct ->
                 val saved = sessionStore.saveChecked(acct)
                 if (saved) {
-                    if (acct.reauthRequired) {
-                        UnreadPollScheduler.cancel(this)
-                    } else {
-                        UnreadPollScheduler.schedule(this)
+                    UnreadPollScheduler.schedule(this)
+                    if (!acct.reauthRequired) {
                         if (::nativePushRegistrar.isInitialized && !acct.hostedKeyring && acct.keyringClassified) {
                             nativePushRegistrar.ensureRegistered(acct, isHostedReady = false)
                         }
@@ -1230,10 +1235,7 @@ class KyMessagesApp : Application() {
             // Leaving ordinary mode without deleting ordinary stores: remember the origin as
             // keyring, close the ordinary engine cleanly, and adopt the hosted session in its own
             // isolated hosted namespace so ordinary stores stay sealed on disk until deleted.
-            ordinary.closeForKeyring(
-                markKeyring = { preferencesStore.keyringOrigins.remember(account.origin) },
-                wipe = {},
-            )
+            ordinary.closeForKeyring { preferencesStore.keyringOrigins.remember(account.origin) }
             if (!canCommit()) return
             val hostedAccount = account.copy(
                 hostedKeyring = true,
@@ -1253,6 +1255,12 @@ class KyMessagesApp : Application() {
                 signInController.publishHostedAccount(stored, hostedReady = keyring.state.value is KeyringUiState.Ready)
             }
         }
+
+        override fun <T> withPersistenceLock(block: () -> T): T = synchronized(sessionOwner.persistenceLock) { block() }
+
+        override fun recordPendingSignOut(sessionId: String) = sessionOwner.recordPendingSignOut(sessionId)
+
+        override fun clearPendingSignOut(sessionId: String) = sessionOwner.clearPendingSignOut(sessionId)
 
         override fun persistSessionChecked(session: HostedSession): Boolean =
             synchronized(sessionOwner.persistenceLock) {
@@ -1455,7 +1463,6 @@ class KyMessagesApp : Application() {
         }
 
         override fun unpublish() {
-            UnreadPollScheduler.cancel(this@KyMessagesApp)
             PendingDeclineJobService.cancel(this@KyMessagesApp)
             hosted.unpublish()
             cancelInFlightAttachmentExports()
@@ -1586,6 +1593,9 @@ class KyMessagesApp : Application() {
     /**
      * Launches a background zero-plaintext unread count pull on [appScope] (IO dispatcher) for
      * [org.kysecurity.messages.notifications.UnreadPollJobService], fenced on [sessionOwner] epoch.
+     * While the account is paused or locked it only asks whether the account still has access, so a
+     * disabled account is erased without anybody opening the app. The job lasts until the answers
+     * are in: after it, Android may stop the process.
      */
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
@@ -1596,16 +1606,20 @@ class KyMessagesApp : Application() {
                 return@launch
             }
             if (!snap.isActive) {
-                if (snap.access == AccessState.PAUSED) {
-                    UnreadPollScheduler.cancel(this@KyMessagesApp)
-                    messageNotifier.showUnreadSummary(0)
+                if (snap.access == AccessState.PAUSED) messageNotifier.showUnreadSummary(0)
+                withTimeoutOrNull(ACCESS_CHECK_LIMIT_MS) {
+                    if (active.hostedKeyring) keyring.checkAccess() else signInController.checkAccess()
                 }
                 return@launch
             }
             val startEpoch = snap.accessEpoch
             val unread = runCatching {
                 chatEngineFor(active, expectedEpoch = startEpoch).pollUnreadNotificationCount()
-            }.getOrNull() ?: return@launch
+            }.getOrNull()
+            withTimeoutOrNull(ACCESS_CHECK_LIMIT_MS) {
+                if (active.hostedKeyring) keyring.awaitChecks() else signInController.awaitChecks()
+            }
+            if (unread == null) return@launch
             // Centralized epoch check inside MessageNotifier drops the notification if paused/switched.
             messageNotifier.showUnreadSummary(unread, expectedEpoch = startEpoch)
         } finally {
@@ -1676,8 +1690,11 @@ class KyMessagesApp : Application() {
      * never see an engine that is not Ready or that unpublish has started to close.
      */
     private val hosted = PublishedEngine<HostedEngine> { h ->
-        h.callManager?.close()
-        h.engine.close()
+        try {
+            h.callManager?.close()
+        } finally {
+            h.engine.close()
+        }
         clearInFlightUiState(clearDrafts = false)
     }
 
@@ -1789,6 +1806,9 @@ class KyMessagesApp : Application() {
     }
 
     companion object {
+        /** A background job waits this long for the server's word on the account; the next one asks again. */
+        private const val ACCESS_CHECK_LIMIT_MS = 60_000L
+
         /** Routes whose 403 means the session itself was refused (spec §4). */
         val SESSION_PATHS = setOf("/api/auth/me", "/api/v1/suite/apps", "/api/v1/bootstrap", "/api/v1/ws")
     }

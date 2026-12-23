@@ -627,4 +627,116 @@ class AndroidChatStorageDurabilityTest {
             dir.deleteRecursively()
         }
     }
+
+    private fun storage(
+        dir: File,
+        moveFile: (File, File) -> Unit = org.kysecurity.messages.core.session.AtomicFileOps::moveReplacing,
+        open: (ByteArray) -> ByteArray = { it },
+    ) = AndroidChatStorage(
+        rootDir = dir,
+        origin = origin,
+        userId = userId,
+        sealBytes = { p, _ -> p },
+        openBytes = { s, _ -> open(s) },
+        nowMs = { 777_000L },
+        moveFile = moveFile,
+    )
+
+    private fun withDir(block: (dir: File, meta: File, legacy: File) -> Unit) {
+        val dir = Files.createTempDirectory("kymessages-chat-pins-").toFile()
+        try {
+            val name = AndroidChatStorage.dirName(origin, userId)
+            block(dir, File(File(dir, name), "meta.sealed"), File(dir, "$name.chat.sealed"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun seedPin(dir: File, peer: String) {
+        val s = storage(dir)
+        val snap = s.load()
+        snap.rooms["dm-1"] = RoomSummary("dm-1", "dm", "Bob", "", true, 5L, 5L, 0, false)
+        snap.dmPeerByRoom["dm-1"] = peer
+        s.save(snap)
+    }
+
+    private val keyGone: (ByteArray) -> ByteArray = { throw KeystoreKeyMissingException("chat.key") }
+
+    @Test
+    fun theDmPinResetIsKnownAfterARestartWithoutAnySave() {
+        for (legacyOnly in listOf(false, true)) for (damagedJson in listOf(false, true)) {
+            withDir { dir, meta, legacy ->
+                seedPin(dir, "u-bob")
+                if (legacyOnly) assertTrue(meta.renameTo(legacy))
+                val file = if (legacyOnly) legacy else meta
+                if (damagedJson) file.writeText("""{"v":2,"rooms":{""")
+                val first = storage(dir, open = if (damagedJson) { { it } } else keyGone)
+                assertTrue(first.load().dmPinsResetByKeyLoss)
+                // The process ends here, or its first save fails and the engine loads again.
+                assertTrue("legacy=$legacyOnly damaged=$damagedJson", storage(dir).load().dmPinsResetByKeyLoss)
+                val full = storage(dir, moveFile = { _, _ -> throw IOException("disk full") })
+                val again = full.load()
+                assertThrows(IOException::class.java) { full.saveMetadata(again) }
+                assertTrue(full.load().dmPinsResetByKeyLoss)
+            }
+        }
+    }
+
+    @Test
+    fun anOlderLegacyFileNeverBringsItsPinsBackAfterAReset() = withDir { dir, meta, legacy ->
+        seedPin(dir, "u-old")
+        val old = meta.readBytes()
+        meta.delete()
+        seedPin(dir, "u-bob")
+        legacy.writeBytes(old)
+
+        // The legacy file can't be moved: the metadata stays, so the next load comes back here.
+        val stuck = storage(dir, moveFile = { from, to ->
+            if (from == legacy) throw IOException("move denied")
+            org.kysecurity.messages.core.session.AtomicFileOps.moveReplacing(from, to)
+        }, open = keyGone)
+        assertThrows(ChatCacheUnreadableException::class.java) { stuck.load() }
+        assertTrue(meta.exists() && legacy.exists())
+
+        assertTrue(storage(dir, open = keyGone).load().dmPinsResetByKeyLoss)
+        val restarted = storage(dir).load()
+        assertTrue(restarted.dmPinsResetByKeyLoss)
+        assertTrue(restarted.dmPeerByRoom.isEmpty())
+    }
+
+    @Test
+    fun aVerifiedWipeRemovesTheProofOfAReset() {
+        for (legacyOnly in listOf(false, true)) {
+            val files = Files.createTempDirectory("kymessages-chat-wipe-").toFile()
+            try {
+                val dir = File(files, "chat").apply { mkdirs() }
+                val name = AndroidChatStorage.dirName(origin, userId)
+                seedPin(dir, "u-bob")
+                if (legacyOnly) assertTrue(File(dir, "$name/meta.sealed").renameTo(File(dir, "$name.chat.sealed")))
+                assertTrue(storage(dir, open = keyGone).load().dmPinsResetByKeyLoss)
+                val other = File(dir, "ns_$name.chat.sealed.corrupt.1").apply { writeText("another account") }
+                assertTrue(AndroidChatStorage.wipeVerifiedAt(files, origin, userId, "", {}, { false }))
+                assertTrue(other.exists())
+                assertFalse("legacy=$legacyOnly", storage(dir).load().dmPinsResetByKeyLoss)
+            } finally {
+                files.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun aMetadataFileThatCannotBeReadNowIsNotReplacedByAnOlderBackup() = withDir { dir, meta, _ ->
+        seedPin(dir, "u-old")
+        val older = meta.readBytes()
+        meta.delete()
+        seedPin(dir, "u-bob")
+        val current = meta.readBytes()
+        val bak = File("${meta.path}.bak").apply { writeBytes(older) }
+
+        val locked = storage(dir, open = { if (it.contentEquals(current)) throw IOException("keystore busy") else it })
+        assertThrows(ChatCacheUnreadableException::class.java) { locked.load() }
+        assertTrue(meta.readBytes().contentEquals(current))
+        assertTrue(bak.exists())
+        assertEquals("u-bob", storage(dir).load().dmPeerByRoom["dm-1"])
+    }
 }
