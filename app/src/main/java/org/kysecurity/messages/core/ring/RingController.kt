@@ -936,8 +936,14 @@ class RingController(
         const val LEASE_MS = 15_000L
         const val LEASE_RENEW_MS = 10_000L
         const val WAKE_WINDOW_MS = 60_000L
-        /** A ring uses two wakes (start and end), so this is 16 calls a minute. */
-        const val MAX_WAKES_PER_WINDOW = 32
+        /**
+         * Bounds what a flood on the UnifiedPush endpoint can store and send to the server. It must
+         * never bite on real calls: the end wake it refused would leave an ended call ringing. The
+         * server sends an account at most 20 rings an hour, each with at most one end wake
+         * (design §4.5), so 40 wakes, and this takes ten accounts' whole hour at once: 10 * 40.
+         * Setting the phone's clock back reopens the window; only the phone's own user can do that.
+         */
+        const val MAX_WAKES_PER_WINDOW = 400
         const val DECLINE_WINDOW_MS = 60_000L
         const val MAX_WAKE_ATTEMPTS = 3
     }

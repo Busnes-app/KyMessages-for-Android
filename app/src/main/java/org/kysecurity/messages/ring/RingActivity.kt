@@ -228,7 +228,10 @@ class RingActivity : ComponentActivity() {
                 object : KeyguardManager.KeyguardDismissCallback() {
                     override fun onDismissSucceeded() {
                         screen.refreshKeyguard()
-                        if (app.ringController.onAnswerByHandle(handle) != null) {
+                        val answered = screen.answerAfterUnlock(handle, record.ringId) {
+                            app.ringController.onAnswerByHandle(it) != null
+                        }
+                        if (answered) {
                             handOffToMainActivity()
                         } else if (!screen.recheck()) {
                             finish()

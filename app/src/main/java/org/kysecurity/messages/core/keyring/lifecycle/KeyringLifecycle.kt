@@ -1179,7 +1179,8 @@ class KeyringLifecycle(
             pausedLocked(updated.origin)
         }
         if (!wasPaused || newlyRecordedPending || sealOutcome is SealOutcome.Failed) {
-            bump(settle = null, clearSessionSnapshot = false)
+            // The way out of a pause is a new sign-in, and one may be waiting in the browser.
+            bump(settle = null, clearSessionSnapshot = false, dropSignIn = false)
             setState(lockedState)
         } else {
             ringSnapshot = session to epoch
@@ -1674,6 +1675,7 @@ class KeyringLifecycle(
     private fun bump(
         settle: String? = "This was interrupted. Try again.",
         clearSessionSnapshot: Boolean = false,
+        dropSignIn: Boolean = true,
     ) {
         val bumpedIdentity = session?.identity ?: lastSession?.identity
         epoch++
@@ -1682,7 +1684,7 @@ class KeyringLifecycle(
         }
         ringSnapshot = session to epoch
         closeFence()
-        clearFlow()
+        if (dropSignIn) clearFlow()
         // Spec §5.4: EVERY hosted epoch bump stops ringing synchronously BEFORE bump completes.
         // Only invoke when a hosted identity existed; passing null would mean "all identities"
         // in RingController.onEpochBump and tear down an unrelated ordinary/self-hosted session.

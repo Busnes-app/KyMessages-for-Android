@@ -6,6 +6,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -112,6 +113,45 @@ class RingControllerTest {
         clock.set(1_000L)
         second.onWakeReceived(wake(max + 1))
         assertNotNull(stored(max + 1))
+    }
+
+    /** 20 rings an hour with an end each (design §4.5), for several accounts, all in one minute. */
+    @Test
+    fun `everything the server may send in an hour gets through at once`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val ended = mutableListOf<String>()
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult {
+                val n = wakeId.trimStart('S', 'E')
+                return if (wakeId.startsWith("S")) {
+                    RingClaimResult.LiveRing("ring-$n", "room-$n", "u-$n", "Caller $n", false, 60_000L, false)
+                } else {
+                    ended += n
+                    RingClaimResult.FinalState("ring_end", "ring-$n", "answered_elsewhere")
+                }
+            }
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+        val controller = RingController(
+            store = InMemoryRingStore(),
+            sealer = FakeWakeSealer(),
+            platform = FakePlatformPort(),
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { 10_000L },
+        )
+        val rings = 20 * 10
+        repeat(rings) {
+            controller.onWakeReceived("$it".padStart(43, 'S'))
+            runCurrent()
+            controller.onWakeReceived("$it".padStart(43, 'E'))
+            runCurrent()
+        }
+        assertEquals(rings, ended.size, "an end wake was refused, so its call would keep ringing")
+        assertFalse(controller.hasActiveRings())
     }
 
     @Test

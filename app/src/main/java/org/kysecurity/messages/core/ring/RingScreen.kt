@@ -37,6 +37,13 @@ class RingScreen(
         if (_record.value?.ringId == ringId) show(newHandle)
     }
 
+    /**
+     * Answers the ring that was on screen when the unlock prompt opened, and only if it still is:
+     * another call may have taken its place meanwhile, and that one stays unanswered.
+     */
+    fun answerAfterUnlock(askedHandle: String, askedRingId: String, answer: (handle: String) -> Boolean): Boolean =
+        handle == askedHandle && _record.value?.ringId == askedRingId && answer(askedHandle)
+
     fun refreshKeyguard() {
         _showCaller.value = isKeyguardLocked() == false
     }

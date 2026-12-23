@@ -206,6 +206,23 @@ class RingScreenTest {
     }
 
     @Test
+    fun `unlocking for a ring that was replaced meanwhile answers nothing`() = runTest {
+        val f = showingRingA()
+        val asked = f.screen.handle!!
+        f.ring(wakeB)
+        assertTrue(f.open("ring-b"))
+
+        // The unlock prompt opened for A succeeds now.
+        assertFalse(f.screen.answerAfterUnlock(asked, "ring-a") { f.controller.onAnswerByHandle(it) != null })
+
+        assertNull(f.controller.pendingAnswerSnapshot())
+        assertTrue(f.screen.recheck(), "the second call stays on screen")
+        assertEquals("ring-b", f.screen.record.value?.ringId)
+        assertTrue(f.screen.answerAfterUnlock(f.screen.handle!!, "ring-b") { f.controller.onAnswerByHandle(it) != null })
+        assertEquals("ring-b", f.controller.pendingAnswerSnapshot()?.ringId)
+    }
+
+    @Test
     fun `unknown keyguard state counts as locked`() = runTest {
         val f = Fixture(this)
         f.ring(wakeA)
