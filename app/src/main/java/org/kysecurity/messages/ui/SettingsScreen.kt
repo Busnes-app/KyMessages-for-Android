@@ -144,14 +144,14 @@ fun SettingsScreen(
 
             val accountPage = KeyringOriginPolicy.accountPageFor(account.origin, BuildConfig.IS_STAGING)
             if (accountPage != null && account.authMode != AuthMode.DEMO) {
-                SettingsCard(title = stringResource(R.string.delete_krotri_account)) {
+                SettingsCard(title = stringResource(R.string.delete_hosted_account)) {
                     Text(
-                        text = stringResource(R.string.delete_krotri_account_note),
+                        text = stringResource(R.string.delete_hosted_account_note),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     OutlinedButton(onClick = { onOpenUrl(accountPage) }) {
-                        Text(stringResource(R.string.delete_krotri_account))
+                        Text(stringResource(R.string.delete_hosted_account))
                     }
                 }
             }
