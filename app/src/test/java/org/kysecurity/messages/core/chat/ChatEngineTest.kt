@@ -689,6 +689,14 @@ class ChatEngineTest {
         val puts = keyServer.backupPuts
         reader.syncRoomPage(second)
         assertEquals("nothing new, nothing sent", puts, keyServer.backupPuts)
+
+        // Many messages in many rooms at once: every key goes up, in one backup.
+        val rooms = List(8) { chatApi.createChannel("many-$it").id }
+        reader.syncBootstrap()
+        rooms.forEach { room -> repeat(5) { bobWrites(room) } }
+        reader.syncBootstrap()
+        assertEquals(2 + rooms.size, keyServer.backedUp("usr_alice"))
+        assertEquals("one backup for all of them", puts + 1, keyServer.backupPuts)
     }
 
     @Test
