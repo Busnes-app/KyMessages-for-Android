@@ -1,0 +1,248 @@
+package org.kysecurity.messages.core.crypto
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.keyring.ChatKeyringCrypto
+
+/** What this device stores for good, and what it says about itself, rests on its own checks. */
+class StoredStateChecksTest {
+    private val server = CryptoEngineInteropTest.FakeKeyServer()
+    private val aliceStorage = InMemoryCryptoStorage()
+
+    /** Alice's server, with answers a test can change. */
+    private inner class AliceServer(inner: KeyServerClient = server.clientFor("usr_alice")) : KeyServerClient by inner {
+        private val real = inner
+        val extraMail = ArrayDeque<InboundToDeviceMessage>()
+        var master: (GetMasterResponse) -> GetMasterResponse = { it }
+        var query: (KeyQueryBatch) -> KeyQueryBatch = { it }
+        var pinsAnswer: ((Long) -> Long)? = null
+        var masterPuts = 0
+
+        override fun fetchToDevice(deviceId: String, after: Long) =
+            if (extraMail.isNotEmpty()) listOf(extraMail.removeFirst()) + real.fetchToDevice(deviceId, after) else real.fetchToDevice(deviceId, after)
+        override fun getMaster() = master(real.getMaster())
+        override fun queryKeys(userIds: List<String>) = query(real.queryKeys(userIds))
+        override fun putPins(version: Long, expectedCounter: Long, sealed: String, signature: String): Long {
+            val counter = real.putPins(version, expectedCounter, sealed, signature)
+            return pinsAnswer?.invoke(counter) ?: counter
+        }
+        override fun putMaster(
+            expectedVersion: Long,
+            masterKey: String,
+            selfSignature: String,
+            backupPublicKey: String,
+            backupSignature: String,
+            wrappedMasterKey: String,
+            wrappedBackupKey: String,
+        ): Long {
+            masterPuts++
+            return real.putMaster(expectedVersion, masterKey, selfSignature, backupPublicKey, backupSignature, wrappedMasterKey, wrappedBackupKey)
+        }
+    }
+
+    private val aliceServer = AliceServer()
+    private val alice = CryptoEngine.open("usr_alice", aliceServer, aliceStorage)
+    private val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+    private val bobPin get() = "usr_bob\n${bob.deviceId}"
+    private fun edit(change: (CryptoSnapshot) -> Unit) = aliceStorage.save(aliceStorage.load().also(change))
+    private val members = listOf("usr_alice", "usr_bob")
+
+    private fun CryptoEngine.send(text: String) = encryptRoomMessage("rm", members, RoomMessageInner("rm", "text", text))
+
+    private fun assertAliceReads(text: String, env: String) {
+        alice.receiveToDevice()
+        val r = alice.decryptRoomMessage(SealedRoomMessage("msg_$text", "rm", "usr_bob", env))
+        assertTrue("$r", r is DecryptedMessageResult.Decrypted)
+        assertEquals(text, (r as DecryptedMessageResult.Decrypted).inner.body)
+    }
+
+    /** Mail in Bob's name from [account], which claims Bob's device ID; [body] makes the Olm message. */
+    private fun mailAsBob(account: VodozemacAccount, body: (VodozemacAccount) -> OlmCiphertext): InboundToDeviceMessage {
+        val keys = DeviceKeyRecord(
+            bob.deviceId,
+            account.curve25519,
+            account.ed25519,
+            account.sign(TrustEvaluator.deviceSelfSignedString("usr_bob", bob.deviceId, account.curve25519, account.ed25519)),
+        )
+        val olm = body(account)
+        return InboundToDeviceMessage(
+            id = 1_000_000L,
+            senderUserId = "usr_bob",
+            senderDeviceId = bob.deviceId,
+            senderKeys = keys,
+            type = CryptoEngine.ROOM_KEY_TYPE,
+            content = JSONObject().put("algorithm", "olm.v1").put("sender_key", account.curve25519)
+                .put("type", olm.type).put("body", olm.ciphertext).toString(),
+            sentAt = 0L,
+        )
+    }
+
+    /** An Olm message to Alice that opens and is addressed correctly, carrying a room key. */
+    private fun completeRoomKey(account: VodozemacAccount): OlmCiphertext {
+        val otk = server.clientFor("usr_bob").claimKeys(listOf("usr_alice" to alice.deviceId)).single()
+        val group = VodozemacGroupSession.create()
+        return account.createOutboundSession(alice.curve25519, otk.key).use { olm ->
+            olm.encrypt(
+                JSONObject().put("type", CryptoEngine.ROOM_KEY_TYPE)
+                    .put("sender_user_id", "usr_bob").put("sender_device_id", bob.deviceId).put("sender_ed25519", account.ed25519)
+                    .put("recipient_user_id", "usr_alice").put("recipient_device_id", alice.deviceId).put("recipient_ed25519", alice.ed25519)
+                    .put(
+                        "content",
+                        JSONObject().put("room_id", "rm").put("session_id", group.sessionId)
+                            .put("session_key", group.sessionKey).put("device_id", bob.deviceId),
+                    ).toString(),
+            )
+        }.also { group.close() }
+    }
+
+    private fun setUpBoth() {
+        alice.setupIdentity()
+        bob.setupIdentity()
+    }
+
+    @Test
+    fun mailThatDoesNotOpenStoresNoSenderKey() {
+        setUpBoth()
+        VodozemacAccount.create().use { other -> aliceServer.extraMail += mailAsBob(other) { OlmCiphertext(0, "AAAA") } }
+        alice.receiveToDevice()
+        assertTrue(aliceStorage.load().devicePins.isEmpty())
+        assertAliceReads("hello", bob.send("hello"))
+    }
+
+    @Test
+    fun aSenderKeyNoIdentitySignedIsNotStoredEvenWhenItsMailOpens() {
+        setUpBoth()
+        VodozemacAccount.create().use { other -> aliceServer.extraMail += mailAsBob(other, ::completeRoomKey) }
+        alice.receiveToDevice()
+        assertTrue(aliceStorage.load().devicePins.isEmpty())
+        assertAliceReads("hello", bob.send("hello"))
+        bob.receiveToDevice()
+        alice.send("back")
+        assertEquals(1, server.mailboxSize("usr_bob", bob.deviceId))
+    }
+
+    @Test
+    fun aSignedKeyReplacesAStoredOneThatNothingVouchedFor() {
+        setUpBoth()
+        edit { it.devicePins[bobPin] = DevicePin("other", "other") }
+        assertAliceReads("hello", bob.send("hello"))
+        assertEquals(DevicePin(bob.curve25519, bob.ed25519, vouched = true), aliceStorage.load().devicePins[bobPin])
+    }
+
+    @Test
+    fun aStoredKeyTheIdentitySignedIsNeverReplaced() {
+        setUpBoth()
+        val pin = DevicePin("other", "other", vouched = true)
+        edit { it.devicePins[bobPin] = pin }
+        val env = bob.send("hello")
+        alice.receiveToDevice()
+        assertTrue(alice.decryptRoomMessage(SealedRoomMessage("m", "rm", "usr_bob", env)) is DecryptedMessageResult.WaitingForKey)
+        assertEquals(pin, aliceStorage.load().devicePins[bobPin])
+    }
+
+    private val scope = KeyringSubkeyScope("https://id.example", "org", "sub_alice", "client", "1", 1)
+    private fun unlock(engine: CryptoEngine) = ChatKeyringCrypto.unlockOrProvision(engine, scope, ByteArray(32) { 7 })
+
+    @Test
+    fun aKnownIdentityMissingOnTheServerIsNeverReplacedByANewOne() {
+        unlock(alice)
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+        val before = aliceStorage.load().localIdentity
+        aliceServer.master = { it.copy(master = null) }
+
+        assertEquals(IdentityState.IDENTITY_MISSING, alice.identityStatus().state)
+        assertThrows(IdentityMissingException::class.java) { unlock(alice) }
+        assertThrows(IdentityMissingException::class.java) { alice.setupIdentity() }
+        // An organization the server names differently is no reason either.
+        aliceServer.master = { GetMasterResponse("tenant_other", null) }
+        assertThrows(IdentityMissingException::class.java) { unlock(alice) }
+        assertEquals(1, aliceServer.masterPuts)
+        assertEquals(before, aliceStorage.load().localIdentity)
+
+        aliceServer.master = { it }
+        assertEquals(0, unlock(alice))
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+    }
+
+    @Test
+    fun aWrongPinCountInOneAnswerStopsNothingLater() {
+        setUpBoth()
+        aliceServer.pinsAnswer = { Long.MAX_VALUE }
+        runCatching { alice.send("one") }
+        aliceServer.pinsAnswer = null
+        alice.send("two")
+        assertAliceReads("hello", bob.send("hello"))
+    }
+
+    @Test
+    fun aWrongPinCountStoredByAnEarlierVersionIsForgottenOnce() {
+        setUpBoth()
+        alice.send("one")
+        val snap = aliceStorage.load()
+        val mark = snap.pinsMarks.keys.single()
+        snap.pinsMarks[mark] = Long.MAX_VALUE
+        val old = JSONObject(snap.toJsonString()).apply { remove("pins_marks_checked") }.toString()
+        val read = CryptoSnapshot.fromJsonString(old)
+        assertTrue(read.pinsMarks.isEmpty())
+        aliceStorage.save(read)
+        alice.send("two")
+
+        val now = aliceStorage.load()
+        assertEquals(server.masterFor("usr_alice")!!.pinsCounter, now.pinsMarks[mark])
+    }
+
+    @Test
+    fun anAbsurdVersionOrListNumberIsRefusedAndTheNextTryWorks() {
+        server.forceReserveEpoch = Long.MAX_VALUE
+        assertThrows(IdentityMismatchException::class.java) { alice.setupIdentity() }
+        assertEquals(null, server.masterFor("usr_alice")!!.deviceList)
+        server.forceReserveEpoch = null
+        alice.setupIdentity()
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+    }
+
+    @Test
+    fun verifiedIsShownOnlyAfterThisDevicesOwnCheck() {
+        setUpBoth()
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+        val real = server.masterFor("usr_alice")!!
+
+        // A list nobody signed for these IDs.
+        fun list(change: (SignedDeviceList) -> SignedDeviceList?) {
+            aliceServer.master = { r -> r.copy(master = r.master!!.let { it.copy(deviceList = change(it.deviceList!!)) }) }
+            aliceServer.query = { b -> b.copy(masterKeys = b.masterKeys.mapValues { (_, m) -> m.copy(deviceList = m.deviceList?.let(change)) }) }
+        }
+        list { it.copy(deviceIds = (it.deviceIds + "zz_other").sorted()) }
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+        list { null }
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+
+        // This device's own signature is gone or its keys are others.
+        list { it }
+        aliceServer.query = { b -> b.copy(devices = b.devices.mapValues { (_, l) -> l.map { it.copy(masterSignature = "", xwingKey = "") } }) }
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+        aliceServer.query = { it }
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+        assertEquals(real, server.masterFor("usr_alice"))
+    }
+
+    @Test
+    fun aRolledBackDeviceListShowsNotVerifiedButStillOpensTheApp() {
+        unlock(alice)
+        val old = server.masterFor("usr_alice")!!
+        val tablet = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        unlock(tablet)
+        alice.receiveToDevice()
+        bob.setupIdentity()
+        alice.send("sees the newer list")
+        server.setMasterFor("usr_alice", server.masterFor("usr_alice")!!.copy(deviceList = old.deviceList))
+
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+        assertEquals("what is stored here stays readable", 0, unlock(alice))
+        assertThrows(Exception::class.java) { alice.send("refused") }
+    }
+}

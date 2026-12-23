@@ -145,6 +145,7 @@ fun EncryptionSettingsCard(
                     IdentityState.UNVERIFIED -> stringResource(R.string.e2ee_state_unverified)
                     IdentityState.VERIFIED -> stringResource(R.string.e2ee_state_verified)
                     IdentityState.IDENTITY_MOVED -> stringResource(R.string.e2ee_state_moved)
+                    IdentityState.IDENTITY_MISSING -> stringResource(R.string.e2ee_state_missing)
                 }
                 Text(
                     text = label,
@@ -590,7 +591,7 @@ fun EncryptionSettingsCard(
                     }
                 }
 
-                null -> Unit
+                IdentityState.IDENTITY_MISSING, null -> Unit
             }
 
             val pendingChanges = snap?.pendingChanges.orEmpty()

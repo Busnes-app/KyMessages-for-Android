@@ -7,6 +7,8 @@ import org.kysecurity.messages.core.SessionCheckStatus
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
+import org.kysecurity.messages.core.crypto.IdentityMismatchException
+import org.kysecurity.messages.core.crypto.IdentityMissingException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
 import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
@@ -181,7 +183,8 @@ object ChatKeyringCrypto {
             keyVersion = scope.keyVersion,
         )
         try {
-            return when (crypto.identityStatus().state) {
+            val status = crypto.identityStatus()
+            return when (status.state) {
                 IdentityState.VERIFIED -> {
                     crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
                     0
@@ -192,9 +195,18 @@ object ChatKeyringCrypto {
                     crypto.setupIdentityWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup, reset = false)
                     0
                 }
+                IdentityState.IDENTITY_MISSING -> throw IdentityMissingException()
                 IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> {
+                    if (status.holdsIdentity) crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
                     crypto.publishKeys()
-                    crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup).restoredSessions
+                    try {
+                        crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup).restoredSessions
+                    } catch (e: IdentityMismatchException) {
+                        // The device list or pin set the server shows is not usable. What this device holds stays
+                        // readable; it shows as not verified, and every send makes the same check and refuses.
+                        if (!status.holdsIdentity) throw e
+                        0
+                    }
                 }
             }
         } finally {
