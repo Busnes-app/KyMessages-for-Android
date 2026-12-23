@@ -712,6 +712,37 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun theNoteOfAPauseThatCouldNotBeSavedGoesWithThePause() = runTest {
+        // A pending revocation resumes through its second check, an expired session through the profile.
+        for (code in listOf("session_revoked", "session_expired")) {
+            vault.seed()
+            val markers = mutableSetOf<String>()
+            app.pauseMarkers = markers
+            server.check = SessionCheck.VALID
+            server.checkGate = CompletableDeferred()
+            val lc = lifecycle(restored = Fx.session("tok-0").copy(sessionId = "sid-1"))
+            app.persistError = java.io.IOException("storage full")
+            lc.reject("tok-0", 401, code)
+            runCurrent()
+            assertEquals(code, setOf("sid-1"), markers)
+
+            if (code == "session_expired") {
+                lc.refreshProfile() // while the open session can't be saved, the note stays
+                advanceUntilIdle()
+                assertEquals(setOf("sid-1"), markers)
+                lc.reject("tok-0", 401, code)
+                runCurrent()
+            }
+            app.persistError = null
+            server.checkGate!!.complete(Unit)
+            lc.refreshProfile()
+            advanceUntilIdle()
+            assertEquals(code, false, app.persisted?.reauthRequired)
+            assertTrue("$code: the next start would pause again", markers.isEmpty())
+        }
+    }
+
+    @Test
     fun revokedThenAmbiguousAnswerKeepsMarkerAndOnlySameUserValidClearsIt() = runTest {
         for (secondAnswer in listOf(SessionCheck.UNAUTHENTICATED, SessionCheck.EXPIRED, SessionCheck.TRANSIENT_ERROR)) {
             vault.seed()

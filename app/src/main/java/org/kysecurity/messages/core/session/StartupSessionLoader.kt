@@ -226,7 +226,8 @@ object StartupSessionLoader {
     /**
      * Retries draining unverified wipes and recovering from [AccessState.STORAGE_ERROR].
      * Calls [AccountSessionOwner.finishToNone] ONLY when [loadAfterJournalDrain] returns
-     * [StartupAccountLoadResult.Empty].
+     * [StartupAccountLoadResult.Empty]. Outside [AccessState.STORAGE_ERROR], as on every device
+     * unlock, it only finishes pending wipes: the live session is neither read nor restored.
      */
     fun retryRecovery(
         sessionOwner: AccountSessionOwner,
@@ -250,13 +251,15 @@ object StartupSessionLoader {
         onRestored: (StoredAccount) -> Unit,
     ): StartupAccountLoadResult {
         val snapBefore = sessionOwner.snapshot.value
+        val recovering = snapBefore.access == AccessState.STORAGE_ERROR
         val result = loadAfterJournalDrain(
             sessionOwner = sessionOwner,
             wipeJournal = wipeJournal,
             clearSessionIfMatches = clearSessionIfMatches,
             wipeStoresVerified = wipeStoresVerified,
             inspectStoredSession = inspectStoredSession,
-            loadSessionResult = loadSessionResult,
+            // A session that is open isn't read again: one failed read would close it.
+            loadSessionResult = { if (recovering) loadSessionResult() else SessionLoadResult.Empty },
             restorableForBuild = restorableForBuild,
             isPausePersistPending = isPausePersistPending,
             isSigningOutPersistPending = isSigningOutPersistPending,
@@ -270,9 +273,7 @@ object StartupSessionLoader {
             wipeHostedVaultVerified = wipeHostedVaultVerified,
             clearVaultWipePending = clearVaultWipePending,
         )
-        if (snapBefore.access != AccessState.STORAGE_ERROR) {
-            return result
-        }
+        if (!recovering) return result
         when (result) {
             StartupAccountLoadResult.Empty -> {
                 if (sessionOwner.snapshot.value.unverifiedWipeSealedAccount == null) {
@@ -280,7 +281,8 @@ object StartupSessionLoader {
                 }
             }
             is StartupAccountLoadResult.Restored -> {
-                onRestored(result.account)
+                // A sign-in may have ended the error meanwhile.
+                if (sessionOwner.snapshot.value.access == AccessState.STORAGE_ERROR) onRestored(result.account)
             }
             is StartupAccountLoadResult.RejectedForBuild -> {
                 // Saved session belongs to another environment: stay in STORAGE_ERROR instead of

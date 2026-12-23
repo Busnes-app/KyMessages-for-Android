@@ -906,6 +906,26 @@ class SessionOwnerAndJournalTest {
             assertEquals("sid-lock-1", restoredFromRetry?.sessionId)
             assertEquals(AccessState.ACTIVE, owner.snapshot.value.access)
 
+            // Every later unlock leaves the open session alone, also when its file can't be read then.
+            restoredFromRetry = null
+            val opened = owner.snapshot.value
+            StartupSessionLoader.retryRecovery(
+                sessionOwner = owner,
+                wipeJournal = journal,
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = {
+                    StoredSessionCheck.Present(saved.sessionId, AccountNamespaceKey.of(saved))
+                },
+                loadSessionResult = { SessionLoadResult.Unreadable(sessionFile, java.io.IOException("locked again")) },
+                restorableForBuild = { it },
+                isPausePersistPending = { false },
+                isSigningOutPersistPending = { false },
+                onRestored = { restoredFromRetry = it },
+            )
+            assertNull(restoredFromRetry)
+            assertEquals(opened, owner.snapshot.value)
+
             // 5. Only a genuinely Empty reload clears STORAGE_ERROR to NONE.
             store.clear()
             owner.publishStorageError("transient error")

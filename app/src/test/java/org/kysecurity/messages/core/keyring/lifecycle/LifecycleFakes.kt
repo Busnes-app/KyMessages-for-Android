@@ -280,6 +280,14 @@ internal open class FakeApp : HostedAppPort {
         return false
     }
 
+    /** Session ids whose pause is noted outside the session file; null when that isn't possible either. */
+    var pauseMarkers: MutableSet<String>? = null
+    override fun markPausePersistPending(sessionId: String) = pauseMarkers?.add(sessionId) ?: false
+    override fun clearPausePersistPending(sessionId: String): Boolean {
+        pauseMarkers?.remove(sessionId)
+        return true
+    }
+
     override fun persistSession(session: HostedSession) {
         persistError?.let { throw it }
         persisted = session

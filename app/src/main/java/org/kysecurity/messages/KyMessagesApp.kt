@@ -1230,10 +1230,7 @@ class KyMessagesApp : Application() {
             // Leaving ordinary mode without deleting ordinary stores: remember the origin as
             // keyring, close the ordinary engine cleanly, and adopt the hosted session in its own
             // isolated hosted namespace so ordinary stores stay sealed on disk until deleted.
-            ordinary.closeForKeyring(
-                markKeyring = { preferencesStore.keyringOrigins.remember(account.origin) },
-                wipe = {},
-            )
+            ordinary.closeForKeyring { preferencesStore.keyringOrigins.remember(account.origin) }
             if (!canCommit()) return
             val hostedAccount = account.copy(
                 hostedKeyring = true,

@@ -1107,7 +1107,7 @@ class KeyringLifecycle(
                 session = resumed
                 lastSession = resumed
                 ringSnapshot = resumed to epoch
-                app.persistSession(resumed)
+                persistResumed(resumed)
                 unlock(resumed)
             }
             ConfirmSameUserResult.RevokedOnMe -> {
@@ -1519,6 +1519,13 @@ class KeyringLifecycle(
         }
     }
 
+    /** The end of a pause. Its marker goes only once the open session is saved, or the next start would pause again. */
+    private fun persistResumed(resumed: HostedSession) {
+        if (app.persistSessionChecked(resumed) && resumed.sessionId.isNotBlank()) {
+            app.clearPausePersistPending(resumed.sessionId) // one that stays only asks the server first
+        }
+    }
+
     private fun profileFetched(e: Event.Profile) {
         val s = session ?: return
         if (e.epoch != epoch || s.identity != e.identity || applied >= Severity.SIGNING_OUT) return
@@ -1566,7 +1573,7 @@ class KeyringLifecycle(
             session = resumed
             lastSession = resumed
             ringSnapshot = resumed to epoch
-            app.persistSession(resumed)
+            persistResumed(resumed)
             unlock(resumed)
             return
         }
