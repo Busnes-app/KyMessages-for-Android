@@ -1764,6 +1764,10 @@ class KyMessagesApp : Application() {
         }.engine
     }
 
+    /** Whether the user's own sign-out, which erases a hosted account's stores, would delete keys no backup has. */
+    fun signOutLosesKeys(account: StoredAccount): Boolean = account.hostedKeyring &&
+        AndroidCryptoStorage.hasKeysOnlyHere(filesDir, account.origin, account.userId, account.storageNamespace)
+
     private fun buildEngine(account: StoredAccount): ChatEngine {
         val locks = storeLocksFor(account.origin, account.userId, account.storageNamespace)
         val keyServer = HttpKeyServerClient(authApi, account.origin, account.sessionToken, account.pin)

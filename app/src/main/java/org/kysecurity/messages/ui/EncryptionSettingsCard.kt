@@ -100,7 +100,11 @@ fun EncryptionSettingsCard(
         error = null
         scope.launch {
             try {
-                status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                status = withContext(Dispatchers.IO) {
+                    crypto.identityStatus().also {
+                        if (crypto.backupFull.value) runCatching { crypto.flushBackup(retryRefused = true) }
+                    }
+                }
             } catch (e: Exception) {
                 error = e.message ?: "Could not load encryption status."
             } finally {

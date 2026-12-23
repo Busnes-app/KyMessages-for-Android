@@ -31,6 +31,7 @@ class AndroidCryptoStorage(
     private val stateFile = File(dir, "$filePrefix.state.sealed")
     private val keyFile = File(dir, "$filePrefix.picklekey.sealed")
     private val seenFile = File(dir, "$filePrefix.seen.log")
+    private val onlyHereFile = File(dir, "$filePrefix$ONLY_HERE_SUFFIX")
     private val cipher = KeystoreCipher(keyAlias(origin, userId, storageNamespace))
     private val aadScope = if (storageNamespace.isBlank()) accountHash else "$storageNamespace/$accountHash"
     private val stateAad = "org.kysecurity.messages/e2ee-state/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
@@ -76,12 +77,15 @@ class AndroidCryptoStorage(
 
     @Synchronized
     override fun save(snapshot: CryptoSnapshot) {
+        // Set before and cleared after the state, so an interrupted save asks once too often, never too rarely.
+        if (snapshot.hasKeysOnlyHere && !onlyHereFile.exists()) onlyHereFile.createNewFile()
         val plaintext = snapshot.toJsonString().toByteArray(StandardCharsets.UTF_8)
         try {
             writeAtomic(stateFile, cipher.seal(plaintext, stateAad))
         } finally {
             plaintext.fill(0)
         }
+        if (!snapshot.hasKeysOnlyHere) onlyHereFile.delete()
     }
 
     @Synchronized
@@ -96,6 +100,7 @@ class AndroidCryptoStorage(
     override fun clear() {
         AtomicFile(stateFile).delete()
         AtomicFile(keyFile).delete()
+        onlyHereFile.delete()
         seenJournal.clear()
     }
 
@@ -121,6 +126,17 @@ class AndroidCryptoStorage(
     }
 
     companion object {
+        /** An empty file: some room keys are stored nowhere else. Readable while the keys are locked. */
+        private const val ONLY_HERE_SUFFIX = ".only-here"
+
+        /** Whether erasing this account's stores would delete room keys that no backup has. */
+        fun hasKeysOnlyHere(
+            filesDir: File,
+            origin: String,
+            userId: String,
+            storageNamespace: String = "",
+        ): Boolean = File(File(filesDir, "e2ee"), filePrefix(origin, userId, storageNamespace) + ONLY_HERE_SUFFIX).exists()
+
         fun accountHash(origin: String, userId: String): String = MessageDigest.getInstance("SHA-256")
             .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
@@ -172,6 +188,7 @@ class AndroidCryptoStorage(
                 "$prefix.picklekey.sealed.new",
                 "$prefix.picklekey.sealed.bak",
                 "$prefix.seen.log",
+                "$prefix$ONLY_HERE_SUFFIX",
             ).map { File(dir, it) }
             var ok = true
             for (f in targets) {

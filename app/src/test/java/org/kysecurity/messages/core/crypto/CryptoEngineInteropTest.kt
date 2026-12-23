@@ -51,6 +51,12 @@ class CryptoEngineInteropTest {
         var failDeleteDeviceCount = 0
         var forceReserveEpoch: Long? = null
         var failClaims = false
+        var failBackupPuts = false
+
+        /** How many room keys a backup takes; the rest is refused. */
+        var backupCap = Int.MAX_VALUE
+        var backupPuts = 0
+        fun backedUp(userId: String): Int = backups[userId]?.size ?: 0
         var failSends = false
         val claimedDevices = ArrayList<String>()
 
@@ -348,6 +354,8 @@ class CryptoEngineInteropTest {
                 sessions: List<BackupEntryPayload>,
                 signature: String,
             ): BackupPutResponse {
+                backupPuts++
+                if (failBackupPuts) throw java.io.IOException("offline")
                 val m = masters[userId] ?: throw KeyServerConflictException("No master")
                 if (m.version != version || m.backupGeneration != generation) throw KeyServerConflictException("Backup conflict")
                 val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
@@ -363,10 +371,12 @@ class CryptoEngineInteropTest {
                     ),
                 )
                 val map = backups.getOrPut(userId) { LinkedHashMap() }
-                for (s in sessions) {
-                    map["${s.roomId}\n${s.senderKey}\n${s.sessionId}"] = s
+                val refused = ArrayList<Int>()
+                for ((i, s) in sessions.withIndex()) {
+                    val key = "${s.roomId}\n${s.senderKey}\n${s.sessionId}"
+                    if (key !in map && map.size >= backupCap) refused += i else map[key] = s
                 }
-                return BackupPutResponse(sessions.size, 0, false, emptyList())
+                return BackupPutResponse(sessions.size - refused.size, 0, refused.isNotEmpty(), refused)
             }
 
             override fun deleteBackup(version: Long): Long {

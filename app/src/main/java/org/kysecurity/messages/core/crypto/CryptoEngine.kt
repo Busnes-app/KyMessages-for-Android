@@ -1,5 +1,8 @@
 package org.kysecurity.messages.core.crypto
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import org.kysecurity.messages.core.AuthApiException
@@ -177,6 +180,13 @@ class CryptoEngine private constructor(
     private val lock = ReentrantLock()
     private val closed = AtomicBoolean(false)
     private var cachedSnapshot: CryptoSnapshot? = initialSnapshot
+    private val _backupFull = MutableStateFlow(initialSnapshot.backupRefused.isNotEmpty())
+
+    /** True while the full key backup holds back room keys that only this device has. */
+    val backupFull: StateFlow<Boolean> = _backupFull.asStateFlow()
+
+    /** Refused keys are offered again once per engine, and when [flushBackup] is asked to. */
+    private var refusedOffered = false
 
     private inline fun <T> withStorageLock(block: () -> T): T {
         beforeAcquireStorageLock?.invoke()
@@ -216,6 +226,7 @@ class CryptoEngine private constructor(
             cachedSnapshot = null
             storage.save(snap)
             cachedSnapshot = snap
+            _backupFull.value = snap.backupRefused.isNotEmpty()
         }
     }
 
@@ -224,6 +235,7 @@ class CryptoEngine private constructor(
             if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
             cachedSnapshot = null
             storage.clear()
+            _backupFull.value = false
         }
     }
 
@@ -1002,6 +1014,7 @@ class CryptoEngine private constructor(
     }
 
     private fun requeueVerifiedHistoryForBackup(snap: CryptoSnapshot) {
+        snap.backupRefused.clear()
         for ((k, rec) in snap.inboundSessions) {
             if (rec.verified) {
                 snap.backupQueue += k
@@ -1512,10 +1525,18 @@ class CryptoEngine private constructor(
         throw KeyServerConflictException("Could not update signed device list after retries.")
     }
 
-    fun flushBackup(): Int = lock.withLock {
+    /**
+     * Uploads the queued room keys. Keys that a full backup refuses wait in
+     * [CryptoSnapshot.backupRefused] and are offered again on the first call of this engine, or
+     * with [retryRefused], until a whole batch of them is refused once more.
+     */
+    fun flushBackup(retryRefused: Boolean = false): Int = lock.withLock {
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: return 0
-        if (snap.backupQueue.isEmpty()) return 0
+        val offerRefused = retryRefused || !refusedOffered
+        refusedOffered = true
+        val refusedBefore = if (offerRefused) snap.backupRefused.filter { it !in snap.backupQueue } else emptyList()
+        if (snap.backupQueue.isEmpty() && refusedBefore.isEmpty()) return 0
 
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
         val masterPriv = E2eeId.masterFromSeed(masterSeed)
@@ -1523,8 +1544,9 @@ class CryptoEngine private constructor(
         var generation = local.backupGeneration
         var uploaded = 0
 
-        val queued = snap.backupQueue.toList()
-        for (chunk in queued.chunked(BACKUP_BATCH)) {
+        val queued = snap.backupQueue.toList().chunked(BACKUP_BATCH)
+        val batches = queued + refusedBefore.chunked(BACKUP_BATCH)
+        for ((batch, chunk) in batches.withIndex()) {
             val entries = ArrayList<BackupEntryPayload>()
             val backupEntries = ArrayList<E2eeId.BackupEntry>()
             val sealedBlobs = ArrayList<ByteArray>()
@@ -1540,6 +1562,7 @@ class CryptoEngine private constructor(
                 }
                 if (rec == null) {
                     snap.backupQueue.remove(k)
+                    snap.backupRefused.remove(k)
                     continue
                 }
                 val session = VodozemacInboundGroupSession.fromPickle(rec.pickle, pickleKey)
@@ -1587,11 +1610,12 @@ class CryptoEngine private constructor(
             }
             val refusedSet = res.refused.toSet()
             for ((idx, key) in keysInChunk.withIndex()) {
-                if (idx !in refusedSet) {
-                    snap.backupQueue.remove(key)
-                }
+                snap.backupQueue.remove(key)
+                if (idx in refusedSet) snap.backupRefused += key else snap.backupRefused.remove(key)
             }
             uploaded += res.stored
+            // Still full: the other refused keys would only be refused again.
+            if (batch >= queued.size && refusedSet.size >= keysInChunk.size) break
         }
         saveSnapshotLocked(snap)
         uploaded
