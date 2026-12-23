@@ -705,6 +705,26 @@ class CryptoEngineInteropTest {
     }
 
     @Test
+    fun anIdentityChangeFoundByARefusedMessageIsThereToAccept() {
+        val server = FakeKeyServer()
+        val aliceStorage = InMemoryCryptoStorage()
+        val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
+        alice.setupIdentity()
+        CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage()).setupIdentity()
+        fun send() = alice.encryptRoomMessage("rm_dm", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_dm", "text", "hi"))
+        send()
+        // Alice has no other device that would have to be reached.
+        val bobV2 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val changed = bobV2.setupIdentity(reset = true).fingerprintHex
+        assertRefusedForAChangedIdentity { send() }
+        assertEquals(changed, aliceStorage.load().trustState.pendingChanges.getValue("usr_bob").candidateFingerprint)
+        val change = alice.identityStatus().pendingChanges.single()
+        alice.acceptIdentityChange("usr_bob", change.pinnedFingerprint, change.candidateFingerprint)
+        send()
+        assertEquals(1, bobV2.receiveToDevice().size)
+    }
+
+    @Test
     fun aFailedClaimOrDeliveryFailsTheSendAndSkipsNobodyWhenItIsRepeated() {
         val faults = listOf<(FakeKeyServer, Boolean) -> Unit>(
             { s, on -> s.failClaims = on },
