@@ -2213,8 +2213,10 @@ class CryptoEngine private constructor(
         val messages = ArrayList<OutboundToDeviceMessage>()
         val sent = ArrayList<TrustedTarget>()
         for (t in targets) {
-            // A device with no key left to claim is skipped, as on the web and in the bot, so it can't
-            // block the message for everyone else. It is not in the result: the next send tries it again.
+            // The server answered without a usable key for this device (none left, a bad signature, or
+            // one the crypto library refuses): it is skipped, as on the web and in the bot, so it can't
+            // block the message for everyone else. It is not in the result: every send tries it again.
+            // A failed claim request throws instead, and the send can be repeated.
             val found = latestOlmSession(snap, t.curve25519) ?: continue
             val (storeKey, olm) = found
             try {

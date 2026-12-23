@@ -50,6 +50,18 @@ class CryptoEngineInteropTest {
         var failSignDeviceCount = 0
         var failDeleteDeviceCount = 0
         var forceReserveEpoch: Long? = null
+        var failClaims = false
+        var failSends = false
+        val claimedDevices = ArrayList<String>()
+
+        /** Hands out [change]d keys for one device, as a faulty or hostile server would. */
+        fun changeClaimableKeys(userId: String, deviceId: String, change: (SignedKeyPayload) -> SignedKeyPayload) {
+            val sd = devices.getValue(userId).getValue(deviceId)
+            val changed = sd.otks.map(change)
+            sd.otks.clear()
+            sd.otks.addAll(changed)
+            sd.fallback = sd.fallback?.let(change)
+        }
 
         fun forgetDevice(userId: String, deviceId: String) {
             devices[userId]?.remove(deviceId)
@@ -133,8 +145,10 @@ class CryptoEngineInteropTest {
             }
 
             override fun claimKeys(devices: List<Pair<String, String>>): List<ClaimedOneTimeKey> {
+                if (failClaims) throw java.io.IOException("Simulated claim failure")
                 val out = ArrayList<ClaimedOneTimeKey>()
                 for ((uid, did) in devices) {
+                    claimedDevices += did
                     val sd = this@FakeKeyServer.devices[uid]?.get(did) ?: continue
                     val otk = sd.otks.removeFirstOrNull()
                     if (otk != null) {
@@ -148,6 +162,7 @@ class CryptoEngineInteropTest {
             }
 
             override fun sendToDevice(deviceId: String, messages: List<OutboundToDeviceMessage>) {
+                if (failSends) throw java.io.IOException("Simulated send failure")
                 val sender = devices[userId]?.get(deviceId) ?: error("Unknown sender device")
                 val m = masters[userId]
                 require(m?.deviceList?.deviceIds?.contains(deviceId) == true) {
@@ -565,31 +580,121 @@ class CryptoEngineInteropTest {
         assertEquals(setup.fingerprintHex, restored.fingerprintHex)
     }
 
-    @Test
-    fun aDeviceWithNoClaimableKeysIsSkippedAndGetsTheKeyOnTheNextSend() {
+    /** Alice writes to Bob and Carol. Bob's device is the one the server has no usable key for. */
+    private class KeylessRoom {
         val server = FakeKeyServer()
-        val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
-        val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val aliceStorage = InMemoryCryptoStorage()
+        val bobStorage = InMemoryCryptoStorage()
+        var alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
+        val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), bobStorage)
         val carol = CryptoEngine.open("usr_carol", server.clientFor("usr_carol"), InMemoryCryptoStorage())
-        listOf(alice, bob, carol).forEach { it.setupIdentity() }
-        val members = listOf("usr_alice", "usr_bob", "usr_carol")
-        fun send(text: String) = alice.encryptRoomMessage("rm_nokey", members, RoomMessageInner("rm_nokey", "text", text))
-        fun CryptoEngine.read(id: String, env: String) = decryptRoomMessage(SealedRoomMessage(id, "rm_nokey", "usr_alice", env))
 
+        init {
+            listOf(alice, bob, carol).forEach { it.setupIdentity() }
+        }
+
+        fun send(text: String): String = alice.encryptRoomMessage(
+            "rm_nokey",
+            listOf("usr_alice", "usr_bob", "usr_carol"),
+            RoomMessageInner("rm_nokey", "text", text),
+        )
+
+        fun restartAlice() {
+            alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
+        }
+
+        fun bobWasAsked(): Boolean = (bob.deviceId in server.claimedDevices).also { server.claimedDevices.clear() }
+
+        fun open(reader: CryptoEngine, env: String): DecryptedMessageResult {
+            reader.receiveToDevice()
+            return reader.decryptRoomMessage(SealedRoomMessage("m_${env.hashCode()}", "rm_nokey", "usr_alice", env))
+        }
+
+        fun assertReads(reader: CryptoEngine, text: String, env: String) =
+            assertEquals(text, (open(reader, env) as DecryptedMessageResult.Decrypted).inner.body)
+
+        fun assertWaits(reader: CryptoEngine, env: String) =
+            assertTrue(open(reader, env) is DecryptedMessageResult.WaitingForKey)
+    }
+
+    @Test
+    fun aSkippedDeviceIsTriedOnEverySendAlsoAfterARestartAndGetsTheKeyFromThereOn() = with(KeylessRoom()) {
         server.clearClaimableKeys("usr_bob", bob.deviceId)
-        val first = send("first")
-        assertTrue(carol.receiveToDevice().isNotEmpty())
-        assertEquals("first", (carol.read("m0", first) as DecryptedMessageResult.Decrypted).inner.body)
-        // Bob sees that a message is there and that its key is not.
-        bob.receiveToDevice()
-        assertTrue(bob.read("m0", first) is DecryptedMessageResult.WaitingForKey)
+        val sent = ArrayList<String>()
+        for (n in 0..3) {
+            if (n == 2) restartAlice()
+            sent += send("message $n")
+            assertTrue("send $n must ask for a key again", bobWasAsked())
+            assertReads(carol, "message $n", sent[n])
+            // Bob sees that a message is there and that its key is not.
+            assertWaits(bob, sent[n])
+        }
 
         bob.publishKeys()
-        val second = send("second")
-        assertTrue(bob.receiveToDevice().isNotEmpty())
-        assertEquals("second", (bob.read("m1", second) as DecryptedMessageResult.Decrypted).inner.body)
-        // The key travels from its current index on: the message before it stays closed.
-        assertTrue(bob.read("m0", first) is DecryptedMessageResult.Failed)
+        restartAlice()
+        val next = send("message 4")
+        assertReads(bob, "message 4", next)
+        assertReads(bob, "message 5", send("message 5"))
+        // The key travels from its current index on: the messages before it stay closed.
+        sent.forEach { assertTrue(open(bob, it) is DecryptedMessageResult.Failed) }
+        // Same session all along: skipping did not start a new one.
+        assertEquals(JSONObject(sent[0]).getString("session_id"), JSONObject(next).getString("session_id"))
+    }
+
+    @Test
+    fun aDeviceWhoseKeyIsBadlySignedOrUnusableIsSkippedToo() {
+        val changes = listOf<(KeylessRoom, SignedKeyPayload) -> SignedKeyPayload>(
+            { _, k -> k.copy(signature = E2eeId.encodeBase64(ByteArray(64))) },
+            { _, k -> k.copy(signature = "not a signature") },
+            { room, k ->
+                // Properly signed by the device, and still no key.
+                val acct = VodozemacAccount.fromPickle(room.bobStorage.load().accountPickle, room.bobStorage.pickleKey())
+                try {
+                    val bad = "not a key"
+                    val text = TrustEvaluator.oneTimeKeySignedString("usr_bob", room.bob.deviceId, k.keyId, bad)
+                    k.copy(key = bad, signature = acct.sign(text))
+                } finally {
+                    acct.close()
+                }
+            },
+        )
+        for (change in changes) {
+            with(KeylessRoom()) {
+                server.changeClaimableKeys("usr_bob", bob.deviceId) { change(this, it) }
+                val first = send("first")
+                assertReads(carol, "first", first)
+                assertWaits(bob, first)
+                server.clearClaimableKeys("usr_bob", bob.deviceId)
+                bob.publishKeys()
+                assertReads(bob, "second", send("second"))
+            }
+        }
+    }
+
+    @Test
+    fun aFailedClaimOrDeliveryFailsTheSendAndSkipsNobodyWhenItIsRepeated() {
+        val faults = listOf<(FakeKeyServer, Boolean) -> Unit>(
+            { s, on -> s.failClaims = on },
+            { s, on -> s.failSends = on },
+        )
+        for (setFault in faults) {
+            with(KeylessRoom()) {
+                setFault(server, true)
+                repeat(2) {
+                    try {
+                        send("lost")
+                        fail("the send must fail")
+                    } catch (_: java.io.IOException) {
+                        // Expected: nobody is skipped because of a network error.
+                    }
+                }
+                setFault(server, false)
+                restartAlice()
+                val env = send("repeated")
+                assertReads(bob, "repeated", env)
+                assertReads(carol, "repeated", env)
+            }
+        }
     }
 
     @Test
