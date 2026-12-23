@@ -40,7 +40,10 @@ class KeyringLifecycleTest {
     private val server = FakeServer()
     private val vault = FakeVault()
     private val app = FakeApp()
-    private var nowMs = 1_700_000_000_000L
+    private var nowMs = Fx.START_MS
+
+    /** Set to move the wall clock and the running clock apart, or to restart the phone. */
+    private var phone: PhoneTime? = null
     private val launched = mutableListOf<String>()
     private val scopes = mutableListOf<CoroutineScope>()
 
@@ -66,7 +69,7 @@ class KeyringLifecycleTest {
             callbackHosts = setOf("chat.example.test"),
             sessionPaths = setOf("/api/auth/me"),
             stagingEnabled = staging,
-            clockMs = { nowMs },
+            clock = { phone ?: Fx.at(nowMs) },
             jitterFactor = jitterFactor,
         ).also { advanceUntilIdle() }
     }
@@ -1175,6 +1178,7 @@ class KeyringLifecycleTest {
         server.profileError = Exception("offline")
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()).also { scopes += it }
         val lc = KeyringLifecycle(
+            clock = { Fx.at(Fx.START_MS) },
             server = server,
             vault = vault,
             app = app,
@@ -1244,6 +1248,128 @@ class KeyringLifecycleTest {
         advanceTimeBy(60_000L)
         advanceUntilIdle()
         assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    private fun assertWaiting(lc: KeyringLifecycle, why: String) {
+        assertEquals(why, KeyringLifecycle.UNCONFIRMED_ERROR_CODE, (lc.state.value as? KeyringUiState.Locked)?.errorCode)
+        assertNull("$why: nothing is published", app.published)
+        assertNotNull(vault.active)
+        assertTrue("drafts" in app.store)
+        assertTrue(app.wipedStores.isEmpty())
+    }
+
+    @Test
+    fun only24HoursOfThePhonesRunningClockCloseAccess() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        val start = Fx.at(Fx.START_MS)
+        val days = 5 * KeyringLifecycle.CONFIRM_LIMIT_MS
+        for (wall in listOf(start.wallMs + days, start.wallMs - days)) {
+            phone = start.copy(wallMs = wall, elapsedMs = start.elapsedMs + KeyringLifecycle.CONFIRM_LIMIT_MS - 1)
+            lc.checkAccess()
+            advanceUntilIdle()
+            assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        }
+
+        // Set back by a day, the wall clock says no time has passed.
+        phone = start.copy(elapsedMs = start.elapsedMs + KeyringLifecycle.CONFIRM_LIMIT_MS)
+        lc.onHostActivityResumed()
+        runCurrent()
+        assertWaiting(lc, "a day without the server")
+        scopes.forEach { it.cancel() } // the app's old process, with its recheck
+        val relaunch = lifecycle(restored = Fx.session("tok-0"))
+        relaunch.unlock()
+        runCurrent()
+        assertWaiting(relaunch, "a new start of the app")
+
+        // Back online it opens by itself.
+        server.profileError = null
+        advanceTimeBy(30_001L)
+        runCurrent()
+        assertEquals(KeyringUiState.Ready(2), relaunch.state.value)
+        assertEquals(phone, app.persisted!!.verified)
+    }
+
+    @Test
+    fun aRestartedPhoneOpensOnlyOnceTheServerConfirms() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val confirmed = Fx.at(Fx.START_MS)
+        // A minute later by either clock: only the count of starts tells.
+        phone = confirmed.copy(wallMs = confirmed.wallMs + 60_000, elapsedMs = confirmed.elapsedMs + 60_000, boot = confirmed.boot + 1)
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        runCurrent()
+        assertWaiting(lc, "restarted")
+        assertEquals(0, app.publishCount)
+        assertNull("no confirmation is made up", app.persisted)
+
+        server.profileError = null
+        lc.refreshProfile()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals("counted from this start of the phone on", phone, app.persisted!!.verified)
+        val asked = server.profileCalls
+        advanceTimeBy(3_600_000L)
+        assertEquals("no more checks once open", asked, server.profileCalls)
+    }
+
+    @Test
+    fun aSessionSavedByAnOlderVersionOpensAfterOneCheck() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileGate = CompletableDeferred()
+        val lc = lifecycle(restored = Fx.session("tok-0").copy(verified = null))
+        lc.unlock()
+        runCurrent()
+        assertWaiting(lc, "never confirmed")
+        assertEquals(1, server.profileCalls)
+        server.profileGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(1, server.profileCalls)
+        assertTrue("drafts" in app.store)
+    }
+
+    @Test
+    fun aRefusalReplacesTheWaitForAConfirmation() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0").copy(verified = null))
+        lc.unlock()
+        runCurrent()
+        assertWaiting(lc, "never confirmed")
+        server.profileError = refusal(401, """{"code":"session_expired","error":"Session expired"}""")
+        advanceTimeBy(30_001L)
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_REAUTH_REASON, (lc.state.value as KeyringUiState.Locked).reason)
+        assertTrue(app.wipedStores.isEmpty())
+    }
+
+    @Test
+    fun useRenewsTheConfirmationWithoutTouchingOpenScreens() = runTest {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        val opened = app.publishCount
+        nowMs += KeyringLifecycle.CONFIRM_EVERY_MS - 1
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals("confirmed a moment ago", 0, server.profileCalls)
+        nowMs += 1
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals(1, server.profileCalls)
+        assertEquals(Fx.at(nowMs), app.confirmations.single().verified)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(opened, app.publishCount)
     }
 
     @Test

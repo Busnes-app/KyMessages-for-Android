@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.AuthApi
@@ -81,6 +82,7 @@ import org.kysecurity.messages.keyring.FencedCryptoStorage
 import org.kysecurity.messages.keyring.GatedEngineCache
 import org.kysecurity.messages.keyring.KeyringClassifier
 import org.kysecurity.messages.keyring.ServerMode
+import org.kysecurity.messages.keyring.phoneTime
 import org.kysecurity.messages.keyring.restorableFor
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
@@ -1064,6 +1066,7 @@ class KyMessagesApp : Application() {
                 }
             },
             stagingEnabled = BuildConfig.IS_STAGING,
+            clock = { phoneTime(this) },
             autoStart = false,
         )
         signInController = SignInController(
@@ -1208,6 +1211,13 @@ class KyMessagesApp : Application() {
         // `Event.Init` (e.g., resuming a restored SIGNING_OUT session) never hits uninitialized fields.
         keyring.start()
         if (restored?.hostedKeyring == true) keyring.refreshProfile()
+        val lifecycle = keyring
+        appScope.launch {
+            while (true) {
+                delay(KeyringLifecycle.CONFIRM_EVERY_MS)
+                lifecycle.checkAccess()
+            }
+        }
     }
 
     /** The sign-in controller's view of the lifecycle; hosted sessions are owned there. */
@@ -1253,6 +1263,10 @@ class KyMessagesApp : Application() {
                 signInController.publishHostedAccount(stored, hostedReady = keyring.state.value is KeyringUiState.Ready)
             }
         }
+
+        // Not published: open screens must not reload for it.
+        override fun persistConfirmation(session: HostedSession) =
+            synchronized(sessionOwner.persistenceLock) { sessionStore.save(session.toStoredAccount()) }
 
         override fun persistSessionChecked(session: HostedSession): Boolean =
             synchronized(sessionOwner.persistenceLock) {

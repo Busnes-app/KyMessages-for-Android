@@ -195,6 +195,8 @@
     <string name="session_paused_sign_in_again">Sign in again</string>
     <string name="session_org_inactive_title">Organization suspended</string>
     <string name="session_org_inactive_body">Your organization\'s access is suspended. Your messages stay on this device, and access returns by itself once the organization is active again.</string>
+    <string name="session_unconfirmed_title">Waiting for the server</string>
+    <string name="session_unconfirmed_body">The server has to confirm this device after a restart, and at least once every 24 hours. Your messages stay on this device and open as soon as it does.</string>
     <string name="session_signing_out_title">Signing out</string>
     <string name="session_signing_out_body">Could not finish signing out yet. Your account remains locked while retrying.</string>
     <string name="session_signing_out_retry">Retry sign-out</string>

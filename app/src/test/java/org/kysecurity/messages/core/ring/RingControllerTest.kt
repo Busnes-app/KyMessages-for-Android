@@ -644,6 +644,7 @@ class RingControllerTest {
 
         lateinit var controller: RingController
         val lifecycle = KeyringLifecycle(
+            clock = { Fx.at(Fx.START_MS) },
             server = server,
             vault = vault,
             app = appPort,
@@ -697,6 +698,7 @@ class RingControllerTest {
         var hookCalled = false
 
         val lifecycle = KeyringLifecycle(
+            clock = { Fx.at(Fx.START_MS) },
             server = server,
             vault = vault,
             app = appPort,
@@ -854,6 +856,7 @@ class RingControllerTest {
 
         // Hosted lifecycle has NEVER held a hosted session (restored = null).
         val lifecycle = KeyringLifecycle(
+            clock = { Fx.at(Fx.START_MS) },
             server = FakeServer(),
             vault = FakeVault(),
             app = FakeApp(),

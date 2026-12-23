@@ -32,6 +32,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.lifecycle.FakeApp
 import org.kysecurity.messages.core.keyring.lifecycle.FakeServer
 import org.kysecurity.messages.core.keyring.lifecycle.FakeVault
+import org.kysecurity.messages.core.keyring.lifecycle.Fx
 import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringProfile
@@ -421,6 +422,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-1",
@@ -431,6 +433,7 @@ class SessionLifecycleEndToEndTest {
             )
             app.persisted = restored
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -586,6 +589,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-pending",
@@ -603,6 +607,7 @@ class SessionLifecycleEndToEndTest {
             )
             app.persisted = restored
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -1092,6 +1097,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-so",
@@ -1134,6 +1140,7 @@ class SessionLifecycleEndToEndTest {
             }
 
             val lc1 = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = customApp,
@@ -1165,6 +1172,7 @@ class SessionLifecycleEndToEndTest {
 
             // Simulated restart from persisted SIGNING_OUT session -> stays locked, never unlocks!
             val lc2 = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = customApp,

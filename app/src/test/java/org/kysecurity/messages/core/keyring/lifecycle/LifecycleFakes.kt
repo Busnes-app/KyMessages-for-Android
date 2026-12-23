@@ -35,7 +35,13 @@ internal object Fx {
         deviceName = "Android",
         account = account,
         keyringState = "ready",
+        verified = at(START_MS),
     )
+
+    const val START_MS = 1_700_000_000_000L
+
+    /** The phone's clocks at [wallMs] when nobody has set or restarted it. */
+    fun at(wallMs: Long) = PhoneTime(wallMs, wallMs - START_MS + 3_600_000L, boot = 7)
 }
 
 internal open class FakeServer : KeyringServer {
@@ -278,6 +284,13 @@ internal open class FakeApp : HostedAppPort {
     override fun enqueueServerLogout(origin: String, pin: String?, token: String): Boolean {
         enqueuedLogouts += token
         return false
+    }
+
+    val confirmations = mutableListOf<HostedSession>()
+
+    override fun persistConfirmation(session: HostedSession) {
+        confirmations += session
+        persistSession(session)
     }
 
     override fun persistSession(session: HostedSession) {

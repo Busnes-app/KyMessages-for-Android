@@ -307,6 +307,7 @@ class SealFailureMatrixAndLockOrderTest {
     )
 
     private fun hostedSession(sid: String = "sid-host-1") = HostedSession(
+        verified = Fx.at(Fx.START_MS),
         origin = Fx.ORIGIN,
         pin = null,
         token = "tok-host-1",
@@ -742,6 +743,7 @@ class SealFailureMatrixAndLockOrderTest {
                 }
 
                 val lc = KeyringLifecycle(
+                    clock = { Fx.at(Fx.START_MS) },
                     server = server,
                     vault = vault,
                     app = port,
@@ -1320,6 +1322,7 @@ class SealFailureMatrixAndLockOrderTest {
             }
 
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = port,
@@ -1389,6 +1392,7 @@ class SealFailureMatrixAndLockOrderTest {
             }
 
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = port,
@@ -1440,6 +1444,7 @@ class SealFailureMatrixAndLockOrderTest {
             val vault = FakeVault()
             val hostedApp = FakeApp()
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = hostedApp,
@@ -1913,6 +1918,7 @@ class SealFailureMatrixAndLockOrderTest {
             }
             val restored = Fx.session("tok-qfull-1").copy(sessionId = "sid-qfull-actor")
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -1977,6 +1983,7 @@ class SealFailureMatrixAndLockOrderTest {
             val app = FakeApp()
             val restored = Fx.session("tok-unverified-1").copy(sessionId = "sid-unverified-second")
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2100,6 +2107,7 @@ class SealFailureMatrixAndLockOrderTest {
                 ensureNamespaceClean = { cleanupReady.get() }
             }
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2187,6 +2195,7 @@ class SealFailureMatrixAndLockOrderTest {
                 sessionState = SavedSessionState.PAUSED,
             )
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2255,6 +2264,7 @@ class SealFailureMatrixAndLockOrderTest {
             val app = FakeApp()
             val restored = Fx.session("tok-refusal-wins").copy(sessionId = "sid-refusal-wins")
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2325,6 +2335,7 @@ class SealFailureMatrixAndLockOrderTest {
                 val app = FakeApp()
                 val restored = Fx.session("tok-mirror-active").copy(sessionId = "sid-mirror-active")
                 val lc = KeyringLifecycle(
+                    clock = { Fx.at(Fx.START_MS) },
                     server = server,
                     vault = vault,
                     app = app,
@@ -2385,6 +2396,7 @@ class SealFailureMatrixAndLockOrderTest {
                     sessionState = SavedSessionState.PAUSED,
                 )
                 val lc = KeyringLifecycle(
+                    clock = { Fx.at(Fx.START_MS) },
                     server = server,
                     vault = vault,
                     app = app,
@@ -2471,6 +2483,7 @@ class SealFailureMatrixAndLockOrderTest {
                 storageNamespace = "hosted",
                 keyringSubject = Fx.scope.userId,
                 keyringOrgId = Fx.scope.orgId,
+                keyringVerified = Fx.at(Fx.START_MS),
             )
             assertTrue(env.sessionStore.saveChecked(hostedAcct))
             val vaultPending = AtomicBoolean(false)
@@ -2493,6 +2506,7 @@ class SealFailureMatrixAndLockOrderTest {
             }
             val restored = hostedAcct.toHostedSession()
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = FakeServer(),
                 vault = vault,
                 app = app,
@@ -2604,6 +2618,7 @@ class SealFailureMatrixAndLockOrderTest {
                 }
             }
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2693,6 +2708,7 @@ class SealFailureMatrixAndLockOrderTest {
                 reauthRequired = true,
             )
             lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = FakeServer(),
                 vault = vault,
                 app = app,
@@ -2856,6 +2872,7 @@ class SealFailureMatrixAndLockOrderTest {
             val server = FakeServer()
             val vault = FakeVault().apply { seed() }
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,

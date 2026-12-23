@@ -12,6 +12,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.KeyringUiState
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.keyring.SessionShellGate
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
@@ -94,6 +95,21 @@ class OrgInactiveScreenTest {
                 instrumentation.waitForIdleSync()
                 assertEquals(1, retries.get())
             }
+        }
+    }
+
+    @Test
+    fun anUnconfirmedSessionOffersOnlyToTryAgain() {
+        val retries = AtomicInteger()
+        show(hosted = true, reason = KeyringLifecycle.UNCONFIRMED_ERROR_CODE, retries) {
+            await(app.getString(R.string.session_unconfirmed_title))
+            assertNotNull(find(app.getString(R.string.session_unconfirmed_body)))
+            for (text in signInTexts) assertNull(text, find(text))
+            var button: AccessibilityNodeInfo? = await(app.getString(R.string.keyring_try_again))
+            while (button != null && !button.isClickable) button = button.parent
+            button!!.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            instrumentation.waitForIdleSync()
+            assertEquals(1, retries.get())
         }
     }
 

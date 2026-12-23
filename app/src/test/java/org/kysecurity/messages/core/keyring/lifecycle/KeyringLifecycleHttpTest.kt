@@ -236,7 +236,7 @@ class KeyringLifecycleHttpTest {
         workDispatcher = Dispatchers.IO,
         callbackHosts = setOf("127.0.0.1"),
         allowLoopbackHttp = true,
-        clockMs = { nowMs },
+        clock = { Fx.at(nowMs) },
     )
 
     private fun request(advert: KeyringAdvert?, isRetry: Boolean = false) = SignInRequest(
