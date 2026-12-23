@@ -30,6 +30,15 @@
    "qr": "ky-kt/safety-number/v1:kydrive:666a00febdda7ac864645eeaaa38e0a51382c6407a4e156506db8c521254152c"
   },
   {
+   "note": "app separation: same pair, kypost",
+   "app": "kypost",
+   "a": "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90",
+   "b": "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58ce9",
+   "digest": "fdf96deb82d465fd2a43317aaba674b544609dade5b256086093a59a5f914a95",
+   "digits": "45670 63759 83650 42791 09703 37355 53671 65652 41378 29687 39478 43221",
+   "qr": "ky-kt/safety-number/v1:kypost:fdf96deb82d465fd2a43317aaba674b544609dade5b256086093a59a5f914a95"
+  },
+  {
    "note": "leading zeros kept in digits",
    "app": "kymessages",
    "a": "3ee91d35918b1c87da8dc3e7895fa76a865c2acfdb1f406a706f0bc1bd5a0a69",
