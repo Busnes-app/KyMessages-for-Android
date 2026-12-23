@@ -1496,6 +1496,44 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun readingTheConfirmationNeverAsksTheServer() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        sleepADay()
+        val before = server.profileCalls
+        // Each failed request is over before the next read, so nothing else holds them back.
+        repeat(100) {
+            assertFalse(lc.isConfirmed())
+            runCurrent()
+        }
+        assertWaiting(lc, "read 100 times")
+        assertEquals("asked once, when it closed", before + 1, server.profileCalls)
+
+        for ((i, wait) in AuthResponseClassifier.ORG_RECHECK_BACKOFF_MS.withIndex()) {
+            advanceTimeBy(wait - 1)
+            repeat(100) {
+                assertFalse(lc.isConfirmed())
+                runCurrent()
+            }
+            assertEquals("not before its wait is over", before + 1 + i, server.profileCalls)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(before + 2 + i, server.profileCalls)
+        }
+
+        // Back online the recheck opens it, without any read.
+        server.profileError = null
+        advanceTimeBy(AuthResponseClassifier.ORG_RECHECK_BACKOFF_MS.last())
+        runCurrent()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertTrue(lc.isConfirmed())
+    }
+
+    @Test
     fun anUnlockUnderWayEndsWhenTheTimeIsOver() = runSuspended {
         for (noticed in listOf(true, false)) {
             vault.seed()

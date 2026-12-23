@@ -137,10 +137,12 @@ class KeyringLifecycle(
     /**
      * Whether the server's last confirmation still counts, read from the phone's clock now. For
      * every check that opens something, from any thread: no timer runs while the phone sleeps.
+     * A read only closes what is still open. It never asks the server: reads have no limit, and
+     * the recheck, [checkAccess] and a resume already ask.
      */
     fun isConfirmed(): Boolean {
         if (ringSnapshot.first?.verified.within(CONFIRM_LIMIT_MS)) return true
-        checkAccess()
+        post(Event.CloseOverdue)
         return false
     }
 
@@ -384,6 +386,7 @@ class KeyringLifecycle(
             is Event.ConfirmSameUserChecked -> confirmSameUserChecked(event)
             Event.Refresh -> refresh()
             Event.CheckAccess -> checkAccessNow()
+            Event.CloseOverdue -> closeOverdue()
             Event.Recheck ->
                 if (!waitsForServer()) {
                     recheckJob?.cancel()
@@ -1427,14 +1430,17 @@ class KeyringLifecycle(
     private fun checkAccessNow() {
         val s = session ?: return
         if (applied != Severity.NONE) return
+        if (!closeOverdue() && !s.verified.within(CONFIRM_EVERY_MS)) refresh()
+    }
+
+    /** Closes a session that is still open or unlocking after the limit. False if there was none. */
+    private fun closeOverdue(): Boolean {
+        val s = session ?: return false
         val unlocking = _state.value == KeyringUiState.Unlocking && unlockEpoch == epoch
-        when {
-            (published || unlocking) && !s.verified.within(CONFIRM_LIMIT_MS) -> {
-                bump(settle = null, dropSignIn = false)
-                closeUnconfirmed(s)
-            }
-            !s.verified.within(CONFIRM_EVERY_MS) -> refresh()
-        }
+        if (applied != Severity.NONE || !(published || unlocking) || s.verified.within(CONFIRM_LIMIT_MS)) return false
+        bump(settle = null, dropSignIn = false)
+        closeUnconfirmed(s)
+        return true
     }
 
     private fun closeUnconfirmed(s: HostedSession) {
@@ -2146,6 +2152,7 @@ class KeyringLifecycle(
         data object Refresh : Event()
         data object Recheck : Event()
         data object CheckAccess : Event()
+        data object CloseOverdue : Event()
         class Profile(
             val epoch: Long,
             val identity: SessionIdentity,
