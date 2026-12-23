@@ -423,7 +423,7 @@ class CryptoEngine private constructor(
             )
         }
         return IdentityStatusSnapshot(
-            state = if (trustsItself(snap)) IdentityState.VERIFIED else IdentityState.UNVERIFIED,
+            state = if (trustsItself(snap, local)) IdentityState.VERIFIED else IdentityState.UNVERIFIED,
             deviceId = deviceId,
             fingerprintHex = remoteFp,
             formattedFingerprint = formatFingerprint(remoteFp),
@@ -434,17 +434,37 @@ class CryptoEngine private constructor(
     }
 
     /** The check every send makes for this device: a valid, newest device list that names it, and its own signed keys. */
-    private fun trustsItself(snap: CryptoSnapshot): Boolean {
-        val batches = queryInBatches(listOf(userId))
+    private fun trustsItself(snap: CryptoSnapshot, local: LocalMasterIdentity): Boolean {
+        val batches = queryWithOwnKeysSigned(snap, local, listOf(userId))
         return isTrustedSelf(TrustEvaluator.evaluate(batches.first().tenantId, listOf(userId), batches, snap.trustState))
     }
 
-    private fun isTrustedSelf(evaluation: TrustEvaluation): Boolean = evaluation.trustedTargets.any {
+    /** All three keys must be this device's own; a record without the X-Wing key is not enough. */
+    private fun isTrustedSelf(evaluation: TrustEvaluation): Boolean = signedAs(evaluation, xwingPublicBase64)
+
+    private fun signedAs(evaluation: TrustEvaluation, xwingKey: String?): Boolean = evaluation.trustedTargets.any {
         it.userId == userId &&
             it.deviceId == deviceId &&
             it.curve25519 == curve25519 &&
             it.ed25519 == ed25519 &&
-            (it.xwingKey == null || it.xwingKey == xwingPublicBase64)
+            it.xwingKey == xwingKey
+    }
+
+    /**
+     * [queryInBatches] for a check of this device. A device signed before it had an X-Wing key is first signed
+     * again with it, because [isTrustedSelf] refuses the old record.
+     */
+    private fun queryWithOwnKeysSigned(snap: CryptoSnapshot, local: LocalMasterIdentity, ids: List<String>): List<KeyQueryBatch> {
+        val batches = queryInBatches(ids)
+        val evaluation = TrustEvaluator.evaluate(batches.first().tenantId, ids, batches, snap.trustState)
+        if (!signedAs(evaluation, null)) return batches
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        try {
+            signSelf(local, E2eeId.masterFromSeed(masterSeed))
+        } finally {
+            masterSeed.fill(0)
+        }
+        return queryInBatches(ids)
     }
 
     /** The identity is signed for exactly [expected]; another number is never stored. */
@@ -1452,17 +1472,21 @@ class CryptoEngine private constructor(
         throw KeyServerConflictException("Could not sync contact pin set after retries.")
     }
 
-    private fun crossSignAndEnlistSelf(
-        snap: CryptoSnapshot,
-        local: LocalMasterIdentity,
-        masterPriv: HybridSig.PrivateKey,
-    ) {
+    private fun signSelf(local: LocalMasterIdentity, masterPriv: HybridSig.PrivateKey) {
         val xwBytes = E2eeId.decodeBase64(xwingPublicBase64)
         val devSig = masterPriv.sign(
             E2eeId.DOMAIN_DEVICE_V3,
             E2eeId.deviceMessageV3(local.tenantId, userId, deviceId, curve25519, ed25519, xwBytes),
         )
         server.signDevice(deviceId, local.version, E2eeId.encodeBase64(devSig), xwingPublicBase64)
+    }
+
+    private fun crossSignAndEnlistSelf(
+        snap: CryptoSnapshot,
+        local: LocalMasterIdentity,
+        masterPriv: HybridSig.PrivateKey,
+    ) {
+        signSelf(local, masterPriv)
 
         val markKey = "${local.tenantId}\n$userId\n${local.fingerprintHex}\n${local.version}"
         // Reserve & publish signed device list with retry on 409 conflict.
@@ -1651,7 +1675,7 @@ class CryptoEngine private constructor(
         val local = snap.localIdentity ?: throw NotVerifiedException()
 
         val allIds = (memberUserIds + userId).distinct()
-        val batches = queryInBatches(allIds)
+        val batches = queryWithOwnKeysSigned(snap, local, allIds)
         val tenantId = batches.first().tenantId
 
         // Stage first-sight contacts, reconcile with the authenticated synced pin set, and then
@@ -1987,7 +2011,7 @@ class CryptoEngine private constructor(
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val ids = if (targetUserId == userId) listOf(userId) else listOf(targetUserId, userId)
-        val batches = queryInBatches(ids)
+        val batches = queryWithOwnKeysSigned(snap, local, ids)
         val tenantId = batches.first().tenantId
 
         val stagedEval = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)

@@ -121,6 +121,8 @@
     <string name="e2ee_first_use_setup">Yes, set up Chat</string>
     <string name="e2ee_first_use_used_before">No, I\'ve used it before</string>
     <string name="e2ee_state_missing">The server no longer lists this account\'s encryption key. Nothing was changed on this device. Try again later, or ask your administrator.</string>
+    <string name="e2ee_state_checking">Checking this device…</string>
+    <string name="e2ee_state_unknown">Whether this device is still verified could not be checked just now. Nothing was changed.</string>
     <string name="e2ee_device_reregistered_banner">This device was re-registered for encryption because the server no longer recognized it. Earlier encrypted history for the previous device may not be readable.</string>
     <string name="e2ee_device_reregistered_dismiss">Dismiss</string>
     <string name="e2ee_setup_button">Set up encryption</string>

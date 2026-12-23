@@ -21,6 +21,12 @@ class StoredStateChecksTest {
         var query: (KeyQueryBatch) -> KeyQueryBatch = { it }
         var pinsAnswer: ((Long) -> Long)? = null
         var masterPuts = 0
+        var deviceSignings = 0
+
+        override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
+            real.signDevice(deviceId, version, signature, xwingKey)
+            deviceSignings++
+        }
 
         override fun fetchToDevice(deviceId: String, after: Long) =
             if (extraMail.isNotEmpty()) listOf(extraMail.removeFirst()) + real.fetchToDevice(deviceId, after) else real.fetchToDevice(deviceId, after)
@@ -228,6 +234,49 @@ class StoredStateChecksTest {
         aliceServer.query = { it }
         assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
         assertEquals(real, server.masterFor("usr_alice"))
+    }
+
+    /** What an app from before the X-Wing key left on the server: a valid signature over the two older keys only. */
+    private fun oldRecord(d: DeviceKeyRecord): DeviceKeyRecord {
+        val local = aliceStorage.load().localIdentity!!
+        val sig = E2eeId.masterFromSeed(E2eeId.decodeBase64(local.masterSeedBase64)).sign(
+            E2eeId.DOMAIN_DEVICE,
+            E2eeId.deviceMessage(local.tenantId, "usr_alice", d.deviceId, d.curve25519, d.ed25519),
+        )
+        return d.copy(masterSignature = E2eeId.encodeBase64(sig), xwingKey = "")
+    }
+
+    private fun serveOldRecordUntilSignedAgain() {
+        edit { it.trustState.pqKeys.clear() }
+        val signedBefore = aliceServer.deviceSignings
+        aliceServer.query = { b ->
+            if (aliceServer.deviceSignings > signedBefore) b
+            else b.copy(devices = b.devices.mapValues { (_, l) -> l.map { if (it.deviceId == alice.deviceId) oldRecord(it) else it } })
+        }
+    }
+
+    @Test
+    fun aDeviceSignedBeforeItHadAnXWingKeyIsSignedAgainAndThenVerified() {
+        setUpBoth()
+        serveOldRecordUntilSignedAgain()
+        val before = aliceServer.deviceSignings
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+        assertEquals(before + 1, aliceServer.deviceSignings)
+        alice.identityStatus()
+        assertEquals("once is enough", before + 1, aliceServer.deviceSignings)
+
+        serveOldRecordUntilSignedAgain()
+        alice.send("a send does the same by itself")
+        assertEquals(before + 2, aliceServer.deviceSignings)
+    }
+
+    @Test
+    fun aRecordThatKeepsLeavingOutTheXWingKeyIsNotVerifiedAndNothingIsSent() {
+        setUpBoth()
+        edit { it.trustState.pqKeys.clear() }
+        aliceServer.query = { b -> b.copy(devices = b.devices.mapValues { (_, l) -> l.map { if (it.deviceId == alice.deviceId) oldRecord(it) else it } }) }
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+        assertThrows(NotVerifiedException::class.java) { alice.send("refused") }
     }
 
     @Test
