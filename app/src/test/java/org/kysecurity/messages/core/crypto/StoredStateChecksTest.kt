@@ -145,7 +145,7 @@ class StoredStateChecksTest {
     }
 
     private val scope = KeyringSubkeyScope("https://id.example", "org", "sub_alice", "client", "1", 1)
-    private fun unlock(engine: CryptoEngine) = ChatKeyringCrypto.unlockOrProvision(engine, scope, ByteArray(32) { 7 })
+    private fun unlock(engine: CryptoEngine) = ChatKeyringCrypto.unlockOrProvision(engine, scope, ByteArray(32) { 7 }) { false }
 
     @Test
     fun aKnownIdentityMissingOnTheServerIsNeverReplacedByANewOne() {

@@ -9,6 +9,7 @@ import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
 import org.kysecurity.messages.core.crypto.IdentityMismatchException
 import org.kysecurity.messages.core.crypto.IdentityMissingException
+import org.kysecurity.messages.core.crypto.IdentityNotFoundException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
 import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
@@ -174,8 +175,14 @@ object ChatKeyringCrypto {
      * Derives Chat's `master` and `backup` wrap secrets from [subkey] and verifies, restores or
      * provisions the identity, zeroing both secrets. Spec D2: a verified local identity is still
      * checked against the server's keyring envelope, and a legacy one is never overwritten.
+     * [usedBefore] asks the person before a first identity is made; after a yes, nothing is.
      */
-    fun unlockOrProvision(crypto: CryptoEngine, scope: KeyringSubkeyScope, subkey: ByteArray): Int {
+    fun unlockOrProvision(
+        crypto: CryptoEngine,
+        scope: KeyringSubkeyScope,
+        subkey: ByteArray,
+        usedBefore: () -> Boolean,
+    ): Int {
         val secrets = KeyringProtocol.deriveChatWrapSecrets(
             subkey = subkey,
             orgId = scope.orgId,
@@ -190,6 +197,7 @@ object ChatKeyringCrypto {
                     0
                 }
                 IdentityState.NO_IDENTITY -> {
+                    if (usedBefore()) throw IdentityNotFoundException()
                     // Cross-signing needs this device registered with the key server first.
                     crypto.publishKeys()
                     crypto.setupIdentityWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup, reset = false)
@@ -215,7 +223,13 @@ object ChatKeyringCrypto {
     }
 
     /** Runs [ChatKeyringCrypto.unlockOrProvision] on an engine opened by [open], always closing it. */
-    fun verify(fence: WriteFence, open: () -> CryptoEngine, scope: KeyringSubkeyScope, subkey: ByteArray): VerifyOutcome {
+    fun verify(
+        fence: WriteFence,
+        open: () -> CryptoEngine,
+        scope: KeyringSubkeyScope,
+        subkey: ByteArray,
+        usedBefore: () -> Boolean,
+    ): VerifyOutcome {
         val crypto = try {
             open()
         } catch (e: Exception) {
@@ -223,7 +237,7 @@ object ChatKeyringCrypto {
         }
         fence.onClose { crypto.close() }
         return try {
-            VerifyOutcome.Verified(unlockOrProvision(crypto, scope, subkey))
+            VerifyOutcome.Verified(unlockOrProvision(crypto, scope, subkey, usedBefore))
         } catch (_: LegacyKeyIdentityException) {
             VerifyOutcome.LegacyKey
         } catch (_: KeyServerStepUpException) {

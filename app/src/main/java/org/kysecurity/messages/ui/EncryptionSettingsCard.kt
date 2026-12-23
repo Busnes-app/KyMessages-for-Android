@@ -51,6 +51,7 @@ import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.PendingQrVerification
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.IdentityNotFoundException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.IdentityStatusSnapshot
 import org.kysecurity.messages.core.crypto.QrVerificationJoin
@@ -326,22 +327,33 @@ fun EncryptionSettingsCard(
 
             when (snap?.state) {
                 IdentityState.NO_IDENTITY -> if (!isHostedKeyring) {
-                    Button(
-                        onClick = {
-                            busy = true
-                            error = null
-                            message = null
-                            scope.launch {
-                                try {
-                                    onSetupIdentity()
-                                    status = withContext(Dispatchers.IO) { crypto.identityStatus() }
-                                } catch (e: Exception) {
-                                    error = e.message ?: "Encryption setup failed."
-                                } finally {
-                                    busy = false
-                                }
+                    var askFirstUse by remember { mutableStateOf(false) }
+                    fun setUp() {
+                        busy = true
+                        error = null
+                        message = null
+                        scope.launch {
+                            try {
+                                onSetupIdentity()
+                                status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                            } catch (e: Exception) {
+                                error = e.message ?: "Encryption setup failed."
+                            } finally {
+                                busy = false
                             }
-                        },
+                        }
+                    }
+                    if (askFirstUse) {
+                        FirstUseDialog(
+                            onAnswer = { usedBefore ->
+                                askFirstUse = false
+                                if (usedBefore) error = IdentityNotFoundException().message else setUp()
+                            },
+                            onDismiss = { askFirstUse = false },
+                        )
+                    }
+                    Button(
+                        onClick = { askFirstUse = true },
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {

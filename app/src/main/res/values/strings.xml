@@ -116,6 +116,10 @@
     <string name="e2ee_state_demo">Verified device (offline demo)</string>
     <string name="demo_attachment_disabled">Attachments are disabled in demo mode.</string>
     <string name="e2ee_state_moved">Your encryption identity changed on another device</string>
+    <string name="e2ee_first_use_title">Have you used Chat before?</string>
+    <string name="e2ee_first_use_body">No Chat identity was found for this account. If you have used Chat before, nothing new is created now: a new identity can\'t open your earlier messages.</string>
+    <string name="e2ee_first_use_yes">Yes, I have</string>
+    <string name="e2ee_first_use_no">No, it\'s new to me</string>
     <string name="e2ee_state_missing">The server no longer lists this account\'s encryption key. Nothing was changed on this device. Try again later, or ask your administrator.</string>
     <string name="e2ee_device_reregistered_banner">This device was re-registered for encryption because the server no longer recognized it. Earlier encrypted history for the previous device may not be readable.</string>
     <string name="e2ee_device_reregistered_dismiss">Dismiss</string>

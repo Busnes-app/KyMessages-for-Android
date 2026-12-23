@@ -26,6 +26,10 @@ class IdentityMismatchException(message: String) : Exception(message)
 class IdentityMissingException :
     Exception("The server no longer lists this account's encryption key. Nothing was changed on this device. Try again later, or ask your administrator.")
 
+/** The server lists no identity, this device remembers none, and the person says that there was one. */
+class IdentityNotFoundException :
+    Exception("No Chat identity was found for this account, so nothing new was created. A new one could not open your earlier messages. Try again later, or ask your administrator.")
+
 /**
  * Spec #422 D2: thrown when a hosted keyring-mode server holds a pre-keyring legacy
  * recovery-key identity (or remote master/backup wrappers that do not open with the

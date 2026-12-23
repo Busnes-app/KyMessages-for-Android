@@ -9,6 +9,7 @@
 - An account that can't be used in the app, such as an administrator's, is told to use a browser.
 - "Verified device" is shown after the same check of this device's keys and device list that every message goes through.
 - When the server doesn't list an encryption key that this device knows, the app says so and changes nothing.
+- Before it creates an account's first encryption identity, the app asks whether you have used Chat before. If you have, it creates nothing.
 - A contact's device keys are stored once the contact's identity vouches for them, and a stored count or version number is always one this device signed or could open.
 - Sign-out and local storage recovery: a sign-out that could not be saved yet is retried and finished before the account opens again, chats are deleted only after everything that writes to them has ended, and a reset of saved contact keys stays visible after a restart.
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.

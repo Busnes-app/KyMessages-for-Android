@@ -76,6 +76,7 @@ import org.kysecurity.messages.core.session.WipeStage
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.AuthApiKeyringServer
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
+import org.kysecurity.messages.keyring.FirstUseQuestion
 import org.kysecurity.messages.keyring.DeviceLockAuthenticator
 import org.kysecurity.messages.keyring.FencedCryptoStorage
 import org.kysecurity.messages.keyring.GatedEngineCache
@@ -198,6 +199,9 @@ class KyMessagesApp : Application() {
     private val accountStoreLocks = ConcurrentHashMap<String, org.kysecurity.messages.core.session.AccountStoreLocks>()
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var inFlightIdentitySetup: Pair<CryptoEngine, Deferred<SetupIdentityResult>>? = null
+
+    /** Shown by MainActivity over whatever screen is open. */
+    val firstUseQuestion = FirstUseQuestion()
 
     // Process-scoped, in-memory-only holder for a newly generated recovery key so screen rotation
     // or activity recreation does not discard it before the user confirms saving it. Never written
@@ -1449,6 +1453,7 @@ class KyMessagesApp : Application() {
             },
             scope = scope,
             subkey = subkey,
+            usedBefore = { firstUseQuestion.ask(fence) },
         )
 
         override fun prepare(session: HostedSession) {
