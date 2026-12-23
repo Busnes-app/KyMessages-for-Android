@@ -144,6 +144,16 @@ class KeyringLifecycle(
         return false
     }
 
+    /**
+     * How long the server's last confirmation still counts, 0 if it doesn't. For what the system
+     * keeps showing without this app, such as a notification.
+     */
+    fun confirmedForMs(): Long {
+        val verified = ringSnapshot.first?.verified
+        if (verified == null || !verified.within(CONFIRM_LIMIT_MS)) return 0L
+        return (verified.elapsedMs + CONFIRM_LIMIT_MS - clock().elapsedMs).coerceAtLeast(0L)
+    }
+
     /** When to call [checkAccess] next, while the phone is awake. */
     fun nextCheckMs(): Long {
         val verified = ringSnapshot.first?.verified ?: return CONFIRM_EVERY_MS

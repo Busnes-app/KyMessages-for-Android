@@ -3,7 +3,7 @@
 ## Unreleased
 
 - When an organization is suspended, Chat keeps the account and its messages on the device, says why access is paused, and opens again by itself once the organization is active.
-- Signed in to Krotri, Chat asks the server to confirm the device after a restart of the phone and at least once every 24 hours. Until it does, messages stay hidden on the device; nothing is deleted, and Chat opens again by itself. The phone's date and time settings play no part.
+- Signed in to Krotri, Chat asks the server to confirm the device after a restart of the phone and at least once every 24 hours. Until it does, messages stay hidden on the device; nothing is deleted, and Chat opens again by itself. Call notifications that name a person are removed at the same time. The phone's date and time settings play no part.
 
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
 

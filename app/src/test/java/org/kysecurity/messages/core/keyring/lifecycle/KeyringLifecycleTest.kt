@@ -1482,9 +1482,13 @@ class KeyringLifecycleTest {
         assertEquals(KeyringLifecycle.CONFIRM_EVERY_MS, lc.nextCheckMs())
         nowMs += KeyringLifecycle.CONFIRM_LIMIT_MS - 5
         assertEquals("woken at the limit, not up to 15 minutes later", 5L, lc.nextCheckMs())
+        assertEquals("a notification ends at the limit too", 5L, lc.confirmedForMs())
         nowMs -= KeyringLifecycle.CONFIRM_LIMIT_MS - 5
 
+        assertEquals(KeyringLifecycle.CONFIRM_LIMIT_MS, lc.confirmedForMs())
+
         sleepADay()
+        assertEquals(0L, lc.confirmedForMs())
         assertEquals("nothing has run yet", KeyringUiState.Ready(2), lc.state.value)
         assertFalse(lc.isConfirmed())
         runCurrent()

@@ -610,6 +610,9 @@ class KyMessagesApp : Application() {
         ringNotificationManager = RingNotificationManager(
             context = this,
             isSessionActive = { sessionOwner.current().isActive },
+            confirmedForMs = {
+                if (sessionOwner.current().account?.hostedKeyring == true) keyring.confirmedForMs() else null
+            },
         )
         ringTelecomAdapter = RingTelecomAdapter(
             context = this,
