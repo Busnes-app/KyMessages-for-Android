@@ -2,6 +2,7 @@ package org.kysecurity.messages.calls
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1011,8 +1012,9 @@ class CallManagerTest {
             withTimeout(5_000L) { leaveEntered.await() }
 
             // User explicitly hangs up while recovery's server leave is still in flight.
-            val userHangup = launch(Dispatchers.Default) { manager.leaveCall() }
-            delay(50L)
+            // Undispatched: the hang-up is registered before the server leave is released, however
+            // busy the machine is.
+            val userHangup = launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) { manager.leaveCall() }
 
             // Complete the delayed server leave and wait for both hang-up and recovery to settle.
             releaseLeave.complete(Unit)
