@@ -1446,6 +1446,16 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release-dist/*
+      # Before the release is public: a version whose bundle never reached Play would be used up.
+      - name: Hand the signed Play bundle to publish-play
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: play-bundle
+          path: release-dist/*-play.aab
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
       - name: Create tag, stage draft release, verify asset digests, and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1537,14 +1547,6 @@ jobs:
 
           gh api -X PATCH "repos/${REPO}/releases/${release_id}" -F draft=false >/dev/null
 
-      - name: Hand the signed Play bundle to publish-play
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: play-bundle
-          path: release-dist/*-play.aab
-          if-no-files-found: error
-          retention-days: 7
-
   publish-play:
     name: upload play bundle to internal track
     needs: sign-and-publish
@@ -1563,7 +1565,8 @@ jobs:
         with:
           name: play-bundle
       # A draft: Play takes nothing else for an app that was never published, and somebody rolls it
-      # out in the console. The bundle carries its own R8 mapping.
+      # out in the console. Change it to `completed` after that first rollout. The bundle carries its
+      # own R8 mapping.
       - if: env.PLAY_JSON != ''
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
         with:
