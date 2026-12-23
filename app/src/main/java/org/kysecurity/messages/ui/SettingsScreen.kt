@@ -83,6 +83,7 @@ fun SettingsScreen(
     requireDeviceLockForKeyring: Boolean = false,
     onToggleRequireDeviceLockForKeyring: (Boolean) -> Unit = {},
     onUnlockKeyring: () -> Unit = {},
+    onOpenUrl: (String) -> Unit = {},
     onExitDemo: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
@@ -137,6 +138,20 @@ fun SettingsScreen(
                 if (isDemo && onExitDemo != null) {
                     OutlinedButton(onClick = onExitDemo) {
                         Text(stringResource(R.string.settings_exit_demo))
+                    }
+                }
+            }
+
+            val accountPage = KeyringOriginPolicy.accountPageFor(account.origin, BuildConfig.IS_STAGING)
+            if (accountPage != null && account.authMode != AuthMode.DEMO) {
+                SettingsCard(title = stringResource(R.string.delete_krotri_account)) {
+                    Text(
+                        text = stringResource(R.string.delete_krotri_account_note),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    OutlinedButton(onClick = { onOpenUrl(accountPage) }) {
+                        Text(stringResource(R.string.delete_krotri_account))
                     }
                 }
             }

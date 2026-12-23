@@ -38,6 +38,8 @@
     <string name="nav_search">Search</string>
     <string name="action_settings">Settings</string>
     <string name="action_sign_out">Sign out</string>
+    <string name="delete_krotri_account">Delete your Krotri account</string>
+    <string name="delete_krotri_account_note">This deletes everything in all Krotri apps. Opens your account page in the browser.</string>
     <string name="action_back">Back</string>
     <string name="settings_title">Settings</string>
     <string name="settings_account">Account</string>

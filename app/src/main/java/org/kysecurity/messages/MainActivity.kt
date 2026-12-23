@@ -558,6 +558,7 @@ class MainActivity : ComponentActivity() {
                                     },
                                     keyringState = keyringState,
                                     requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                                    onOpenUrl = { url -> openExternalHttps(url) },
                                     onToggleRequireDeviceLockForKeyring = { required ->
                                         if (app.setRequireDeviceLockForKeyring(required)) {
                                             requireDeviceLockForKeyring = required
@@ -864,6 +865,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 keyringState = keyringState,
                                 requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                                onOpenUrl = { url -> openExternalHttps(url) },
                                 onToggleRequireDeviceLockForKeyring = { required ->
                                     if (app.setRequireDeviceLockForKeyring(required)) {
                                         requireDeviceLockForKeyring = required
