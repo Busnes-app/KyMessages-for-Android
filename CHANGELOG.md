@@ -7,6 +7,7 @@
 - Messages stored by an earlier version of the app can be edited again.
 - A message is sent also when one member's device has no key left to encrypt to, as in the web app. That device gets the key with the next message. If nobody else in the chat could read the message, it isn't sent and the app says so, naming anyone whose encryption key changed.
 - An account that can't be used in the app, such as an administrator's, is told to use a browser.
+- Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
 
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
 
