@@ -43,6 +43,8 @@ class SignInControllerTest {
     /** When set, `/api/auth/me` refuses with this status and body. */
     @Volatile
     private var meRefusal: Pair<Int, String>? = null
+    @Volatile
+    private var meGate: (() -> Unit)? = null
     private val meCalls = AtomicInteger(0)
     private val meTokens = CopyOnWriteArrayList<String>()
     @Volatile
@@ -122,6 +124,7 @@ class SignInControllerTest {
             ex.responseHeaders.set("Content-Type", "application/json")
             meCalls.incrementAndGet()
             meTokens += ex.requestHeaders.getFirst("Authorization").orEmpty()
+            meGate?.invoke()
             meRefusal?.let { (status, text) ->
                 val err = text.toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(status, err.size.toLong())
@@ -398,6 +401,67 @@ class SignInControllerTest {
         until("opens by itself") { persisted?.reauthRequired == false }
         assertNull(persisted?.pauseReason)
         assertEquals(0, clears.get())
+    }
+
+    /** The check may be the older of the two answers, so it doesn't end the pause. */
+    @Test
+    fun aRefusalDuringACheckOutlivesItsValidAnswer() {
+        fun until(what: String, met: () -> Boolean) {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!met()) {
+                assertTrue(what, System.nanoTime() < end)
+                Thread.sleep(5)
+            }
+        }
+        for (pending in listOf("/api/v1/rooms", null)) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            // With a pending revocation the check asks /suite/apps and then /me, otherwise only /me.
+            if (pending != null) {
+                suiteAppsEntered = entered
+                suiteAppsRelease = release
+            } else {
+                meGate = {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+            }
+            var persisted: StoredAccount? = account("tok-live", hosted = false).copy(
+                sessionId = "sid-1",
+                keyringClassified = true,
+                reauthRequired = true,
+                sessionState = org.kysecurity.messages.core.keyring.SavedSessionState.PAUSED,
+                pendingRevocationEndpoint = pending,
+            )
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { persisted },
+                saveSession = { persisted = it },
+                clearSession = { persisted = null },
+                ioDispatcher = Dispatchers.IO,
+                scope = scope,
+                jitterFactor = { 1.0 },
+                confirmationBackoffMs = listOf(3_600_000L),
+            )
+            assertTrue("the check is asking", entered.await(5, TimeUnit.SECONDS))
+            val refused = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"code":"session_expired","error":"Session expired"}""",
+            )!!
+            api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-live", refused, "/api/v1/rooms/r1"))
+            val asked = meCalls.get()
+            release.countDown()
+            if (pending != null) until("goes on to ask who this is") { meCalls.get() > asked }
+            runBlocking { controller.joinActiveValidationsForTest() }
+            Thread.sleep(300)
+            assertEquals("pending: $pending", true, persisted?.reauthRequired)
+            meGate = null
+
+            controller.validateRestoredSession()
+            until("a check sent after the refusal ends the pause") { persisted?.reauthRequired == false }
+        }
     }
 
     @Test

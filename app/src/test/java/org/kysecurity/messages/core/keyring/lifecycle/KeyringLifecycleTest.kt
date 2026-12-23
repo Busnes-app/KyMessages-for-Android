@@ -1300,6 +1300,67 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun aRefusalDuringAConfirmationOutlivesItsValidAnswer() = runSuspended {
+        vault.seed()
+        val asking = CompletableDeferred<Unit>()
+        server.checkGate = asking
+        server.check = SessionCheck.VALID
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, "session_revoked")
+        runCurrent()
+        lc.reject("tok-0", 401, "session_expired") // of another request, while the check is under way
+        runCurrent()
+        asking.complete(Unit)
+        runCurrent()
+        assertTrue("the check may be the older one", lc.state.value is KeyringUiState.Locked)
+        assertNotNull(app.persisted!!.pendingRevocationEndpoint)
+
+        advanceTimeBy(60_000L) // the next one was sent after it
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun aRefusalWhileTheSameUserIsCheckedOutlivesThatCheckToo() = runSuspended {
+        vault.seed()
+        val asking = CompletableDeferred<Unit>()
+        server.profileGate = asking
+        server.check = SessionCheck.VALID
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, "session_revoked")
+        runCurrent()
+        assertEquals(1, server.profileCalls)
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        asking.complete(Unit)
+        runCurrent()
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        advanceTimeBy(60_000L)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun aRefusedProfileRequestFromBeforeAPauseSaysNothingAboutIt() = runSuspended {
+        vault.seed()
+        val slow = CompletableDeferred<Unit>()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        server.profileGate = slow
+        lc.refreshProfile()
+        runCurrent()
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        server.profileError = refusal(401, """{"code":"session_revoked","error":"Revoked"}""")
+        slow.complete(Unit)
+        runCurrent()
+        assertNull(app.persisted!!.pendingRevocationEndpoint)
+        assertEquals("org_not_active", app.persisted!!.pauseReason)
+        assertEquals(0, server.checkCalls)
+    }
+
+    @Test
     fun aSuspensionNeverHidesARevocationThatWaitsForItsSecondAnswer() = runSuspended {
         vault.seed()
         server.check = SessionCheck.UNAUTHENTICATED

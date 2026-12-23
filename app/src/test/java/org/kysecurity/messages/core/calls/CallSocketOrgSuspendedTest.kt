@@ -1,0 +1,91 @@
+package org.kysecurity.messages.core.calls
+
+import okhttp3.OkHttpClient
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
+import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
+import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+/** A suspended organization: the server closes the live socket with 1013, then refuses the next one. */
+class CallSocketOrgSuspendedTest {
+
+    @Test
+    fun aSocketClosedWith1013ReconnectsAndTheRefusalOnlyPauses() {
+        val rejections = LinkedBlockingQueue<VerifiedAuthRejection>()
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+            val connections = LinkedBlockingQueue<Int>()
+            thread(isDaemon = true) {
+                runCatching {
+                    server.accept().use { socket ->
+                        connections += 1
+                        socket.upgradeThenCloseWith(1013)
+                    }
+                    while (true) server.accept().use { socket ->
+                        connections += 1
+                        socket.refuseOrgNotActive()
+                    }
+                }
+            }
+            val socket = CallSocket(
+                client = OkHttpClient(),
+                origin = "http://127.0.0.1:${server.localPort}",
+                sessionToken = "test-token",
+                allowLoopbackHttp = true,
+                onEvent = {},
+                onAuthRejected = { rejections += it },
+            )
+            try {
+                socket.connect()
+                val rejection = rejections.poll(20, TimeUnit.SECONDS)
+                assertEquals(
+                    ClassifiedAuthResponse.Pause(AuthResponseClassifier.ORG_NOT_ACTIVE),
+                    rejection?.classification,
+                )
+                assertEquals("the closed socket, then one reconnect", 2, connections.size)
+                assertNull("the refused socket does not keep trying", rejections.poll(3, TimeUnit.SECONDS))
+                assertEquals(2, connections.size)
+            } finally {
+                socket.close()
+            }
+        }
+    }
+
+    private fun Socket.readHeaders(): Map<String, String> {
+        val reader = getInputStream().bufferedReader(Charsets.ISO_8859_1)
+        return generateSequence { reader.readLine()?.takeIf(String::isNotEmpty) }
+            .filter { ':' in it }
+            .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
+    }
+
+    private fun Socket.upgradeThenCloseWith(code: Int) {
+        val key = readHeaders().getValue("sec-websocket-key")
+        val accept = Base64.getEncoder().encodeToString(
+            MessageDigest.getInstance("SHA-1").digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray()),
+        )
+        val head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: $accept\r\n\r\n"
+        getOutputStream().write(head.toByteArray() + byteArrayOf(0x88.toByte(), 2, (code shr 8).toByte(), code.toByte()))
+        getOutputStream().flush()
+        soTimeout = 5_000
+        runCatching { while (getInputStream().read() >= 0) Unit } // The client's own close, then end of stream.
+    }
+
+    private fun Socket.refuseOrgNotActive() {
+        readHeaders()
+        val body = """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+        val head = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n" +
+            "Connection: close\r\n\r\n"
+        getOutputStream().write((head + body).toByteArray())
+        getOutputStream().flush()
+    }
+}
