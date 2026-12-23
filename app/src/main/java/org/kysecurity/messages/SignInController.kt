@@ -29,12 +29,14 @@ import org.kysecurity.messages.core.SessionCheckStatus
 import org.kysecurity.messages.core.SignedInSession
 import org.kysecurity.messages.core.VerifiedPairing
 import org.kysecurity.messages.core.chat.DemoChat
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.SavedSessionState
 import org.kysecurity.messages.core.keyring.SealIntent
 import org.kysecurity.messages.core.keyring.SealOutcome
 import org.kysecurity.messages.core.keyring.SessionSeal
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.core.session.AccountNamespaceKey
 import org.kysecurity.messages.core.session.AccountSessionOwner
@@ -104,6 +106,7 @@ class SignInController(
     private val sessionPaths: Set<String> = DEFAULT_SESSION_PATHS,
     private val confirmationBackoffMs: List<Long> = DEFAULT_CONFIRMATION_BACKOFF_MS,
     private val jitterFactor: () -> Double = { ThreadLocalRandom.current().nextDouble(0.75, 1.25) },
+    private val orgRecheckBackoffMs: List<Long> = AuthResponseClassifier.ORG_RECHECK_BACKOFF_MS,
     val sessionOwner: AccountSessionOwner = AccountSessionOwner(),
     private val wipeJournal: WipeJournal? = null,
     private val saveSessionChecked: (StoredAccount) -> Boolean = { acct ->
@@ -176,6 +179,7 @@ class SignInController(
     private val sessionPersistenceLock: Any get() = sessionOwner.persistenceLock
     private var ordinaryConfirmJob: Job? = null
     private var ordinaryProbeJob: Job? = null
+    private var orgRecheckJob: Job? = null
     private var pausePersistRetryJob: Job? = null
     private var ordinarySignOutJob: Job? = null
     private val activeValidationJobs = java.util.concurrent.CopyOnWriteArrayList<Job>()
@@ -392,6 +396,8 @@ class SignInController(
             return
         }
 
+        recheckWhileOrgInactive(sessionId)
+
         var current = restored
         val detectedMode = advertisesKeyring(current.origin, current.pin)
         when (detectedMode) {
@@ -489,7 +495,7 @@ class SignInController(
                     )
                 }
                 is ClassifiedAuthResponse.Pause -> {
-                    pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = null)
+                    pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = null, pauseReason = classified.code)
                 }
                 ClassifiedAuthResponse.NonSessionForbidden,
                 ClassifiedAuthResponse.Outage,
@@ -544,7 +550,12 @@ class SignInController(
                 }
             }
             is ClassifiedAuthResponse.Pause -> {
-                val pausedSnap = pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = null) ?: return
+                val pausedSnap = pauseOrdinaryAccount(
+                    sessionId,
+                    current,
+                    pendingRevocationFrom = null,
+                    pauseReason = classified.code,
+                ) ?: return
                 val pausedAcct = pausedSnap.account ?: return
                 if (classified.code == null && pausedAcct.pendingRevocationEndpoint.isNullOrBlank()) {
                     launchOrdinaryProbe(
@@ -571,7 +582,6 @@ class SignInController(
         sessionId: String,
         account: StoredAccount,
         pendingRevocationFrom: String?,
-        errorMessage: String = PAUSED_REAUTH_REASON,
         pauseReason: String? = null,
     ): org.kysecurity.messages.core.session.SessionSnapshot? {
         val (published, saved, updatedAccount) = synchronized(sessionPersistenceLock) {
@@ -583,9 +593,16 @@ class SignInController(
             }
             val mergedPending = live.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
                 ?: pendingRevocationFrom?.let(::normalizePath)
-            val alreadyPausedWithSamePending =
-                currentSnap.access == AccessState.PAUSED && live.pendingRevocationEndpoint == mergedPending
-            if (alreadyPausedWithSamePending) {
+            val reason = AuthResponseClassifier.pauseReasonAfter(
+                previous = live.pauseReason,
+                answered = pauseReason,
+                revocationPending = mergedPending != null,
+            )
+            val orgInactive = reason == AuthResponseClassifier.ORG_NOT_ACTIVE
+            val errorMessage = if (orgInactive) KeyringLifecycle.ORG_INACTIVE_REASON else PAUSED_REAUTH_REASON
+            val alreadyPausedTheSameWay = currentSnap.access == AccessState.PAUSED &&
+                live.pendingRevocationEndpoint == mergedPending && orgInactive == orgInactive(live)
+            if (alreadyPausedTheSameWay) {
                 if (_error.value != errorMessage) _error.value = errorMessage
                 return currentSnap
             }
@@ -593,7 +610,7 @@ class SignInController(
                 reauthRequired = true,
                 pendingRevocationEndpoint = mergedPending,
                 sessionState = SavedSessionState.PAUSED,
-                pauseReason = pauseReason ?: live.pauseReason ?: if (mergedPending != null) "revocation_pending" else "reauth_required",
+                pauseReason = reason ?: if (mergedPending != null) "revocation_pending" else "reauth_required",
             )
             // Seal durably BEFORE publishing PAUSED: SessionStore -> fallback marker -> Keystore key deletion.
             val sealOutcome = SessionSeal.sealBeforeChange(
@@ -626,7 +643,29 @@ class SignInController(
         if (!saved && published.access == AccessState.PAUSED) {
             schedulePausePersistRetry(sessionId, published.accessEpoch)
         }
+        recheckWhileOrgInactive(sessionId)
         return published
+    }
+
+    private fun orgInactive(account: StoredAccount?): Boolean =
+        account?.pauseReason == AuthResponseClassifier.ORG_NOT_ACTIVE
+
+    /** Asks again with growing waits, so access returns by itself once the organization is active. */
+    private fun recheckWhileOrgInactive(sessionId: String) {
+        fun waiting() = sessionOwner.snapshot.value.let {
+            it.sessionId == sessionId && it.access == AccessState.PAUSED && orgInactive(it.account)
+        }
+        synchronized(stateLock) {
+            if (!waiting() || orgRecheckJob?.isActive == true) return
+            orgRecheckJob = scope.launch(ioDispatcher) {
+                var attempt = 0
+                while (true) {
+                    delay(jitteredDelay(orgRecheckBackoffMs.getOrElse(attempt++) { orgRecheckBackoffMs.last() }))
+                    if (!waiting()) return@launch
+                    validateRestoredSession()
+                }
+            }
+        }
     }
 
     /**
@@ -1117,6 +1156,8 @@ class SignInController(
         ordinaryConfirmJob = null
         ordinaryProbeJob?.cancel()
         ordinaryProbeJob = null
+        orgRecheckJob?.cancel()
+        orgRecheckJob = null
         pausePersistRetryJob?.cancel()
         pausePersistRetryJob = null
         ordinarySignOutJob?.cancel()

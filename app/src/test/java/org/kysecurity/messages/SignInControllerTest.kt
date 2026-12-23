@@ -39,6 +39,10 @@ class SignInControllerTest {
     private val verifyCalls = AtomicInteger(0)
     private val failMeCallsRemaining = AtomicInteger(0)
     private val unauthMeCallsRemaining = AtomicInteger(0)
+    /** When set, `/api/auth/me` refuses with this status and body. */
+    @Volatile
+    private var meRefusal: Pair<Int, String>? = null
+    private val meCalls = AtomicInteger(0)
     @Volatile
     private var suiteAppsStatus = 200
     @Volatile
@@ -114,6 +118,13 @@ class SignInControllerTest {
         }
         server.createContext("/api/auth/me") { ex ->
             ex.responseHeaders.set("Content-Type", "application/json")
+            meCalls.incrementAndGet()
+            meRefusal?.let { (status, text) ->
+                val err = text.toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(status, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
             if (unauthMeCallsRemaining.getAndDecrement() > 0) {
                 val err = """{"code":"session_expired","error":"Session expired"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(401, err.size.toLong())
@@ -334,6 +345,56 @@ class SignInControllerTest {
         assertEquals(true, controller.account.value?.reauthRequired)
         assertEquals(true, persisted?.reauthRequired)
         assertEquals("Syncing is paused. Sign in again to continue.", controller.error.value)
+    }
+
+    @Test
+    fun aSuspendedOrganizationKeepsTheAccountAndOpensAgainByItself() {
+        fun until(what: String, met: () -> Boolean) {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!met()) {
+                assertTrue(what, System.nanoTime() < end)
+                Thread.sleep(5)
+            }
+        }
+        meRefusal = 403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+        var persisted: StoredAccount? = account("tok-live", hosted = false).copy(sessionId = "sid-org-1", keyringClassified = true)
+        val clears = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = {
+                clears.incrementAndGet()
+                persisted = null
+            },
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+            orgRecheckBackoffMs = listOf(20L),
+        )
+        until("pauses for the organization") { persisted?.pauseReason == "org_not_active" }
+        until("says why") { controller.error.value == org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle.ORG_INACTIVE_REASON }
+        val asked = meCalls.get()
+        until("keeps asking") { meCalls.get() > asked + 2 }
+        assertEquals(true, controller.account.value?.reauthRequired)
+        assertEquals("tok-live", persisted?.sessionToken)
+
+        // The session ended while suspended: signing in again is the way back, so say that.
+        meRefusal = 401 to """{"code":"session_expired","error":"Session expired"}"""
+        until("drops the suspension") { persisted?.pauseReason == "session_expired" }
+        until("says to sign in") { controller.error.value == SignInController.PAUSED_REAUTH_REASON }
+        Thread.sleep(100)
+        val settled = meCalls.get()
+        Thread.sleep(200)
+        assertEquals("an ended session is not asked about again", settled, meCalls.get())
+
+        meRefusal = 403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+        controller.validateRestoredSession()
+        until("suspended again") { persisted?.pauseReason == "org_not_active" }
+        meRefusal = null
+        until("opens by itself") { persisted?.reauthRequired == false }
+        assertNull(persisted?.pauseReason)
+        assertEquals(0, clears.get())
     }
 
     @Test

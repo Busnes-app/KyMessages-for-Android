@@ -22,6 +22,7 @@ import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.ClassifiedAuthResponse
 import org.kysecurity.messages.core.keyring.PendingNativeFlow
 import org.kysecurity.messages.core.keyring.SavedSessionState
@@ -84,6 +85,8 @@ class KeyringLifecycle(
     /** Backoff delays (ms) when retrying a second-endpoint revocation confirmation after transient failure. */
     private val confirmationBackoffMs: List<Long> = DEFAULT_CONFIRMATION_BACKOFF_MS,
     private val jitterFactor: () -> Double = { ThreadLocalRandom.current().nextDouble(0.75, 1.25) },
+    /** Waits (ms) between checks whether a suspended organization is active again. */
+    private val orgRecheckBackoffMs: List<Long> = AuthResponseClassifier.ORG_RECHECK_BACKOFF_MS,
     /** When `false`, the caller must invoke [start] after host properties are initialized. */
     autoStart: Boolean = true,
 ) {
@@ -135,6 +138,7 @@ class KeyringLifecycle(
     }
     private val probing = HashSet<SessionIdentity>()
     private var confirmationJob: Job? = null
+    private var orgRecheckJob: Job? = null
     private var confirmationAttempt = 0
     private var signOutRetryJob: Job? = null
     private var signOutRetryAttempt = 0
@@ -258,7 +262,8 @@ class KeyringLifecycle(
                     setState(signingOutLocked(current.origin))
                     signOutNow()
                 } else if (current != null && applied == Severity.PAUSED) {
-                    setState(pausedLocked(current.origin))
+                    setState(pausedLocked(current))
+                    recheckWhileOrgInactive()
                     val pendingFrom = pendingRevocationEndpoint
                     if (pendingFrom != null) {
                         launchConfirmation(current, confirmEndpointFor(pendingFrom), delayMs = 0L)
@@ -319,6 +324,13 @@ class KeyringLifecycle(
             is Event.Confirmed -> confirmed(event)
             is Event.ConfirmSameUserChecked -> confirmSameUserChecked(event)
             Event.Refresh -> refresh()
+            Event.OrgRecheck ->
+                if (applied != Severity.PAUSED || !orgInactive(session)) {
+                    orgRecheckJob?.cancel()
+                    orgRecheckJob = null
+                } else if (!_state.value.inProgress()) {
+                    refresh()
+                }
             is Event.Profile -> profileFetched(event)
             Event.SignOut -> signOutNow()
             is Event.DirectSignOutAttempted -> {
@@ -796,7 +808,7 @@ class KeyringLifecycle(
         if (applied == Severity.REVOKED) return
         if (applied == Severity.PAUSED || s.reauthRequired || pendingRevocationEndpoint != null) {
             if (!_state.value.inProgress()) {
-                setState(pausedLocked(s.origin))
+                setState(pausedLocked(s))
             }
             return
         }
@@ -1147,7 +1159,11 @@ class KeyringLifecycle(
             reauthRequired = true,
             pendingRevocationEndpoint = pendingRevocationEndpoint,
             sessionState = SavedSessionState.PAUSED,
-            pauseReason = pauseReason ?: base.pauseReason,
+            pauseReason = AuthResponseClassifier.pauseReasonAfter(
+                previous = base.pauseReason,
+                answered = pauseReason,
+                revocationPending = pendingRevocationEndpoint != null,
+            ),
         )
         val wasPaused = applied == Severity.PAUSED
         val newlyRecordedPending = previousPending == null && pendingRevocationEndpoint != null
@@ -1176,7 +1192,7 @@ class KeyringLifecycle(
             app.publishStorageError(updated, STORAGE_ERROR_REASON)
             storageErrorLocked(updated.origin)
         } else {
-            pausedLocked(updated.origin)
+            pausedLocked(updated)
         }
         if (!wasPaused || newlyRecordedPending || sealOutcome is SealOutcome.Failed) {
             // The way out of a pause is a new sign-in, and one may be waiting in the browser.
@@ -1188,6 +1204,7 @@ class KeyringLifecycle(
                 setState(lockedState)
             }
         }
+        recheckWhileOrgInactive()
         return updated
     }
 
@@ -1275,9 +1292,25 @@ class KeyringLifecycle(
         confirmationJob?.cancel()
         confirmationJob = null
         confirmationAttempt = 0
+        orgRecheckJob?.cancel()
+        orgRecheckJob = null
         signOutRetryJob?.cancel()
         signOutRetryJob = null
         probing.clear()
+    }
+
+    private fun orgInactive(s: HostedSession?): Boolean = s?.pauseReason == AuthResponseClassifier.ORG_NOT_ACTIVE
+
+    /** Asks again with growing waits, so access returns by itself once the organization is active. */
+    private fun recheckWhileOrgInactive() {
+        if (!orgInactive(session) || orgRecheckJob?.isActive == true) return
+        orgRecheckJob = scope.launch(workDispatcher) {
+            var attempt = 0
+            while (true) {
+                delay(jitteredDelay(orgRecheckBackoffMs.getOrElse(attempt++) { orgRecheckBackoffMs.last() }))
+                post(Event.OrgRecheck)
+            }
+        }
     }
 
     private fun handleVaultOnlyWipeFailure(s: HostedSession?, origin: String) {
@@ -1800,14 +1833,16 @@ class KeyringLifecycle(
         }
     }
 
-    private fun pausedLocked(origin: String): KeyringUiState.Locked {
-        val norm = KeyringOriginPolicy.normalizeOrigin(origin)
+    private fun pausedLocked(s: HostedSession): KeyringUiState.Locked {
+        val norm = KeyringOriginPolicy.normalizeOrigin(s.origin)
+        val orgInactive = orgInactive(s)
         return KeyringUiState.Locked(
-            reason = PAUSED_REAUTH_REASON,
+            reason = if (orgInactive) ORG_INACTIVE_REASON else PAUSED_REAUTH_REASON,
             origin = norm,
             host = KeyringOriginPolicy.hostOf(norm),
-            allowRetry = true,
-            errorCode = REAUTH_REQUIRED_ERROR_CODE,
+            // The server refuses a new sign-in too while the organization is inactive.
+            allowRetry = !orgInactive,
+            errorCode = if (orgInactive) AuthResponseClassifier.ORG_NOT_ACTIVE else REAUTH_REQUIRED_ERROR_CODE,
         )
     }
 
@@ -1921,6 +1956,7 @@ class KeyringLifecycle(
             val result: ConfirmSameUserResult,
         ) : Event()
         data object Refresh : Event()
+        data object OrgRecheck : Event()
         class Profile(
             val epoch: Long,
             val identity: SessionIdentity,
@@ -1953,6 +1989,7 @@ class KeyringLifecycle(
         const val SIGNING_OUT_ERROR_CODE = "signing_out"
         const val STORAGE_ERROR_CODE = "storage_error"
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
+        const val ORG_INACTIVE_REASON = "Your organization's access is suspended. Your messages stay on this device."
         const val SIGN_OUT_PENDING_REASON = "Could not finish signing out with the server yet. Please try again when connected."
         const val STORAGE_ERROR_REASON = "Could not verify local session or data cleanup. Unlock your device and tap Retry."
         const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."

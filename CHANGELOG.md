@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When an organization is suspended, Chat keeps the account and its messages on the device, says why access is paused, and opens again by itself once the organization is active.
+
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
 
 - Refresh serde_json to 1.0.157 and add offline preparation of hosted Android certificate pins.

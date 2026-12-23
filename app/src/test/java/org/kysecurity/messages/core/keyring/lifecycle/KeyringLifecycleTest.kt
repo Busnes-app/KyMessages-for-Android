@@ -21,6 +21,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.BrowserSelection
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
@@ -1096,6 +1097,153 @@ class KeyringLifecycleTest {
         assertTrue(app.persisted?.reauthRequired == true)
         assertNotNull("session pause keeps subkey", vault.active)
         assertTrue(app.wipedStores.isEmpty())
+    }
+
+    private fun refusal(status: Int, body: String): KeyringServerException {
+        val verified = AuthResponseClassifier.verifyHttpError(status, "application/json", body)!!
+        return KeyringServerException(
+            statusCode = status,
+            message = "refused",
+            errorCode = verified.errorCode,
+            classification = verified.classification,
+            verifiedRejection = verified,
+        )
+    }
+
+    /** Ends the endless recheck with the test, which would otherwise wait for it in virtual time. */
+    private fun runSuspended(body: suspend TestScope.() -> Unit) = runTest {
+        try {
+            body()
+        } finally {
+            scopes.forEach { it.cancel() }
+        }
+    }
+
+    private val orgInactive get() = refusal(403, """{"code":"org_not_active","error":"Organization is suspended or inactive"}""")
+
+    @Test
+    fun aSuspendedOrganizationKeepsEverythingAndOpensAgainByItself() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+
+        server.profileError = orgInactive
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        val locked = lc.state.value as KeyringUiState.Locked
+        assertEquals(KeyringLifecycle.ORG_INACTIVE_REASON, locked.reason)
+        assertEquals("org_not_active", locked.errorCode)
+        assertFalse("a sign-in would be refused too", locked.allowRetry)
+        assertEquals("org_not_active", app.persisted!!.pauseReason)
+        assertNull(app.published)
+
+        // Suspended for a day: asked now and then, and nothing is lost.
+        val before = server.profileCalls
+        advanceTimeBy(24 * 3_600_000L)
+        runCurrent()
+        val asked = server.profileCalls - before
+        assertTrue("asked $asked times in a day", asked in 90..110)
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertNotNull(vault.active)
+        assertTrue("drafts" in app.store)
+        assertTrue(app.wipedStores.isEmpty())
+        assertEquals("a suspension is no revocation", 0, server.checkCalls)
+
+        // Offline is not an answer: it keeps asking.
+        server.profileError = Exception("offline")
+        advanceTimeBy(3_600_000L)
+        runCurrent()
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+
+        server.profileError = null
+        advanceTimeBy(900_001L)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertFalse(app.persisted!!.reauthRequired)
+        assertNull(app.persisted!!.pauseReason)
+        val afterResume = server.profileCalls
+        advanceTimeBy(3_600_000L)
+        assertEquals("no more checks once open", afterResume, server.profileCalls)
+    }
+
+    @Test
+    fun aSuspendedOrganizationIsStillRecheckedAfterARestartOffline() = runSuspended {
+        vault.seed()
+        server.profileError = Exception("offline")
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()).also { scopes += it }
+        val lc = KeyringLifecycle(
+            server = server,
+            vault = vault,
+            app = app,
+            restored = Fx.session("tok-0").copy(
+                reauthRequired = true,
+                sessionState = org.kysecurity.messages.core.keyring.SavedSessionState.PAUSED,
+                pauseReason = "org_not_active",
+            ),
+            scope = scope,
+            actorDispatcher = StandardTestDispatcher(testScheduler),
+            workDispatcher = StandardTestDispatcher(testScheduler),
+            callbackHosts = setOf("chat.example.test"),
+            jitterFactor = { 1.0 },
+        )
+        runCurrent()
+        assertEquals(KeyringLifecycle.ORG_INACTIVE_REASON, (lc.state.value as KeyringUiState.Locked).reason)
+
+        server.profileError = null
+        advanceTimeBy(30_001L)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun aDeletedOrganizationOrEndedSessionReplacesTheSuspension() = runSuspended {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        server.profileError = orgInactive
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        assertEquals("org_not_active", (lc.state.value as KeyringUiState.Locked).errorCode)
+
+        // The session ended while suspended: signing in again is the way back, so say that.
+        server.profileError = refusal(401, """{"code":"session_expired","error":"Session expired"}""")
+        advanceTimeBy(30_001L)
+        advanceUntilIdle()
+        val locked = lc.state.value as KeyringUiState.Locked
+        assertEquals(KeyringLifecycle.PAUSED_REAUTH_REASON, locked.reason)
+        assertTrue(locked.allowRetry)
+
+        // Back to suspended, then both endpoints confirm the end: wiped as usual.
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        assertNotNull(vault.active)
+        server.profileError = refusal(401, """{"code":"session_revoked","error":"Revoked"}""")
+        server.check = SessionCheck.REVOKED
+        advanceTimeBy(30_001L)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+        assertEquals(1, app.wipedStores.size)
+    }
+
+    @Test
+    fun aSuspensionNeverHidesARevocationThatWaitsForItsSecondAnswer() = runSuspended {
+        vault.seed()
+        server.check = SessionCheck.UNAUTHENTICATED
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, "session_revoked")
+        runCurrent()
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        assertEquals(KeyringLifecycle.PAUSED_REAUTH_REASON, (lc.state.value as KeyringUiState.Locked).reason)
+        assertNotNull(app.persisted!!.pendingRevocationEndpoint)
+        assertEquals("session_revoked", app.persisted!!.pauseReason)
+
+        server.check = SessionCheck.REVOKED
+        advanceTimeBy(60_000L)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Idle, lc.state.value)
     }
 
     @Test

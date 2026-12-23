@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.keyring.AllowedBrowser
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SessionShellGate
@@ -127,6 +128,25 @@ fun KeyringLockScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(stringResource(R.string.session_signing_out_retry))
+                        }
+                    } else if (orgInactive(account, gate, keyringState)) {
+                        Text(
+                            text = stringResource(R.string.session_org_inactive_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.session_org_inactive_body),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onRetryPausedConnection,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.keyring_try_again))
                         }
                     } else if (gate == SessionShellGate.SESSION_PAUSED) {
                         Text(
@@ -406,3 +426,11 @@ fun KeyringLockScreen(
         }
     }
 }
+
+/** A suspended organization keeps its session, so the screen offers no new sign-in (it signs out first). */
+private fun orgInactive(account: StoredAccount, gate: SessionShellGate, state: KeyringUiState): Boolean =
+    if (gate == SessionShellGate.SESSION_PAUSED) {
+        account.pauseReason == AuthResponseClassifier.ORG_NOT_ACTIVE
+    } else {
+        (state as? KeyringUiState.Locked)?.errorCode == AuthResponseClassifier.ORG_NOT_ACTIVE
+    }
