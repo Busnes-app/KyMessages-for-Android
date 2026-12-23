@@ -8,6 +8,8 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
+import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import org.kysecurity.messages.core.PairPayload
 import java.net.URI
 import java.util.concurrent.Executors
@@ -49,7 +51,8 @@ class CallSocket(
     private val onStatus: (CallSocketStatus) -> Unit = {},
     private val onEvent: (CallWireEvent) -> Unit,
     private val onReconnect: () -> Unit = {},
-    private val onAuthRejected: (statusCode: Int, errorCode: String?) -> Unit = { _, _ -> },
+    private val onAuthRejected: (VerifiedAuthRejection) -> Unit = {},
+    private val onSessionCheckRequested: () -> Unit = {},
 ) : CallSignalTransport {
 
     private val lock = ReentrantLock()
@@ -72,6 +75,18 @@ class CallSocket(
             liveReady
         }
         return withTimeoutOrNull(timeoutMs) { deferred.await() } == true
+    }
+
+    internal fun handleInboundFrame(text: String) {
+        if (closed.get()) return
+        val event = parseServerFrame(text) ?: return
+        if (event is CallWireEvent.AuthRevoked) {
+            // The server's auth.revoked frame carries no code and may be sent for non-revocation
+            // reasons; trigger HTTP checks instead of inventing session_revoked or pausing here.
+            lock.withLock { liveReady.complete(false) }
+            onSessionCheckRequested()
+        }
+        onEvent(event)
     }
 
     fun connect() {
@@ -110,29 +125,20 @@ class CallSocket(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (closed.get()) return
-                val event = parseServerFrame(text) ?: return
-                if (event is CallWireEvent.AuthRevoked) {
-                    revoked.set(true)
-                    lock.withLock { liveReady.complete(false) }
-                    onStatus(CallSocketStatus.REVOKED)
-                    onAuthRejected(401, "session_revoked")
-                }
-                onEvent(event)
+                handleInboundFrame(text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val code = response?.code
                 if (code == 401 || code == 403) {
-                    val errCode = runCatching {
-                        val raw = response.peekBody(4096).string()
-                        JSONObject(raw).optString("code", "").trim().takeIf { it.isNotEmpty() && it.length <= 64 }
-                    }.getOrNull()
-                    if (!(code == 403 && errCode == "reauthentication_required")) {
+                    val contentType = response.header("Content-Type")
+                    val raw = runCatching { response.peekBody(4096).string() }.getOrDefault("")
+                    val verified = AuthResponseClassifier.verifyHttpError(code, contentType, raw)
+                    if (verified != null) {
                         revoked.set(true)
                         lock.withLock { liveReady.complete(false) }
                         onStatus(CallSocketStatus.REVOKED)
-                        onAuthRejected(code, errCode)
+                        onAuthRejected(verified)
                     }
                 }
                 handleDisconnect(webSocket)

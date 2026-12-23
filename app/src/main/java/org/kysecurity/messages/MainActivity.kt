@@ -23,11 +23,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -68,6 +70,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SessionShellGate
 import org.kysecurity.messages.core.keyring.lifecycle.SignInRequest
 import org.kysecurity.messages.core.keyring.toAdvert
+import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
 import org.kysecurity.messages.notifications.UnreadPollScheduler
@@ -148,10 +151,13 @@ class MainActivity : ComponentActivity() {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             if (camGranted) {
                 val app = application as KyMessagesApp
-                val active = app.signInController.account.value ?: return
+                val snap = app.sessionOwner.snapshot.value
+                val active = snap.account ?: return
+                if (!snap.isActive) return
+                val startEpoch = snap.accessEpoch
                 lifecycleScope.launch {
-                    val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
-                    val mgr = app.callManagerFor(active, engine)
+                    val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active, expectedEpoch = startEpoch) }
+                    val mgr = app.callManagerFor(active, engine, expectedEpoch = startEpoch)
                     mgr.toggleVideo()
                 }
             } else {
@@ -189,16 +195,19 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!granted) return@registerForActivityResult
             val app = application as KyMessagesApp
-            val active = app.signInController.account.value ?: return@registerForActivityResult
+            val snap = app.sessionOwner.snapshot.value
+            val active = snap.account ?: return@registerForActivityResult
+            if (!snap.isActive) return@registerForActivityResult
+            val startEpoch = snap.accessEpoch
             lifecycleScope.launch {
                 val unread = withContext(Dispatchers.IO) {
                     runCatching {
-                        val engine = app.chatEngineFor(active)
+                        val engine = app.chatEngineFor(active, expectedEpoch = startEpoch)
                         engine.cachedRooms().sumOf { it.unreadCount.coerceAtLeast(0) }
                     }.getOrDefault(0)
                 }
                 if (unread > 0) {
-                    app.messageNotifier.showUnreadSummary(unread)
+                    app.messageNotifier.showUnreadSummary(unread, expectedEpoch = startEpoch)
                 }
             }
         }
@@ -311,6 +320,7 @@ class MainActivity : ComponentActivity() {
                 var showSettings by rememberSaveable { mutableStateOf(false) }
                 var destination by rememberSaveable { mutableStateOf(TopDestination.CHATS) }
                 var selectedRoomId by rememberSaveable { mutableStateOf<String?>(null) }
+                val sessionSnap by app.sessionOwner.snapshot.collectAsState()
                 val active = app.signInController.account.collectAsState().value
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
@@ -332,6 +342,34 @@ class MainActivity : ComponentActivity() {
                     showSettings = false
                 }
                 when {
+                    sessionSnap.access == AccessState.STORAGE_ERROR -> Surface(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.storage_recovery_title),
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            Text(
+                                text = sessionSnap.storageErrorReason.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Button(onClick = { app.retryUnverifiedWipes() }) {
+                                Text(stringResource(R.string.storage_recovery_retry))
+                            }
+                            if (sessionSnap.unverifiedWipeSealedAccount == null) {
+                                TextButton(onClick = { app.recoverUnreadableFilesForSignIn() }) {
+                                    Text(stringResource(R.string.storage_recovery_sign_in_again))
+                                }
+                            }
+                        }
+                    }
+
                     active == null -> SignInScreen(
                         authApi = app.authApi,
                         signInBusy = signInBusy,
@@ -375,7 +413,8 @@ class MainActivity : ComponentActivity() {
 
                     active.authMode == AuthMode.DEMO -> {
                         val demoSession = remember { app.demoChatSession() }
-                        val roomDrafts by app.roomDrafts.collectAsState()
+                        val scopedDrafts by app.scopedRoomDrafts.collectAsState()
+                        val roomDrafts = scopedDrafts.draftsFor(app.draftScopeFor(active))
                         var demoCall by remember { mutableStateOf<CallSnapshot?>(null) }
                         var demoSpeaker by remember { mutableStateOf(false) }
                         val exitDemo: () -> Unit = {
@@ -484,10 +523,10 @@ class MainActivity : ComponentActivity() {
                                     demoCall = demoSession.startDemoCall(roomId, video)
                                     showCallScreen = true
                                 },
-                                onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(rid, draft) },
+                                onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(active, rid, draft) },
                                 onSendTextMessage = { rid, text, replyId ->
                                     demoSession.sendTextMessage(rid, text, replyId)
-                                    app.updateRoomDraft(rid, RoomComposerDraft())
+                                    app.updateRoomDraft(active, rid, RoomComposerDraft())
                                 },
                                 railOnRight = railOnRight,
                                 onOpenSettings = { showSettings = true },
@@ -505,12 +544,20 @@ class MainActivity : ComponentActivity() {
                     }
 
                     else -> {
-                        val shellGate = HostedKeyringAccessGate.evaluate(
-                            hostedKeyring = active.hostedKeyring,
-                            unverifiedBuild = active.keyringUnverifiedBuild,
-                            keyringState = keyringState,
-                        )
-                        if (active.hostedKeyring) {
+                        val isSigningOut = sessionSnap.access == AccessState.SIGNING_OUT ||
+                            active.sessionState == org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT
+                        val shellGate = when {
+                            isSigningOut -> SessionShellGate.SESSION_SIGNING_OUT
+                            sessionSnap.access == AccessState.PAUSED && !active.hostedKeyring -> SessionShellGate.SESSION_PAUSED
+                            else -> HostedKeyringAccessGate.evaluate(
+                                hostedKeyring = active.hostedKeyring,
+                                unverifiedBuild = active.keyringUnverifiedBuild,
+                                keyringState = keyringState,
+                                reauthRequired = active.reauthRequired || !active.pendingRevocationEndpoint.isNullOrBlank(),
+                                signingOut = false,
+                            )
+                        }
+                        if (active.hostedKeyring && !isSigningOut) {
                             LaunchedEffect(
                                 active.origin,
                                 active.userId,
@@ -522,12 +569,34 @@ class MainActivity : ComponentActivity() {
                         }
 
                         if (shellGate != SessionShellGate.ALLOW_APP_SHELL) {
+                            var showPausedSignOutDialog by rememberSaveable(active.origin, active.userId) {
+                                mutableStateOf(false)
+                            }
                             val signOutFromLock: () -> Unit = {
+                                showPausedSignOutDialog = false
                                 showSettings = false
                                 showCallScreen = true
                                 destination = TopDestination.CHATS
                                 selectedRoomId = null
+                                app.messageNotifier.showUnreadSummary(0)
                                 app.signInController.signOut()
+                            }
+                            if (showPausedSignOutDialog) {
+                                AlertDialog(
+                                    onDismissRequest = { showPausedSignOutDialog = false },
+                                    title = { Text(stringResource(R.string.ordinary_sign_out_dialog_title)) },
+                                    text = { Text(stringResource(R.string.ordinary_sign_out_dialog_body)) },
+                                    confirmButton = {
+                                        TextButton(onClick = signOutFromLock) {
+                                            Text(stringResource(R.string.action_sign_out))
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { showPausedSignOutDialog = false }) {
+                                            Text(stringResource(R.string.action_cancel))
+                                        }
+                                    },
+                                )
                             }
                             if (showSettings) {
                                 SettingsScreen(
@@ -587,11 +656,21 @@ class MainActivity : ComponentActivity() {
                                     onBack = { showSettings = false },
                                 )
                             } else {
+                                val lockScopedDrafts by app.scopedRoomDrafts.collectAsState()
+                                val lockRoomDrafts = lockScopedDrafts.draftsFor(app.draftScopeFor(active))
                                 KeyringLockScreen(
                                     account = active,
                                     gate = shellGate,
                                     keyringState = keyringState,
                                     hasCachedSubkey = hasCachedSubkey,
+                                    hasUnsentDrafts = lockRoomDrafts.isNotEmpty(),
+                                    onRetryPausedConnection = {
+                                        app.signInController.validateRestoredSession()
+                                    },
+                                    onRetrySignOut = {
+                                        app.signInController.retryPendingSignOut()
+                                    },
+                                    onReauthenticatePaused = signOutFromLock,
                                     onUnlockWithDeviceLock = {
                                         app.keyring.unlock()
                                     },
@@ -612,7 +691,13 @@ class MainActivity : ComponentActivity() {
                                     onOpenInstallUrl = { url -> openExternalHttps(url) },
                                     onOpenAppLinkSettings = { pkg -> openAppLinkSettings(pkg) },
                                     onOpenSettings = { showSettings = true },
-                                    onSignOut = signOutFromLock,
+                                    onSignOut = {
+                                        if (active.hostedKeyring) {
+                                            signOutFromLock()
+                                        } else {
+                                            showPausedSignOutDialog = true
+                                        }
+                                    },
                                 )
                             }
                         } else {
@@ -679,15 +764,21 @@ class MainActivity : ComponentActivity() {
                         val callManager = remember(active.origin, active.userId, active.sessionToken, chatEngine) {
                             app.callManagerFor(active, chatEngine)
                         }
+                        val activeEpoch = sessionSnap.accessEpoch
                         val activeCall by callManager.activeCall.collectAsState()
                         val activeCallsByRoom by callManager.activeCallsByRoom.collectAsState()
                         val callRenderState by callManager.renderState.collectAsState()
                         val callError by callManager.callError.collectAsState()
                         val pendingRecoveryKey by app.pendingRecoveryKey.collectAsState()
-                        val roomDrafts by app.roomDrafts.collectAsState()
+                        val scopedDrafts by app.scopedRoomDrafts.collectAsState()
+                        val roomDrafts = scopedDrafts.draftsFor(app.draftScopeFor(active))
                         val sendingRoomIds by app.sendingRoomIds.collectAsState()
+                        var showOrdinarySignOutDialog by rememberSaveable(active.origin, active.userId) {
+                            mutableStateOf(false)
+                        }
                         val pendingQrVerification by app.pendingQrVerification.collectAsState()
                         val pendingAnswerSeq by app.ringController.pendingAnswerSeq.collectAsState()
+                        val deviceUnlockedSeq by app.deviceUnlockedSeq.collectAsState()
                         val visibleRoomId = if (!showSettings && destination == TopDestination.CHATS) {
                             selectedRoomId
                         } else {
@@ -727,7 +818,7 @@ class MainActivity : ComponentActivity() {
                         LaunchedEffect(activeCall != null, showCallScreen) {
                             updateAutoPipParams(activeCall != null && showCallScreen)
                         }
-                        DisposableEffect(chatEngine) {
+                        DisposableEffect(chatEngine, activeEpoch) {
                             var refreshJob: Job? = null
                             val unsubscribe = chatEngine.addCacheListener {
                                 lifecycleScope.launch {
@@ -738,7 +829,7 @@ class MainActivity : ComponentActivity() {
                                                 chatEngine.cachedRooms().sumOf { it.unreadCount.coerceAtLeast(0) }
                                             }.getOrDefault(0)
                                         }
-                                        app.messageNotifier.showUnreadSummary(unread)
+                                        app.messageNotifier.showUnreadSummary(unread, expectedEpoch = activeEpoch)
                                     }
                                 }
                             }
@@ -750,7 +841,7 @@ class MainActivity : ComponentActivity() {
                         var showDeviceReregisteredNotice by remember(chatEngine) {
                             mutableStateOf(false)
                         }
-                        LaunchedEffect(chatEngine, callManager) {
+                        LaunchedEffect(chatEngine, callManager, activeEpoch) {
                             UnreadPollScheduler.schedule(this@MainActivity)
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                 !notificationPermissionRequested &&
@@ -781,7 +872,7 @@ class MainActivity : ComponentActivity() {
                                                 chatEngine.lastBootstrapSfuAvailable,
                                             )
                                             val unread = rooms.sumOf { it.unreadCount.coerceAtLeast(0) }
-                                            app.messageNotifier.showUnreadSummary(unread)
+                                            app.messageNotifier.showUnreadSummary(unread, expectedEpoch = activeEpoch)
                                         }
                                         val activeRoom = currentVisibleRoomId
                                         if (activeRoom != null) {
@@ -908,6 +999,32 @@ class MainActivity : ComponentActivity() {
                                     (keyringState as KeyringUiState.Locked).reason
                                 else -> null
                             }
+                            val executeSignOut: () -> Unit = {
+                                showOrdinarySignOutDialog = false
+                                showSettings = false
+                                showCallScreen = true
+                                destination = TopDestination.CHATS
+                                selectedRoomId = null
+                                app.messageNotifier.showUnreadSummary(0)
+                                app.signInController.signOut()
+                            }
+                            if (showOrdinarySignOutDialog) {
+                                AlertDialog(
+                                    onDismissRequest = { showOrdinarySignOutDialog = false },
+                                    title = { Text(stringResource(R.string.ordinary_sign_out_dialog_title)) },
+                                    text = { Text(stringResource(R.string.ordinary_sign_out_dialog_body)) },
+                                    confirmButton = {
+                                        TextButton(onClick = executeSignOut) {
+                                            Text(stringResource(R.string.action_sign_out))
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { showOrdinarySignOutDialog = false }) {
+                                            Text(stringResource(R.string.action_cancel))
+                                        }
+                                    },
+                                )
+                            }
                             AppShell(
                                 account = active,
                                 chatSession = chatEngine,
@@ -928,23 +1045,33 @@ class MainActivity : ComponentActivity() {
                                 onStartCall = { roomId, video ->
                                     requestStartCall(roomId, video)
                                 },
-                                onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(rid, draft) },
+                                onUpdateRoomDraft = { rid, draft -> app.updateRoomDraft(active, rid, draft) },
                                 onSendTextMessage = { rid, text, replyId ->
-                                    app.sendRoomTextMessage(chatEngine, rid, text, replyId)
+                                    app.sendRoomTextMessage(active, chatEngine, rid, text, replyId)
                                 },
                                 railOnRight = railOnRight,
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = {
-                                    showSettings = false
-                                    showCallScreen = true
-                                    destination = TopDestination.CHATS
-                                    selectedRoomId = null
-                                    app.messageNotifier.showUnreadSummary(0)
-                                    app.signInController.signOut()
+                                    if (active.hostedKeyring) {
+                                        executeSignOut()
+                                    } else {
+                                        showOrdinarySignOutDialog = true
+                                    }
                                 },
                                 onRequestPickAttachment = { roomId, replyToId ->
                                     pendingUploadTarget = roomId to replyToId
                                     openAttachmentLauncher.launch(arrayOf("*/*"))
+                                },
+                                onRetryPendingAttachment = { roomId, pending ->
+                                    uploadSelectedAttachment(
+                                        uri = Uri.parse(pending.uriString),
+                                        roomId = roomId,
+                                        replyToId = pending.replyToId,
+                                        existingIdempotencyKey = pending.idempotencyKey,
+                                    )
+                                },
+                                onClearPendingAttachment = { roomId ->
+                                    app.clearPendingRoomAttachment(active, roomId)
                                 },
                                 onDownloadAttachment = { descriptor ->
                                     if (!ChatEngine.isWithinInMemoryAttachmentLimit(descriptor)) {
@@ -964,6 +1091,24 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 keyringLockedBanner = lockedBanner,
+                                serverModeNoticeBanner = if (sessionSnap.serverModeNotice && !active.hostedKeyring) {
+                                    stringResource(R.string.server_mode_changed_notice, BuildConfig.BRAND_NAME)
+                                } else {
+                                    null
+                                },
+                                onServerModeSignIn = {
+                                    startKeyringSignIn(
+                                        origin = active.origin,
+                                        settings = null,
+                                        fresh = false,
+                                        isRetry = false,
+                                        pin = active.pin,
+                                    )
+                                },
+                                syncPaused = false,
+                                onRetrySyncConnection = { app.signInController.validateRestoredSession() },
+                                onReauthenticatePaused = executeSignOut,
+                                cacheRetrySignal = deviceUnlockedSeq,
                                 deviceReregisteredBanner = if (showDeviceReregisteredNotice) {
                                     stringResource(R.string.e2ee_device_reregistered_banner)
                                 } else {
@@ -999,7 +1144,23 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val app = application as? KyMessagesApp ?: return
+        app.notifyDeviceUnlocked()
         app.keyring.onHostActivityResumed()
+        app.pendingLogoutQueue.flush(resetBackoff = true)
+        app.signInController.retryPendingPausePersistence()
+        app.signInController.retryPendingSignOut()
+        val snap = app.sessionOwner.snapshot.value
+        if (snap.unverifiedWipeSealedAccount != null || snap.access == AccessState.STORAGE_ERROR) {
+            app.retryUnverifiedWipes()
+        }
+        val currentAccount = app.signInController.account.value
+        if (currentAccount != null && !currentAccount.hostedKeyring && currentAccount.authMode != AuthMode.DEMO &&
+            currentAccount.sessionState != org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT &&
+            snap.access != AccessState.SIGNING_OUT &&
+            (currentAccount.reauthRequired || !currentAccount.pendingRevocationEndpoint.isNullOrBlank())
+        ) {
+            app.signInController.validateRestoredSession()
+        }
         // Back from installing a browser: try the same sign-in again.
         (app.keyring.state.value as? KeyringUiState.BrowserInstallRequired)?.let { waiting ->
             startKeyringSignIn(waiting.origin, settings = null, fresh = waiting.fresh, isRetry = true, pin = app.signInController.account.value?.pin)
@@ -1093,14 +1254,17 @@ class MainActivity : ComponentActivity() {
         if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
             return
         }
-        val active = app.signInController.account.value ?: return
+        val snap = app.sessionOwner.snapshot.value
+        val active = snap.account ?: return
+        if (!snap.isActive) return
+        val startEpoch = snap.accessEpoch
         showCallScreen = true
         lifecycleScope.launch {
-            val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+            val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active, expectedEpoch = startEpoch) }
             if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
                 return@launch
             }
-            val mgr = app.callManagerFor(active, engine)
+            val mgr = app.callManagerFor(active, engine, expectedEpoch = startEpoch)
             mgr.startOrJoinCall(
                 roomId = roomId,
                 video = video,
@@ -1119,13 +1283,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun uploadSelectedAttachment(uri: Uri, roomId: String, replyToId: String?) {
+    private fun uploadSelectedAttachment(
+        uri: Uri,
+        roomId: String,
+        replyToId: String?,
+        existingIdempotencyKey: String? = null,
+    ) {
         val app = application as KyMessagesApp
-        val active = app.signInController.account.value ?: return
+        val snap = app.sessionOwner.snapshot.value
+        val active = snap.account ?: return
+        if (!snap.isActive) return
+        val startEpoch = snap.accessEpoch
         lifecycleScope.launch {
             try {
-                val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
-                app.sendRoomAttachment(engine, roomId, uri, replyToId)
+                val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active, expectedEpoch = startEpoch) }
+                app.sendRoomAttachment(active, engine, roomId, uri, replyToId, existingIdempotencyKey)
             } catch (e: CancellationException) {
                 throw e
             } catch (err: Exception) {
@@ -1140,11 +1312,14 @@ class MainActivity : ComponentActivity() {
 
     private fun downloadAndSaveAttachmentById(uri: Uri, attachmentId: String) {
         val app = application as KyMessagesApp
-        val active = app.signInController.account.value ?: return
+        val snap = app.sessionOwner.snapshot.value
+        val active = snap.account ?: return
+        if (!snap.isActive) return
+        val startEpoch = snap.accessEpoch
         lifecycleScope.launch {
             val descriptor = withContext(Dispatchers.IO) {
                 runCatching {
-                    app.chatEngineFor(active).findAttachmentDescriptor(attachmentId)
+                    app.chatEngineFor(active, expectedEpoch = startEpoch).findAttachmentDescriptor(attachmentId)
                 }.getOrNull()
             }
             if (descriptor == null) {
@@ -1161,16 +1336,29 @@ class MainActivity : ComponentActivity() {
 
     private fun downloadAndSaveAttachment(uri: Uri, descriptor: FileAttachmentDescriptor) {
         val app = application as KyMessagesApp
-        val active = app.signInController.account.value ?: return
-        lifecycleScope.launch {
+        val snap = app.sessionOwner.snapshot.value
+        val active = snap.account ?: return
+        if (!snap.isActive) return
+        val startEpoch = snap.accessEpoch
+        val job = lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val engine = app.chatEngineFor(active)
+                    val engine = app.chatEngineFor(active, expectedEpoch = startEpoch)
                     val plaintext = engine.downloadAndDecryptAttachment(descriptor)
-                    contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(plaintext)
-                        out.flush()
-                    } ?: error("Could not open destination file")
+                    try {
+                        if (!app.sessionOwner.isActive(startEpoch)) {
+                            throw CancellationException("Session access changed before writing attachment.")
+                        }
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            if (!app.sessionOwner.isActive(startEpoch)) {
+                                throw CancellationException("Session access changed before writing attachment.")
+                            }
+                            out.write(plaintext)
+                            out.flush()
+                        } ?: error("Could not open destination file")
+                    } finally {
+                        plaintext.fill(0)
+                    }
                 }
             }
             result.onSuccess {
@@ -1180,6 +1368,7 @@ class MainActivity : ComponentActivity() {
                     Toast.LENGTH_SHORT,
                 ).show()
             }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
                 Toast.makeText(
                     this@MainActivity,
                     err.message ?: getString(R.string.chat_attachment_download_failed),
@@ -1187,6 +1376,7 @@ class MainActivity : ComponentActivity() {
                 ).show()
             }
         }
+        app.trackAttachmentExport(job)
     }
 
     private fun launchQrScanner(target: QrTarget) {

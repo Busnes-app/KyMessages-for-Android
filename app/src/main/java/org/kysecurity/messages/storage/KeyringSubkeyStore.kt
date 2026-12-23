@@ -76,6 +76,9 @@ class KeyringSubkeyStore(
 
     override fun hasCachedSubkey(): Boolean = layout.readActive() != null
 
+    override fun activeScope(): KeyringSubkeyScope? =
+        layout.readActive()?.let { (_, metaBytes, _) -> runCatching { parseScope(metaBytes) }.getOrNull() }
+
     internal fun activeSubkeyFileForTest(): File? =
         layout.activeOwner()?.let { File(dir, "${SubkeyFileLayout.PREFIX}$it.bin") }
 
@@ -170,7 +173,7 @@ class KeyringSubkeyStore(
 
     override fun discard(ownerId: String) = layout.discard(ownerId)
 
-    override fun wipe() = layout.wipe()
+    override fun wipe(): Boolean = layout.wipe()
 
     override fun savePendingFlow(flow: PendingNativeFlow): Unit = pendingLock.withLock {
         val meta = JSONObject()
@@ -376,6 +379,8 @@ class KeyringSubkeyStore(
             val ks = keyStore()
             if (ks.containsAlias(SUBKEY_KEY_ALIAS)) ks.deleteEntry(SUBKEY_KEY_ALIAS)
         }
+
+        override fun hasLegacyAlias(): Boolean = keyStore().containsAlias(SUBKEY_KEY_ALIAS)
     }
 
     companion object {

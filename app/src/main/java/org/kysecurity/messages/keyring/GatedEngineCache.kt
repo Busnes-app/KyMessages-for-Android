@@ -45,14 +45,14 @@ class GatedEngineCache<E : Any>(private val close: (E) -> Unit) {
 
     /**
      * The flip to keyring as one step under the build lock: a build in progress finishes first;
-     * then the engine is unpublished and the origin marked keyring before the engine closes and
-     * the ordinary state it persisted is wiped, all before anything else can build or start.
+     * then the engine is unpublished and the origin marked keyring before the engine closes, all
+     * before anything else can build or start. What the engine persisted stays, sealed: it goes
+     * with the hosted account's stores (`WipeJournalExecutor.namespacesToWipeFor`).
      */
-    fun closeForKeyring(markKeyring: () -> Unit, wipe: () -> Unit) = lock.withLock {
+    fun closeForKeyring(markKeyring: () -> Unit) = lock.withLock {
         val old = entry?.second
         entry = null
         markKeyring()
         old?.let(close)
-        wipe()
     }
 }

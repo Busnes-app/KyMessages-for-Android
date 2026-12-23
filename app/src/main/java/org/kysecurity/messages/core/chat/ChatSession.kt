@@ -30,6 +30,12 @@ interface ChatSession {
 
     /** KM-2 H3: marks a member's pinned key verified (or not), only if it is still [fingerprint]. */
     fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean)
+
+    /** Returns `true` when [roomId]'s local message file failed a transient read and cannot be opened yet. */
+    fun isRoomUnreadable(roomId: String): Boolean = false
+
+    /** Returns `true` when [roomId] is a DM whose peer binding was reset after permanent cache key loss and awaits verification. */
+    fun isDmPeerUnverified(roomId: String): Boolean = false
 }
 
 data class RoomContactKey(
