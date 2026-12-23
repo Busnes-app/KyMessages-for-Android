@@ -94,6 +94,22 @@ shot() {
   exit 1
 }
 
+# The title bar must sit right under the status bar: a second status bar inset pushes it down.
+check_title_position() {
+  "$adb" -s "$serial" shell uiautomator dump /sdcard/ui.xml > /dev/null
+  local status density
+  status=$("$adb" -s "$serial" shell dumpsys window | grep -oE 'type=statusBars frame=\[0,0\]\[[0-9]+,[0-9]+\]' | head -1 | grep -oE '[0-9]+' | tail -1)
+  density=$("$adb" -s "$serial" shell wm density | grep -oE '[0-9]+' | tail -1)
+  "$adb" -s "$serial" exec-out cat /sdcard/ui.xml | python3 -I -c '
+import re, sys, xml.etree.ElementTree as ET
+title, status, density = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+bottoms = [int(re.findall(r"\d+", n.attrib["bounds"])[3]) for n in ET.fromstring(sys.stdin.read()).iter("node") if n.attrib.get("text") == title]
+limit = status + 64 * density // 160
+if not bottoms or min(bottoms) > limit:
+    sys.exit(f"title {title!r} ends at {bottoms}, expected at most {limit}px: window insets applied twice?")
+' "$1" "$status" "$density"
+}
+
 prev=
 
 for form in phone tablet; do
@@ -153,6 +169,7 @@ for form in phone tablet; do
       "$adb" -s "$serial" shell am start -W -n org.kysecurity.messages/.MainActivity --ez demo_mode true > /dev/null
     fi
     shot 03-chats "# general"
+    [ "$form" = tablet ] || check_title_position "Chats"
     tap "# general"
     shot 04-conversation "Welcome to $brand"
     tap "Verify keys"
