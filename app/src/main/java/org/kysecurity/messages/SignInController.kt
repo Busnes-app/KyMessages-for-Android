@@ -193,7 +193,7 @@ class SignInController(
     val pendingMfa: StateFlow<PendingMfa?> = _pendingMfa.asStateFlow()
 
     @Volatile
-    private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null
+    private var pendingPairing: Pair<PairPayload, VerifiedPairing>? = null // written under stateLock; see takePendingPairing
 
     /** Restored-session checks run one at a time. */
     private val validation = Mutex()
@@ -231,6 +231,7 @@ class SignInController(
             hosted?.onRejection(rejection)
             onOrdinaryRejection(rejection)
         }
+        authApi.onUnusableSession = { origin, pin, token -> endSession(origin, pin, token) }
         val restored = _account.value
         if (restored != null) {
             val initialAccess = when {
@@ -274,6 +275,7 @@ class SignInController(
             retired = true
             synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
         }
+        dropPendingPairing()
         scope.cancel()
     }
 
@@ -291,6 +293,7 @@ class SignInController(
             prev
         }
         if (account != null) {
+            if (previous?.sessionId != account.sessionId) dropPendingPairing()
             val effective = if (account.sessionId.isBlank()) account.copy(sessionId = mintSessionId()) else account
             val nextAccess = when {
                 effective.sessionState == SavedSessionState.SIGNING_OUT -> AccessState.SIGNING_OUT
@@ -1131,7 +1134,7 @@ class SignInController(
             synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
             _awaitingSsoPair.value = false
             _pendingMfa.value = null
-            pendingPairing = null
+            dropPendingPairing()
             _error.value = null
             onBeforeAccountChange(account, null)
             onOrdinaryPaused(account)
@@ -1307,7 +1310,7 @@ class SignInController(
         _error.value = null
         _pendingMfa.value = null
         _awaitingSsoPair.value = false
-        pendingPairing = null
+        dropPendingPairing()
         val demo = StoredAccount(
             origin = DemoChat.DEMO_ORIGIN,
             pin = null,
@@ -1369,12 +1372,9 @@ class SignInController(
                     }
                     is ReviewExchangeResult.Ready -> {
                         val payload = exchanged.payload
-                        val verified = authApi.verifyPairing(payload, deviceName).also {
-                            pendingPairing = payload to it
-                        }
-                        val session = authApi.completePairing(verified)
-                        commitSession(session)
-                        pendingPairing = null
+                        dropPendingPairing()
+                        // A review code is exchanged anew for each try, so nothing is kept for a retry.
+                        finishPairing(authApi.verifyPairing(payload, deviceName), retryWith = null)
                     }
                 }
             } catch (e: Exception) {
@@ -1393,13 +1393,10 @@ class SignInController(
             try {
                 // Reuse the already-issued session token if /api/auth/me failed on a prior attempt
                 // so a single-use pairing secret is never lost to a transient profile fetch error.
-                val cached = pendingPairing?.takeIf { it.first == payload }?.second
-                val verified = cached ?: authApi.verifyPairing(payload, deviceName).also {
-                    pendingPairing = payload to it
-                }
-                val session = authApi.completePairing(verified)
-                commitSession(session)
-                pendingPairing = null
+                val held = takePendingPairing()
+                val cached = held?.takeIf { it.first == payload }?.second
+                if (held != null && cached == null) endSessionLater(held.second.origin, held.second.pin, held.second.sessionToken)
+                finishPairing(cached ?: authApi.verifyPairing(payload, deviceName), retryWith = payload)
             } catch (e: Exception) {
                 _error.value = e.message ?: "Device pairing failed."
             } finally {
@@ -1426,7 +1423,7 @@ class SignInController(
         }
         _awaitingSsoPair.value = false
         _pendingMfa.value = null
-        pendingPairing = null
+        dropPendingPairing()
         _error.value = null
         if (previous?.hostedKeyring == true && hosted != null) {
             hosted.signOut()
@@ -1754,21 +1751,54 @@ class SignInController(
         true
     }
 
-    private suspend fun commitSession(session: SignedInSession) {
-        try {
-            commitSessionUnlessRetired(session)
-        } catch (e: CancellationException) {
-            // Nobody will use the session this sign-in got from the server.
-            if (retired) enqueueServerLogout?.invoke(session.origin, session.pin, session.sessionToken)
+    /**
+     * The server issued [verified]. Until the profile is there, this attempt owns it; after that [commitSession] does.
+     * If the profile can't be fetched, it is kept for a retry with the same code, [retryWith], or ended.
+     */
+    private suspend fun finishPairing(verified: VerifiedPairing, retryWith: PairPayload?) {
+        val session = try {
+            authApi.completePairing(verified)
+        } catch (e: Exception) {
+            val kept = retryWith != null && persistUnlessRetired(false) {
+                synchronized(stateLock) { pendingPairing = retryWith to verified }
+                true
+            }
+            if (!kept) endSession(verified.origin, verified.pin, verified.sessionToken)
             throw e
         }
+        commitSession(session)
+    }
+
+    private fun takePendingPairing(): Pair<PairPayload, VerifiedPairing>? = synchronized(stateLock) {
+        pendingPairing.also { pendingPairing = null }
+    }
+
+    /** Nobody will retry the pairing that was kept: its session ends. */
+    private fun dropPendingPairing() {
+        takePendingPairing()?.second?.let { endSessionLater(it.origin, it.pin, it.sessionToken) }
+    }
+
+    /**
+     * The only way a new session goes on: it is saved, handed to the hosted lifecycle, which saves it or calls
+     * back, or, however this ends otherwise, ended on the server here, outside every lock.
+     */
+    private suspend fun commitSession(session: SignedInSession) {
+        var settled = false
+        try {
+            commitSessionUnlessRetired(session) { settled = true }
+        } catch (e: Throwable) {
+            if (!settled) endSession(session.origin, session.pin, session.sessionToken)
+            throw e
+        }
+        dropPendingPairing()
     }
 
     private fun failIfRetired() {
         if (retired) throw CancellationException("Replaced by a newer controller.")
     }
 
-    private suspend fun commitSessionUnlessRetired(session: SignedInSession) {
+    /** Calls [onSettled] once the session is saved or handed over. Before that, every way out is an exception. */
+    private suspend fun commitSessionUnlessRetired(session: SignedInSession, onSettled: () -> Unit) {
         failIfRetired()
         // A new sign-in must NEVER overwrite an unfinished SIGNING_OUT session: run the exact same
         // sign-out end check first, and refuse the new sign-in if the old session cannot finish.
@@ -1785,15 +1815,12 @@ class SignInController(
                 sessionOwner.snapshot.value.access == AccessState.NONE
             }
             if (!finished || sessionOwner.snapshot.value.access == AccessState.SIGNING_OUT) {
-                refuseNewSession(session)
+                refuseNewSession()
             }
         }
         val pinned = session.paired && isHostedKeyringOrigin(session.origin)
         val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(session.origin, session.pin)
-        if (mode == ServerMode.DENIED) {
-            endUnusedSession(session)
-            throw DeniedOriginException()
-        }
+        if (mode == ServerMode.DENIED) throw DeniedOriginException()
         val hostedKeyring = mode == ServerMode.KEYRING
         val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val namespace = if (hostedKeyring) SessionStore.HOSTED_STORAGE_NAMESPACE else ""
@@ -1855,13 +1882,14 @@ class SignInController(
                     account = stored,
                     canCommit = { sessionOwner.newSessionRefusal() == null },
                     onRefused = { reason ->
-                        if (reason != null) reopenHeldAccount() else retryPendingSignOut()
-                        scope.launch(ioDispatcher) {
-                            runCatching { refuseNewSession(session, reason) }
-                                .onFailure { _error.value = it.message }
+                        if (!retired) {
+                            if (reason != null) reopenHeldAccount() else retryPendingSignOut()
+                            _error.value = refusalText(reason)
                         }
+                        endSessionLater(session.origin, session.pin, session.sessionToken)
                     },
                 )
+                onSettled()
                 return@withLock true
             }
             // Persist BEFORE publishing to the owner/UI so observers never read stale disk state.
@@ -1873,6 +1901,7 @@ class SignInController(
                     notSaved = KeyringLifecycle.SESSION_NOT_SAVED_REASON
                     return@synchronized false
                 }
+                onSettled()
                 synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
                 onBeforeAccountChange(_account.value, stored)
                 val nextAccess = if (stored.keyringClassified) AccessState.ACTIVE else AccessState.CLASSIFYING
@@ -1883,16 +1912,14 @@ class SignInController(
         }
         if (!committed) {
             if (notSaved == null) retryPendingSignOut()
-            refuseNewSession(session, notSaved)
+            refuseNewSession(notSaved)
         }
     }
 
-    /** Ends the new [session], so that it never replaces the saved one, and says why. */
-    private fun refuseNewSession(session: SignedInSession, reason: String? = null): Nothing {
-        val why = reason ?: sessionOwner.newSessionRefusal() ?: SIGN_OUT_PENDING_REASON
-        endUnusedSession(session)
-        throw IllegalStateException(why)
-    }
+    /** The new session never replaces the saved one; [commitSession] ends it. */
+    private fun refuseNewSession(reason: String? = null): Nothing = throw IllegalStateException(refusalText(reason))
+
+    private fun refusalText(reason: String?) = reason ?: sessionOwner.newSessionRefusal() ?: SIGN_OUT_PENDING_REASON
 
     /** The hosted lifecycle closed the engine of the account still held: a new access epoch opens it again. */
     private fun reopenHeldAccount() = persistUnlessRetired(Unit) {
@@ -1903,16 +1930,25 @@ class SignInController(
         }
     }
 
-    /** Tells the server, now or later, that nobody will use [session]. */
-    private fun endUnusedSession(session: SignedInSession) {
-        pendingPairing = null // a retry must not use its token
-        val ended = runCatching { authApi.logout(session.origin, session.sessionToken, session.pin) }.getOrDefault(false)
-        if (!ended) {
-            val queued = enqueueServerLogout?.invoke(session.origin, session.pin, session.sessionToken) ?: false
-            if (!queued) {
-                // Best-effort: the queue is full or can't be read.
-            }
+    /**
+     * Tells the server, now or later, that nobody will use this session. Asks over the network, so never under a
+     * lock. After [retire] the queue comes first, because it outlives this controller. If the server doesn't answer
+     * and the queue is full or can't be written, nothing on this device can end the session any more: it stays
+     * until it expires or is removed on the server.
+     */
+    private fun endSession(origin: String, pin: String?, token: String) {
+        val queue = { enqueueServerLogout?.invoke(origin, pin, token) ?: false }
+        val queueFirst = retired
+        if (queueFirst && queue()) return
+        val ended = runCatching { authApi.logout(origin, token, pin) }.getOrDefault(false)
+        if (!ended && !queueFirst && !queue()) {
+            // As above: nothing more can be done here.
         }
+    }
+
+    /** [endSession] for callers that hold a lock or are on the main thread. Not in [scope]: [retire] cancels that. */
+    private fun endSessionLater(origin: String, pin: String?, token: String) {
+        CoroutineScope(ioDispatcher).launch { endSession(origin, pin, token) }
     }
 
     private fun sameSession(a: StoredAccount?, b: StoredAccount?): Boolean {

@@ -147,6 +147,10 @@ class AuthApi(
     @Volatile
     var onAuthenticatedRejection: ((AuthenticatedRejection) -> Unit)? = null
 
+    /** A session the server issued in an answer this app can't use, so no caller ever gets to see it. */
+    @Volatile
+    var onUnusableSession: ((origin: String, pin: String?, token: String) -> Unit)? = null
+
     /**
      * Reports a strictly verified authenticated auth rejection (used internally by
      * [requestBytes]/[fetchMe] and externally by authenticated WebSocket/ring clients).
@@ -321,9 +325,6 @@ class AuthApi(
             user = profile,
         )
     }
-
-    fun redeemPairing(payload: PairPayload, deviceName: String = "Android"): SignedInSession =
-        completePairing(verifyPairing(payload, deviceName))
 
     fun exchangeReviewCode(
         endpointOrigin: String,
@@ -641,6 +642,7 @@ class AuthApi(
         val userId = json.optString("user_id", "")
         val orgId = json.optString("org_id", "")
         if (token.isBlank() || userId.isBlank() || orgId.isBlank()) {
+            if (token.isNotBlank()) onUnusableSession?.invoke(validOrigin, pin, token)
             throw AuthApiException(502, "Incomplete native sign-in exchange response")
         }
         return NativeKeyringExchangeResponse(
@@ -911,15 +913,19 @@ class AuthApi(
         val sessionToken = extractCookieValue(setCookies, "__Host-ky_session")
             ?: extractCookieValue(setCookies, "ky_session")
             ?: throw AuthApiException(500, "Server did not issue a session token")
-        val userObj = json.optJSONObject("user")
-            ?: throw AuthApiException(500, "Missing user profile in sign-in response")
+        val user = try {
+            parseUser(json.optJSONObject("user") ?: throw AuthApiException(500, "Missing user profile in sign-in response"))
+        } catch (e: AuthApiException) {
+            onUnusableSession?.invoke(origin, pin, sessionToken)
+            throw e
+        }
         return SignedInSession(
             origin = origin,
             pin = pin,
             sessionToken = sessionToken,
             deviceName = "Android",
             paired = false,
-            user = parseUser(userObj),
+            user = user,
         )
     }
 

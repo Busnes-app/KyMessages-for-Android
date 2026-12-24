@@ -1702,6 +1702,79 @@ class KeyringLifecycleTest {
         assertTrue(app.persisted != null)
     }
 
+    @Test
+    fun anAdoptionStoppedByACleanupIsReportedOnce() = runTest {
+        // An earlier account's data can't be deleted.
+        app.ensureNamespaceClean = { false }
+        val lc = lifecycleWith(app)
+        val reasons = mutableListOf<String?>()
+        lc.adoptSession(Fx.session("tok-1"), onRefused = { reasons += it }) { true }
+        advanceUntilIdle()
+        assertEquals(1, reasons.size)
+        assertNotNull(reasons.single())
+        assertEquals(reasons.single(), (lc.state.value as KeyringUiState.Locked).reason)
+        assertNull(app.persisted)
+
+        // The account still held can't be deleted.
+        val held = FakeApp()
+        val port = object : HostedAppPort by held {
+            override fun wipeLocalStoresVerified(session: HostedSession) = false
+        }
+        val second = lifecycleWith(port)
+        second.adoptSession(Fx.session("tok-1").copy(sessionId = "sid-1")) { true }
+        advanceUntilIdle()
+        assertEquals("tok-1", held.persisted?.token)
+        reasons.clear()
+        val other = Fx.session("tok-2").let { it.copy(sessionId = "sid-2", profile = it.profile.copy(id = "u-other")) }
+        second.adoptSession(other, onRefused = { reasons += it }) { true }
+        advanceUntilIdle()
+        assertEquals(1, reasons.size)
+        assertNotNull(reasons.single())
+        assertNotEquals("tok-2", held.persisted?.token)
+        assertTrue("the lifecycle ends no session it was only offered", "tok-2" !in held.enqueuedLogouts)
+    }
+
+    @Test
+    fun anAdoptionStillWaitingWhenTheLifecycleIsReplacedIsReportedOnce() = runTest {
+        val lc = lifecycleWith(app)
+        advanceUntilIdle()
+        val reasons = mutableListOf<String?>()
+        lc.adoptSession(Fx.session("tok-1"), onRefused = { reasons += it }) { true }
+        lc.retire()
+        assertTrue(reasons.isEmpty())
+        lc.adoptSession(Fx.session("tok-2"), onRefused = { reasons += it }) { true }
+        advanceUntilIdle()
+        assertEquals(listOf<String?>(null, null), reasons)
+        assertNull(app.persisted)
+    }
+
+    @Test
+    fun anAdoptionThatFailsHalfwayIsReportedOnce() = runTest {
+        app.ensureNamespaceClean = { throw IllegalStateException("broken") }
+        val lc = lifecycleWith(app)
+        val reasons = mutableListOf<String?>()
+        lc.adoptSession(Fx.session("tok-1"), onRefused = { reasons += it; throw IllegalStateException("caller fails too") }) { true }
+        advanceUntilIdle()
+        assertEquals(listOf<String?>("broken"), reasons)
+        assertNull(app.persisted)
+    }
+
+    @Test
+    fun aLogoutHandedBackAfterTheLifecycleWasReplacedIsStillQueued() = runTest {
+        val lc = lifecycleWith(app)
+        advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        server.logoutGate = gate
+        server.logoutResult = false
+        server.handoffExpected = false
+        signIn(lc)
+        assertTrue(app.enqueuedLogouts.isEmpty())
+        lc.retire()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(1, app.enqueuedLogouts.size)
+    }
+
     private fun TestScope.lifecycleWith(port: HostedAppPort): KeyringLifecycle {
         val d = StandardTestDispatcher(testScheduler)
         return KeyringLifecycle(

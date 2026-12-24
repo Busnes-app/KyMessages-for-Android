@@ -165,6 +165,7 @@ class KeyringLifecycle(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (event is Event.Adopt) runCatching { event.refuse(e.message ?: "Unexpected keyring error.") }
                     runCatching { dispose(event) }
                     synchronized(stepLock) {
                         if (!retired) runCatching { fail(e.message ?: "Unexpected keyring error.", lastOrigin()) }
@@ -254,7 +255,8 @@ class KeyringLifecycle(
 
     /**
      * A hosted session that arrived some other way (QR pairing or mode flip): locked until re-auth.
-     * [onRefused] is called if nothing was saved: a sign-out or another session came first (null), or for the reason given.
+     * [onRefused] is called once if nothing was saved: a sign-out or another session came first, or this
+     * lifecycle was replaced (null), or for the reason given.
      */
     fun adoptSession(
         session: HostedSession,
@@ -366,12 +368,7 @@ class KeyringLifecycle(
                     }
                 }
             }
-            is Event.EnqueueAbandonedLogout -> {
-                val result = app.enqueueServerLogoutResult(event.origin, event.pin, event.token)
-                if (result != HostedAppPort.LogoutEnqueueResult.QUEUED) {
-                    // Best-effort cleanup of an abandoned unpersisted token when queue is full/unavailable.
-                }
-            }
+            is Event.EnqueueAbandonedLogout -> queueAbandoned(event)
             is Event.SignOutRetryTick -> {
                 if (event.epoch == epoch && applied == Severity.SIGNING_OUT) {
                     signOutNow()
@@ -380,13 +377,14 @@ class KeyringLifecycle(
             is Event.Adopt -> {
                 if (applied == Severity.SIGNING_OUT) {
                     signOutNow()
-                    event.onRefused(null)
+                    event.refuse(null)
                 } else if (!event.canCommit()) {
                     // Stale adoption that started before a sign-out or replacement.
-                    event.onRefused(null)
+                    event.refuse(null)
                 } else if (!app.ensureNamespaceCleanBeforeSignIn(event.session)) {
                     app.publishStorageError(event.session, STORAGE_ERROR_REASON)
                     setState(storageErrorLocked(event.session.origin))
+                    event.refuse(STORAGE_ERROR_REASON)
                 } else {
                     val prev = lastSession
                     val replaces = prev != null && !sameAccount(prev, event.session)
@@ -394,15 +392,16 @@ class KeyringLifecycle(
                     if (replaces && !wipePreviousAccountBeforeReplace(prev)) {
                         app.publishStorageError(prev, STORAGE_ERROR_REASON)
                         setState(storageErrorLocked(event.session.origin))
+                        event.refuse(STORAGE_ERROR_REASON)
                     } else {
                         bump(settle = null)
                         setState(KeyringUiState.Idle)
-                        when (commitSession(event.session, event.canCommit)) {
+                        when (commitSession(event.session, event.canCommit, onSaved = { event.settled = true })) {
                             Commit.SAVED -> Unit
-                            Commit.REFUSED -> event.onRefused(null)
+                            Commit.REFUSED -> event.refuse(null)
                             Commit.NOT_SAVED -> {
                                 setState(locked(SESSION_NOT_SAVED_REASON, event.session.origin))
-                                event.onRefused(SESSION_NOT_SAVED_REASON)
+                                event.refuse(SESSION_NOT_SAVED_REASON)
                             }
                         }
                     }
@@ -819,7 +818,7 @@ class KeyringLifecycle(
                 }
                 vault.commit(sealed)
                 refreshCached()
-                val commit = commitSession(e.session, canCommit = { app.newSessionRefusal() == null })
+                val commit = commitSession(e.session, canCommit = { app.newSessionRefusal() == null }, onSaved = { e.saved = true })
                 if (commit != Commit.SAVED) {
                     // The new key belongs to a session that is not saved.
                     val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
@@ -1552,6 +1551,13 @@ class KeyringLifecycle(
         }
     }
 
+    /** The server didn't answer the logout, so the queue asks again. */
+    private fun queueAbandoned(e: Event.EnqueueAbandonedLogout) {
+        if (app.enqueueServerLogoutResult(e.origin, e.pin, e.token) != HostedAppPort.LogoutEnqueueResult.QUEUED) {
+            // The queue is full or can't be written: the session stays until it expires or is removed on the server.
+        }
+    }
+
     /** Queues durable server logout when supported by the app port, else fires best-effort logout. */
     private fun logout(s: HostedSession) {
         if (app.enqueueServerLogoutResult(s.origin, s.pin, s.token) == HostedAppPort.LogoutEnqueueResult.QUEUED) return
@@ -1706,7 +1712,7 @@ class KeyringLifecycle(
     }
 
     /** Changes nothing unless it returns [Commit.SAVED]. */
-    private fun commitSession(next: HostedSession, canCommit: () -> Boolean = { true }): Commit {
+    private fun commitSession(next: HostedSession, canCommit: () -> Boolean, onSaved: () -> Unit): Commit {
         val cleanNext = next.copy(
             reauthRequired = false,
             pendingRevocationEndpoint = null,
@@ -1723,6 +1729,7 @@ class KeyringLifecycle(
             }
         }
         if (saved != Commit.SAVED) return saved
+        onSaved()
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
         lastConfirmedRefresh = 0L
@@ -1888,7 +1895,7 @@ class KeyringLifecycle(
         job.invokeOnCompletion { cause -> if (cause != null) post(Event.Dropped(ep, cleanup)) }
     }
 
-    /** Zeroes or releases whatever a dropped event owns. */
+    /** Zeroes or releases whatever a dropped event owns, and ends a new session it carries unless that was saved. */
     private fun dispose(e: Event) {
         when (e) {
             is Event.Started -> e.flow.wipe()
@@ -1900,8 +1907,10 @@ class KeyringLifecycle(
             is Event.SignInVerified -> {
                 e.sealed?.record?.fill(0)
                 vault.discard(e.ownerId)
-                logout(e.session)
+                if (!e.saved) logout(e.session)
             }
+            is Event.Adopt -> e.refuse(null)
+            is Event.EnqueueAbandonedLogout -> queueAbandoned(e)
             is Event.Opened -> (e.result as? SubkeyOpenResult.Loaded)?.subkey?.fill(0)
             is Event.Failed -> e.cleanup()
             is Event.Dropped -> e.cleanup()
@@ -1999,7 +2008,10 @@ class KeyringLifecycle(
             val sealError: Exception?,
             val fresh: Boolean,
             val fence: WriteFence,
-        ) : Event()
+        ) : Event() {
+            /** The session is on the disk, so it is no longer this event's to end. */
+            var saved = false
+        }
         data object Unlock : Event()
         class Opened(val epoch: Long, val session: HostedSession, val result: SubkeyOpenResult) : Event()
         class UnlockVerified(val epoch: Long, val outcome: VerifyOutcome, val fence: WriteFence) : Event()
@@ -2043,8 +2055,17 @@ class KeyringLifecycle(
         class Adopt(
             val session: HostedSession,
             val canCommit: () -> Boolean = { true },
-            val onRefused: (reason: String?) -> Unit = {},
-        ) : Event()
+            private val onRefused: (reason: String?) -> Unit = {},
+        ) : Event() {
+            /** Saved, or its caller was told that it is not. */
+            var settled = false
+
+            fun refuse(reason: String?) {
+                if (settled) return
+                settled = true
+                onRefused(reason)
+            }
+        }
         class Policy(val apply: () -> Unit) : Event()
         data object Reset : Event()
         class Dropped(val epoch: Long, val cleanup: () -> Unit) : Event()

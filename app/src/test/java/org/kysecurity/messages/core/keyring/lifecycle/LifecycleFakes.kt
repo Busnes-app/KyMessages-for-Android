@@ -114,9 +114,11 @@ internal open class FakeServer : KeyringServer {
     }
 
     var logoutResult: Boolean = true
+    var logoutGate: CompletableDeferred<Unit>? = null
 
     override suspend fun logout(origin: String, token: String, pin: String?): Boolean {
         logouts += token
+        logoutGate?.await()
         return logoutResult
     }
 

@@ -1849,6 +1849,257 @@ class SessionLifecycleEndToEndTest {
         }
     }
 
+    /** A controller whose sign-ins this server answers, and what became of each session it got. */
+    private inner class NewSessions(scope: CoroutineScope, name: String) {
+        val loggedOut = CopyOnWriteArrayList<String>()
+        val queued = CopyOnWriteArrayList<String>()
+        val owner = AccountSessionOwner()
+        val journal = WipeJournal(File(tempDir, "wipes-$name"))
+        var saved: StoredAccount? = null
+        var serverEnds = true
+        var mode: () -> ServerMode = { ServerMode.ORDINARY }
+        var beforeAdopt: () -> Unit = {}
+        var beforeAccountChange: () -> Unit = {}
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { null },
+            saveSession = { saved = it },
+            clearSession = { saved = null },
+            enqueueServerLogout = { _, _, token -> queued += token; true },
+            wipeJournal = journal,
+            wipeJournalEntryStoresVerified = { false },
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) = beforeAdopt()
+            },
+            onBeforeAccountChange = { _, _ -> beforeAccountChange() },
+            advertisesKeyring = { _, _ -> mode() },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+            sessionOwner = owner,
+        )
+
+        init {
+            logoutHandler = { ex ->
+                loggedOut += ex.requestHeaders.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+                if (serverEnds) respondJson(ex, 200, "{}") else respondJson(ex, 503, """{"code":"unavailable"}""")
+            }
+        }
+
+        fun pairing(secret: String = "0123456789abcdef0123456789abcdef0123456789abcdef") = PairPayload(origin = origin, secret = secret)
+
+        fun signIn(way: String) = when (way) {
+            "password" -> controller.signInWithPassword(origin, "alice", "secret".toCharArray())
+            "second factor" -> {
+                controller.signInWithPassword(origin, "needs-code", "secret".toCharArray())
+                controller.submitMfa("123456", isRecoveryCode = false)
+            }
+            else -> controller.pairDevice(pairing(), deviceName = "Phone")
+        }
+    }
+
+    private var signInUser = """{"id":"u-1","username":"alice"}"""
+
+    private fun servePasswordSignIn() {
+        server.createContext("/api/settings") { ex -> respondJson(ex, 200, """{"sign_in_mode":"password"}""") }
+        val answer = { ex: com.sun.net.httpserver.HttpExchange ->
+            ex.responseHeaders.add("Set-Cookie", "ky_session=tok-new; Path=/; HttpOnly")
+            respondJson(ex, 200, """{"authenticated":true,"user":$signInUser}""")
+        }
+        server.createContext("/api/auth/login") { ex ->
+            if ("needs-code" in ex.requestBody.readBytes().decodeToString()) {
+                respondJson(ex, 200, """{"mfa_required":true,"mfa_token":"mfa-1","methods":["totp"]}""")
+            } else {
+                answer(ex)
+            }
+        }
+        server.createContext("/api/auth/mfa/totp") { ex -> answer(ex) }
+    }
+
+    private fun withNewSessions(name: String, block: NewSessions.() -> Unit) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            NewSessions(scope, name).block()
+        } finally {
+            logoutHandler = null
+            meHandler = null
+            pairVerifyHandler = null
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun everyNewSessionThatIsNotSavedIsEndedOrQueuedOnce() {
+        servePasswordSignIn()
+        for (way in listOf("password", "second factor", "pairing")) {
+            for (fault in listOf("cleanup", "discovery", "denied", "adoption")) for (serverEnds in listOf(true, false)) {
+                val name = "$way, $fault, server ends it: $serverEnds"
+                withNewSessions(name.filter { it.isLetter() }) {
+                    this.serverEnds = serverEnds
+                    when (fault) {
+                        "cleanup" -> {
+                            val left = org.kysecurity.messages.core.session.WipeJournalEntry(
+                                sessionId = "sid-before",
+                                origin = origin,
+                                userId = "u-1",
+                                storageNamespace = "",
+                                hostedKeyring = false,
+                                stage = org.kysecurity.messages.core.session.WipeStage.INTENDED,
+                                reason = "test",
+                                createdAtMs = 1L,
+                            )
+                            assertTrue(journal.recordIntended(left))
+                            assertTrue(journal.promoteToCommitted("sid-before"))
+                        }
+                        "discovery" -> mode = { throw IllegalStateException("broken") }
+                        "denied" -> mode = { ServerMode.DENIED }
+                        "adoption" -> {
+                            mode = { ServerMode.KEYRING }
+                            beforeAdopt = { throw IllegalStateException("broken") }
+                        }
+                    }
+                    signIn(way)
+                    assertNull(name, saved)
+                    assertNull(name, controller.account.value)
+                    assertNotNull(name, controller.error.value)
+                    assertEquals(name, listOf("tok-new"), loggedOut.toList())
+                    assertEquals(name, if (serverEnds) emptyList() else listOf("tok-new"), queued.toList())
+                    if (fault == "cleanup") assertEquals(name, AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+                }
+            }
+            withNewSessions("saved$way") {
+                signIn(way)
+                assertEquals(way, "tok-new", saved?.sessionToken)
+                controller.retire()
+                assertTrue("$way: a saved session is never ended", loggedOut.isEmpty() && queued.isEmpty())
+            }
+            withNewSessions("savedthenfailed$way") {
+                beforeAccountChange = { throw IllegalStateException("broken") }
+                signIn(way)
+                beforeAccountChange = {}
+                assertEquals(way, "tok-new", saved?.sessionToken)
+                assertNotNull(way, controller.error.value)
+                controller.retire()
+                assertTrue("$way: saved, so not ended by a later error", loggedOut.isEmpty() && queued.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun aSessionInAnAnswerTheAppCannotUseIsEnded() {
+        servePasswordSignIn()
+        signInUser = """{"id":"","username":""}"""
+        for (way in listOf("password", "second factor")) {
+            withNewSessions("unusable$way") {
+                signIn(way)
+                assertNull(saved)
+                assertNotNull(controller.error.value)
+                assertEquals(way, listOf("tok-new"), loggedOut.toList())
+            }
+        }
+    }
+
+    @Test
+    fun aPairingKeptForARetryIsEndedOnceNobodyCanRetryIt() {
+        servePasswordSignIn()
+        val ways = mapOf<String, NewSessions.() -> Unit>(
+            "retire" to { controller.retire() },
+            "sign-out" to { controller.signOut() },
+            "demo" to { controller.enterDemo() },
+            "another code" to {
+                pairVerifyHandler = { ex -> respondJson(ex, 400, """{"error":"used"}""") }
+                controller.pairDevice(pairing("fedcba9876543210fedcba9876543210fedcba9876543210"), deviceName = "Phone")
+            },
+            "browser sign-in" to { controller.publishHostedAccount(ordinaryAccount(token = "tok-b", sessionId = "sid-b").copy(hostedKeyring = true)) },
+            "password sign-in" to {
+                server.removeContext("/api/auth/login")
+                server.createContext("/api/auth/login") { ex ->
+                    ex.responseHeaders.add("Set-Cookie", "ky_session=tok-pw; Path=/; HttpOnly")
+                    respondJson(ex, 200, """{"authenticated":true,"user":$signInUser}""")
+                }
+                controller.signInWithPassword(origin, "alice", "secret".toCharArray())
+                assertEquals("tok-pw", saved?.sessionToken)
+            },
+        )
+        for ((way, end) in ways) {
+            withNewSessions("kept${way.filter { it.isLetter() }}") {
+                meHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable"}""") }
+                signIn("pairing")
+                assertNotNull(way, controller.error.value)
+                assertTrue("$way: kept for a retry", loggedOut.isEmpty() && queued.isEmpty())
+                end()
+                assertEquals(way, listOf("tok-new"), loggedOut + queued)
+            }
+        }
+        withNewSessions("replacedmeanwhile") {
+            meHandler = { ex ->
+                controller.retire()
+                respondJson(ex, 503, """{"code":"unavailable"}""")
+            }
+            signIn("pairing")
+            assertEquals("nothing is kept by a controller that was replaced", listOf("tok-new"), loggedOut + queued)
+        }
+        // The retry with the same code uses it, and it is the saved session from then on.
+        withNewSessions("retried") {
+            meHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable"}""") }
+            signIn("pairing")
+            meHandler = null
+            signIn("pairing")
+            assertEquals("tok-new", saved?.sessionToken)
+            controller.retire()
+            assertTrue(loggedOut.isEmpty() && queued.isEmpty())
+        }
+    }
+
+    @Test
+    fun aRefusedAdoptionEndsTheNewSessionAlsoAfterItsControllerWasReplaced() {
+        for (retiredFirst in listOf(false, true)) {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            try {
+                val loggedOut = CopyOnWriteArrayList<String>()
+                logoutHandler = { ex ->
+                    loggedOut += ex.requestHeaders.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+                    respondJson(ex, 200, "{}")
+                }
+                val queued = CopyOnWriteArrayList<String>()
+                var refuse: ((String?) -> Unit)? = null
+                val owner = AccountSessionOwner()
+                val controller = SignInController(
+                    authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                    loadSession = { null },
+                    saveSession = { throw AssertionError("saved") },
+                    clearSession = {},
+                    enqueueServerLogout = { _, _, token -> queued += token; true },
+                    hosted = object : HostedSessionOwner {
+                        override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                        override fun signOut() = Unit
+                        override fun adopt(account: StoredAccount) = Unit
+                        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+                            refuse = onRefused
+                        }
+                    },
+                    advertisesKeyring = { _, _ -> ServerMode.KEYRING },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    scope = scope,
+                    sessionOwner = owner,
+                )
+                controller.pairDevice(PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "Phone")
+                assertTrue("still with the hosted lifecycle", loggedOut.isEmpty() && queued.isEmpty())
+                if (retiredFirst) controller.retire()
+                val before = owner.snapshot.value
+                refuse!!(if (retiredFirst) null else "not cleaned up")
+                assertEquals(if (retiredFirst) emptyList() else listOf("tok-new"), loggedOut.toList())
+                assertEquals(if (retiredFirst) listOf("tok-new") else emptyList(), queued.toList())
+                assertEquals(if (retiredFirst) null else "not cleaned up", controller.error.value)
+                assertEquals(before, owner.snapshot.value)
+            } finally {
+                logoutHandler = null
+                scope.cancel()
+            }
+        }
+    }
+
     /** The key storage failed at the start, for a moment or for good. */
     private inner class UnopenedSession(name: String, val scope: CoroutineScope, val dispatcher: kotlinx.coroutines.CoroutineDispatcher) {
         val dir = File(tempDir, name).apply { mkdirs() }
