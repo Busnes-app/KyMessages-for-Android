@@ -1,6 +1,7 @@
 package org.kysecurity.messages
 
 import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +21,7 @@ import org.kysecurity.messages.core.keyring.lifecycle.SubkeyVault
 import org.kysecurity.messages.core.keyring.lifecycle.VerifyOutcome
 import org.kysecurity.messages.core.keyring.lifecycle.WriteFence
 import org.kysecurity.messages.keyring.AuthApiKeyringServer
+import org.kysecurity.messages.keyring.phoneTime
 import org.kysecurity.messages.storage.KeyringSubkeyStore
 import java.security.KeyStore
 
@@ -59,7 +61,10 @@ internal fun hostedSession(origin: String, token: String, scope: KeyringSubkeySc
     deviceName = "Android",
     account = scope.account(),
     keyringState = "ready",
+    verified = testPhoneTime(),
 )
+
+internal fun testPhoneTime() = phoneTime(ApplicationProvider.getApplicationContext())
 
 /** An app port that verifies nothing and records what the lifecycle asked of it. */
 internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.Verified(2)) : HostedAppPort {
@@ -107,6 +112,7 @@ internal fun deviceLifecycle(api: AuthApi, vault: SubkeyVault, port: HostedAppPo
         workDispatcher = Dispatchers.IO,
         // Loopback test servers stand in for the declared callback host.
         callbackHosts = setOf("127.0.0.1", "localhost"),
+        clock = ::testPhoneTime,
     )
 
 internal suspend fun KeyringLifecycle.awaitState(timeoutMs: Long = 10_000, pred: (KeyringUiState) -> Boolean): KeyringUiState =

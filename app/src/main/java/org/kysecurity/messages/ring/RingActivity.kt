@@ -77,7 +77,7 @@ class RingActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val app = application as? KyMessagesApp
-        val initialSnap = app?.sessionOwner?.snapshot?.value
+        val initialSnap = app?.sessionOwner?.current()
         if (app == null || initialSnap == null || !initialSnap.isActive || !showRing(intent)) {
             finish()
             return
@@ -186,13 +186,18 @@ class RingActivity : ComponentActivity() {
         super.onStart()
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_USER_PRESENT) }
         ContextCompat.registerReceiver(this, lockReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        if (!accessOpen()) {
+            screen.show(null)
+            finish()
+            return
+        }
         screen.refreshKeyguard()
     }
 
     override fun onResume() {
         super.onResume()
         screen.refreshKeyguard()
-        if (!screen.recheck()) finish()
+        if (!screen.recheck() || !accessOpen()) finish()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -205,6 +210,8 @@ class RingActivity : ComponentActivity() {
         screen.hideCaller()
         super.onStop()
     }
+
+    private fun accessOpen() = (application as? KyMessagesApp)?.sessionOwner?.current()?.isActive == true
 
     private fun showRing(incoming: Intent?): Boolean =
         screen.show(incoming?.getStringExtra(RingNotificationManager.EXTRA_RING_HANDLE))

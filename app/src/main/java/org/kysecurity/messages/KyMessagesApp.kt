@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.calls.CallManager
@@ -82,6 +83,7 @@ import org.kysecurity.messages.keyring.FencedCryptoStorage
 import org.kysecurity.messages.keyring.GatedEngineCache
 import org.kysecurity.messages.keyring.KeyringClassifier
 import org.kysecurity.messages.keyring.ServerMode
+import org.kysecurity.messages.keyring.phoneTime
 import org.kysecurity.messages.keyring.restorableFor
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
@@ -603,12 +605,15 @@ class KyMessagesApp : Application() {
         messageNotifier = MessageNotifier(
             context = this,
             isEpochActive = sessionOwner::isActive,
-            isSessionActive = { sessionOwner.snapshot.value.isActive },
+            isSessionActive = { sessionOwner.current().isActive },
         )
         ringStore = SqliteRingStore(this)
         ringNotificationManager = RingNotificationManager(
             context = this,
-            isSessionActive = { sessionOwner.snapshot.value.isActive },
+            isSessionActive = { sessionOwner.current().isActive },
+            confirmedForMs = {
+                if (sessionOwner.current().account?.hostedKeyring == true) keyring.confirmedForMs() else null
+            },
         )
         ringTelecomAdapter = RingTelecomAdapter(
             context = this,
@@ -1008,7 +1013,7 @@ class KyMessagesApp : Application() {
 
     /** Lock-free read of the current active session identity & access epoch; safe under `RingController.lock`. */
     private fun currentRingSessionAndEpoch(): Pair<SessionIdentity, Long>? {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return null
         val acct = snap.account ?: return null
         if (acct.authMode == AuthMode.DEMO || acct.sessionToken.isBlank()) return null
@@ -1017,7 +1022,7 @@ class KyMessagesApp : Application() {
 
     /** Lock-free authorization lookup for call wakes and declines, backed solely by [sessionOwner]. */
     private fun resolveRingAuthContext(ringApi: RingApiClient): RingAuthContext {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (snap.access == AccessState.CLASSIFYING) {
             return RingAuthContext.TransientUnavailable
         }
@@ -1075,6 +1080,7 @@ class KyMessagesApp : Application() {
                 }
             },
             stagingEnabled = BuildConfig.IS_STAGING,
+            clock = { phoneTime(this) },
             autoStart = false,
         )
         signInController = SignInController(
@@ -1213,8 +1219,16 @@ class KyMessagesApp : Application() {
         )
         // Start the keyring actor only after both `keyring` and `signInController` are assigned so
         // `Event.Init` (e.g., resuming a restored SIGNING_OUT session) never hits uninitialized fields.
+        sessionOwner.hostedConfirmed = keyring::isConfirmed
         keyring.start()
         if (restored?.hostedKeyring == true) keyring.refreshProfile()
+        val lifecycle = keyring
+        appScope.launch {
+            while (true) {
+                delay(lifecycle.nextCheckMs())
+                lifecycle.checkWhenDue()
+            }
+        }
     }
 
     /** The sign-in controller's view of the lifecycle; hosted sessions are owned there. */
@@ -1265,6 +1279,10 @@ class KyMessagesApp : Application() {
         override fun recordPendingSignOut(sessionId: String) = sessionOwner.recordPendingSignOut(sessionId)
 
         override fun clearPendingSignOut(sessionId: String) = sessionOwner.clearPendingSignOut(sessionId)
+
+        // Not published: open screens must not reload for it.
+        override fun persistConfirmation(session: HostedSession) =
+            synchronized(sessionOwner.persistenceLock) { sessionStore.save(session.toStoredAccount()) }
 
         override fun persistSessionChecked(session: HostedSession): Boolean =
             synchronized(sessionOwner.persistenceLock) {
@@ -1612,7 +1630,7 @@ class KyMessagesApp : Application() {
      */
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
-            val snap = sessionOwner.snapshot.value
+            val snap = sessionOwner.current()
             val active = snap.account
             if (active == null || active.authMode == AuthMode.DEMO) {
                 if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
@@ -1661,7 +1679,7 @@ class KyMessagesApp : Application() {
      * stale pre-pause [StoredAccount] copy from rebuilding an engine after pause or sign-out.
      */
     private fun ordinaryEngineAllowed(account: StoredAccount, expectedEpoch: Long? = null): Boolean {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return false
         if (expectedEpoch != null && snap.accessEpoch != expectedEpoch) return false
         val live = snap.account ?: return false
@@ -1683,7 +1701,7 @@ class KyMessagesApp : Application() {
      */
     fun isSessionAccessAllowed(account: StoredAccount, expectedEpoch: Long? = null): Boolean {
         if (account.authMode == AuthMode.DEMO) return true
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return false
         if (expectedEpoch != null && snap.accessEpoch != expectedEpoch) return false
         val live = snap.account ?: return false

@@ -35,6 +35,16 @@ data class KeyringAccount(
 
 data class SessionIdentity(val origin: String, val token: String)
 
+/** The phone's clocks, read together. */
+data class PhoneTime(
+    /** The wall clock, which the person can set. */
+    val wallMs: Long,
+    /** Since the phone started, asleep or not; nobody can set it. */
+    val elapsedMs: Long,
+    /** Which start of the phone [elapsedMs] counts from. */
+    val boot: Int,
+)
+
 /** A hosted keyring session. Only [KeyringLifecycle] creates, persists or clears one. */
 data class HostedSession(
     val origin: String,
@@ -62,6 +72,8 @@ data class HostedSession(
     },
     /** Optional machine-readable reason when [sessionState] is [SavedSessionState.PAUSED]. */
     val pauseReason: String? = null,
+    /** When the server last accepted this session; null if never or not known, which keeps it closed. */
+    val verified: PhoneTime? = null,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
 }
@@ -136,6 +148,9 @@ sealed class VerifyOutcome {
  */
 interface HostedAppPort {
     fun persistSession(session: HostedSession)
+
+    /** Saves [session], which differs from the saved one only in [HostedSession.verified]. */
+    fun persistConfirmation(session: HostedSession) = persistSession(session)
     fun persistSessionChecked(session: HostedSession): Boolean = runCatching {
         persistSession(session)
         true

@@ -66,6 +66,9 @@ class SignInRequest(
  * 2. A wipe is final: nothing started before it can persist a session, subkey or E2EE state.
  * 3. Rejections for one session only ever escalate: revoked > unknown > expired > keep.
  * 4. The vault commits a save only for the current epoch, and never deletes another save's files.
+ * 5. The server must confirm the session after each restart of the phone and once in
+ *    [CONFIRM_LIMIT_MS]. Without that access closes, nothing is deleted, and the next valid
+ *    answer opens it again.
  */
 class KeyringLifecycle(
     private val server: KeyringServer,
@@ -83,12 +86,12 @@ class KeyringLifecycle(
     private val onEpochBump: ((SessionIdentity?) -> Unit)? = null,
     private val stagingEnabled: Boolean = false,
     private val allowLoopbackHttp: Boolean = false,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clock: () -> PhoneTime,
     /** Backoff delays (ms) when retrying a second-endpoint revocation confirmation after transient failure. */
     private val confirmationBackoffMs: List<Long> = DEFAULT_CONFIRMATION_BACKOFF_MS,
     private val jitterFactor: () -> Double = { ThreadLocalRandom.current().nextDouble(0.75, 1.25) },
-    /** Waits (ms) between checks whether a suspended organization is active again. */
-    private val orgRecheckBackoffMs: List<Long> = AuthResponseClassifier.ORG_RECHECK_BACKOFF_MS,
+    /** Waits (ms) between checks while access waits for the server alone. */
+    private val recheckBackoffMs: List<Long> = AuthResponseClassifier.ORG_RECHECK_BACKOFF_MS,
     /** When `false`, the caller must invoke [start] after host properties are initialized. */
     autoStart: Boolean = true,
 ) {
@@ -132,7 +135,46 @@ class KeyringLifecycle(
      * fencing (§5.4). Readable from any thread without opening any engine or store.
      */
     fun currentRingSession(): Pair<HostedSession?, Long> = ringSnapshot
+
+    /** The epoch of the unlock under way, if any; a sign-in is [KeyringUiState.Unlocking] too. */
+    private var unlockEpoch = -1L
+
+    /**
+     * Whether the server's last confirmation still counts, read from the phone's clock now. For
+     * every check that opens something, from any thread: no timer runs while the phone sleeps.
+     * A read only closes what is still open. It never asks the server: reads have no limit, and
+     * the recheck, [checkWhenDue] and a resume already ask.
+     */
+    fun isConfirmed(): Boolean {
+        if (ringSnapshot.first?.verified.within(CONFIRM_LIMIT_MS)) return true
+        post(Event.CloseOverdue)
+        return false
+    }
+
+    /**
+     * How long the server's last confirmation still counts, 0 if it doesn't. For what the system
+     * keeps showing without this app, such as a notification.
+     */
+    fun confirmedForMs(): Long {
+        val verified = ringSnapshot.first?.verified
+        if (verified == null || !verified.within(CONFIRM_LIMIT_MS)) return 0L
+        return (verified.elapsedMs + CONFIRM_LIMIT_MS - clock().elapsedMs).coerceAtLeast(0L)
+    }
+
+    /** When to call [checkWhenDue] next, while the phone is awake. */
+    fun nextCheckMs(): Long {
+        val verified = ringSnapshot.first?.verified ?: return CONFIRM_EVERY_MS
+        val left = verified.elapsedMs + CONFIRM_LIMIT_MS - clock().elapsedMs
+        return if (left in 1 until CONFIRM_EVERY_MS) left else CONFIRM_EVERY_MS
+    }
+
+    /** When an open screen reads the clock next. In small steps, because a delay stands still while the phone sleeps. */
+    fun nextClockReadMs(): Long = confirmedForMs().coerceIn(1L, CLOCK_READ_EVERY_MS)
+
     private var lastSession: HostedSession? = restored
+
+    /** What the saved session says about its last confirmation. */
+    private var storedVerified = restored?.verified
     private var pendingRevocationEndpoint: String? = restored?.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
     private var applied = when {
         restored?.sessionState == SavedSessionState.SIGNING_OUT -> Severity.SIGNING_OUT
@@ -143,6 +185,7 @@ class KeyringLifecycle(
     }
     private val probing = HashSet<SessionIdentity>()
     private var confirmationJob: Job? = null
+    private var recheckJob: Job? = null
 
     /** The epoch [confirmationJob] belongs to; an answer from another one is dropped. */
     private var confirmationEpoch = -1L
@@ -154,7 +197,6 @@ class KeyringLifecycle(
     /** The one profile request under way, for [refreshEpoch]. */
     private var refreshJob: Job? = null
     private var refreshEpoch = -1L
-    private var orgRecheckJob: Job? = null
 
     /** Checks that have sent a request or are about to; one that waits for its next try isn't here. */
     private val runningChecks = java.util.concurrent.CopyOnWriteArrayList<Job>()
@@ -299,6 +341,9 @@ class KeyringLifecycle(
         job.invokeOnCompletion { runningChecks.remove(job) }
     }
 
+    /** Closes access once the confirmation has run out, and asks the server for a new one when due. */
+    fun checkWhenDue() = post(Event.CheckWhenDue)
+
     /** Triggered by a WebSocket `auth.revoked` frame: starts an HTTP check without pausing or wiping. */
     fun triggerSessionCheck() = post(Event.Refresh)
 
@@ -337,7 +382,7 @@ class KeyringLifecycle(
                     signOutNow()
                 } else if (current != null && applied == Severity.PAUSED) {
                     setState(pausedLocked(current))
-                    recheckWhileOrgInactive()
+                    recheckWhileWaiting()
                     val pendingFrom = pendingRevocationEndpoint
                     if (pendingFrom != null) {
                         launchConfirmation(current, confirmEndpointFor(pendingFrom), delayMs = 0L)
@@ -369,6 +414,8 @@ class KeyringLifecycle(
                         } else {
                             refresh()
                         }
+                    } else {
+                        checkWhenDueNow()
                     }
                 }
             }
@@ -398,6 +445,7 @@ class KeyringLifecycle(
             is Event.ConfirmSameUserChecked -> confirmSameUserChecked(event)
             Event.Refresh -> refresh()
             Event.AccessCheck -> {
+                closeOverdue()
                 val current = session ?: return
                 val pendingFrom = pendingRevocationEndpoint
                 when {
@@ -408,10 +456,12 @@ class KeyringLifecycle(
                 }
             }
             is Event.Barrier -> event.passed.complete(Unit)
-            Event.OrgRecheck ->
-                if (applied != Severity.PAUSED || !orgInactive(session)) {
-                    orgRecheckJob?.cancel()
-                    orgRecheckJob = null
+            Event.CheckWhenDue -> checkWhenDueNow()
+            Event.CloseOverdue -> closeOverdue()
+            Event.Recheck ->
+                if (!waitsForServer()) {
+                    recheckJob?.cancel()
+                    recheckJob = null
                 } else if (!_state.value.inProgress()) {
                     refresh()
                 }
@@ -580,7 +630,7 @@ class KeyringLifecycle(
                     seed = creds.seed,
                     codeVerifier = creds.codeVerifier,
                     codeChallenge = creds.codeChallenge,
-                    expiresAtMs = clockMs() + KeyringProtocol.SEED_TTL_MS,
+                    expiresAtMs = clock().wallMs + KeyringProtocol.SEED_TTL_MS,
                     fresh = req.fresh,
                 )
                 Event.Started(ep, flow, url, req)
@@ -654,7 +704,7 @@ class KeyringLifecycle(
         picker = null
         // A flow can outlive the process, so an unlock may be running: the callback supersedes it.
         bump(settle = null)
-        if (clockMs() > flow.expiresAtMs) {
+        if (clock().wallMs > flow.expiresAtMs) {
             flow.wipe()
             (parsed as? CallbackParseResult.Success)?.fragment?.wipe()
             setState(locked("Sign-in expired before completing. Please try again.", flow.origin))
@@ -694,6 +744,7 @@ class KeyringLifecycle(
         var minted: NativeExchange? = null
         var handedOff = false
         try {
+            val asked = clock()
             val ex = try {
                 server.exchange(origin, code, flow.state, flow.codeVerifier, flow.keyringPk, flow.pin)
             } catch (x: KeyringServerException) {
@@ -763,6 +814,7 @@ class KeyringLifecycle(
                 keyringState = profile.keyringState ?: "ready",
                 sessionId = UUID.randomUUID().toString(),
                 storageNamespace = storageNamespace,
+                verified = asked,
             )
             handedOff = true
             return Event.Handoff(ep, session, scope, subkey, flow.fresh)
@@ -940,6 +992,10 @@ class KeyringLifecycle(
             )
             return
         }
+        if (!s.verified.within(CONFIRM_LIMIT_MS)) {
+            closeUnconfirmed(s)
+            return
+        }
         val account = s.account
         val start = if (account == null) SubkeyLoadStart.Missing else vault.beginLoad(account)
         when (start) {
@@ -968,6 +1024,7 @@ class KeyringLifecycle(
             is SubkeyLoadStart.Ready -> {
                 setState(KeyringUiState.Unlocking)
                 val ep = epoch
+                unlockEpoch = ep
                 work(ep) { Event.Opened(ep, s, start.request.open()) }
             }
         }
@@ -1208,6 +1265,7 @@ class KeyringLifecycle(
         confirmationEpoch = ep
         confirmationWaits = false
         confirmationJob = scope.launch(workDispatcher) {
+            val asked = clock()
             val outcome = try {
                 val profile = server.profile(s.origin, s.token, s.pin)
                 if (profile.id.isNotBlank() && profile.id == s.profile.id) {
@@ -1225,7 +1283,7 @@ class KeyringLifecycle(
                 if (x is CancellationException) throw x
                 ConfirmSameUserResult.MismatchOrAmbiguous
             }
-            post(Event.ConfirmSameUserChecked(ep, s.identity, retryEndpoint, outcome, seen))
+            post(Event.ConfirmSameUserChecked(ep, s.identity, retryEndpoint, outcome, seen, asked))
         }.also(::trackCheck)
     }
 
@@ -1252,6 +1310,7 @@ class KeyringLifecycle(
                     pendingRevocationEndpoint = null,
                     sessionState = SavedSessionState.ACTIVE,
                     pauseReason = null,
+                    verified = e.asked,
                 )
                 session = resumed
                 lastSession = resumed
@@ -1343,7 +1402,7 @@ class KeyringLifecycle(
                 setState(lockedState)
             }
         }
-        recheckWhileOrgInactive()
+        recheckWhileWaiting()
         return updated
     }
 
@@ -1432,10 +1491,10 @@ class KeyringLifecycle(
         confirmationJob?.cancel()
         confirmationJob = null
         confirmationAttempt = 0
+        recheckJob?.cancel()
+        recheckJob = null
         refreshJob?.cancel()
         refreshJob = null
-        orgRecheckJob?.cancel()
-        orgRecheckJob = null
         signOutRetryJob?.cancel()
         signOutRetryJob = null
         probing.clear()
@@ -1443,14 +1502,63 @@ class KeyringLifecycle(
 
     private fun orgInactive(s: HostedSession?): Boolean = s?.pauseReason == AuthResponseClassifier.ORG_NOT_ACTIVE
 
-    /** Asks again with growing waits, so access returns by itself once the organization is active. */
-    private fun recheckWhileOrgInactive() {
-        if (!orgInactive(session) || orgRecheckJob?.isActive == true) return
-        orgRecheckJob = scope.launch(workDispatcher) {
+    /**
+     * Counted on the clock nobody can set, so it holds only until the phone restarts. After a
+     * restart nothing counts as confirmed, whatever the wall clock says.
+     */
+    private fun PhoneTime?.within(limitMs: Long): Boolean {
+        val now = clock()
+        return this != null && boot == now.boot && now.elapsedMs - elapsedMs in 0 until limitMs
+    }
+
+    /** The session is good, but the server hasn't confirmed it since the phone started or for too long. */
+    private fun unconfirmed(s: HostedSession): Boolean =
+        applied == Severity.NONE && !published && !s.verified.within(CONFIRM_LIMIT_MS)
+
+    private fun waitsForServer(): Boolean {
+        val s = session ?: return false
+        return if (applied == Severity.PAUSED) orgInactive(s) else unconfirmed(s)
+    }
+
+    private fun checkWhenDueNow() {
+        val s = session ?: return
+        if (applied != Severity.NONE) return
+        if (!closeOverdue() && !s.verified.within(CONFIRM_EVERY_MS)) refresh()
+    }
+
+    /** Closes a session that is still open or unlocking after the limit. False if there was none. */
+    private fun closeOverdue(): Boolean {
+        val s = session ?: return false
+        val unlocking = _state.value == KeyringUiState.Unlocking && unlockEpoch == epoch
+        if (applied != Severity.NONE || !(published || unlocking) || s.verified.within(CONFIRM_LIMIT_MS)) return false
+        bump(settle = null, dropSignIn = false)
+        closeUnconfirmed(s)
+        return true
+    }
+
+    private fun closeUnconfirmed(s: HostedSession) {
+        val origin = KeyringOriginPolicy.normalizeOrigin(s.origin)
+        setState(
+            KeyringUiState.Locked(
+                reason = UNCONFIRMED_REASON,
+                origin = origin,
+                host = KeyringOriginPolicy.hostOf(origin),
+                allowRetry = false,
+                errorCode = UNCONFIRMED_ERROR_CODE,
+            ),
+        )
+        refresh()
+        recheckWhileWaiting()
+    }
+
+    /** Asks again with growing waits, so access returns by itself once the server says so. */
+    private fun recheckWhileWaiting() {
+        if (!waitsForServer() || recheckJob?.isActive == true) return
+        recheckJob = scope.launch(workDispatcher) {
             var attempt = 0
             while (true) {
-                delay(jitteredDelay(orgRecheckBackoffMs.getOrElse(attempt++) { orgRecheckBackoffMs.last() }))
-                post(Event.OrgRecheck)
+                delay(jitteredDelay(recheckBackoffMs.getOrElse(attempt++) { recheckBackoffMs.last() }))
+                post(Event.Recheck)
             }
         }
     }
@@ -1695,6 +1803,8 @@ class KeyringLifecycle(
         val seen = refusals
         refreshRefusals = seen
         refreshJob = scope.launch(workDispatcher) {
+            // Before the request: the phone may sleep before the answer is used.
+            val asked = clock()
             val profile = try {
                 server.profile(s.origin, s.token, s.pin)
             } catch (x: KeyringServerException) {
@@ -1708,13 +1818,15 @@ class KeyringLifecycle(
                 // Offline or transient outage: keep session and cached key intact.
                 return@launch
             }
-            post(Event.Profile(ep, s.identity, profile, gen, seen))
+            post(Event.Profile(ep, s.identity, profile, gen, seen, asked))
         }.also(::trackCheck)
     }
 
     /** The end of a pause. Its marker goes only once the open session is saved, or the next start would pause again. */
     private fun persistResumed(resumed: HostedSession) {
-        if (app.persistSessionChecked(resumed) && resumed.sessionId.isNotBlank()) {
+        if (!app.persistSessionChecked(resumed)) return
+        storedVerified = resumed.verified
+        if (resumed.sessionId.isNotBlank()) {
             app.clearPausePersistPending(resumed.sessionId) // one that stays only asks the server first
         }
     }
@@ -1761,6 +1873,7 @@ class KeyringLifecycle(
                 pendingRevocationEndpoint = null,
                 sessionState = SavedSessionState.ACTIVE,
                 pauseReason = null,
+                verified = e.asked,
             )
             session = resumed
             lastSession = resumed
@@ -1769,15 +1882,33 @@ class KeyringLifecycle(
             unlock(resumed)
             return
         }
-        val updated = s.copy(profile = e.profile, keyringState = e.profile.keyringState ?: s.keyringState)
-        if (updated == s) return
+        val waited = unconfirmed(s)
+        val updated = s.copy(
+            profile = e.profile,
+            keyringState = e.profile.keyringState ?: s.keyringState,
+            verified = e.asked,
+        )
         session = updated
         lastSession = updated
         ringSnapshot = updated to epoch
-        app.persistSession(updated)
+        if (updated.copy(verified = s.verified) != s) {
+            persist(updated)
+        } else if (!storedVerified.within(CONFIRM_EVERY_MS)) {
+            // Best effort: a lost confirmation only closes access sooner.
+            runCatching { app.persistConfirmation(updated) }.onSuccess { storedVerified = updated.verified }
+        }
+        if (waited && !_state.value.inProgress()) {
+            cancelBackgroundChecks()
+            if ((_state.value as? KeyringUiState.Locked)?.errorCode == UNCONFIRMED_ERROR_CODE) unlock(updated)
+        }
     }
 
     // -- Helpers --
+
+    private fun persist(s: HostedSession) {
+        app.persistSession(s)
+        storedVerified = s.verified
+    }
 
     /**
      * Completes and verifies the journaled Tier 1 wipe of [previous] BEFORE opening a shared
@@ -1827,7 +1958,7 @@ class KeyringLifecycle(
             pauseReason = null,
         )
         val saved = app.withPersistenceLock {
-            canCommit().also { if (it) app.persistSession(cleanNext) }
+            canCommit().also { if (it) persist(cleanNext) }
         }
         if (!saved) return false
         cancelBackgroundChecks()
@@ -1847,6 +1978,12 @@ class KeyringLifecycle(
         } catch (x: Exception) {
             runCatching { app.unpublish() }
             setState(locked(x.message ?: "Could not open encrypted chat storage.", s.origin))
+            return
+        }
+        // Again, right before publishing: the phone may have slept since the unlock began.
+        if (!s.verified.within(CONFIRM_LIMIT_MS)) {
+            runCatching { app.unpublish() }
+            closeUnconfirmed(s)
             return
         }
         published = true
@@ -1940,7 +2077,7 @@ class KeyringLifecycle(
     }
 
     private fun activeFlow(): PendingNativeFlow? {
-        val now = clockMs()
+        val now = clock().wallMs
         pendingFlow?.let { mem ->
             if (now <= mem.expiresAtMs) return mem
             clearFlow()
@@ -2010,6 +2147,8 @@ class KeyringLifecycle(
                 vault.discard(e.ownerId)
                 logout(e.session)
             }
+            // Not taken over, so nobody will use it.
+            is Event.Adopt -> if (session?.identity != e.session.identity) logout(e.session)
             is Event.Opened -> (e.result as? SubkeyOpenResult.Loaded)?.subkey?.fill(0)
             is Event.Failed -> e.cleanup()
             is Event.Dropped -> e.cleanup()
@@ -2142,19 +2281,23 @@ class KeyringLifecycle(
             val retryEndpoint: ConfirmEndpoint,
             val result: ConfirmSameUserResult,
             val refusals: Long,
+            val asked: PhoneTime,
         ) : Event()
         data object Refresh : Event()
         data object AccessCheck : Event()
 
         /** Completes [passed] once every event posted before it was handled. */
         class Barrier(val passed: CompletableDeferred<Unit>) : Event()
-        data object OrgRecheck : Event()
+        data object Recheck : Event()
+        data object CheckWhenDue : Event()
+        data object CloseOverdue : Event()
         class Profile(
             val epoch: Long,
             val identity: SessionIdentity,
             val profile: KeyringProfile,
             val refreshGeneration: Long,
             val refusals: Long,
+            val asked: PhoneTime,
         ) : Event()
         data object SignOut : Event()
         class DirectSignOutAttempted(val epoch: Long, val identity: SessionIdentity, val directOk: Boolean) : Event()
@@ -2185,6 +2328,18 @@ class KeyringLifecycle(
         const val STORAGE_ERROR_CODE = "storage_error"
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
         const val ORG_INACTIVE_REASON = "Your organization's access is suspended. Your messages stay on this device."
+        const val UNCONFIRMED_ERROR_CODE = "unconfirmed"
+        const val UNCONFIRMED_REASON =
+            "The server has to confirm this device after a restart, and at least once every 24 hours. Your messages stay on this device."
+
+        /** How long access lasts without the server's confirmation. */
+        const val CONFIRM_LIMIT_MS = 24 * 60 * 60 * 1000L
+
+        /** How often it is renewed while the app is in use. */
+        const val CONFIRM_EVERY_MS = 15 * 60 * 1000L
+
+        /** An open screen closes at most this long after the limit. */
+        const val CLOCK_READ_EVERY_MS = 30_000L
         const val SIGN_OUT_PENDING_REASON = "Could not finish signing out with the server yet. Please try again when connected."
         const val STORAGE_ERROR_REASON = "Could not verify local session or data cleanup. Unlock your device and tap Retry."
         const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."

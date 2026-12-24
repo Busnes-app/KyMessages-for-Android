@@ -130,6 +130,7 @@ fun StoredAccount.toHostedSession() = HostedSession(
     storageNamespace = storageNamespace,
     sessionState = sessionState,
     pauseReason = pauseReason,
+    verified = keyringVerified,
 )
 
 fun HostedSession.toStoredAccount() = StoredAccount(
@@ -156,6 +157,7 @@ fun HostedSession.toStoredAccount() = StoredAccount(
     storageNamespace = storageNamespace,
     sessionState = sessionState,
     pauseReason = pauseReason,
+    keyringVerified = verified,
 )
 
 /** A [CryptoStorage] whose every access goes through [fence], so nothing lands after a wipe. */

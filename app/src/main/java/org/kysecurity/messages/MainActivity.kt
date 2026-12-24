@@ -101,6 +101,9 @@ class MainActivity : ComponentActivity() {
     private var pendingDownloadAttachmentId: String? = null
     private var notificationPermissionRequested = false
     private var inPictureInPicture by mutableStateOf(false)
+
+    /** Goes up each time the screen comes back: the phone may have slept for days. */
+    private var starts by mutableIntStateOf(0)
     private var showCallScreen by mutableStateOf(true)
     private var pendingOpenRoomId by mutableStateOf<String?>(null)
     private val callPermissionSlot = org.kysecurity.messages.core.ring.CallPermissionSlot()
@@ -151,7 +154,7 @@ class MainActivity : ComponentActivity() {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             if (camGranted) {
                 val app = application as KyMessagesApp
-                val snap = app.sessionOwner.snapshot.value
+                val snap = app.sessionOwner.current()
                 val active = snap.account ?: return
                 if (!snap.isActive) return
                 val startEpoch = snap.accessEpoch
@@ -195,7 +198,7 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!granted) return@registerForActivityResult
             val app = application as KyMessagesApp
-            val snap = app.sessionOwner.snapshot.value
+            val snap = app.sessionOwner.current()
             val active = snap.account ?: return@registerForActivityResult
             if (!snap.isActive) return@registerForActivityResult
             val startEpoch = snap.accessEpoch
@@ -326,7 +329,21 @@ class MainActivity : ComponentActivity() {
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 val pendingMfa by app.signInController.pendingMfa.collectAsState()
-                val keyringState by app.keyring.state.collectAsState()
+                val lifecycleState by app.keyring.state.collectAsState()
+                var clockReads by remember { mutableIntStateOf(0) }
+                // Read from the clock on every start and change, so nothing shows after the limit.
+                val overdue = remember(starts, lifecycleState, sessionSnap, clockReads) {
+                    lifecycleState is KeyringUiState.Ready && !app.keyring.isConfirmed()
+                }
+                if (lifecycleState is KeyringUiState.Ready) {
+                    LaunchedEffect(starts, lifecycleState, overdue) {
+                        while (true) {
+                            delay(if (overdue) 250L else app.keyring.nextClockReadMs())
+                            clockReads++
+                        }
+                    }
+                }
+                val keyringState = if (overdue) KeyringUiState.Unlocking else lifecycleState
                 val hasCachedSubkey by app.keyring.hasCachedSubkey.collectAsState()
                 LaunchedEffect(keyringState) {
                     val stepUp = keyringState as? KeyringUiState.StepUpRequired ?: return@LaunchedEffect
@@ -1146,6 +1163,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        starts++
         (application as? KyMessagesApp)?.setActiveActivity(this)
     }
 
@@ -1267,7 +1285,7 @@ class MainActivity : ComponentActivity() {
         if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
             return
         }
-        val snap = app.sessionOwner.snapshot.value
+        val snap = app.sessionOwner.current()
         val active = snap.account ?: return
         if (!snap.isActive) return
         val startEpoch = snap.accessEpoch
@@ -1303,7 +1321,7 @@ class MainActivity : ComponentActivity() {
         existingIdempotencyKey: String? = null,
     ) {
         val app = application as KyMessagesApp
-        val snap = app.sessionOwner.snapshot.value
+        val snap = app.sessionOwner.current()
         val active = snap.account ?: return
         if (!snap.isActive) return
         val startEpoch = snap.accessEpoch
@@ -1325,7 +1343,7 @@ class MainActivity : ComponentActivity() {
 
     private fun downloadAndSaveAttachmentById(uri: Uri, attachmentId: String) {
         val app = application as KyMessagesApp
-        val snap = app.sessionOwner.snapshot.value
+        val snap = app.sessionOwner.current()
         val active = snap.account ?: return
         if (!snap.isActive) return
         val startEpoch = snap.accessEpoch
@@ -1349,7 +1367,7 @@ class MainActivity : ComponentActivity() {
 
     private fun downloadAndSaveAttachment(uri: Uri, descriptor: FileAttachmentDescriptor) {
         val app = application as KyMessagesApp
-        val snap = app.sessionOwner.snapshot.value
+        val snap = app.sessionOwner.current()
         val active = snap.account ?: return
         if (!snap.isActive) return
         val startEpoch = snap.accessEpoch

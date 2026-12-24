@@ -41,7 +41,10 @@ class KeyringLifecycleTest {
     private val server = FakeServer()
     private val vault = FakeVault()
     private val app = FakeApp()
-    private var nowMs = 1_700_000_000_000L
+    private var nowMs = Fx.START_MS
+
+    /** Set to move the wall clock and the running clock apart, or to restart the phone. */
+    private var phone: PhoneTime? = null
     private val launched = mutableListOf<String>()
     private val scopes = mutableListOf<CoroutineScope>()
 
@@ -67,7 +70,7 @@ class KeyringLifecycleTest {
             callbackHosts = setOf("chat.example.test"),
             sessionPaths = setOf("/api/auth/me"),
             stagingEnabled = staging,
-            clockMs = { nowMs },
+            clock = { phone ?: Fx.at(nowMs) },
             jitterFactor = jitterFactor,
         ).also { advanceUntilIdle() }
     }
@@ -1274,6 +1277,7 @@ class KeyringLifecycleTest {
         server.profileError = Exception("offline")
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()).also { scopes += it }
         val lc = KeyringLifecycle(
+            clock = { Fx.at(Fx.START_MS) },
             server = server,
             vault = vault,
             app = app,
@@ -1489,6 +1493,284 @@ class KeyringLifecycleTest {
         advanceTimeBy(60_000L)
         advanceUntilIdle()
         assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    private fun assertWaiting(lc: KeyringLifecycle, why: String) {
+        assertEquals(why, KeyringLifecycle.UNCONFIRMED_ERROR_CODE, (lc.state.value as? KeyringUiState.Locked)?.errorCode)
+        assertNull("$why: nothing is published", app.published)
+        assertNotNull(vault.active)
+        assertTrue("drafts" in app.store)
+        assertTrue(app.wipedStores.isEmpty())
+    }
+
+    @Test
+    fun only24HoursOfThePhonesRunningClockCloseAccess() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        val start = Fx.at(Fx.START_MS)
+        val days = 5 * KeyringLifecycle.CONFIRM_LIMIT_MS
+        for (wall in listOf(start.wallMs + days, start.wallMs - days)) {
+            phone = start.copy(wallMs = wall, elapsedMs = start.elapsedMs + KeyringLifecycle.CONFIRM_LIMIT_MS - 1)
+            lc.checkWhenDue()
+            advanceUntilIdle()
+            assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        }
+
+        // Set back by a day, the wall clock says no time has passed.
+        phone = start.copy(elapsedMs = start.elapsedMs + KeyringLifecycle.CONFIRM_LIMIT_MS)
+        lc.onHostActivityResumed()
+        runCurrent()
+        assertWaiting(lc, "a day without the server")
+        scopes.forEach { it.cancel() } // the app's old process, with its recheck
+        val relaunch = lifecycle(restored = Fx.session("tok-0"))
+        relaunch.unlock()
+        runCurrent()
+        assertWaiting(relaunch, "a new start of the app")
+
+        // Back online it opens by itself.
+        server.profileError = null
+        advanceTimeBy(30_001L)
+        runCurrent()
+        assertEquals(KeyringUiState.Ready(2), relaunch.state.value)
+        assertEquals(phone, app.persisted!!.verified)
+    }
+
+    @Test
+    fun aRestartedPhoneOpensOnlyOnceTheServerConfirms() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val confirmed = Fx.at(Fx.START_MS)
+        // A minute later by either clock: only the count of starts tells.
+        phone = confirmed.copy(wallMs = confirmed.wallMs + 60_000, elapsedMs = confirmed.elapsedMs + 60_000, boot = confirmed.boot + 1)
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        runCurrent()
+        assertWaiting(lc, "restarted")
+        assertEquals(0, app.publishCount)
+        assertNull("no confirmation is made up", app.persisted)
+
+        server.profileError = null
+        lc.refreshProfile()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals("counted from this start of the phone on", phone, app.persisted!!.verified)
+        val asked = server.profileCalls
+        advanceTimeBy(3_600_000L)
+        assertEquals("no more checks once open", asked, server.profileCalls)
+    }
+
+    /** Moves the running clock without letting any timer run, as while the phone sleeps. */
+    private fun sleepADay() {
+        nowMs += KeyringLifecycle.CONFIRM_LIMIT_MS
+    }
+
+    @Test
+    fun aPhoneThatSleptADayIsClosedBeforeAnyTimerRuns() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertTrue(lc.isConfirmed())
+        assertEquals(KeyringLifecycle.CONFIRM_EVERY_MS, lc.nextCheckMs())
+        assertEquals("an open screen doesn't rely on one long timer", KeyringLifecycle.CLOCK_READ_EVERY_MS, lc.nextClockReadMs())
+        nowMs += KeyringLifecycle.CONFIRM_LIMIT_MS - 5
+        assertEquals(5L, lc.nextClockReadMs())
+        assertEquals("woken at the limit, not up to 15 minutes later", 5L, lc.nextCheckMs())
+        assertEquals("a notification ends at the limit too", 5L, lc.confirmedForMs())
+        nowMs -= KeyringLifecycle.CONFIRM_LIMIT_MS - 5
+
+        assertEquals(KeyringLifecycle.CONFIRM_LIMIT_MS, lc.confirmedForMs())
+
+        sleepADay()
+        assertEquals(0L, lc.confirmedForMs())
+        assertEquals("nothing has run yet", KeyringUiState.Ready(2), lc.state.value)
+        assertFalse(lc.isConfirmed())
+        runCurrent()
+        assertWaiting(lc, "asking was enough to close it")
+    }
+
+    @Test
+    fun readingTheConfirmationNeverAsksTheServer() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        sleepADay()
+        val before = server.profileCalls
+        // Each failed request is over before the next read, so nothing else holds them back.
+        repeat(100) {
+            assertFalse(lc.isConfirmed())
+            runCurrent()
+        }
+        assertWaiting(lc, "read 100 times")
+        assertEquals("asked once, when it closed", before + 1, server.profileCalls)
+
+        for ((i, wait) in AuthResponseClassifier.ORG_RECHECK_BACKOFF_MS.withIndex()) {
+            advanceTimeBy(wait - 1)
+            repeat(100) {
+                assertFalse(lc.isConfirmed())
+                runCurrent()
+            }
+            assertEquals("not before its wait is over", before + 1 + i, server.profileCalls)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(before + 2 + i, server.profileCalls)
+        }
+
+        // Back online the recheck opens it, without any read.
+        server.profileError = null
+        advanceTimeBy(AuthResponseClassifier.ORG_RECHECK_BACKOFF_MS.last())
+        runCurrent()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertTrue(lc.isConfirmed())
+    }
+
+    @Test
+    fun anUnlockUnderWayEndsWhenTheTimeIsOver() = runSuspended {
+        for (noticed in listOf(true, false)) {
+            vault.seed()
+            app.store += "drafts"
+            server.profileError = Exception("offline")
+            val open = CompletableDeferred<Unit>()
+            app.verifyGate = open
+            val lc = lifecycle(restored = Fx.session("tok-0").copy(verified = Fx.at(nowMs)))
+            lc.unlock()
+            runCurrent()
+            assertEquals(KeyringUiState.Unlocking, lc.state.value)
+            sleepADay()
+            if (noticed) {
+                lc.checkWhenDue()
+                runCurrent()
+                assertWaiting(lc, "noticed while unlocking")
+                assertFalse("its writes are refused", app.lastFence!!.isOpen)
+            }
+            open.complete(Unit)
+            runCurrent()
+            assertWaiting(lc, "noticed: $noticed")
+            assertEquals("never open to background work", emptyList<Any>(), app.publishStates)
+
+            app.verifyGate = null
+            server.profileError = null
+            advanceTimeBy(30_001L)
+            runCurrent()
+            assertEquals(KeyringUiState.Ready(2), lc.state.value)
+            app.publishStates.clear()
+            app.unpublish()
+            scopes.forEach { it.cancel() }
+        }
+    }
+
+    @Test
+    fun aSignInIsNotEndedByTheOldSessionsTime() = runSuspended {
+        vault.seed()
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        app.verifyGate = CompletableDeferred()
+        lc.beginSignIn(request())
+        runCurrent()
+        nowMs += 60_000
+        lc.deliverCallback(server.callback())
+        runCurrent()
+        assertEquals(KeyringUiState.Unlocking, lc.state.value)
+        phone = Fx.at(nowMs).copy(elapsedMs = Fx.at(Fx.START_MS + KeyringLifecycle.CONFIRM_LIMIT_MS).elapsedMs)
+        lc.checkWhenDue()
+        runCurrent()
+        assertEquals("the sign-in was ended", KeyringUiState.Unlocking, lc.state.value)
+        app.verifyGate!!.complete(Unit)
+        runCurrent()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals("counted from the exchange, not from when it was saved", Fx.at(nowMs), app.persisted!!.verified)
+    }
+
+    @Test
+    fun anAnswerCountsFromWhenTheServerWasAsked() = runSuspended {
+        vault.seed()
+        // The first is an ordinary renewal, the second ends a pause, the third a revocation nobody confirmed.
+        for (refused in listOf(null, "org_not_active", "session_revoked")) {
+            server.profileError = null
+            server.check = SessionCheck.VALID
+            val lc = lifecycle(restored = Fx.session("tok-0").copy(verified = Fx.at(nowMs)))
+            lc.unlock()
+            runCurrent()
+            val slow = CompletableDeferred<Unit>()
+            server.profileGate = slow
+            nowMs += KeyringLifecycle.CONFIRM_EVERY_MS
+            if (refused != null) lc.reject("tok-0", if (refused == "session_revoked") 401 else 403, refused)
+            runCurrent()
+            if (refused != "session_revoked") lc.refreshProfile()
+            runCurrent()
+            val asked = Fx.at(nowMs)
+            nowMs += 3_600_000L // the phone sleeps before it reads the answer
+            slow.complete(Unit)
+            runCurrent()
+            assertEquals("$refused", KeyringUiState.Ready(2), lc.state.value)
+            assertEquals("$refused", asked, app.persisted!!.verified)
+            server.profileGate = null
+            app.unpublish()
+            scopes.forEach { it.cancel() }
+        }
+    }
+
+    @Test
+    fun aSessionSavedByAnOlderVersionOpensAfterOneCheck() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileGate = CompletableDeferred()
+        val lc = lifecycle(restored = Fx.session("tok-0").copy(verified = null))
+        lc.unlock()
+        runCurrent()
+        assertWaiting(lc, "never confirmed")
+        assertEquals(1, server.profileCalls)
+        server.profileGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(1, server.profileCalls)
+        assertTrue("drafts" in app.store)
+    }
+
+    @Test
+    fun aRefusalReplacesTheWaitForAConfirmation() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0").copy(verified = null))
+        lc.unlock()
+        runCurrent()
+        assertWaiting(lc, "never confirmed")
+        server.profileError = refusal(401, """{"code":"session_expired","error":"Session expired"}""")
+        advanceTimeBy(30_001L)
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_REAUTH_REASON, (lc.state.value as KeyringUiState.Locked).reason)
+        assertTrue(app.wipedStores.isEmpty())
+    }
+
+    @Test
+    fun useRenewsTheConfirmationWithoutTouchingOpenScreens() = runTest {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        val opened = app.publishCount
+        nowMs += KeyringLifecycle.CONFIRM_EVERY_MS - 1
+        lc.checkWhenDue()
+        advanceUntilIdle()
+        assertEquals("confirmed a moment ago", 0, server.profileCalls)
+        nowMs += 1
+        lc.checkWhenDue()
+        advanceUntilIdle()
+        assertEquals(1, server.profileCalls)
+        assertEquals(Fx.at(nowMs), app.confirmations.single().verified)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(opened, app.publishCount)
     }
 
     @Test
@@ -1847,7 +2129,7 @@ class KeyringLifecycleTest {
             server = server, vault = vault, app = port, restored = session,
             scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
             actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
-            sessionPaths = setOf("/api/auth/me"), clockMs = { nowMs }, jitterFactor = { 1.0 },
+            sessionPaths = setOf("/api/auth/me"), clock = { Fx.at(nowMs) }, jitterFactor = { 1.0 },
         )
         lc.unlock()
         advanceUntilIdle()
@@ -1910,6 +2192,7 @@ class KeyringLifecycleTest {
             server = server, vault = vault, app = port, restored = null,
             scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
             actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+            clock = { Fx.at(nowMs) },
         )
         lc.adoptSession(Fx.session("tok-1")) { !signedOut }
         advanceUntilIdle()
@@ -1941,6 +2224,18 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun aSessionThatAReplacedLifecycleNoLongerTakesOverEndsOnTheServer() = runTest {
+        val lc = readyWith(app, Fx.session("tok-1"))
+        lc.retire()
+        val before = server.logouts.size
+        lc.adoptSession(Fx.session("tok-2"))
+        lc.adoptSession(Fx.session("tok-1")) // the one the next lifecycle goes on with
+        advanceUntilIdle()
+        assertEquals(listOf("tok-2"), server.logouts.drop(before))
+        assertEquals("tok-1", app.persisted?.token ?: "tok-1")
+    }
+
+    @Test
     fun aSignInNeverReplacesASessionThatIsSigningOutOrWasNotOpened() = runTest {
         val unopened = org.kysecurity.messages.core.session.StartupSessionLoader.SESSION_UNREADABLE_REASON
         for ((atTheLock, reason) in listOf(
@@ -1965,6 +2260,7 @@ class KeyringLifecycleTest {
                 server = server, vault = vault, app = port, restored = null,
                 scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
                 actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+                clock = { Fx.at(nowMs) },
             )
             val before = server.logouts.size
             signIn(lc)
@@ -1995,6 +2291,7 @@ class KeyringLifecycleTest {
                 server = server, vault = vault, app = port, restored = null,
                 scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
                 actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+                clock = { Fx.at(nowMs) },
             )
             var refused = 0
             lc.adoptSession(Fx.session("tok-1"), onRefused = { refused++ }) { accepted }

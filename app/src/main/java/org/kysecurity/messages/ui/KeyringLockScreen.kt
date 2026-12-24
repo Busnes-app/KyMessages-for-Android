@@ -40,6 +40,7 @@ import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SessionShellGate
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.storage.StoredAccount
 
 /**
@@ -129,15 +130,16 @@ fun KeyringLockScreen(
                         ) {
                             Text(stringResource(R.string.session_signing_out_retry))
                         }
-                    } else if (orgInactive(account, gate, keyringState)) {
+                    } else if (orgInactive(account, gate, keyringState) || unconfirmed(keyringState)) {
+                        val waiting = unconfirmed(keyringState)
                         Text(
-                            text = stringResource(R.string.session_org_inactive_title),
+                            text = stringResource(if (waiting) R.string.session_unconfirmed_title else R.string.session_org_inactive_title),
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.error,
                             textAlign = TextAlign.Center,
                         )
                         Text(
-                            text = stringResource(R.string.session_org_inactive_body),
+                            text = stringResource(if (waiting) R.string.session_unconfirmed_body else R.string.session_org_inactive_body),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -426,6 +428,10 @@ fun KeyringLockScreen(
         }
     }
 }
+
+/** The session is good and opens by itself, so the screen offers no new sign-in. */
+private fun unconfirmed(state: KeyringUiState): Boolean =
+    (state as? KeyringUiState.Locked)?.errorCode == KeyringLifecycle.UNCONFIRMED_ERROR_CODE
 
 /** A suspended organization keeps its session, so the screen offers no new sign-in (it signs out first). */
 private fun orgInactive(account: StoredAccount, gate: SessionShellGate, state: KeyringUiState): Boolean =
