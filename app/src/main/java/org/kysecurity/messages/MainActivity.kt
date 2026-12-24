@@ -1488,9 +1488,7 @@ class MainActivity : ComponentActivity() {
         val startEpoch = snap.accessEpoch
         val document = NewDocument(
             size = {
-                contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
-                }
+                contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { it.documentSize() }
             },
             delete = { DocumentsContract.deleteDocument(contentResolver, uri) },
         )

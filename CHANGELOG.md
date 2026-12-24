@@ -9,6 +9,7 @@
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
 - Signed in to Krotri, Chat asks the server to confirm the device after a restart of the phone and at least once every 24 hours. Until it does, messages stay hidden on the device; nothing is deleted, and Chat opens again by itself. Call notifications that name a person are removed at the same time. The phone's date and time settings play no part.
 - Calls: everybody stays connected while another person joins, and a call that can't start because access has just been paused says so. The incoming call screen closes as soon as the call is over.
+- Saving an attachment: if it can't be saved, the new empty file is removed again, and a file that held something before stays. Saving over a longer file leaves nothing of the old one at the end.
 
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
 

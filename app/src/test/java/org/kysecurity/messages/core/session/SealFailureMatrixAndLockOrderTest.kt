@@ -2301,6 +2301,65 @@ class SealFailureMatrixAndLockOrderTest {
     }
 
     @Test
+    fun aRefusalOfAReplacedRefreshDoesNotSpoilTheNewerOnesAnswer() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val refusal = AuthResponseClassifier.verifyHttpError(401, "application/json", """{"code":"session_expired","error":"expired"}""")!!
+            val answers = List(2) { CompletableDeferred<Unit>() }
+            val asked = AtomicInteger(0)
+            val server = object : FakeServer() {
+                override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+                    val n = asked.getAndIncrement()
+                    // The request goes on when it is replaced, as a real one does.
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { answers.getOrNull(n)?.await() }
+                    if (n == 0) throw org.kysecurity.messages.core.keyring.lifecycle.KeyringServerException(
+                        statusCode = 401,
+                        message = "refused",
+                        errorCode = refusal.errorCode,
+                        classification = refusal.classification,
+                        verifiedRejection = refusal,
+                    )
+                    return Fx.profile
+                }
+            }
+            val app = FakeApp()
+            val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
+                server = server,
+                vault = FakeVault().apply { seed() },
+                app = app,
+                restored = Fx.session("tok-0").copy(
+                    sessionId = "sid-replaced",
+                    reauthRequired = true,
+                    sessionState = SavedSessionState.PAUSED,
+                ),
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+            )
+            testScheduler.runCurrent()
+            assertEquals(1, asked.get())
+            // Refused elsewhere, so the first refresh can't open the session any more and is replaced.
+            lc.onRejection(Fx.ORIGIN, "tok-0", refusal, "/api/v1/rooms")
+            lc.refreshProfile()
+            testScheduler.runCurrent()
+            assertEquals(2, asked.get())
+
+            answers[0].complete(Unit)
+            testScheduler.runCurrent()
+            assertTrue("refused, got ${lc.state.value}", lc.state.value is KeyringUiState.Locked)
+            answers[1].complete(Unit)
+            testScheduler.runCurrent()
+            assertTrue("the newer answer counts, got ${lc.state.value}", lc.state.value is KeyringUiState.Ready)
+            assertEquals(2, asked.get())
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
     fun profileRefreshRefusalStillPausesWhenAskedForTwice() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val testScope = CoroutineScope(SupervisorJob() + dispatcher)
