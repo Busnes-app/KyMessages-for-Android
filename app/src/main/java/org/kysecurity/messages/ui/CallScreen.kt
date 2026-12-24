@@ -64,6 +64,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -621,7 +623,7 @@ private fun CallControlsBar(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 14.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
         ) {
             FilledTonalIconButton(
                 onClick = onToggleAudio,
@@ -695,23 +697,28 @@ private fun CallControlsBar(
             }
 
             if (snapshot.sfuAvailable) {
-                FilledTonalIconButton(
-                    onClick = onToggleProtectIp,
-                    enabled = !snapshot.protectIpPending,
-                    colors = if (snapshot.protectIp) {
-                        IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                    } else {
-                        IconButtonDefaults.filledTonalIconButtonColors()
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shield,
-                        contentDescription = stringResource(
-                            if (snapshot.protectIpPending) R.string.call_hide_ip_pending else R.string.call_hide_ip,
-                        ),
+                val label = stringResource(if (snapshot.protectIpPending) R.string.call_hide_ip_pending else R.string.call_hide_ip)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    FilledTonalIconButton(
+                        onClick = onToggleProtectIp,
+                        enabled = !snapshot.protectIpPending,
+                        colors = if (snapshot.protectIp) {
+                            IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        } else {
+                            IconButtonDefaults.filledTonalIconButtonColors()
+                        },
+                    ) {
+                        Icon(imageVector = Icons.Rounded.Shield, contentDescription = label)
+                    }
+                    // The button already says it to a screen reader.
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        modifier = Modifier.semantics { hideFromAccessibility() },
                     )
                 }
             }

@@ -228,8 +228,9 @@ class RingActivity : ComponentActivity() {
         val app = application as? KyMessagesApp ?: return finish()
         val record = app.ringController.activeRingForHandle(handle) ?: return finish()
 
-        val km = getSystemService(KeyguardManager::class.java)
-        if (km?.isKeyguardLocked == true) {
+        // A phone that can't say counts as locked, and there is no way to ask for the unlock.
+        val km = getSystemService(KeyguardManager::class.java) ?: return finish()
+        if (km.isKeyguardLocked) {
             km.requestDismissKeyguard(
                 this,
                 object : KeyguardManager.KeyguardDismissCallback() {

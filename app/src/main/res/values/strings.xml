@@ -175,6 +175,7 @@
     <string name="call_address_guests">Guests take part in this call. In a direct call, guests and members can see each other\'s internet address (IP address).</string>
     <string name="call_first_title">Before your first call</string>
     <string name="call_first_address">In a direct call, the other people in the call can see your internet address (IP address), and you can see theirs.</string>
+    <string name="call_first_address_hide">You can hide it with Hide IP during the call; the others may already have seen it.</string>
     <string name="call_lost_title">Call ended</string>
     <string name="call_lost_join_again">Join again</string>
     <string name="call_lost_dismiss">Close</string>
