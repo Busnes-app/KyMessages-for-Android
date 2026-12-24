@@ -103,6 +103,9 @@ internal class CallForegroundServiceController {
 internal object CallForegroundServiceLogic {
     interface ServiceActions {
         var isForeground: Boolean
+
+        /** In the foreground for a call, not only to satisfy Android before stopping. */
+        var isLive: Boolean
         fun computeForegroundType(cameraActive: Boolean): Int
         fun startForegroundWithType(fgsType: Int)
         fun startForegroundFallback()
@@ -129,25 +132,20 @@ internal object CallForegroundServiceLogic {
             if (!controller.hasActiveCall()) {
                 runCatching { actions.stopForegroundRemove() }
                 actions.isForeground = false
+                actions.isLive = false
                 actions.stopSelfForStart(startId)
             }
             return
         }
 
-        val fgsType = actions.computeForegroundType(cameraActive)
-        val liveStarted = if (fgsType != 0) {
-            try {
-                actions.startForegroundWithType(fgsType)
-                true
-            } catch (_: SecurityException) {
-                false
-            } catch (_: RuntimeException) {
-                false
-            }
-        } else {
-            false
-        }
+        // Android refuses the camera in the background: the call then goes on with the microphone.
+        val types = listOf(cameraActive, false).map(actions::computeForegroundType).filter { it != 0 }.distinct()
+        val liveStarted = types.any { runCatching { actions.startForegroundWithType(it) }.isSuccess }
 
+        if (!liveStarted && actions.isLive) {
+            controller.markGenerationHandled(generation) // as it was started for this call before
+            return
+        }
         if (!liveStarted) {
             if (!actions.isForeground) {
                 if (runCatching { actions.startForegroundFallback() }.isSuccess) {
@@ -159,12 +157,14 @@ internal object CallForegroundServiceLogic {
             if (!controller.hasActiveCall()) {
                 runCatching { actions.stopForegroundRemove() }
                 actions.isForeground = false
+                actions.isLive = false
                 actions.stopSelfForStart(startId)
             }
             return
         }
 
         actions.isForeground = true
+        actions.isLive = true
         controller.markGenerationHandled(generation)
 
         // Re-check after startForeground() returns in case stop() raced while it was executing.
@@ -172,6 +172,7 @@ internal object CallForegroundServiceLogic {
             if (!controller.hasActiveCall()) {
                 runCatching { actions.stopForegroundRemove() }
                 actions.isForeground = false
+                actions.isLive = false
                 actions.stopSelfForStart(startId)
             }
         }
@@ -186,6 +187,7 @@ internal object CallForegroundServiceLogic {
 class CallForegroundService : Service() {
 
     private var isForegroundActive: Boolean = false
+    private var isLiveActive: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -202,6 +204,7 @@ class CallForegroundService : Service() {
                 set(value) {
                     isForegroundActive = value
                 }
+            override var isLive: Boolean by ::isLiveActive
 
             override fun computeForegroundType(cameraActive: Boolean): Int =
                 this@CallForegroundService.computeForegroundType(cameraActive)
@@ -248,6 +251,7 @@ class CallForegroundService : Service() {
 
     override fun onDestroy() {
         isForegroundActive = false
+        isLiveActive = false
         controller.onServiceDestroyed()
         super.onDestroy()
     }
@@ -313,13 +317,14 @@ class CallForegroundService : Service() {
 
         private val controller = CallForegroundServiceController()
 
-        fun start(context: Context, cameraActive: Boolean) {
+        /** Whether Android took the request. */
+        fun start(context: Context, cameraActive: Boolean): Boolean {
             val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
             val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
-            if (!hasMic && !(cameraActive && hasCam)) return
-            controller.requestStart(cameraActive) { generation, cam ->
+            if (!hasMic && !(cameraActive && hasCam)) return false
+            return controller.requestStart(cameraActive) { generation, cam ->
                 val intent = Intent(context, CallForegroundService::class.java).apply {
                     action = ACTION_START
                     putExtra(EXTRA_CAMERA_ACTIVE, cam)

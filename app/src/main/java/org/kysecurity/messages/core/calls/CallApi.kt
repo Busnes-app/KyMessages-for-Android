@@ -9,7 +9,10 @@ class CallApiException(
     val statusCode: Int,
     val code: String?,
     message: String,
-) : Exception(message)
+) : Exception(message) {
+    /** The server itself refused, so nothing was joined. A gateway's answer leaves that open. */
+    val isRefusal: Boolean get() = statusCode in 400..599 && statusCode != 502 && statusCode != 504
+}
 
 interface CallServerClient {
     fun getCallState(roomId: String): CallStateResponse

@@ -311,10 +311,12 @@ class MainActivity : ComponentActivity() {
         }
         closeEndedCallAddressNotice() // its ring may have ended while the app was not running
         lifecycleScope.launch {
-            // The question belongs to one account: the next one gets its own.
+            // The question belongs to one account and one stretch of access: after a pause nobody
+            // is asked about an old call.
             app.sessionOwner.snapshot.collect { snap ->
-                if (callAddressNoticeFor != null && callAddressNoticeFor != snap.account?.let(::noticeKey)) {
-                    closeCallAddressNotice()
+                if (callAddressNoticeFor == null) return@collect
+                if (!snap.isActive || callAddressNoticeFor != snap.account?.let(::noticeKey)) {
+                    closeCallAddressNotice()?.ringId?.let(::declineAnsweredRing)
                 }
             }
         }

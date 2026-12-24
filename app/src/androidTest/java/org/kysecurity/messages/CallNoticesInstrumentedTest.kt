@@ -111,6 +111,32 @@ class CallNoticesInstrumentedTest {
     }
 
     @Test
+    fun oneAccountsAnswerDoesNotCountForAnotherOnTheSameServer() = inApp { scenario ->
+        app.preferencesStore.rememberCallAddressTold(account().origin, account().userId)
+        signIn(account("u-2"))
+        assertFalse(app.preferencesStore.callAddressTold(account().origin, account().userId))
+        scenario.call(ringId = null)
+        waitUntil("the question for the second account") { shows(title) }
+        tap(app.getString(R.string.action_cancel))
+    }
+
+    @Test
+    fun questionClosesWhileTheSessionPauses() = inApp { scenario ->
+        scenario.call(ringId = null)
+        waitUntil("the question") { shows(title) }
+        val account = account()
+        instrumentation.runOnMainSync { app.sessionOwner.publishSession(account, AccessState.PAUSED) }
+        waitUntil("the question closes") { !shows(title) }
+        scenario.onActivity { assertFalse("slot is free again", it.hasPendingCallLaunchForTest()) }
+        signIn(account)
+        SystemClock.sleep(1_000L)
+        assertFalse("no old question after the pause", shows(title))
+        scenario.call(ringId = null)
+        waitUntil("a new call asks") { shows(title) }
+        tap(app.getString(R.string.action_cancel))
+    }
+
+    @Test
     fun lostCallSaysWhyUntilClosed() = inApp {
         val why = "The connection to the call was lost, so the call ended."
         val manager = manager()
