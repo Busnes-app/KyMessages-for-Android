@@ -71,6 +71,16 @@ class SourceRulesTest {
     }
 
     @Test
+    fun everyWipeOfAnAccountsStoresCoversEveryFormOfItsOrigin() {
+        val app = File("src/main/java/org/kysecurity/messages/KyMessagesApp.kt").readText()
+        val calls = Regex("""Android(Crypto|Chat)Storage\.wipeVerified\((.*)\)""")
+        assertEquals(List(2) { "this, named, userId, ns" }, calls.findAll(app).map { it.groupValues[2] }.toList())
+        assertTrue(app.contains("for (named in WipeJournalExecutor.originsToWipeFor(origin)) {"))
+        val others = sources.filter { it.name != "KyMessagesApp.kt" && calls.containsMatchIn(it.readText()) }.map { it.name }
+        assertEquals(emptyList<String>(), others)
+    }
+
+    @Test
     fun keyringLifecycleIsAppNeutralAndTheOnlyVaultCaller() {
         // The core that Notes, Mail and Drive copy: no Chat, Android or app-storage types.
         val allowed = listOf("kotlin.", "kotlinx.coroutines.", "java.", "org.kysecurity.messages.core.keyring.")
@@ -90,7 +100,7 @@ class SourceRulesTest {
         assertEquals(listOf("KeyringSubkeyStore.kt", "KyMessagesApp.kt"), builders)
         assertTrue(File("src/main/java/org/kysecurity/messages/KyMessagesApp.kt").readText().contains("val vault = KeyringSubkeyStore("))
         // Tier 1 store wipes happen only in the lifecycle's app port.
-        val wipers = sources.filter { Regex("""Android(Crypto|Chat)Storage\.wipe\(""").containsMatchIn(it.readText()) }.map { it.name }
+        val wipers = sources.filter { Regex("""Android(Crypto|Chat)Storage\.wipe(Verified)?\(""").containsMatchIn(it.readText()) }.map { it.name }
         assertEquals(listOf("KyMessagesApp.kt"), wipers)
     }
 
@@ -258,5 +268,168 @@ class SourceRulesTest {
         assertTrue(backend.substringAfter("private fun disposeP2PLinkLocked(").substringBefore("\n    private fun ").contains("receiveTracks.peerGone("))
         // Every receive state goes through ReceiveTrackStates, so none can skip its bookkeeping.
         assertEquals(1, Regex("""receiveKeyListener\?\.invoke""").findAll(backend).count())
+    }
+
+    /**
+     * Protective persistence, seal, wipe, and logout operations must never have their return
+     * values silently ignored across production code (covers `/core/` where Android Lint's
+     * `@CheckResult` cannot be imported, as well as the Android layer).
+     */
+    @Test
+    fun protectiveResultsAreNeverIgnored() {
+        val protectiveMethods = setOf(
+            "sealBeforeChange",
+            "saveChecked",
+            "saveSessionChecked",
+            "persistSessionChecked",
+            "clearIfSessionMatches",
+            "clearSessionIfMatches",
+            "clearSessionChecked",
+            "destroySessionKey",
+            "markPausePersistPending",
+            "clearPausePersistPending",
+            "markSigningOutPersistPending",
+            "clearSigningOutPersistPending",
+            "markDeniedPersistPending",
+            "clearDeniedPersistPending",
+            "markWipePersistPending",
+            "clearWipePersistPending",
+            "markVaultWipePending",
+            "clearVaultWipePending",
+            "recordIntended",
+            "promoteToCommitted",
+            "removeEntry",
+            "recordWipeCommitted",
+            "wipeLocalStoresVerified",
+            "wipeOrdinaryLocalStoresVerified",
+            "wipeAccountStoresVerified",
+            "wipeVerified",
+            "wipeVerifiedAt",
+            "removeWipeJournalEntry",
+            "executeJournaledWipe",
+            "ensureNamespaceCleanBeforeSignIn",
+            "saveAllChecked",
+            "clearChecked",
+            "setAsideUnreadable",
+            "setAsideCorrupt",
+            "enqueueServerLogout",
+            "enqueueServerLogoutResult",
+            "logoutAttempt",
+        )
+        val methodAlt = protectiveMethods.joinToString("|")
+        val bareStatementPattern = Regex("""^\s*(?:[\w.?!]+\.)?(?:$methodAlt)\s*\(""")
+        val bareVaultWipePattern = Regex("""^\s*(?:vault|layout)\.wipe\s*\(""")
+        val bareLogoutPattern = Regex("""^\s*(?:server|authApi|api\(\))\.logout\s*\(""")
+        val bareRunCatchingPattern = Regex("""^\s*runCatching\s*\{[^}]*\b(?:$methodAlt|logout|(?:vault|layout)\.wipe)\s*\([^}]*\}\s*$""")
+        val forEachDiscardingPattern = Regex("""\.forEach\s*\{[^}]*\b(?:$methodAlt|logout|(?:vault|layout)\.wipe)\s*\(""")
+        val assignedProtectivePattern = Regex("""^\s*va[lr]\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*.*\b(?:$methodAlt|logout|(?:vault|layout)\.wipe)\s*\(""")
+
+        val violations = mutableListOf<String>()
+        for (file in sources) {
+            // Strip block comments while keeping line count intact.
+            val noBlockComments = file.readText().replace(Regex("""/\*.*?\*/""", RegexOption.DOT_MATCHES_ALL)) { m ->
+                m.value.map { if (it == '\n') '\n' else ' ' }.joinToString("")
+            }
+            val cleanedLines = noBlockComments.lines().map { it.substringBefore("//") }
+            cleanedLines.forEachIndexed { idx, line ->
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) return@forEachIndexed
+                if (trimmed.startsWith("fun ") || trimmed.startsWith("override fun ") ||
+                    trimmed.startsWith("private fun ") || trimmed.startsWith("internal fun ") ||
+                    trimmed.startsWith("suspend fun ") || trimmed.startsWith("override suspend fun ")
+                ) {
+                    return@forEachIndexed
+                }
+                val lineNo = idx + 1
+                if (bareRunCatchingPattern.containsMatchIn(line)) {
+                    violations += "${file.name}:$lineNo runCatching discards result: $trimmed"
+                    return@forEachIndexed
+                }
+                if (forEachDiscardingPattern.containsMatchIn(line)) {
+                    violations += "${file.name}:$lineNo forEach discards result: $trimmed"
+                    return@forEachIndexed
+                }
+                // Assigning a protective result to `_name` or a variable that is never read counts as ignored.
+                val assignedMatch = assignedProtectivePattern.find(line)
+                if (assignedMatch != null && !trimmed.contains("acceptUnclearedMarker(")) {
+                    val varName = assignedMatch.groupValues[1]
+                    if (varName.startsWith("_")) {
+                        violations += "${file.name}:$lineNo protective result assigned to ignored variable '$varName': $trimmed"
+                        return@forEachIndexed
+                    }
+                    // Scan forward within the enclosing block (bounded by brace depth returning below 0)
+                    // to verify `varName` is actually read after its declaration.
+                    var braceDepth = 0
+                    val varWord = Regex("""\b${Regex.escape(varName)}\b""")
+                    var readAfter = false
+                    for (j in (idx + 1) until cleanedLines.size) {
+                        val candidate = cleanedLines[j]
+                        if (varWord.containsMatchIn(candidate)) {
+                            readAfter = true
+                            break
+                        }
+                        for (ch in candidate) {
+                            if (ch == '{') braceDepth++ else if (ch == '}') braceDepth--
+                        }
+                        if (braceDepth < 0) break
+                    }
+                    if (!readAfter) {
+                        violations += "${file.name}:$lineNo protective result assigned to unread variable '$varName': $trimmed"
+                        return@forEachIndexed
+                    }
+                }
+                if (bareStatementPattern.containsMatchIn(line) ||
+                    bareVaultWipePattern.containsMatchIn(line) ||
+                    bareLogoutPattern.containsMatchIn(line)
+                ) {
+                    // Check if this line is the value of a multi-line expression (=, ->, &&, ||,
+                    // if/else/try expression, or final return expression of a value-returning lambda).
+                    val prevNonBlank = (idx - 1 downTo 0).firstOrNull { cleanedLines[it].trim().isNotEmpty() }
+                        ?.let { cleanedLines[it].trim() }.orEmpty()
+                    val isContinuation = prevNonBlank.endsWith("=") ||
+                        prevNonBlank.endsWith("->") ||
+                        prevNonBlank.endsWith("&&") ||
+                        prevNonBlank.endsWith("||") ||
+                        prevNonBlank.endsWith("?:") ||
+                        prevNonBlank.endsWith("(") ||
+                        prevNonBlank.endsWith("try {") ||
+                        prevNonBlank.endsWith("else {") ||
+                        Regex("""\bif\s*\(.*\)\s*\{$""").containsMatchIn(prevNonBlank) ||
+                        Regex("""=\s*\{$""").containsMatchIn(prevNonBlank) ||
+                        Regex("""=\s*\{[^}]*->$""").containsMatchIn(prevNonBlank) ||
+                        Regex("""(?:=|return)\s+runCatching\s*\{$""").containsMatchIn(prevNonBlank)
+                    // Also allow the final expression of a lambda block (next non-blank line starts with `}`),
+                    // PROVIDED the expression itself is followed by `}` (returning its value from the lambda)
+                    // and the enclosing block is NOT a `forEach` / `runCatching` / `fun ...() {` Unit block.
+                    val callEndIdx = run {
+                        var depth = 0
+                        var end = idx
+                        for (j in idx until cleanedLines.size) {
+                            for (ch in cleanedLines[j]) {
+                                if (ch == '(') depth++ else if (ch == ')') depth--
+                            }
+                            end = j
+                            if (depth <= 0) break
+                        }
+                        end
+                    }
+                    val nextNonBlank = (callEndIdx + 1 until cleanedLines.size)
+                        .firstOrNull { cleanedLines[it].trim().isNotEmpty() }
+                        ?.let { cleanedLines[it].trim() }.orEmpty()
+                    val isLambdaTailReturn = nextNonBlank.startsWith("},") ||
+                        nextNonBlank.startsWith("})") ||
+                        (nextNonBlank == "}" && (
+                            prevNonBlank.contains("->") ||
+                                prevNonBlank.endsWith("else {") ||
+                                prevNonBlank.endsWith("try {") ||
+                                Regex("""\bif\s*\(.*\)\s*\{$""").containsMatchIn(prevNonBlank)
+                            ))
+                    if (!isContinuation && !isLambdaTailReturn) {
+                        violations += "${file.name}:$lineNo bare ignored call: $trimmed"
+                    }
+                }
+            }
+        }
+        assertEquals("Protective return values must never be ignored", emptyList<String>(), violations)
     }
 }

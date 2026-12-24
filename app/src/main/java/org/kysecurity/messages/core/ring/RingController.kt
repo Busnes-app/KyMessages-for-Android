@@ -54,7 +54,6 @@ sealed class RingAuthContext {
         val pin: String?,
         val isHostedKeyring: Boolean,
         val port: RingWakePort,
-        val onUnauthorized: (statusCode: Int, errorCode: String?, path: String) -> Unit,
     ) : RingAuthContext()
 
     /** DENIED origin, guest, demo, or no active account: never claim, never ring. */
@@ -583,7 +582,6 @@ class RingController(
             }
             is RingClaimResult.Unauthorized -> {
                 store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
-                auth.onUnauthorized(claimResult.statusCode, claimResult.errorCode, "/api/v1/wakes/claim")
             }
             is RingClaimResult.TransientError -> {
                 scheduleWakeRetryOrIgnore(row, taskGen)
@@ -866,7 +864,6 @@ class RingController(
                     }
                     is RingDeclineResult.Unauthorized -> {
                         store.deletePendingDecline(leased.ringId)
-                        auth.onUnauthorized(res.statusCode, res.errorCode, "/api/v1/rings/decline")
                     }
                     is RingDeclineResult.TransientError -> {
                         val tNow = nowMs()

@@ -114,7 +114,9 @@ class HttpChatServerClient(
 
     override fun bootstrap(): BootstrapPayload {
         val json = callObject("GET", "/api/v1/bootstrap", null)
-        val rooms = parseRooms(json.optJSONArray("rooms"))
+        val roomsArray = json.optJSONArray("rooms")
+            ?: throw AuthApiException(502, "Invalid /api/v1/bootstrap response: missing rooms array")
+        val rooms = parseRooms(roomsArray)
         val att = json.optJSONObject("attachments")
         val rtc = json.optJSONObject("rtc")
         val callsObj = json.optJSONObject("active_calls")

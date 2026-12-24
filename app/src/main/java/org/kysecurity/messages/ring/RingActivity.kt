@@ -26,7 +26,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.KyMessagesApp
 import org.kysecurity.messages.MainActivity
@@ -61,9 +63,20 @@ class RingActivity : ComponentActivity() {
 
         updateFromIntent(intent)
         val app = application as? KyMessagesApp
-        if (app == null || activeRecord.value == null) {
+        val initialSnap = app?.sessionOwner?.snapshot?.value
+        if (app == null || activeRecord.value == null || initialSnap == null || !initialSnap.isActive) {
+            activeRecord.value = null
             finish()
             return
+        }
+        val startedEpoch = initialSnap.accessEpoch
+        lifecycleScope.launch {
+            app.sessionOwner.snapshot.collect { snap ->
+                if (!snap.isActive || snap.accessEpoch != startedEpoch) {
+                    activeRecord.value = null
+                    finish()
+                }
+            }
         }
 
         val km = getSystemService(KeyguardManager::class.java)

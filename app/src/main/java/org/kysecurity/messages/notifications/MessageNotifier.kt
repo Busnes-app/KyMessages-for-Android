@@ -19,7 +19,11 @@ import org.kysecurity.messages.R
  * zero sender names, and zero room names — safe on lock screens and compatible across
  * Play, GitHub, and F-Droid builds with no Google Play Services dependency.
  */
-class MessageNotifier(private val context: Context) {
+class MessageNotifier(
+    private val context: Context,
+    private val isEpochActive: (Long) -> Boolean = { true },
+    private val isSessionActive: () -> Boolean = { true },
+) {
     private val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private var lastShownUnreadCount: Int = 0
 
@@ -35,12 +39,17 @@ class MessageNotifier(private val context: Context) {
     }
 
     @Synchronized
-    fun showUnreadSummary(unreadCount: Int) {
+    fun showUnreadSummary(unreadCount: Int, expectedEpoch: Long? = null) {
         if (unreadCount <= 0) {
             if (lastShownUnreadCount != 0) {
                 lastShownUnreadCount = 0
             }
             manager.cancel(NOTIFICATION_ID)
+            return
+        }
+        if (expectedEpoch != null) {
+            if (!isEpochActive(expectedEpoch)) return
+        } else if (!isSessionActive()) {
             return
         }
         val previous = lastShownUnreadCount

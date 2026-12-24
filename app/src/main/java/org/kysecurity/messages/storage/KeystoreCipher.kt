@@ -11,6 +11,12 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
+ * Thrown by [KeystoreCipher] ONLY when the Android Keystore itself loaded cleanly and the
+ * requested alias is genuinely absent (distinct from transient lock or Keystore provider errors).
+ */
+class KeystoreKeyMissingException(alias: String) : IllegalStateException("Keystore key missing: $alias")
+
+/**
  * Seals small secrets under a hardware-backed AES-256-GCM key in the Android Keystore.
  * Requests StrongBox when available and falls back to the platform TEE otherwise.
  */
@@ -58,7 +64,7 @@ class KeystoreCipher(
         require(ivLen == IV_BYTES && sealed.size > 1 + ivLen + TAG_BYTES) { "Invalid IV length" }
         val iv = sealed.copyOfRange(1, 1 + ivLen)
         val ciphertext = sealed.copyOfRange(1 + ivLen, sealed.size)
-        val key = existingKey() ?: error("Keystore key missing")
+        val key = existingKey() ?: throw KeystoreKeyMissingException(alias)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, iv))
         return cipher to ciphertext
@@ -68,6 +74,21 @@ class KeystoreCipher(
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         return ks.containsAlias(alias)
     }
+
+    /**
+     * True only if the key certainly doesn't exist. A Keystore that is out of order can also report a key as
+     * absent, so it first has to create another one and find it.
+     */
+    fun isKeyVerifiablyGone(): Boolean = runCatching {
+        if (hasKey()) return@runCatching false
+        val probe = KeystoreCipher("$alias.probe")
+        try {
+            probe.generateKey(strongBox = false)
+            probe.hasKey() && !hasKey()
+        } finally {
+            runCatching { probe.deleteKey() }
+        }
+    }.getOrDefault(false)
 
     fun deleteKey() {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
