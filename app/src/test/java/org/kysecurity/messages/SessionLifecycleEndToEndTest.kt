@@ -2373,4 +2373,53 @@ class SessionLifecycleEndToEndTest {
             }
         }
     }
+
+    @Test
+    fun aRefusalThatComesWhileAPauseEndsIsAskedAboutToo() = runTest {
+        // The answer that ends a pause stops the checks of that pause, but not those of a new one.
+        for (marker in listOf("/api/auth/me", null)) {
+            val name = "marker: $marker"
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            var saved: StoredAccount? = ordinaryAccount(reauthRequired = true).copy(pendingRevocationEndpoint = marker)
+            val wiped = AtomicInteger(0)
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { saved },
+                saveSession = { saved = it },
+                saveSessionChecked = { saved = it; true },
+                clearSession = { saved = null },
+                clearSessionIfMatches = { saved = null; true },
+                wipeOrdinaryLocalStoresVerified = { wiped.incrementAndGet(); true },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                confirmationBackoffMs = listOf(1_000L),
+                jitterFactor = { 1.0 },
+            )
+            // In the very step that opens the session again, another request is refused.
+            var refusals = 0
+            val watch = launch(Dispatchers.Unconfined) {
+                controller.account.collect { account ->
+                    if (account?.reauthRequired == false && refusals++ == 0) {
+                        suiteAppsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+                        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+                        api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1")
+                    }
+                }
+            }
+            try {
+                advanceUntilIdle()
+                assertEquals(name, 1, refusals)
+                assertEquals("$name: the second endpoint was asked, and both say so", 1, wiped.get())
+                assertNull(name, saved)
+            } finally {
+                watch.cancel()
+                scope.cancel()
+                suiteAppsHandler = null
+                roomsHandler = null
+            }
+        }
+    }
 }

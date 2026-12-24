@@ -208,6 +208,10 @@ class SignInController(
     private val sessionPersistenceLock: Any get() = sessionOwner.persistenceLock
     private var ordinaryConfirmJob: Job? = null
     private var ordinaryProbeJob: Job? = null
+
+    /** The access epoch each job asks for. In a later one its answer no longer counts, so it isn't "already asking". */
+    private var ordinaryConfirmEpoch = -1L
+    private var ordinaryProbeEpoch = -1L
     private var pausePersistRetryJob: Job? = null
     private var ordinarySignOutJob: Job? = null
     private val activeValidationJobs = java.util.concurrent.CopyOnWriteArrayList<Job>()
@@ -556,7 +560,7 @@ class SignInController(
                 // The profile could not be saved (a full disk); that doesn't keep the session closed.
                 openIfOrdinary()
             } else if (committed.access == AccessState.ACTIVE) {
-                synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+                cancelOrdinaryBackgroundIfCurrent(sessionId, committed.accessEpoch)
             }
         } catch (e: AuthApiException) {
             if (!sessionOwner.isRequestEpochCurrent(sessionId, meStartEpoch)) return
@@ -621,7 +625,9 @@ class SignInController(
                 val pausedSnap = pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = triggerPath) ?: return
                 val pausedAcct = pausedSnap.account ?: return
                 val confirmPath = confirmPathFor(triggerPath)
-                val alreadyConfirming = synchronized(stateLock) { ordinaryConfirmJob?.isActive == true }
+                val alreadyConfirming = synchronized(stateLock) {
+                    ordinaryConfirmJob?.isActive == true && ordinaryConfirmEpoch == pausedSnap.accessEpoch
+                }
                 if (!alreadyConfirming) {
                     launchOrdinaryConfirmation(
                         sessionId = sessionId,
@@ -811,7 +817,10 @@ class SignInController(
         probePath: String,
     ) {
         synchronized(stateLock) {
-            if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch) || ordinaryProbeJob?.isActive == true) return
+            if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
+            if (ordinaryProbeJob?.isActive == true && ordinaryProbeEpoch == startAccessEpoch) return
+            ordinaryProbeJob?.cancel()
+            ordinaryProbeEpoch = startAccessEpoch
             ordinaryProbeJob = scope.launch(ioDispatcher) {
                 val status = try {
                     authApi.checkSessionStatus(
@@ -884,6 +893,7 @@ class SignInController(
             if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
             ordinaryConfirmJob?.cancel()
             if (resetAttempt) ordinaryConfirmAttempt = 0
+            ordinaryConfirmEpoch = startAccessEpoch
             ordinaryConfirmJob = scope.launch(ioDispatcher) {
                 if (delayMs > 0L) delay(delayMs)
                 if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return@launch
@@ -954,11 +964,9 @@ class SignInController(
     ) {
         // Reject stale adoption if the session was signed out or replaced while `/api/settings` was in flight.
         val stillCurrent: () -> Boolean = { !retired && sessionOwner.isRequestEpochCurrent(sessionId, startEpoch) }
-        if (!stillCurrent()) return
         // Fail closed (owner decision, 10 Dec 2026): hand over to the hosted lifecycle
         // and close any ordinary engine; ordinary stores stay locked on disk (not deleted).
-        synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
-        if (!stillCurrent()) return
+        if (!cancelOrdinaryBackgroundIfCurrent(sessionId, startEpoch)) return
         onOrdinaryPaused(current)
         if (hosted != null) {
             if (!stillCurrent()) return
@@ -976,8 +984,7 @@ class SignInController(
         startEpoch: Long,
         account: StoredAccount,
     ) {
-        if (retired || !sessionOwner.isRequestEpochCurrent(sessionId, startEpoch)) return
-        synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+        if (!cancelOrdinaryBackgroundIfCurrent(sessionId, startEpoch)) return
         onBeforeAccountChange(account, null)
         onOrdinaryPaused(account)
         persistUnlessRetired(Unit) {
@@ -1074,7 +1081,7 @@ class SignInController(
                 )
             } ?: return OrdinaryResumeOutcome.RETRY_LATER
             if (published.access == AccessState.ACTIVE) {
-                synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+                cancelOrdinaryBackgroundIfCurrent(sessionId, published.accessEpoch)
                 OrdinaryResumeOutcome.RESUMED
             } else {
                 OrdinaryResumeOutcome.RETRY_LATER
@@ -1227,6 +1234,16 @@ class SignInController(
                     dropAccountOfEndedSession(sessionId)
                 }
             }
+        }
+    }
+
+    /**
+     * Stops the checks of [sessionId] if it is still in [accessEpoch]. A pause that came meanwhile raised
+     * the epoch, and its own check goes on. False if so, or once [retire] was called.
+     */
+    private fun cancelOrdinaryBackgroundIfCurrent(sessionId: String, accessEpoch: Long): Boolean = persistUnlessRetired(false) {
+        sessionOwner.isRequestEpochCurrent(sessionId, accessEpoch).also { current ->
+            if (current) synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
         }
     }
 
