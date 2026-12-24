@@ -80,6 +80,8 @@ class SessionStore(
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,
     private val mintSessionId: () -> String = { UUID.randomUUID().toString() },
     private val deleteKeyMaterial: () -> Boolean = { false },
+    /** Only a verified answer counts, never a Keystore that can't be asked just now. */
+    private val isKeyGone: () -> Boolean = { false },
     private val moveFile: (source: File, destination: File) -> Unit = AtomicFileOps::moveReplacing,
 ) {
     constructor(context: Context) : this(
@@ -94,9 +96,10 @@ class SessionStore(
         deleteKeyMaterial = {
             runCatching {
                 cipher.deleteKey()
-                !cipher.hasKey()
+                cipher.isKeyVerifiablyGone()
             }.getOrDefault(false)
         },
+        isKeyGone = { cipher.isKeyVerifiablyGone() },
     )
 
     /**
@@ -270,7 +273,7 @@ class SessionStore(
 
     /**
      * Persists [account] atomically ([AtomicFileOps.writeAtomically]). Returns `true` iff the new file
-     * is in place; on failure the previous one stays as it was.
+     * is in place; on failure the previous one stays as it was, unless nobody could read it any more.
      */
     @CheckResult
     @Synchronized
@@ -318,6 +321,9 @@ class SessionStore(
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         return try {
+            // Sealing makes a new key, which can't open an old file whose key is gone. That file would then look
+            // like one that can't be read just now, so it goes first.
+            if (savedSessionKeyIsGone() && !clearChecked()) return false
             val sealed = sealBytes(plaintext, AAD)
             val saved = AtomicFileOps.writeAtomically(file, sealed, moveFile = moveFile)
             if (saved) deleteLeftovers()
@@ -351,6 +357,26 @@ class SessionStore(
         }
         return clearChecked()
     }
+
+    /** There is a session file, but its key certainly doesn't exist any more: nobody will ever read it again. */
+    @Synchronized
+    fun savedSessionKeyIsGone(): Boolean =
+        (file.exists() || File("${file.path}.bak").exists()) &&
+            runCatching { isKeyGone() }.getOrDefault(false) &&
+            peekResult() is SessionLoadResult.Unreadable
+
+    /**
+     * Like [clearIfSessionMatches], and also deletes a file without a key ([savedSessionKeyIsGone]), unless
+     * another session is open: [openSessionId], null if none is. The file is that session's then.
+     */
+    @CheckResult
+    @Synchronized
+    fun clearIfOwnedBy(expectedSessionId: String, openSessionId: String?): Boolean =
+        if ((openSessionId == null || openSessionId == expectedSessionId) && savedSessionKeyIsGone()) {
+            clearChecked()
+        } else {
+            clearIfSessionMatches(expectedSessionId)
+        }
 
     @CheckResult
     @Synchronized

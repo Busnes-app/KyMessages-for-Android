@@ -1503,10 +1503,12 @@ class KeyringLifecycle(
                 last.sessionId.isBlank() || app.clearWipePersistPending(last.sessionId)
             },
             persistFallbackMarker = { app.markWipePersistPending(last) },
-            destroySessionKey = { app.destroySessionKey() },
+            // The key may already protect another saved session.
+            destroySessionKey = { clearingLive && app.destroySessionKey() },
         )
         // Nothing on the device remembers this removal, so the deletion doesn't wait for a record.
-        val keyDestroyed = clearingLive && sealOutcome is SealOutcome.SealedByKeyDestruction
+        val unrecorded = sealOutcome is SealOutcome.SealedByKeyDestruction || sealOutcome is SealOutcome.Failed
+        val keyDestroyed = sealOutcome is SealOutcome.SealedByKeyDestruction
         val markerLeftAtSeal = (sealOutcome as? SealOutcome.SealedPrimary)?.fallbackMarkerLeft == true
         bump(
             settle = if (clearingLive) null else PREVIOUS_SESSION_ENDED_REASON,
@@ -1515,8 +1517,9 @@ class KeyringLifecycle(
         val engineEnded = endEngine(locked("Your session ended. Sign in again.", last.origin))
         val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
         refreshCached()
-        if (sealOutcome !is SealOutcome.SealedPrimary && !keyDestroyed) {
+        if (sealOutcome is SealOutcome.SealedFallback || (sealOutcome is SealOutcome.Failed && clearingLive)) {
             // Without a committed wipe journal entry, keep the account sealed; never transition to Idle.
+            if (unrecorded) app.keepUnrecordedWipe(last)
             app.publishStorageError(last, STORAGE_ERROR_REASON)
             if (clearingLive) {
                 setState(storageErrorLocked(last.origin))
@@ -1556,7 +1559,7 @@ class KeyringLifecycle(
             vaultWiped && sessionCleared && storesWiped && journalRemoved && !markerLeftAtSeal
         }
         val allGone = vaultWiped && sessionCleared && storesWiped && journalRemoved && fallbackCleared
-        if (keyDestroyed && !allGone) app.keepUnrecordedWipe(last)
+        if (unrecorded && !allGone) app.keepUnrecordedWipe(last)
         if (allGone && !keyDestroyed) {
             if (clearingLive) {
                 session = null
@@ -1759,6 +1762,7 @@ class KeyringLifecycle(
         // Step 1: seal every account durably via WipeJournal (with fallback marker & Keystore key destruction).
         var allJournalCommitted = true
         var keyDestroyed = false
+        val unrecorded = mutableListOf<HostedSession>()
         for (acct in accounts) {
             val sealOutcome = SessionSeal.sealBeforeChange(
                 intent = SealIntent.WIPE,
@@ -1773,10 +1777,15 @@ class KeyringLifecycle(
                 allJournalCommitted = false
             }
             if (sealOutcome is SealOutcome.SealedByKeyDestruction) keyDestroyed = true
+            if (sealOutcome !is SealOutcome.SealedPrimary && sealOutcome !is SealOutcome.SealedFallback) unrecorded += acct
+        }
+        fun stayUnfinished(sealed: HostedSession, forceStorageError: Boolean) {
+            unrecorded.forEach { app.keepUnrecordedWipe(it) }
+            staySigningOutSealed(sealed, forceStorageError)
         }
         // Without the key nothing on the device remembers this wipe, so the deletion doesn't wait for a record.
         if (!allJournalCommitted && !keyDestroyed && live != null) {
-            staySigningOutSealed(live, forceStorageError = true)
+            stayUnfinished(live, forceStorageError = true)
             return
         }
         val cleared = if (live != null) {
@@ -1789,7 +1798,7 @@ class KeyringLifecycle(
             true
         }
         if (!cleared && live != null) {
-            staySigningOutSealed(live, forceStorageError = keyDestroyed)
+            stayUnfinished(live, forceStorageError = keyDestroyed)
             return
         }
         val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
@@ -1821,7 +1830,7 @@ class KeyringLifecycle(
         if (!vaultWiped || !allStoresWiped || !allJournalRemoved || !allFallbacksCleared) {
             val target = live ?: accounts.firstOrNull()
             if (target != null) {
-                staySigningOutSealed(target, forceStorageError = true)
+                stayUnfinished(target, forceStorageError = true)
             }
             return
         }

@@ -2,6 +2,7 @@ package org.kysecurity.messages.core.session
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -149,7 +150,18 @@ class SealFailureMatrixAndLockOrderTest {
         val journalFile = File(dir, WipeJournal.FILENAME)
 
         var keystoreKeyPresent = true
+
+        /** The device is locked, or the Keystore doesn't answer: nothing can be read, and nothing is known. */
+        var keystoreAway = false
+
+        /** The session that is open in the app, if any. */
+        var openAccount: () -> StoredAccount? = { null }
         var failSessionSave = false
+
+        /** Fails only once the session is sealed, as a full disk does. */
+        var failSessionMove = false
+        private var keyNumber = 0
+        private val keyOf = HashMap<String, Int>()
         var failSessionDelete = false
         var failKeyDestroy = false
         var failPauseMarker = false
@@ -172,11 +184,18 @@ class SealFailureMatrixAndLockOrderTest {
         val sessionStore = SessionStore(
             file = sessionFile,
             sealBytes = { plain, _ ->
-                if (!keystoreKeyPresent) keystoreKeyPresent = true
+                if (!keystoreKeyPresent) {
+                    keystoreKeyPresent = true
+                    keyNumber++
+                }
+                keyOf[String(plain)] = keyNumber
                 plain
             },
             openBytes = { sealed, _ ->
+                if (keystoreAway) throw java.io.IOException("Keystore is away")
                 if (!keystoreKeyPresent) throw KeystoreKeyMissingException("org.kysecurity.messages.session.v1")
+                // Sealed with a key that was destroyed since: the present one doesn't fit.
+                if (keyOf[String(sealed)] != keyNumber) throw javax.crypto.AEADBadTagException()
                 sealed
             },
             deleteKeyMaterial = {
@@ -186,6 +205,11 @@ class SealFailureMatrixAndLockOrderTest {
                     keystoreKeyPresent = false
                     true
                 }
+            },
+            isKeyGone = { !keystoreAway && !keystoreKeyPresent },
+            moveFile = { from, to ->
+                if (failSessionMove) throw java.io.IOException("disk full")
+                AtomicFileOps.moveReplacing(from, to)
             },
         )
 
@@ -204,7 +228,7 @@ class SealFailureMatrixAndLockOrderTest {
             if (failSessionSave) false else sessionStore.saveChecked(account)
 
         fun clearSessionIfMatches(sessionId: String): Boolean =
-            if (failSessionDelete) false else sessionStore.clearIfSessionMatches(sessionId)
+            if (failSessionDelete) false else sessionStore.clearIfOwnedBy(sessionId, openAccount()?.sessionId)
 
         fun destroySessionKey(): Boolean = sessionStore.destroySessionKey()
 
@@ -231,12 +255,17 @@ class SealFailureMatrixAndLockOrderTest {
 
         fun inspectStored(): StoredSessionCheck = when (val p = sessionStore.peekResult()) {
             SessionLoadResult.Empty -> StoredSessionCheck.Absent
-            is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
-            is SessionLoadResult.Loaded -> StoredSessionCheck.Present(
-                sessionId = p.account.sessionId,
-                namespaceKey = AccountNamespaceKey.of(p.account),
-            )
+            is SessionLoadResult.Unreadable ->
+                if (sessionStore.savedSessionKeyIsGone()) {
+                    StoredSessionCheck.KeyGone(openAccount()?.let(::present))
+                } else {
+                    StoredSessionCheck.Unreadable
+                }
+            is SessionLoadResult.Loaded -> present(p.account)
         }
+
+        private fun present(account: StoredAccount) =
+            StoredSessionCheck.Present(sessionId = account.sessionId, namespaceKey = AccountNamespaceKey.of(account))
 
         /** Simulates a fresh cold start completely offline through [StartupSessionLoader]. */
         fun restartOffline(
@@ -671,8 +700,8 @@ class SealFailureMatrixAndLockOrderTest {
             HostedCase("hosted sign-out: recordWipeCommitted fails -> fallback marker, stays sealed", action = "SIGNOUT", failRecordWipe = true),
             HostedCase("hosted sign-out: nothing recorded, session save ok -> deleted at once", action = "SIGNOUT", failRecordWipe = true, failMarker = true, expectDone = true),
             HostedCase("hosted sign-out: nothing recorded or saved -> deleted at once", action = "SIGNOUT", failRecordWipe = true, failMarker = true, failPersist = true, expectDone = true),
-            HostedCase("hosted sign-out: nothing recorded, key stays -> stays SIGNING_OUT", action = "SIGNOUT", failRecordWipe = true, failMarker = true, failKeyDestroy = true),
-            HostedCase("hosted sign-out: nothing recorded, stores stay -> stays SIGNING_OUT", action = "SIGNOUT", failRecordWipe = true, failMarker = true, failStoreWipe = true),
+            HostedCase("hosted sign-out: nothing recorded, key stays -> stays SIGNING_OUT", action = "SIGNOUT", failRecordWipe = true, failMarker = true, failKeyDestroy = true, expectKept = true),
+            HostedCase("hosted sign-out: nothing recorded, stores stay -> stays SIGNING_OUT", action = "SIGNOUT", failRecordWipe = true, failMarker = true, failStoreWipe = true, expectKept = true),
             HostedCase("hosted sign-out: clearSessionIfMatches fails -> stays SIGNING_OUT, journal stays", action = "SIGNOUT", failSessionDelete = true),
             HostedCase("hosted sign-out: wipeLocalStoresVerified fails -> stays sealed, journal stays", action = "SIGNOUT", failStoreWipe = true),
             HostedCase("hosted sign-out: removeWipeJournalEntry fails -> stays sealed, journal stays", action = "SIGNOUT", failJournalRemove = true),
@@ -3382,11 +3411,11 @@ class SealFailureMatrixAndLockOrderTest {
 
                 val done = env.confirmedWipe(owner, ordinaryAccount("sid-old"), teardown = { fail("$case: it is open") })
 
-                assertEquals(case, !journalFails, done)
+                assertTrue(case, done)
                 assertEquals(case, before, owner.snapshot.value)
                 assertEquals(case, now.sessionId, (env.sessionStore.peekResult() as SessionLoadResult.Loaded).account.sessionId)
                 // The same account signed in again owns the stores; another one doesn't use them.
-                val wiped = if (journalFails || now.userId == "u-1") emptyList() else listOf("$origin|u-1|")
+                val wiped = if (now.userId == "u-1") emptyList() else listOf("$origin|u-1|")
                 assertEquals(case, wiped, env.wipedNamespaces.toList())
             }
         }
@@ -3511,7 +3540,7 @@ class SealFailureMatrixAndLockOrderTest {
     }
 
     @Test
-    fun aConfirmedWipeWithoutARecordDeletesNothingWhileTheKeyStays() = runBlocking {
+    fun aConfirmedWipeWithoutARecordIsKeptWhileTheKeyStays() = runBlocking {
         val env = FaultablePersistence(File(tempDir, "ord-key-stays").apply { mkdirs() })
         val acct = ordinaryAccount("sid-gone")
         assertTrue(env.sessionStore.saveChecked(acct))
@@ -3526,6 +3555,273 @@ class SealFailureMatrixAndLockOrderTest {
         assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
         assertTrue(env.wipedNamespaces.isEmpty())
         assertTrue("the next start asks the server again", env.sessionStore.peekResult() is SessionLoadResult.Loaded)
+        assertEquals("and without one, the next recovery finishes it", listOf("sid-gone"), owner.unrecordedWipes().map { it.sessionId })
+    }
+
+    /** What can fail while an account is closed, one bit each. */
+    private enum class Fault(val set: FaultablePersistence.(Boolean) -> Unit) {
+        SESSION_SAVE({ failSessionMove = it }),
+        SESSION_DELETE({ failSessionDelete = it }),
+        KEY_DESTROY({ failKeyDestroy = it }),
+        STATE_MARKER({
+            failPauseMarker = it
+            failSignOutMarker = it
+        }),
+        WIPE_MARKER({ failWipeMarker = it }),
+        JOURNAL_WRITE({ failJournalWrite = it }),
+        STORES({ failStoreWipe = it }),
+    }
+
+    private fun everySetOfFaults(): List<Set<Fault>> =
+        (0 until (1 shl Fault.entries.size)).map { bits -> Fault.entries.filter { bits and (1 shl it.ordinal) != 0 }.toSet() }
+
+    private fun FaultablePersistence.failOnly(faults: Set<Fault>) = Fault.entries.forEach { it.set(this, it in faults) }
+
+    private fun FaultablePersistence.remembers(owner: AccountSessionOwner, sessionId: String): Boolean =
+        ((journal.loadResult() as WipeJournalLoadResult.Loaded).entries.filter { it.mustResolveOnStartup } + wipeMarkers.values + owner.unrecordedWipes())
+            .any { it.sessionId == sessionId }
+
+    /** A pause of which only the key's destruction worked: the file stays, and nobody can read it. */
+    private fun FaultablePersistence.pauseByDestroyingTheKey(acct: StoredAccount) {
+        failOnly(setOf(Fault.SESSION_SAVE, Fault.STATE_MARKER))
+        val sealed = org.kysecurity.messages.core.keyring.SessionSeal.sealBeforeChange(
+            intent = org.kysecurity.messages.core.keyring.SealIntent.PAUSE,
+            persistPrimary = { saveSessionChecked(acct) },
+            persistFallbackMarker = { markPause(acct.sessionId) },
+            destroySessionKey = ::destroySessionKey,
+        )
+        assertEquals(org.kysecurity.messages.core.keyring.SealOutcome.SealedByKeyDestruction, sealed)
+        assertTrue(sessionStore.savedSessionKeyIsGone())
+    }
+
+    /** Every cell: the stores are gone, or something still remembers that they must go. */
+    @Test
+    fun everyOrdinaryRemovalEndsWithTheStoresGoneOrRemembered() = runBlocking {
+        var cell = 0
+        for (before in listOf("open", "paused", "paused without its key", "signed out")) {
+            for (faults in everySetOfFaults()) {
+                val case = "$before, $faults"
+                val env = FaultablePersistence(File(tempDir, "ord-cell-${cell++}").apply { mkdirs() })
+                val acct = ordinaryAccount("sid-cell")
+                val stores = "$origin|u-1|"
+                assertTrue(env.sessionStore.saveChecked(acct))
+                val owner = AccountSessionOwner()
+                env.openAccount = { owner.snapshot.value.account }
+                owner.publishSession(acct, if (before == "open") AccessState.ACTIVE else AccessState.PAUSED)
+                if (before == "paused without its key") {
+                    env.pauseByDestroyingTheKey(acct)
+                }
+                if (before == "signed out") {
+                    owner.publishSigningOut(acct.sessionId, acct)
+                    assertTrue(case, env.clearSessionIfMatches(acct.sessionId))
+                    owner.finishToNone(acct.sessionId)
+                    assertTrue("$case: a sign-out keeps them", env.wipedNamespaces.isEmpty())
+                }
+                env.failOnly(faults)
+
+                val done = env.confirmedWipe(owner, acct)
+
+                assertTrue(case, stores in env.wipedNamespaces || env.remembers(owner, acct.sessionId))
+                if (done) assertTrue(case, stores in env.wipedNamespaces)
+                if (Fault.STORES in faults) assertTrue(case, env.remembers(owner, acct.sessionId))
+                if (env.cleanBeforeSignIn(acct, owner)) assertTrue("$case: no sign-in to it before", stores in env.wipedNamespaces)
+                // The storage still fails.
+                env.recover(owner) { fail("$case: opened again") }
+                assertTrue(case, stores in env.wipedNamespaces || env.remembers(owner, acct.sessionId))
+                // It works again.
+                env.failOnly(emptySet())
+                env.recover(owner) { fail("$case: opened again") }
+                assertTrue(case, stores in env.wipedNamespaces)
+                assertFalse(case, env.remembers(owner, acct.sessionId))
+                assertEquals(case, SessionLoadResult.Empty, env.sessionStore.peekResult())
+                assertEquals(case, AccessState.NONE, owner.snapshot.value.access)
+                assertTrue(case, env.cleanBeforeSignIn(acct, owner))
+            }
+        }
+    }
+
+    /** The same for a hosted account, whose own sign-out deletes its stores too. */
+    @Test
+    fun everyHostedRemovalEndsWithTheStoresGoneOrRemembered() = runTest(timeout = 5.minutes) { // 640 cells with real files
+        var cell = 0
+        for ((action, keyless) in listOf("revoked" to false, "revoked" to true, "signed out" to false, "signed out" to true, "signed out, then revoked" to false)) {
+            for (faults in everySetOfFaults()) {
+                val case = "$action, keyless: $keyless, $faults"
+                val env = FaultablePersistence(File(tempDir, "host-cell-${cell++}").apply { mkdirs() })
+                val owner = AccountSessionOwner()
+                val dispatcher = StandardTestDispatcher(testScheduler)
+                val scope = CoroutineScope(dispatcher + SupervisorJob())
+                try {
+                    val sess = hostedSession("sid-cell")
+                    val acct = sess.toStoredAccount()
+                    val stores = "${sess.origin}|u-1|${sess.storageNamespace}"
+                    assertTrue(env.sessionStore.saveChecked(acct))
+                    owner.publishSession(acct, AccessState.ACTIVE)
+                    env.openAccount = { owner.snapshot.value.account }
+                    val lc = KeyringLifecycle(
+                        server = FakeServer().apply {
+                            profileResult = sess.profile
+                            check = SessionCheck.REVOKED
+                        },
+                        vault = FakeVault().apply { seed(Fx.scope, Fx.subkey) },
+                        app = env.hostedPort(owner, FakeApp().apply { persisted = sess }),
+                        restored = sess, scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
+                        callbackHosts = setOf("chat.example.test"), confirmationBackoffMs = listOf(60_000L), jitterFactor = { 1.0 },
+                    )
+                    lc.unlock()
+                    testScheduler.runCurrent()
+                    assertTrue(case, lc.state.value is KeyringUiState.Ready)
+                    if (keyless) env.pauseByDestroyingTheKey(acct)
+                    env.failOnly(faults)
+
+                    if (action != "revoked") {
+                        lc.signOut()
+                        testScheduler.runCurrent()
+                    }
+                    if (action != "signed out") {
+                        val revoked = AuthResponseClassifier.verifyHttpError(
+                            401, "application/json", """{"code":"session_revoked","error":"revoked"}""",
+                        )!!
+                        for (path in listOf("/api/v1/rooms", ConfirmEndpoint.SUITE_APPS.path)) {
+                            lc.onRejection(origin = sess.origin, token = sess.token, rejection = revoked, path = path)
+                            testScheduler.runCurrent()
+                        }
+                    }
+
+                    // An own sign-out that couldn't be saved is remembered as such, and asks for the removal again.
+                    fun safe() = stores in env.wipedNamespaces || env.remembers(owner, sess.sessionId) || owner.hasUnfinishedSignOut()
+                    assertTrue(case, safe())
+                    if (Fault.STORES in faults) assertFalse(case, stores in env.wipedNamespaces)
+                    fun recover() {
+                        env.recover(owner) { restored -> assertEquals(case, SavedSessionState.SIGNING_OUT, restored.sessionState) }
+                        testScheduler.advanceTimeBy(60_001)
+                        testScheduler.runCurrent()
+                    }
+                    recover() // the storage still fails
+                    assertTrue(case, safe())
+                    env.failOnly(emptySet())
+                    recover()
+                    assertTrue(case, stores in env.wipedNamespaces)
+                    assertFalse(case, env.remembers(owner, sess.sessionId))
+                    assertEquals(case, SessionLoadResult.Empty, env.sessionStore.peekResult())
+                } finally {
+                    scope.cancel()
+                }
+            }
+        }
+    }
+
+    private fun FaultablePersistence.hostedPort(owner: AccountSessionOwner, base: FakeApp): HostedAppPort = object : HostedAppPort by base {
+        private fun entryOf(session: HostedSession, stage: WipeStage) = WipeJournalEntry(
+            sessionId = session.sessionId, origin = session.origin, userId = session.profile.id,
+            storageNamespace = session.storageNamespace, hostedKeyring = true, stage = stage,
+            reason = "hosted_wipe", createdAtMs = 1_000L, confirmed = true,
+        )
+
+        override fun persistSessionChecked(session: HostedSession) = saveSessionChecked(session.toStoredAccount())
+        override fun clearSessionChecked() = !failSessionDelete && sessionStore.clearChecked()
+        override fun clearSessionIfMatches(sessionId: String) = this@hostedPort.clearSessionIfMatches(sessionId)
+        override fun markPausePersistPending(sessionId: String) = markPause(sessionId)
+        override fun clearPausePersistPending(sessionId: String) = clearPause(sessionId)
+        override fun markSigningOutPersistPending(sessionId: String) = markSignOut(sessionId)
+        override fun clearSigningOutPersistPending(sessionId: String) = clearSignOut(sessionId)
+        override fun recordPendingSignOut(sessionId: String) = owner.recordPendingSignOut(sessionId)
+        override fun clearPendingSignOut(sessionId: String) = owner.clearPendingSignOut(sessionId)
+        override fun markWipePersistPending(session: HostedSession) = markWipe(entryOf(session, WipeStage.COMMITTED))
+        override fun clearWipePersistPending(sessionId: String) =
+            clearWipe(sessionId).also { if (it) owner.forgetUnrecordedWipe(sessionId) }
+        override fun keepUnrecordedWipe(session: HostedSession) = owner.keepUnrecordedWipe(entryOf(session, WipeStage.COMMITTED))
+        override fun destroySessionKey() = this@hostedPort.destroySessionKey()
+        override fun publishStorageError(session: HostedSession, reason: String) {
+            owner.publishStorageError(reason)
+        }
+        override fun recordWipeCommitted(session: HostedSession) =
+            journal.recordIntended(entryOf(session, WipeStage.INTENDED)) && journal.promoteToCommitted(session.sessionId)
+        override fun removeWipeJournalEntry(sessionId: String) = journal.removeEntry(sessionId)
+        override fun wipeLocalStoresVerified(session: HostedSession) =
+            inspectStored().forRemovalOf(session.sessionId) !is StoredSessionCheck.Unreadable &&
+                wipeStoresVerified(session.origin, session.profile.id, session.storageNamespace)
+        override fun enqueueServerLogoutResult(origin: String, pin: String?, token: String) =
+            HostedAppPort.LogoutEnqueueResult.QUEUED
+    }
+
+    /** A new key can't open the old file, so a save never leaves both behind: nobody could tell why it can't be read. */
+    @Test
+    fun aSaveNeverMakesANewKeyBesideAFileThatLostItsOwn() {
+        for (deleteFails in listOf(false, true)) {
+            val dir = File(tempDir, "new-key-$deleteFails").apply { mkdirs() }
+            val file = File(dir, SessionStore.FILENAME)
+            var key: Int? = 1
+            var lastKey = 1
+            val store = SessionStore(
+                file = file,
+                sealBytes = { p, _ -> p.also { if (key == null) key = ++lastKey } },
+                openBytes = { s, _ -> if (key == 1) s else throw javax.crypto.AEADBadTagException() },
+                isKeyGone = { key == null },
+                moveFile = { from, to -> if (lastKey > 1) throw java.io.IOException("disk full") else AtomicFileOps.moveReplacing(from, to) },
+            )
+            assertTrue(store.saveChecked(ordinaryAccount("sid-older")))
+            key = null
+            if (deleteFails) File("${file.path}.tmp").apply { mkdirs() }.resolve("x").writeText("x")
+
+            assertFalse(store.saveChecked(ordinaryAccount("sid-newer")))
+
+            assertFalse(file.exists())
+            assertEquals("no new key before the old file is gone", if (deleteFails) null else 2, key)
+        }
+    }
+
+    /** Nothing is known while the Keystore is away, so nothing is deleted, also if the key is gone in truth. */
+    @Test
+    fun aKeystoreThatIsAwayNeverCountsAsAKeyThatIsGone() = runBlocking {
+        for (keyless in listOf(false, true)) {
+            val env = FaultablePersistence(File(tempDir, "away-$keyless").apply { mkdirs() })
+            val acct = ordinaryAccount("sid-away")
+            assertTrue(env.sessionStore.saveChecked(acct))
+            val owner = AccountSessionOwner()
+            owner.publishSession(acct, AccessState.PAUSED)
+            if (keyless) env.pauseByDestroyingTheKey(acct)
+            env.failOnly(emptySet())
+            env.keystoreAway = true
+
+            assertEquals(StoredSessionCheck.Unreadable, env.inspectStored())
+            assertFalse(env.confirmedWipe(owner, acct))
+            env.recover(owner) { fail("opened again") }
+            assertFalse(env.cleanBeforeSignIn(acct))
+            assertTrue(env.wipedNamespaces.isEmpty())
+            assertTrue(env.sessionFile.exists())
+
+            env.keystoreAway = false
+            env.recover(owner) { fail("opened again") }
+            assertEquals(listOf("$origin|u-1|"), env.wipedNamespaces.toList())
+            assertFalse(env.sessionFile.exists())
+        }
+    }
+
+    /** A file without its key belongs to the session that is open, and only that one's removal takes it along. */
+    @Test
+    fun aFileWithoutItsKeyIsLeftToTheSessionThatIsOpen() = runBlocking {
+        for (open in listOf(ordinaryAccount("sid-new"), ordinaryAccount("sid-new").copy(userId = "u-2"))) {
+            val env = FaultablePersistence(File(tempDir, "open-${open.userId}").apply { mkdirs() })
+            assertTrue(env.sessionStore.saveChecked(open))
+            val owner = AccountSessionOwner()
+            owner.publishSession(open, AccessState.PAUSED)
+            env.openAccount = { owner.snapshot.value.account }
+            env.pauseByDestroyingTheKey(open)
+            env.failOnly(emptySet())
+
+            assertTrue(env.confirmedWipe(owner, ordinaryAccount("sid-old")))
+
+            assertTrue(env.sessionFile.exists())
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+            assertEquals(if (open.userId == "u-1") emptyList() else listOf("$origin|u-1|"), env.wipedNamespaces.toList())
+            // Nor does the removed session's own late clean-up touch the file.
+            env.clearSessionIfMatches("sid-old")
+            assertTrue(env.sessionFile.exists())
+            // Its own sign-out can delete the file, and keeps the stores.
+            assertTrue(env.clearSessionIfMatches("sid-new"))
+            assertFalse(env.sessionFile.exists())
+        }
     }
 
     private suspend fun FaultablePersistence.confirmedWipe(
@@ -3559,13 +3855,15 @@ class SealFailureMatrixAndLockOrderTest {
         afterStageForTest = { if (it == WipeStage.INTENDED) afterIntended() },
     )
 
-    private fun FaultablePersistence.cleanBeforeSignIn(acct: StoredAccount) =
+    private fun FaultablePersistence.cleanBeforeSignIn(acct: StoredAccount, owner: AccountSessionOwner? = null) =
         WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
             journal = journal,
             key = AccountNamespaceKey.of(acct),
             wipeStoresVerified = { e -> wipeStoresVerified(e.origin, e.userId, e.storageNamespace) },
             inspectStoredSession = ::inspectStored,
             clearSessionIfMatches = ::clearSessionIfMatches,
+            loadFallbackPendingWipes = { wipeMarkers.values.toList() + owner?.unrecordedWipes().orEmpty() },
+            clearFallbackPendingWipe = { sid -> clearWipe(sid).also { if (it) owner?.forgetUnrecordedWipe(sid) } },
         )
 
     @Test
