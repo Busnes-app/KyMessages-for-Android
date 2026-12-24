@@ -900,6 +900,62 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun anOrdinaryRouteNeverConfirmsARevocationWhateverCameFirst() = runTest {
+        for ((first, second) in listOf(
+            "/api/v1/rooms" to ConfirmEndpoint.SUITE_APPS,
+            ConfirmEndpoint.SUITE_APPS.path to ConfirmEndpoint.ME,
+            ConfirmEndpoint.ME.path to ConfirmEndpoint.SUITE_APPS,
+        )) {
+            val vault = FakeVault().apply { seed() }
+            val app = FakeApp()
+            val server = FakeServer().apply { check = SessionCheck.TRANSIENT_ERROR }
+            val d = StandardTestDispatcher(testScheduler)
+            val lc = KeyringLifecycle(
+                server = server, vault = vault, app = app, restored = Fx.session("tok-0"),
+                scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
+                actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+                sessionPaths = setOf("/api/auth/me"), clock = { Fx.at(nowMs) }, jitterFactor = { 1.0 },
+            )
+            advanceUntilIdle()
+            lc.reject("tok-0", 401, "session_revoked", path = first)
+            for (route in listOf("/api/v1/rooms", "/api/v1/wakes/w1/claim", "/api/v1/wakes/w2/claim", "/api/v1/ws")) {
+                lc.reject("tok-0", 401, "session_revoked", path = route)
+                runCurrent()
+            }
+            assertTrue("$first: nothing erased", app.wipedStores.isEmpty() && vault.active != null)
+            assertEquals(first, app.persisted?.pendingRevocationEndpoint)
+            assertEquals("$first: only the other endpoint is asked", setOf(second), server.checkedEndpoints.toSet())
+
+            server.check = SessionCheck.REVOKED
+            advanceUntilIdle()
+            assertEquals("$first: confirmed", listOf("chat-u1"), app.wipedStores)
+        }
+    }
+
+    @Test
+    fun aSignOutWhoseCleanUpFailsStillEndsTheSignInBeingChecked() = runAndStop {
+        app.verifyGate = CompletableDeferred()
+        val lc = lifecycle()
+        signIn(lc)
+        assertEquals(KeyringUiState.Unlocking, lc.state.value)
+        val before = lc.currentRingSession().second
+
+        vault.wipeFails = true
+        lc.signOut()
+        runCurrent()
+        assertTrue("a new epoch", lc.currentRingSession().second > before)
+        app.verifyGate!!.complete(Unit)
+        runCurrent()
+        assertTrue("the sign-in stays ended", lc.state.value is KeyringUiState.Locked)
+        assertEquals(0, app.publishCount)
+
+        vault.wipeFails = false
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+        assertNull(app.persisted)
+    }
+
+    @Test
     fun revokedOnSuiteAppsConfirmsAgainstMeNotSuiteAppsAgain() = runTest {
         vault.seed()
         app.store += "drafts"

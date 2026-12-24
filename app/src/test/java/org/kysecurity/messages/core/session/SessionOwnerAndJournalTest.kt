@@ -726,7 +726,6 @@ class SessionOwnerAndJournalTest {
                         override suspend fun claim(wakeId: String) = RingClaimResult.NotFound
                         override suspend fun decline(ringId: String) = RingDeclineResult.Done(ringId, "declined")
                     },
-                    onUnauthorized = { _, _ -> },
                 )
             },
             currentSessionAndEpoch = {

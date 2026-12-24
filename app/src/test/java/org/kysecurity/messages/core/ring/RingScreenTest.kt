@@ -58,7 +58,7 @@ class RingScreenTest {
                 override fun deleteKey() = Unit
             },
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity!!, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity!!, 1L, null, true, port) },
             currentSessionAndEpoch = { identity?.let { it to 1L } },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
