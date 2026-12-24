@@ -234,16 +234,17 @@ class SessionLifecycleEndToEndTest {
 
     @Test
     fun aSavedSessionStaysClosedUntilTheServerAnswersAndNeverOpensWhenItIsRefused() {
-        for ((body, pendingFrom) in listOf(
-            """{"code":"session_revoked","error":"revoked"}""" to "/api/auth/me",
-            """{"code":"session_expired","error":"expired"}""" to null,
+        for ((code, body, pendingFrom) in listOf(
+            Triple(401, """{"code":"session_revoked","error":"revoked"}""", "/api/auth/me"),
+            Triple(401, """{"code":"session_expired","error":"expired"}""", null),
+            Triple(200, """{"authenticated":true,"user":{"id":"u-other","username":"bob","role":"user"}}""", null),
         )) {
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             meHandler = { ex ->
                 entered.countDown()
                 release.await(5, TimeUnit.SECONDS)
-                respondJson(ex, 401, body)
+                respondJson(ex, code, body)
             }
             suiteAppsHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable","error":"unavailable"}""") }
             val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -261,6 +262,7 @@ class SessionLifecycleEndToEndTest {
                 runBlocking { controller.joinActiveValidationsForTest() }
                 assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
                 assertEquals(pendingFrom, owner.snapshot.value.pendingRevocationEndpoint)
+                assertEquals("u-1", controller.account.value!!.userId)
                 assertFalse("never active: $seen", AccessState.ACTIVE in seen)
             } finally {
                 release.countDown()
@@ -274,6 +276,7 @@ class SessionLifecycleEndToEndTest {
         val ok: (com.sun.net.httpserver.HttpExchange) -> Unit = { ex ->
             respondJson(ex, 200, """{"authenticated":true,"user":{"id":"u-1","username":"alice","role":"user"}}""")
         }
+        val empty: (com.sun.net.httpserver.HttpExchange) -> Unit = { ex -> respondJson(ex, 200, "{}") }
         val down: (com.sun.net.httpserver.HttpExchange) -> Unit = { ex ->
             respondJson(ex, 503, """{"code":"unavailable","error":"unavailable"}""")
         }
@@ -281,6 +284,7 @@ class SessionLifecycleEndToEndTest {
         for ((name, handler, canSave) in listOf(
             Triple("good answer", ok, true),
             Triple("good answer, full disk", ok, false),
+            Triple("answer without a profile", empty, true),
             Triple("503", down, true),
             Triple("no answer", silent, true),
         )) {
@@ -1208,7 +1212,7 @@ class SessionLifecycleEndToEndTest {
                 openBytes = { s, _ -> s },
             )
             val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
-            val acct = ordinaryAccount(userId = "u-del", token = "tok-del-1", sessionId = "sid-del-1")
+            val acct = ordinaryAccount(token = "tok-del-1", sessionId = "sid-del-1")
             assertTrue(store.saveChecked(acct))
 
             var allowSessionDelete = false
