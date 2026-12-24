@@ -326,7 +326,15 @@ class MainActivity : ComponentActivity() {
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 val pendingMfa by app.signInController.pendingMfa.collectAsState()
-                val keyringState by app.keyring.state.collectAsState()
+                val lifecycleState by app.keyring.state.collectAsState()
+                val handOverRefusal = app.signInController.handOverRefusal.collectAsState().value
+                    ?.takeIf { it.appliesTo(sessionSnap) }
+                // Between two tries the lifecycle is idle for a moment; the reason stays on the screen.
+                val keyringState = if (handOverRefusal != null && lifecycleState is KeyringUiState.Idle) {
+                    KeyringUiState.Locked(reason = handOverRefusal.reason, origin = active?.origin)
+                } else {
+                    lifecycleState
+                }
                 val hasCachedSubkey by app.keyring.hasCachedSubkey.collectAsState()
                 LaunchedEffect(keyringState) {
                     val stepUp = keyringState as? KeyringUiState.StepUpRequired ?: return@LaunchedEffect
@@ -555,6 +563,12 @@ class MainActivity : ComponentActivity() {
                             active.sessionState == org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT
                         val shellGate = when {
                             isSigningOut -> SessionShellGate.SESSION_SIGNING_OUT
+                            // The server wants keyring sign-in: the same screen as for a hosted account, with the reason.
+                            handOverRefusal != null -> HostedKeyringAccessGate.evaluate(
+                                hostedKeyring = true,
+                                unverifiedBuild = false,
+                                keyringState = keyringState,
+                            )
                             sessionSnap.access == AccessState.PAUSED && !active.hostedKeyring -> SessionShellGate.SESSION_PAUSED
                             else -> HostedKeyringAccessGate.evaluate(
                                 hostedKeyring = active.hostedKeyring,
@@ -1166,7 +1180,10 @@ class MainActivity : ComponentActivity() {
         if (currentAccount != null && !currentAccount.hostedKeyring && currentAccount.authMode != AuthMode.DEMO &&
             currentAccount.sessionState != org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT &&
             snap.access != AccessState.SIGNING_OUT &&
-            (currentAccount.reauthRequired || !currentAccount.pendingRevocationEndpoint.isNullOrBlank())
+            (
+                currentAccount.reauthRequired || !currentAccount.pendingRevocationEndpoint.isNullOrBlank() ||
+                    app.signInController.handOverRefusal.value?.appliesTo(snap) == true
+                )
         ) {
             app.signInController.validateRestoredSession()
         }

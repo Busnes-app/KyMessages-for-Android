@@ -1342,7 +1342,8 @@ class KeyringLifecycle(
             persistFallbackMarker = { app.markWipePersistPending(last) },
             destroySessionKey = { app.destroySessionKey() },
         )
-        val journalCommitted = sealOutcome is SealOutcome.SealedPrimary
+        // Nothing on the device remembers this removal, so the deletion doesn't wait for a record.
+        val keyDestroyed = clearingLive && sealOutcome is SealOutcome.SealedByKeyDestruction
         val markerLeftAtSeal = (sealOutcome as? SealOutcome.SealedPrimary)?.fallbackMarkerLeft == true
         bump(
             settle = if (clearingLive) null else PREVIOUS_SESSION_ENDED_REASON,
@@ -1351,7 +1352,7 @@ class KeyringLifecycle(
         val engineEnded = endEngine(locked("Your session ended. Sign in again.", last.origin))
         val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
         refreshCached()
-        if (!journalCommitted) {
+        if (sealOutcome !is SealOutcome.SealedPrimary && !keyDestroyed) {
             // Without a committed wipe journal entry, keep the account sealed; never transition to Idle.
             app.publishStorageError(last, STORAGE_ERROR_REASON)
             if (clearingLive) {
@@ -1360,7 +1361,8 @@ class KeyringLifecycle(
             return
         }
         val sessionCleared = if (clearingLive) {
-            if (last.sessionId.isNotBlank()) {
+            // Without its key nobody can read the session file, so its ID can't be compared.
+            if (last.sessionId.isNotBlank() && !keyDestroyed) {
                 runCatching { app.clearSessionIfMatches(last.sessionId) }.getOrDefault(false)
             } else {
                 runCatching { app.clearSessionChecked() }.getOrDefault(false)
@@ -1390,7 +1392,9 @@ class KeyringLifecycle(
         } else {
             vaultWiped && sessionCleared && storesWiped && journalRemoved && !markerLeftAtSeal
         }
-        if (vaultWiped && sessionCleared && storesWiped && journalRemoved && fallbackCleared) {
+        val allGone = vaultWiped && sessionCleared && storesWiped && journalRemoved && fallbackCleared
+        if (keyDestroyed && !allGone) app.keepUnrecordedWipe(last)
+        if (allGone && !keyDestroyed) {
             if (clearingLive) {
                 session = null
                 ringSnapshot = null to epoch
@@ -1524,6 +1528,7 @@ class KeyringLifecycle(
         val engineEnded = endEngine(signingOutLocked(accounts.firstOrNull()?.origin.orEmpty()))
         // Step 1: seal every account durably via WipeJournal (with fallback marker & Keystore key destruction).
         var allJournalCommitted = true
+        var keyDestroyed = false
         for (acct in accounts) {
             val sealOutcome = SessionSeal.sealBeforeChange(
                 intent = SealIntent.WIPE,
@@ -1537,13 +1542,15 @@ class KeyringLifecycle(
             if (sealOutcome !is SealOutcome.SealedPrimary) {
                 allJournalCommitted = false
             }
+            if (sealOutcome is SealOutcome.SealedByKeyDestruction) keyDestroyed = true
         }
-        if (!allJournalCommitted && live != null) {
+        // Without the key nothing on the device remembers this wipe, so the deletion doesn't wait for a record.
+        if (!allJournalCommitted && !keyDestroyed && live != null) {
             staySigningOutSealed(live, forceStorageError = true)
             return
         }
         val cleared = if (live != null) {
-            if (live.sessionId.isNotBlank()) {
+            if (live.sessionId.isNotBlank() && !keyDestroyed) {
                 runCatching { app.clearSessionIfMatches(live.sessionId) }.getOrDefault(false)
             } else {
                 runCatching { app.clearSessionChecked() }.getOrDefault(false)
@@ -1552,7 +1559,7 @@ class KeyringLifecycle(
             true
         }
         if (!cleared && live != null) {
-            staySigningOutSealed(live, forceStorageError = false)
+            staySigningOutSealed(live, forceStorageError = keyDestroyed)
             return
         }
         val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)

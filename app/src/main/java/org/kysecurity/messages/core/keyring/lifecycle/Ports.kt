@@ -172,6 +172,9 @@ interface HostedAppPort {
 
     fun clearWipePersistPending(sessionId: String): Boolean = true
 
+    /** Remembers for the life of the process a confirmed removal that is neither recorded nor finished. */
+    fun keepUnrecordedWipe(session: HostedSession) = Unit
+
     /** Disk-free last-resort seal: deletes `SessionStore`'s Keystore key so restart cannot reopen the old session. */
     fun destroySessionKey(): Boolean = false
 

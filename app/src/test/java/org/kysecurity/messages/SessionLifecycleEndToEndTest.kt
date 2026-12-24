@@ -1,6 +1,18 @@
 package org.kysecurity.messages
 
 import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,22 +55,12 @@ import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.core.session.AccountSessionOwner
 import org.kysecurity.messages.core.session.WipeJournal
 import org.kysecurity.messages.keyring.ServerMode
+import org.kysecurity.messages.keyring.toHostedSession
+import org.kysecurity.messages.keyring.toStoredAccount
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
-import java.io.File
-import java.net.InetSocketAddress
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.CoroutineContext
-import kotlin.coroutines.EmptyCoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SessionLifecycleEndToEndTest {
@@ -1747,6 +1749,64 @@ class SessionLifecycleEndToEndTest {
     }
 
     @Test
+    fun aRemovalKnownOnlyInMemoryIsFinishedBeforeTheSameAccountSignsIn() = runTest {
+        for (works in listOf(false, true)) {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val old = ordinaryAccount(sessionId = "sid-old")
+                val store = org.kysecurity.messages.storage.SessionStore(File(tempDir, "session-kept-$works"), { p, _ -> p }, { s, _ -> s })
+                val owner = AccountSessionOwner()
+                owner.keepUnrecordedWipe(
+                    org.kysecurity.messages.core.session.WipeJournalEntry(
+                        sessionId = old.sessionId,
+                        origin = old.origin,
+                        userId = old.userId,
+                        storageNamespace = old.storageNamespace,
+                        hostedKeyring = false,
+                        stage = org.kysecurity.messages.core.session.WipeStage.INTENDED,
+                        reason = "confirmed_revocation",
+                        createdAtMs = 1_000L,
+                    ),
+                )
+                val wiped = CopyOnWriteArrayList<String>()
+                val controller = SignInController(
+                    authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                    loadSession = { null },
+                    saveSession = { store.save(it) },
+                    saveSessionChecked = {
+                        assertEquals("deleted before the new session is saved", listOf("sid-old"), wiped.toList())
+                        store.saveChecked(it)
+                    },
+                    clearSession = { store.clear() },
+                    clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                    wipeJournal = WipeJournal(File(tempDir, "wipes-kept-$works")),
+                    wipeJournalEntryStoresVerified = { e -> wiped += e.sessionId; works },
+                    clearWipePersistPending = { true },
+                    advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = owner,
+                    confirmationBackoffMs = listOf(60_000L),
+                    jitterFactor = { 1.0 },
+                )
+                controller.pairDevice(
+                    PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"),
+                    deviceName = "Phone",
+                )
+                runCurrent()
+
+                assertEquals("works: $works", listOf("sid-old"), wiped.toList())
+                assertEquals("works: $works", if (works) AccessState.ACTIVE else AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+                assertEquals("works: $works", works, owner.unrecordedWipes().isEmpty())
+                assertEquals("works: $works", works, store.peekResult() is org.kysecurity.messages.storage.SessionLoadResult.Loaded)
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun aSignOutThatBeginsDuringASignInIsNeverReplacedByTheNewSession() = runTest {
         data class Case(val name: String, val mode: ServerMode, val at: String)
         val cases = listOf(
@@ -2192,6 +2252,213 @@ class SessionLifecycleEndToEndTest {
                 logoutHandler = null
                 scope.cancel()
             }
+        }
+    }
+
+    /** An ordinary session whose server wants keyring sign-in now, with the real lifecycle and a storage that can be full. */
+    private inner class HandOver(name: String, val afterPause: Boolean, dispatcher: kotlinx.coroutines.CoroutineDispatcher, val scope: CoroutineScope) {
+        val file = File(tempDir, "hand-over-$name")
+        var isFull = false
+        var fillsUp = true
+        var isSigningIn = false
+        var mode = if (afterPause) ServerMode.ORDINARY else ServerMode.KEYRING
+        var saves = 0
+        var engineCloses = 0
+        val changes = mutableListOf<String?>()
+        val store = org.kysecurity.messages.storage.SessionStore(
+            file,
+            { p, _ -> if (isFull) throw java.io.IOException("No space left") else p },
+            { s, _ -> s },
+        )
+        val old = ordinaryAccount(sessionId = "sid-old").also { assertTrue(store.saveChecked(it)) }
+        val owner = AccountSessionOwner()
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        private val port = org.kysecurity.messages.core.keyring.lifecycle.FakeApp()
+        val lifecycle: KeyringLifecycle = KeyringLifecycle(
+            server = org.kysecurity.messages.core.keyring.lifecycle.FakeServer(),
+            vault = org.kysecurity.messages.core.keyring.lifecycle.FakeVault(),
+            app = object : org.kysecurity.messages.core.keyring.lifecycle.HostedAppPort by port {
+                override fun <T> withPersistenceLock(block: () -> T): T = synchronized(owner.persistenceLock) { block() }
+                override fun persistSession(session: org.kysecurity.messages.core.keyring.lifecycle.HostedSession) {
+                    store.save(session.toStoredAccount())
+                    saves++
+                    controller.publishHostedAccount(session.toStoredAccount())
+                }
+            },
+            restored = null,
+            scope = scope,
+            actorDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+            callbackHosts = setOf("chat.example.test"),
+        )
+        val controller: SignInController = SignInController(
+            authApi = api,
+            loadSession = { old },
+            saveSession = { store.save(it) },
+            saveSessionChecked = { store.saveChecked(it) },
+            clearSession = { store.clear() },
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            enqueueServerLogout = { _, _, _ -> true },
+            onOrdinaryPaused = { engineCloses++ },
+            onBeforeAccountChange = { previous, next -> if (previous != null) changes += next?.sessionId },
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                override fun signOut() = lifecycle.signOut()
+                override fun canTakeOver() = !isSigningIn
+                override fun adopt(account: StoredAccount) = lifecycle.adoptSession(account.toHostedSession())
+                override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+                    if (!canCommit()) return onRefused(null)
+                    lifecycle.adoptSession(account.toHostedSession(), onRefused, canCommit)
+                }
+            },
+            advertisesKeyring = { _, _ ->
+                // The storage fills up just before the first hand-over.
+                if (mode == ServerMode.KEYRING && fillsUp) isFull = true.also { fillsUp = false }
+                mode
+            },
+            ioDispatcher = dispatcher,
+            scope = scope,
+            sessionOwner = owner,
+            confirmationBackoffMs = listOf(10_000L, 60_000L),
+            jitterFactor = { 1.0 },
+        )
+
+        fun saved() = (store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded).account
+        fun isRefused() = controller.handOverRefusal.value?.appliesTo(owner.snapshot.value) == true
+    }
+
+    private fun handOverRefused(name: String, afterPause: Boolean, then: HandOver.(kotlinx.coroutines.test.TestCoroutineScheduler) -> Unit) = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            suiteAppsHandler = { ex -> respondJson(ex, 200, """{"apps":[]}""") }
+            roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+            with(HandOver("$name-$afterPause", afterPause, dispatcher, scope)) {
+                runCurrent()
+                if (afterPause) {
+                    // The pause is on disk; its second check is valid, but the server wants keyring sign-in by then.
+                    assertEquals(AccessState.ACTIVE, owner.snapshot.value.access)
+                    mode = ServerMode.KEYRING
+                    assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+                    runCurrent()
+                    assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+                }
+                assertTrue("$name: the hand-over was tried", isFull)
+                assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, controller.handOverRefusal.value?.reason)
+                assertTrue(isRefused())
+                assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, (lifecycle.state.value as KeyringUiState.Locked).reason)
+                assertTrue("the ordinary engine is closed", engineCloses > 0)
+                assertTrue("nothing changed hands: $changes", changes.isEmpty())
+                assertFalse(controller.account.value!!.hostedKeyring)
+                assertFalse("the session on disk stays", saved().hostedKeyring)
+                assertEquals("sid-old", saved().sessionId)
+                assertEquals(afterPause, saved().pendingRevocationEndpoint != null)
+                then(testScheduler)
+            }
+        } finally {
+            suiteAppsHandler = null
+            roomsHandler = null
+            scope.cancel()
+        }
+    }
+
+    private fun HandOver.assertHandedOverOnce(scheduler: kotlinx.coroutines.test.TestCoroutineScheduler) {
+        scheduler.advanceTimeBy(300_000)
+        scheduler.runCurrent()
+        assertEquals("handed over once", 1, saves)
+        assertEquals("told once", listOf<String?>("sid-old"), changes)
+        assertTrue(saved().hostedKeyring)
+        assertTrue(controller.account.value!!.hostedKeyring)
+        assertFalse(isRefused())
+    }
+
+    @Test
+    fun aHandOverThatCannotBeSavedSaysWhyAndWorksWhenTheAppComesBack() {
+        for (afterPause in listOf(false, true)) {
+            handOverRefused("comes-back", afterPause) { scheduler ->
+                isFull = false
+                // The app comes back and "Try again" is tapped before either has an answer.
+                controller.validateRestoredSession()
+                controller.validateRestoredSession()
+                scheduler.runCurrent()
+                assertEquals(1, saves)
+                assertHandedOverOnce(scheduler)
+            }
+        }
+    }
+
+    @Test
+    fun aHandOverThatCannotBeSavedIsTriedAgainByItself() {
+        for (afterPause in listOf(false, true)) {
+            handOverRefused("by-itself", afterPause) { scheduler ->
+                scheduler.advanceTimeBy(10_001)
+                scheduler.runCurrent()
+                assertTrue("still full", isRefused())
+                isFull = false
+                scheduler.advanceTimeBy(59_000)
+                scheduler.runCurrent()
+                assertEquals("the second wait is longer", 0, saves)
+                scheduler.advanceTimeBy(1_001)
+                scheduler.runCurrent()
+                assertEquals(1, saves)
+                assertHandedOverOnce(scheduler)
+            }
+        }
+    }
+
+    @Test
+    fun aHandOverIsNotTriedAgainAfterASignOut() {
+        for (afterPause in listOf(false, true)) {
+            handOverRefused("signed-out", afterPause) { scheduler ->
+                isFull = false
+                controller.signOut()
+                scheduler.runCurrent()
+                controller.validateRestoredSession()
+                scheduler.advanceTimeBy(300_000)
+                scheduler.runCurrent()
+                assertEquals(0, saves)
+                assertFalse(isRefused())
+                assertEquals(AccessState.NONE, owner.snapshot.value.access)
+                assertEquals(org.kysecurity.messages.storage.SessionLoadResult.Empty, store.peekResult())
+            }
+        }
+    }
+
+    @Test
+    fun aPauseBetweenTwoTriesIsSettledBeforeTheHandOver() {
+        handOverRefused("paused-between", afterPause = false) { scheduler ->
+            isFull = false
+            suiteAppsHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable"}""") }
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            scheduler.advanceTimeBy(5_000)
+            scheduler.runCurrent()
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+            assertFalse(isRefused())
+            scheduler.advanceTimeBy(65_000)
+            scheduler.runCurrent()
+            assertEquals("the pause is not settled", 0, saves)
+            assertEquals("/api/v1/rooms", saved().pendingRevocationEndpoint)
+            suiteAppsHandler = null
+            scheduler.advanceTimeBy(60_000)
+            scheduler.runCurrent()
+            assertHandedOverOnce(scheduler)
+        }
+    }
+
+    @Test
+    fun aHandOverWaitsWhileThePersonSignsIn() {
+        handOverRefused("signing-in", afterPause = false) { scheduler ->
+            isFull = false
+            isSigningIn = true
+            controller.validateRestoredSession()
+            scheduler.advanceTimeBy(300_000)
+            scheduler.runCurrent()
+            assertEquals("the sign-in is not disturbed", 0, saves)
+            assertTrue("the reason stays", isRefused())
+            isSigningIn = false
+            scheduler.advanceTimeBy(60_001)
+            scheduler.runCurrent()
+            assertHandedOverOnce(scheduler)
         }
     }
 

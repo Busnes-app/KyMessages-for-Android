@@ -78,6 +78,19 @@ interface HostedSessionOwner {
     fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit = {}) {
         if (canCommit()) adopt(account) else onRefused(null)
     }
+
+    /** False while the person is in the middle of a sign-in, which adopting a session would end. */
+    fun canTakeOver(): Boolean = true
+}
+
+/**
+ * The server wants keyring sign-in now, but the hosted lifecycle could not take the session over, for example
+ * because the storage is full. The ordinary engine stays closed, and the hand-over is tried again.
+ */
+data class HandOverRefusal(val sessionId: String, val accessEpoch: Long, val reason: String) {
+    /** False once the session was taken over, signed out, paused or replaced. */
+    fun appliesTo(snapshot: org.kysecurity.messages.core.session.SessionSnapshot): Boolean =
+        snapshot.sessionId == sessionId && snapshot.accessEpoch == accessEpoch && snapshot.account?.hostedKeyring == false
 }
 
 /**
@@ -151,6 +164,8 @@ class SignInController(
     private val clearWipePersistPending: (String) -> Boolean = { true },
     private val loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
     private val destroySessionKey: () -> Boolean = { false },
+    /** Deletes the session file after [destroySessionKey]: nobody can read it any more. */
+    private val discardSessionWithoutKey: () -> Boolean = { false },
     private val inspectStoredSession: () -> StoredSessionCheck = { StoredSessionCheck.Absent },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val mintSessionId: () -> String = { UUID.randomUUID().toString() },
@@ -190,6 +205,11 @@ class SignInController(
     private val _awaitingSsoPair = MutableStateFlow(false)
     val awaitingSsoPair: StateFlow<Boolean> = _awaitingSsoPair.asStateFlow()
 
+    private val _handOverRefusal = MutableStateFlow<HandOverRefusal?>(null)
+
+    /** Counts only while it [HandOverRefusal.appliesTo] the current snapshot. */
+    val handOverRefusal: StateFlow<HandOverRefusal?> = _handOverRefusal.asStateFlow()
+
     private val _pendingMfa = MutableStateFlow<PendingMfa?>(null)
     val pendingMfa: StateFlow<PendingMfa?> = _pendingMfa.asStateFlow()
 
@@ -216,6 +236,7 @@ class SignInController(
     private var ordinaryConfirmEpoch = -1L
     private var ordinaryProbeEpoch = -1L
     private var pausePersistRetryJob: Job? = null
+    private var handOverRetryJob: Job? = null
     private var ordinarySignOutJob: Job? = null
     private val activeValidationJobs = java.util.concurrent.CopyOnWriteArrayList<Job>()
     private var ordinaryConfirmAttempt = 0
@@ -426,6 +447,11 @@ class SignInController(
             sessionOwner.snapshot.value.access == AccessState.SIGNING_OUT
         ) {
             retryPendingSignOut()
+            return
+        }
+        if (_handOverRefusal.value?.appliesTo(sessionOwner.snapshot.value) == true) {
+            // The server's answer is known: only the hand-over is missing.
+            scope.launch(ioDispatcher) { retryHandOver(attempt = 0) }
             return
         }
         if (restored.sessionToken.isBlank()) {
@@ -962,26 +988,61 @@ class SignInController(
         RETRY_LATER,
     }
 
+    /** [refused]: why an earlier try did not work, null for the first one. */
     private fun handOverOrdinaryToKeyring(
         sessionId: String,
         startEpoch: Long,
         current: StoredAccount,
+        refused: String? = null,
+        attempt: Int = 0,
     ) {
-        // Reject stale adoption if the session was signed out or replaced while `/api/settings` was in flight.
-        val stillCurrent: () -> Boolean = { !retired && sessionOwner.isRequestEpochCurrent(sessionId, startEpoch) }
+        // Reject stale adoption if the session was signed out or replaced while `/api/settings` was in flight,
+        // or if another try has handed it over already, which can leave the epoch as it is.
+        val stillCurrent: () -> Boolean = {
+            !retired && HandOverRefusal(sessionId, startEpoch, "").appliesTo(sessionOwner.snapshot.value)
+        }
+        if (!stillCurrent()) return
         // Fail closed (owner decision, 10 Dec 2026): hand over to the hosted lifecycle
         // and close any ordinary engine; ordinary stores stay locked on disk (not deleted).
         if (!cancelOrdinaryBackgroundIfCurrent(sessionId, startEpoch)) return
         onOrdinaryPaused(current)
         if (hosted != null) {
-            if (!stillCurrent()) return
-            onBeforeAccountChange(current, current.copy(hostedKeyring = true))
-            hosted.adopt(current.copy(hostedKeyring = true), canCommit = stillCurrent)
+            // [publishHostedAccount] calls [onBeforeAccountChange] once the session is saved, not before.
+            hosted.adopt(
+                current.copy(hostedKeyring = true),
+                canCommit = { stillCurrent() && (refused == null || hosted.canTakeOver()) },
+                onRefused = { reason ->
+                    // No reason: something else came first. A later try then only waits for its turn.
+                    (reason ?: refused)?.let { keepHandOverOpen(HandOverRefusal(sessionId, startEpoch, it), attempt) }
+                },
+            )
         } else {
             if (stillCurrent()) {
                 sessionOwner.setServerModeNotice(sessionId, noticed = true)
             }
         }
+    }
+
+    /** Says why the hand-over did not work and tries it again with the usual backoff, or when the app comes back. */
+    private fun keepHandOverOpen(refusal: HandOverRefusal, attempt: Int) = persistUnlessRetired(Unit) {
+        // A storage error took the session's place and says so itself.
+        if (!refusal.appliesTo(sessionOwner.snapshot.value)) return@persistUnlessRetired
+        _handOverRefusal.value = refusal
+        synchronized(stateLock) {
+            handOverRetryJob?.cancel()
+            handOverRetryJob = scope.launch(ioDispatcher) {
+                delay(jitteredDelay(confirmationBackoffMs.getOrElse(attempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }))
+                retryHandOver(attempt + 1)
+            }
+        }
+    }
+
+    private fun retryHandOver(attempt: Int) {
+        val refusal = _handOverRefusal.value ?: return
+        val snap = sessionOwner.snapshot.value
+        val account = snap.account ?: return
+        if (!refusal.appliesTo(snap)) return
+        handOverOrdinaryToKeyring(refusal.sessionId, refusal.accessEpoch, account, refusal.reason, attempt)
     }
 
     private fun clearDeniedOrdinarySession(
@@ -1187,6 +1248,7 @@ class SignInController(
                     markWipePersistPending = markWipePersistPending,
                     clearWipePersistPending = clearWipePersistPending,
                     destroySessionKey = destroySessionKey,
+                    discardSessionWithoutKey = discardSessionWithoutKey,
                     stillWanted = { !retired },
                 )
             } finally {
@@ -1259,6 +1321,8 @@ class SignInController(
         ordinaryProbeJob = null
         pausePersistRetryJob?.cancel()
         pausePersistRetryJob = null
+        handOverRetryJob?.cancel()
+        handOverRetryJob = null
         ordinarySignOutJob?.cancel()
         ordinarySignOutJob = null
         ordinaryConfirmAttempt = 0
@@ -1871,8 +1935,10 @@ class SignInController(
                     wipeStoresVerified = wipeJournalEntryStoresVerified,
                     inspectStoredSession = inspectStoredSession,
                     clearSessionIfMatches = clearSessionIfMatches,
-                    loadFallbackPendingWipes = loadFallbackPendingWipes,
-                    clearFallbackPendingWipe = clearWipePersistPending,
+                    loadFallbackPendingWipes = { loadFallbackPendingWipes() + sessionOwner.unrecordedWipes() },
+                    clearFallbackPendingWipe = { sid ->
+                        clearWipePersistPending(sid).also { if (it) sessionOwner.forgetUnrecordedWipe(sid) }
+                    },
                     persistenceLock = sessionPersistenceLock,
                 )
                 if (!clean) {
