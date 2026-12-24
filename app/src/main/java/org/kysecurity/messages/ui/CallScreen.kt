@@ -80,6 +80,7 @@ import org.kysecurity.messages.core.calls.CallEncryption
 import org.kysecurity.messages.core.calls.CallMode
 import org.kysecurity.messages.core.calls.CallParticipantTile
 import org.kysecurity.messages.core.calls.CallSnapshot
+import org.kysecurity.messages.core.calls.DirectLinkState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -182,19 +183,13 @@ fun CallScreen(
         ) {
             CallEncryptionBanner(encryption = snapshot.encryption)
 
-            if (snapshot.notice.isNotBlank()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = snapshot.notice,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(12.dp),
-                    )
-                }
+            if (snapshot.notice.isNotBlank()) CallNotice(snapshot.notice)
+            if (snapshot.tiles.all { it.isLocal }) {
+                CallNotice(stringResource(R.string.call_alone), isProblem = false)
+            }
+            val unlinked = snapshot.unlinkedNames
+            if (unlinked.isNotEmpty()) {
+                CallNotice(stringResource(R.string.call_unlinked, unlinked.joinToString(", ")))
             }
 
             if (snapshot.unrostered.isNotEmpty()) {
@@ -340,6 +335,23 @@ private fun PipCallContent(
 }
 
 @Composable
+private fun CallNotice(text: String, isProblem: Boolean = true) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        color = if (isProblem) colors.errorContainer else colors.surfaceVariant,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = text,
+            color = if (isProblem) colors.onErrorContainer else colors.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(12.dp),
+        )
+    }
+}
+
+@Composable
 private fun CallEncryptionBanner(encryption: CallEncryption) {
     val isE2ee = encryption == CallEncryption.E2EE
     Surface(
@@ -415,6 +427,11 @@ private fun GuestConsentCard(
             )
             Text(
                 text = detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Text(
+                text = stringResource(R.string.call_address_guests),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
@@ -514,6 +531,15 @@ private fun ParticipantTileCard(
                         text = stringResource(R.string.call_guest_badge),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                tile.link?.let { link ->
+                    Text(
+                        text = stringResource(
+                            if (link == DirectLinkState.FAILED) R.string.call_link_failed else R.string.call_link_connecting,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 if (!tile.audio) {

@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 import java.util.UUID
 
 enum class AuthMode { SESSION, PAIRED_DEVICE, DEMO }
@@ -440,6 +441,18 @@ class PreferencesStore(context: Context) {
 
     fun setRailOnRight(onRight: Boolean) {
         prefs.edit().putBoolean(KEY_RAIL_RIGHT, onRight).apply()
+    }
+
+    /** Whether this account has read, on this device, that a direct call shows the others its internet address. */
+    fun callAddressTold(origin: String, userId: String): Boolean = prefs.getBoolean(callAddressKey(origin, userId), false)
+
+    fun rememberCallAddressTold(origin: String, userId: String) {
+        prefs.edit().putBoolean(callAddressKey(origin, userId), true).apply()
+    }
+
+    private fun callAddressKey(origin: String, userId: String): String {
+        val account = MessageDigest.getInstance("SHA-256").digest("$origin\n$userId".toByteArray())
+        return "call_address_told_" + account.joinToString("") { "%02x".format(it) }
     }
 
     /** D1 opt-in: require device lock (biometric/credential) when unwrapping cached keyring subkey. */

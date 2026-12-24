@@ -33,6 +33,9 @@ interface CallSignalTransport {
     fun sendCallMedia(roomId: String, callId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean): Boolean
     fun sendCallMigrated(roomId: String, callId: String, epoch: Int?): Boolean
     fun sendCallIceFailed(roomId: String, callId: String): Boolean
+
+    /** The direct link to that peer was answered, never worked and will not: the server only counts it. */
+    fun sendCallLinkFailed(roomId: String, callId: String, peerId: String): Boolean = false
     fun close()
 }
 
@@ -213,6 +216,14 @@ class CallSocket(
             .put("t", "call.ice_failed")
             .put("room", roomId)
             .put("call_id", callId),
+    )
+
+    override fun sendCallLinkFailed(roomId: String, callId: String, peerId: String): Boolean = sendJson(
+        JSONObject()
+            .put("t", "call.link_failed")
+            .put("room", roomId)
+            .put("call_id", callId)
+            .put("to_peer_id", peerId),
     )
 
     override fun close() {

@@ -30,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -110,6 +111,9 @@ class MainActivity : ComponentActivity() {
     private var permissionPromptClosedSeq by mutableIntStateOf(0)
     private var pendingEnableVideo = false
 
+    /** Open while the first call of this account waits in [callPermissionSlot] for its address notice. */
+    private var showCallAddressNotice by mutableStateOf(false)
+
     private fun isRingAnswerCurrent(ringId: String): Boolean =
         (application as? KyMessagesApp)?.ringController?.isRingAnswerStillCurrent(ringId) == true
 
@@ -129,14 +133,7 @@ class MainActivity : ComponentActivity() {
             val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (!micGranted) {
-                pendingRingId?.let { rid ->
-                    val controller = (application as? KyMessagesApp)?.ringController
-                    // Send a durable decline so the caller and other devices do not keep ringing
-                    // until expiry; fall back to local teardown if the ring is no longer active.
-                    if (controller != null && !controller.onDeclineByRingId(rid)) {
-                        controller.finishAnsweredOrEndedRing(rid)
-                    }
-                }
+                pendingRingId?.let(::declineAnsweredRing)
                 Toast.makeText(this, getString(R.string.call_permission_mic_required), Toast.LENGTH_LONG).show()
                 return
             }
@@ -265,6 +262,7 @@ class MainActivity : ComponentActivity() {
             outState.putBoolean(STATE_PENDING_CALL_CANCELLED, launch.cancelled)
         }
         outState.putBoolean(STATE_PENDING_ENABLE_VIDEO, pendingEnableVideo)
+        outState.putBoolean(STATE_CALL_ADDRESS_NOTICE, showCallAddressNotice)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -299,6 +297,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
             pendingEnableVideo = state.getBoolean(STATE_PENDING_ENABLE_VIDEO, false)
+            showCallAddressNotice = state.getBoolean(STATE_CALL_ADDRESS_NOTICE, false)
         }
 
         val app = application as KyMessagesApp
@@ -306,6 +305,9 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             app.ringController.endedRingEvents.collect { endedRingId ->
                 callPermissionSlot.markRingEnded(endedRingId)
+                if (showCallAddressNotice && callPermissionSlot.current?.cancelled != false) {
+                    closeCallAddressNotice()
+                }
             }
         }
         if (BuildConfig.ALLOW_SCREENSHOTS &&
@@ -913,6 +915,28 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                        if (showCallAddressNotice) CallAddressNotice(active)
+                        val lostCall by callManager.lostCall.collectAsState()
+                        lostCall?.takeIf { activeCall == null }?.let { lost ->
+                            AlertDialog(
+                                onDismissRequest = { callManager.clearLostCall() },
+                                title = { Text(stringResource(R.string.call_lost_title)) },
+                                text = { Text(lost.why) },
+                                confirmButton = {
+                                    TextButton(
+                                        onClick = {
+                                            callManager.clearLostCall()
+                                            requestStartCall(lost.roomId, lost.video)
+                                        },
+                                    ) { Text(stringResource(R.string.call_lost_join_again)) }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { callManager.clearLostCall() }) {
+                                        Text(stringResource(R.string.call_lost_dismiss))
+                                    }
+                                },
+                            )
+                        }
                         val callSnapshot = activeCall
                         if (callSnapshot != null && (showCallScreen || inPictureInPicture)) {
                             val callRoomName = remember(callSnapshot.roomId, chatEngine) {
@@ -1243,7 +1267,54 @@ class MainActivity : ComponentActivity() {
         pendingOpenRoomId = roomId
     }
 
+    /**
+     * Sends a durable decline so the caller and other devices do not keep ringing until expiry;
+     * falls back to local teardown if the ring is no longer active.
+     */
+    private fun declineAnsweredRing(ringId: String) {
+        val controller = (application as? KyMessagesApp)?.ringController ?: return
+        if (!controller.onDeclineByRingId(ringId)) controller.finishAnsweredOrEndedRing(ringId)
+    }
+
+    /** Frees the slot and returns the call that waited for the notice, unless its ring has ended. */
+    private fun closeCallAddressNotice(): org.kysecurity.messages.core.ring.PendingCallPermission? {
+        showCallAddressNotice = false
+        val pending = callPermissionSlot.consumeForResult(::isRingAnswerCurrent)
+        permissionPromptClosedSeq++
+        return pending
+    }
+
+    /** Asked once per account on this device, before its first call. */
+    @Composable
+    private fun CallAddressNotice(account: org.kysecurity.messages.storage.StoredAccount) {
+        val cancel = { closeCallAddressNotice()?.ringId?.let(::declineAnsweredRing); Unit }
+        AlertDialog(
+            onDismissRequest = cancel,
+            title = { Text(stringResource(R.string.call_first_title)) },
+            text = { Text(stringResource(R.string.call_first_address)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        (application as KyMessagesApp).preferencesStore.rememberCallAddressTold(account.origin, account.userId)
+                        closeCallAddressNotice()?.let { requestStartCall(it.roomId, it.video, it.ringId) }
+                    },
+                ) { Text(stringResource(R.string.call_join_active)) }
+            },
+            dismissButton = {
+                TextButton(onClick = cancel) { Text(stringResource(R.string.action_cancel)) }
+            },
+        )
+    }
+
     private fun requestStartCall(roomId: String, video: Boolean, ringId: String? = null) {
+        val app = application as KyMessagesApp
+        val account = app.sessionOwner.current().account ?: return
+        if (!app.preferencesStore.callAddressTold(account.origin, account.userId)) {
+            // The slot keeps the call, so a competing ring cannot take this notice's answer.
+            val call = org.kysecurity.messages.core.ring.PendingCallPermission(roomId = roomId, video = video, ringId = ringId)
+            if (callPermissionSlot.tryAcquire(call)) showCallAddressNotice = true
+            return
+        }
         val needed = ArrayList<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -1484,6 +1555,7 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_CALL_VIDEO = "pending_call_video"
         const val STATE_PENDING_CALL_RING_ID = "pending_call_ring_id"
         const val STATE_PENDING_CALL_CANCELLED = "pending_call_cancelled"
+        const val STATE_CALL_ADDRESS_NOTICE = "call_address_notice"
         const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }
