@@ -394,6 +394,101 @@ class SessionLifecycleEndToEndTest {
         }
     }
 
+    private fun pausedByTheRooms(scope: CoroutineScope, retryAfterMs: Long): Pair<AuthApi, SignInController> {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        var persisted: StoredAccount? = ordinaryAccount()
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            sessionOwner = AccountSessionOwner(),
+            confirmationBackoffMs = listOf(retryAfterMs),
+            jitterFactor = { 1.0 },
+        )
+        kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+        assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+        assertTrue(controller.account.value!!.reauthRequired)
+        return api to controller
+    }
+
+    private fun waitFor(what: String, done: () -> Boolean) {
+        repeat(500) { if (done()) return else Thread.sleep(10) }
+        error("$what: never happened")
+    }
+
+    @Test
+    fun aReplacedConfirmationLeavesOnlyOneCheckGoingOn() {
+        val asked = AtomicInteger(0)
+        val answered = AtomicInteger(0)
+        val answers = List(2) { CountDownLatch(1) }
+        val end = CountDownLatch(1)
+        suiteAppsHandler = { ex ->
+            // The first two answer one after the other; every later one stays under way.
+            answers.getOrElse(asked.getAndIncrement()) { end }.await(20, TimeUnit.SECONDS)
+            respondJson(ex, 503, """{"error":"down"}""")
+            answered.incrementAndGet()
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val (_, controller) = pausedByTheRooms(ioScope, retryAfterMs = 2_000L)
+            waitFor("the first check") { asked.get() == 1 }
+            controller.validateRestoredSession() // asks again and replaces the first one, whose request goes on
+            waitFor("the second check") { asked.get() == 2 }
+
+            answers[0].countDown()
+            waitFor("the first answer") { answered.get() == 1 }
+            Thread.sleep(300)
+            answers[1].countDown()
+            waitFor("the next check") { asked.get() >= 3 }
+            Thread.sleep(1_000)
+            assertEquals("one check goes on, not two", 3, asked.get())
+        } finally {
+            answers.forEach { it.countDown() }
+            end.countDown()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aProbeOfAnEarlierPauseLeavesTheNewerOneInPlace() {
+        val asked = AtomicInteger(0)
+        val answered = AtomicInteger(0)
+        val first = CountDownLatch(1)
+        val end = CountDownLatch(1)
+        suiteAppsHandler = { ex ->
+            (if (asked.incrementAndGet() == 1) first else end).await(20, TimeUnit.SECONDS)
+            respondJson(ex, 503, """{"error":"down"}""")
+            answered.incrementAndGet()
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"error":"Authentication required"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val (api, controller) = pausedByTheRooms(ioScope, retryAfterMs = 60_000L)
+            waitFor("the first probe") { asked.get() == 1 }
+            controller.validateRestoredSession() // a good answer ends the pause
+            waitFor("the session is open again") { controller.account.value?.reauthRequired == false }
+            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            waitFor("the second probe") { asked.get() == 2 }
+
+            first.countDown()
+            waitFor("the first answer") { answered.get() == 1 }
+            Thread.sleep(300)
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            Thread.sleep(300)
+            assertEquals("the second probe is still under way", 2, asked.get())
+        } finally {
+            first.countDown()
+            end.countDown()
+            ioScope.cancel()
+        }
+    }
+
     @Test
     fun aRetiredControllersLateRevocationAnswerWritesNothing() {
         val suiteEntered = CountDownLatch(1)

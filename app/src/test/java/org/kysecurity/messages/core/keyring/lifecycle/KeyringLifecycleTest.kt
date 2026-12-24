@@ -2130,6 +2130,39 @@ class KeyringLifecycleTest {
 
     // ---- A pause goes on being asked about, whatever else is started ----
 
+    @Test
+    fun aProbeThatAnswersLateLeavesTheNewerOneInPlace() = runAndStop {
+        vault.seed()
+        val answers = List(3) { CompletableDeferred<SessionCheck>() }
+        var asked = 0
+        server.checkHandler = { answers[asked++].await() }
+        server.profileError = java.io.IOException("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", 401, null)
+        runCurrent()
+        assertEquals(1, asked)
+
+        server.profileError = null
+        lc.onHostActivityResumed() // a good answer ends the pause
+        runCurrent()
+        assertEquals(SavedSessionState.ACTIVE, app.persisted?.sessionState)
+        lc.reject("tok-0", 401, null)
+        runCurrent()
+        assertEquals(2, asked)
+
+        answers[0].complete(SessionCheck.TRANSIENT_ERROR)
+        runCurrent()
+        lc.reject("tok-0", 401, null)
+        runCurrent()
+        assertEquals("the second probe is still under way", 2, asked)
+
+        answers[1].complete(SessionCheck.TRANSIENT_ERROR)
+        runCurrent()
+        lc.reject("tok-0", 401, null)
+        runCurrent()
+        assertEquals("nothing is under way any more", 3, asked)
+    }
+
     /** A check that gets no answer is repeated for ever, and [runTest] would wait for its end. */
     private fun runAndStop(body: suspend TestScope.() -> Unit) = runTest {
         try {

@@ -132,7 +132,10 @@ class KeyringLifecycle(
     private var lastSession: HostedSession? = restored
     private var pendingRevocationEndpoint: String? = restored?.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
     private var applied = savedSeverity(restored)
-    private val probing = HashSet<SessionIdentity>()
+
+    /** The probe under way for each session. An older one that answers late leaves a newer one in place. */
+    private val probing = HashMap<SessionIdentity, Long>()
+    private var probeId = 0L
     private var confirmationJob: Job? = null
     private var confirmationAttempt = 0
 
@@ -1059,7 +1062,7 @@ class KeyringLifecycle(
                     lastRefusedRefresh = e.refreshGeneration
                 }
                 val paused = pauseSession(e.identity, pendingRevocationFrom = null, pauseReason = classified.code) ?: return
-                if (classified.code == null && pendingRevocationEndpoint == null && probing.add(e.identity)) {
+                if (classified.code == null && pendingRevocationEndpoint == null && e.identity !in probing) {
                     launchProbe(paused, confirmEndpointFor(triggerPath), resourceOnly = false)
                 }
             }
@@ -1071,6 +1074,8 @@ class KeyringLifecycle(
 
     private fun launchProbe(s: HostedSession, endpoint: ConfirmEndpoint, resourceOnly: Boolean) {
         val ep = epoch
+        val id = ++probeId
+        probing[s.identity] = id
         scope.launch(workDispatcher) {
             val check = try {
                 server.checkSession(s.origin, s.token, s.pin, endpoint)
@@ -1078,12 +1083,12 @@ class KeyringLifecycle(
                 if (x is CancellationException) throw x
                 SessionCheck.TRANSIENT_ERROR
             }
-            post(Event.Probed(ep, s.identity, endpoint, check, resourceOnly))
+            post(Event.Probed(ep, id, s.identity, endpoint, check, resourceOnly))
         }
     }
 
     private fun probed(e: Event.Probed) {
-        probing.remove(e.identity)
+        probing.remove(e.identity, e.id)
         val last = lastSession ?: return
         if (e.identity != last.identity || applied >= Severity.SIGNING_OUT) return
         // A revocation counts whatever happened since. After anything else the pause is asked about again anyway.
@@ -2160,6 +2165,7 @@ class KeyringLifecycle(
         ) : Event()
         class Probed(
             val epoch: Long,
+            val id: Long,
             val identity: SessionIdentity,
             val endpoint: ConfirmEndpoint,
             val result: SessionCheck,

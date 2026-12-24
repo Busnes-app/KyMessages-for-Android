@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -206,6 +207,8 @@ class SignInController(
      * replacement sign-ins cannot interleave.
      */
     private val sessionPersistenceLock: Any get() = sessionOwner.persistenceLock
+
+    /** A finished job clears its field only if it is still the one in it: a cancelled request goes on to its answer. */
     private var ordinaryConfirmJob: Job? = null
     private var ordinaryProbeJob: Job? = null
 
@@ -847,7 +850,8 @@ class SignInController(
         probePath: String,
         status: SessionCheckStatus,
     ) {
-        synchronized(stateLock) { ordinaryProbeJob = null }
+        val own = currentCoroutineContext()[Job]
+        synchronized(stateLock) { if (ordinaryProbeJob === own) ordinaryProbeJob = null }
         if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
         val live = sessionOwner.snapshot.value.account ?: return
         if (!sameSession(live, account)) return
@@ -922,7 +926,8 @@ class SignInController(
         confirmPath: String,
         status: SessionCheckStatus,
     ) {
-        synchronized(stateLock) { ordinaryConfirmJob = null }
+        val own = currentCoroutineContext()[Job]
+        synchronized(stateLock) { if (ordinaryConfirmJob === own) ordinaryConfirmJob = null }
         if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
         val live = sessionOwner.snapshot.value.account ?: return
         if (!sameSession(live, account)) return
