@@ -986,7 +986,18 @@ class SignInController(
                     sealedAccount = AccountNamespaceKey.of(account),
                     onlyIfSessionMatches = sessionId,
                 )
+                dropAccountOfEndedSession(sessionId)
             }
+        }
+    }
+
+    /**
+     * A session whose removal has begun has no account any more, also while its cleanup still fails: the
+     * recovery screen finishes that, and the sign-in screen follows. Another session's account stays.
+     */
+    private fun dropAccountOfEndedSession(sessionId: String) = synchronized(sessionPersistenceLock) {
+        if (sessionOwner.snapshot.value.sessionId != sessionId && _account.value?.sessionId == sessionId) {
+            _account.value = null
         }
     }
 
@@ -1120,24 +1131,26 @@ class SignInController(
                 createdAtMs = nowMs(),
                 confirmed = true,
             )
-            val wipeDone = WipeJournalExecutor.executeJournaledWipe(
-                owner = sessionOwner,
-                journal = journal,
-                entry = entry,
-                teardownOutsideGate = teardown,
-                clearSessionIfMatches = { sid ->
-                    val cleared = clearSessionIfMatches(sid)
-                    cleared && clearPausePersistPending(sid) && clearSigningOutPersistPending(sid)
-                },
-                wipeStoresVerified = { wipeOrdinaryLocalStoresVerified(account) },
-                inspectStoredSession = inspectStoredSession,
-                markWipePersistPending = markWipePersistPending,
-                clearWipePersistPending = clearWipePersistPending,
-                destroySessionKey = destroySessionKey,
-                stillWanted = { !retired },
-            )
-            if (wipeDone && sessionOwner.snapshot.value.account == null) {
-                _account.value = null
+            // What is not cleaned up yet stays in the journal; the account is gone either way.
+            try {
+                WipeJournalExecutor.executeJournaledWipe(
+                    owner = sessionOwner,
+                    journal = journal,
+                    entry = entry,
+                    teardownOutsideGate = teardown,
+                    clearSessionIfMatches = { sid ->
+                        val cleared = clearSessionIfMatches(sid)
+                        cleared && clearPausePersistPending(sid) && clearSigningOutPersistPending(sid)
+                    },
+                    wipeStoresVerified = { wipeOrdinaryLocalStoresVerified(account) },
+                    inspectStoredSession = inspectStoredSession,
+                    markWipePersistPending = markWipePersistPending,
+                    clearWipePersistPending = clearWipePersistPending,
+                    destroySessionKey = destroySessionKey,
+                    stillWanted = { !retired },
+                )
+            } finally {
+                dropAccountOfEndedSession(sessionId)
             }
         } else {
             sessionOwner.transitionMutex.withLock {
@@ -1183,6 +1196,7 @@ class SignInController(
                         sealedAccount = AccountNamespaceKey.of(account),
                         onlyIfSessionMatches = sessionId,
                     )
+                    dropAccountOfEndedSession(sessionId)
                 }
             }
         }

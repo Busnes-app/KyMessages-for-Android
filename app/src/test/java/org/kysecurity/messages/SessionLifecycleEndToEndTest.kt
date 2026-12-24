@@ -1721,6 +1721,7 @@ class SessionLifecycleEndToEndTest {
             sessionOwner = owner,
             wipeJournal = journal,
             setSessionAside = { store.setAsideCorrupt() != null },
+            onSignedOut = {},
         ) { paused ->
             org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
                 sessionOwner = owner,
@@ -1732,6 +1733,7 @@ class SessionLifecycleEndToEndTest {
                 restorableForBuild = usable,
                 isPausePersistPending = { paused },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = { restored = it },
             )
         }

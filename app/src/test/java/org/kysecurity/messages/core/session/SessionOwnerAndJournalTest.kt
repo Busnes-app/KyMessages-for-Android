@@ -853,6 +853,7 @@ class SessionOwnerAndJournalTest {
                 restorableForBuild = { it },
                 isPausePersistPending = { false },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = { restoredFromRetry = it },
             )
             assertTrue(retryWhileLocked is StartupAccountLoadResult.SessionUnreadable)
@@ -878,6 +879,7 @@ class SessionOwnerAndJournalTest {
                 restorableForBuild = { null },
                 isPausePersistPending = { false },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = { restoredFromRetry = it },
             )
             assertTrue(rejectedResult is StartupAccountLoadResult.RejectedForBuild)
@@ -897,6 +899,7 @@ class SessionOwnerAndJournalTest {
                 restorableForBuild = { it },
                 isPausePersistPending = { false },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = {
                     restoredFromRetry = it
                     owner.publishSession(it, AccessState.ACTIVE)
@@ -922,6 +925,7 @@ class SessionOwnerAndJournalTest {
                     restorableForBuild = { it },
                     isPausePersistPending = { false },
                     isSigningOutPersistPending = { false },
+                    onSignedOut = {},
                     onRestored = { restoredFromRetry = it },
                 )
                 assertNull(restoredFromRetry)
@@ -941,6 +945,7 @@ class SessionOwnerAndJournalTest {
                 restorableForBuild = { it },
                 isPausePersistPending = { false },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = { restoredFromRetry = it },
             )
             assertEquals(StartupAccountLoadResult.Empty, emptyRecovery)

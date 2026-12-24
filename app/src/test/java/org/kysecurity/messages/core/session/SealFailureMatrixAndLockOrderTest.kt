@@ -2526,6 +2526,7 @@ class SealFailureMatrixAndLockOrderTest {
                 isVaultWipePending = { vaultPending.get() },
                 wipeHostedVaultVerified = { vault.wipe() },
                 clearVaultWipePending = { vaultPending.set(false); true },
+                onSignedOut = {},
                 onRestored = { restoredAccounts += it },
             )
             assertTrue("Retry must stay sealed while vault.wipe() still fails, got $retry1", retry1 is StartupAccountLoadResult.UnverifiedWipe)
@@ -2547,6 +2548,7 @@ class SealFailureMatrixAndLockOrderTest {
                 isVaultWipePending = { vaultPending.get() },
                 wipeHostedVaultVerified = { vault.wipe() },
                 clearVaultWipePending = { vaultPending.set(false); true },
+                onSignedOut = {},
                 onRestored = {
                     restoredAccounts += it
                     owner.publishSession(it, AccessState.CLASSIFYING)
@@ -2931,7 +2933,11 @@ class SealFailureMatrixAndLockOrderTest {
         failKeyDestroy = fail
     }
 
-    private fun FaultablePersistence.recover(owner: AccountSessionOwner, onRestored: (StoredAccount) -> Unit) =
+    private fun FaultablePersistence.recover(
+        owner: AccountSessionOwner,
+        onSignedOut: () -> Unit = {},
+        onRestored: (StoredAccount) -> Unit,
+    ) =
         StartupSessionLoader.retryRecovery(
             sessionOwner = owner,
             wipeJournal = journal,
@@ -2942,8 +2948,119 @@ class SealFailureMatrixAndLockOrderTest {
             restorableForBuild = { it },
             isPausePersistPending = { it in pauseMarkers },
             isSigningOutPersistPending = { it in signOutMarkers },
+            isDeniedPersistPending = { it in deniedMarkers },
+            clearDeniedPersistPending = ::clearDenied,
+            loadFallbackPendingWipes = { wipeMarkers.values.toList() },
+            clearFallbackPendingWipe = ::clearWipe,
+            onSignedOut = onSignedOut,
             onRestored = onRestored,
         )
+
+    // -------------------------------------------------------------------------
+    // An account never outlives its session
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun aRemovedAccountIsGoneAtOnceAlsoWhenItsFirstCleanupFails() = runTest {
+        for (case in listOf("journal", "no journal", "denied")) {
+            val env = FaultablePersistence(File(tempDir, "ended-$case").apply { mkdirs() })
+            val owner = AccountSessionOwner()
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+            var mode = ServerMode.ORDINARY
+            roomsStatus = 200
+            try {
+                val acct = ordinaryAccount("sid-ended")
+                assertTrue(case, env.sessionStore.saveChecked(acct))
+                val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+                if (case == "denied") mode = ServerMode.DENIED
+                env.failSessionDelete = case != "journal"
+                env.failStoreWipe = true
+                val controller = SignInController(
+                    authApi = api,
+                    loadSession = { acct },
+                    saveSession = { env.saveSessionChecked(it) },
+                    saveSessionChecked = env::saveSessionChecked,
+                    clearSession = { env.sessionStore.clear() },
+                    clearSessionIfMatches = env::clearSessionIfMatches,
+                    wipeOrdinaryLocalStoresVerified = { env.wipeStoresVerified(it.origin, it.userId, it.storageNamespace) },
+                    markDeniedPersistPending = env::markDenied,
+                    clearDeniedPersistPending = env::clearDenied,
+                    markWipePersistPending = env::markWipe,
+                    clearWipePersistPending = env::clearWipe,
+                    inspectStoredSession = env::inspectStored,
+                    advertisesKeyring = { _, _ -> mode },
+                    ioDispatcher = dispatcher,
+                    scope = testScope,
+                    sessionOwner = owner,
+                    wipeJournal = env.journal.takeIf { case == "journal" },
+                )
+                advanceUntilIdle()
+                if (case != "denied") {
+                    assertEquals(case, AccessState.ACTIVE, owner.snapshot.value.access)
+                    roomsStatus = 401
+                    roomsBody = """{"code":"session_revoked","error":"revoked"}"""
+                    suiteAppsStatus = 401
+                    suiteAppsBody = roomsBody
+                    assertEquals(case, 401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", acct.sessionToken).first)
+                    advanceUntilIdle()
+                }
+                assertEquals(case, AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+                assertNull(case, controller.account.value)
+
+                // "Retry" on the recovery screen: first it fails again, then it works.
+                env.recover(owner) { fail("$case: nothing may come back") }
+                assertEquals(case, AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+                env.failSessionDelete = false
+                env.failStoreWipe = false
+                env.recover(owner) { fail("$case: nothing may come back") }
+                assertEquals(case, AccessState.NONE, owner.snapshot.value.access)
+                assertNull(case, controller.account.value)
+                assertEquals(case, SessionLoadResult.Empty, env.sessionStore.peekResult())
+            } finally {
+                testScope.cancel()
+            }
+        }
+    }
+
+    /** Whoever still holds the old account, also the keyring lifecycle, starts over before NONE is published. */
+    @Test
+    fun aRecoveryThatEndsWithNobodySignedInSaysSoFirst() {
+        val env = FaultablePersistence(File(tempDir, "signed-out").apply { mkdirs() })
+        val owner = AccountSessionOwner()
+        val seen = mutableListOf<AccessState>()
+        val note = { seen += owner.snapshot.value.access; Unit }
+
+        env.recover(owner, onSignedOut = note) { fail("nothing is saved") }
+        assertEquals("nothing to recover from", emptyList<AccessState>(), seen)
+
+        owner.publishStorageError("cleanup")
+        env.recover(owner, onSignedOut = note) { fail("nothing is saved") }
+        assertEquals(listOf(AccessState.STORAGE_ERROR), seen)
+        assertEquals(AccessState.NONE, owner.snapshot.value.access)
+
+        // A pause that could not be saved took the key along: "Sign in again" sets the file aside.
+        assertTrue(env.sessionStore.saveChecked(ordinaryAccount("sid-paused")))
+        assertTrue(env.destroySessionKey())
+        owner.publishStorageError("pause")
+        StartupSessionLoader.recoverForSignIn(
+            sessionOwner = owner,
+            wipeJournal = env.journal,
+            setSessionAside = { env.sessionStore.setAsideCorrupt() != null },
+            onSignedOut = { assertFalse(Thread.holdsLock(owner.persistenceLock)); note() },
+        ) { env.recover(owner, onSignedOut = note) { fail("it cannot be opened") } }
+        assertEquals(listOf(AccessState.STORAGE_ERROR, AccessState.STORAGE_ERROR), seen)
+        assertEquals(AccessState.NONE, owner.snapshot.value.access)
+
+        // A session that opens again replaces the controller itself.
+        val back = ordinaryAccount("sid-back")
+        assertTrue(env.sessionStore.saveChecked(back))
+        owner.publishStorageError("locked")
+        var restored: StoredAccount? = null
+        env.recover(owner, onSignedOut = note) { restored = it }
+        assertEquals("sid-back", restored?.sessionId)
+        assertEquals(2, seen.size)
+    }
 
     @Test
     fun recoveryRestoresAnUnsavedOrdinarySignOutOnlyAsSigningOut() = runTest {

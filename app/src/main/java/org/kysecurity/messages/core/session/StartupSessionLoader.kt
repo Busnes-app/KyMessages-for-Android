@@ -231,6 +231,7 @@ object StartupSessionLoader {
      * Calls [AccountSessionOwner.finishToNone] ONLY when [loadAfterJournalDrain] returns
      * [StartupAccountLoadResult.Empty]. Outside [AccessState.STORAGE_ERROR], as on every device
      * unlock, it only finishes pending wipes: the live session is neither read nor restored.
+     * [onSignedOut] runs just before nobody is signed in: whatever still holds the old account must let go.
      */
     fun retryRecovery(
         sessionOwner: AccountSessionOwner,
@@ -251,6 +252,7 @@ object StartupSessionLoader {
         isVaultWipePending: () -> Boolean = { false },
         wipeHostedVaultVerified: () -> Boolean = { true },
         clearVaultWipePending: () -> Boolean = { true },
+        onSignedOut: () -> Unit,
         onRestored: (StoredAccount) -> Unit,
     ): StartupAccountLoadResult {
         val snapBefore = sessionOwner.snapshot.value
@@ -290,6 +292,7 @@ object StartupSessionLoader {
                 }
                 sessionOwner.clearPendingSignOut(null)
                 if (sessionOwner.snapshot.value.unverifiedWipeSealedAccount == null) {
+                    onSignedOut()
                     sessionOwner.finishToNone(null)
                 }
             }
@@ -315,12 +318,14 @@ object StartupSessionLoader {
      * The person chose "Sign in again" on the recovery screen. What still can't be read is set aside, never
      * deleted. [retry] is [retryRecovery]: a session that opens by now is used, never replaced. Its
      * argument is true if the list of removals had to be set aside: it may have named that session, so the
-     * session then only comes back paused, until the server confirms it.
+     * session then only comes back paused, until the server confirms it. [onSignedOut]: as in [retryRecovery],
+     * called without [AccountSessionOwner.persistenceLock].
      */
     fun recoverForSignIn(
         sessionOwner: AccountSessionOwner,
         wipeJournal: WipeJournal,
         setSessionAside: () -> Boolean,
+        onSignedOut: () -> Unit,
         retry: (paused: Boolean) -> StartupAccountLoadResult,
     ) {
         if (sessionOwner.snapshot.value.access != AccessState.STORAGE_ERROR) return
@@ -332,6 +337,7 @@ object StartupSessionLoader {
             else -> false
         }
         if (!signIn) return
+        if (!sessionOwner.hasUnfinishedSignOut()) onSignedOut()
         synchronized(sessionOwner.persistenceLock) {
             sessionOwner.savedSessionUnread = false
             if (!sessionOwner.hasUnfinishedSignOut()) sessionOwner.finishToNone(null)

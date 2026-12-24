@@ -978,6 +978,7 @@ class KyMessagesApp : Application() {
                 if (cleared) vaultWipePendingInMemory.set(false)
                 cleared
             },
+            onSignedOut = { reinstallWithVault?.invoke(null) },
             onRestored = { account -> reinstallWithVault?.invoke(account) },
         )
 
@@ -999,6 +1000,7 @@ class KyMessagesApp : Application() {
                     sessionOwner = sessionOwner,
                     wipeJournal = wipeJournal,
                     setSessionAside = { sessionStore.setAsideCorrupt() != null },
+                    onSignedOut = { reinstallWithVault?.invoke(null) },
                     retry = ::retryRecoveryLocked,
                 )
             }
