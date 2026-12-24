@@ -1420,12 +1420,22 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun differentAccountOnReauthWipesTheOldAccountsStores() = runTest {
-        // Spec §4: re-auth that returns another account is a Tier 1 wipe of the old one.
-        val lc = lifecycle(restored = Fx.session("tok-0", userId = "someone-else"))
+    fun anotherAccountIsRefusedUntilTheOneOnThisPhoneSignsOut() = runTest {
+        val mine = Fx.session("tok-0", userId = "someone-else").copy(sessionId = "sid-0")
+        app.persisted = mine
+        val lc = lifecycle(restored = mine)
+        signIn(lc)
+        assertEquals(KeyringLifecycle.ANOTHER_ACCOUNT_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+        assertEquals("nothing was saved", mine, app.persisted)
+        assertTrue("nothing was deleted", app.wipedStores.isEmpty())
+        assertTrue("its key was never cached", vault.commits.isEmpty())
+        assertEquals("its access ends again", listOf("tok-new-1"), server.logouts)
+
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(listOf("someone-else"), app.wipedStores)
         signIn(lc)
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
-        assertEquals(listOf("someone-else"), app.wipedStores)
     }
 
     @Test
@@ -1493,6 +1503,9 @@ class KeyringLifecycleTest {
             assertEquals("$name: open while deleting", emptyList<String>(), port.openAt)
             assertEquals(name, listOf("sid-1"), port.removed)
             assertEquals(name, listOf("chat-u1"), port.base.wipedStores)
+            // Only an access that ended is told: the others came from the person holding the phone.
+            assertEquals(name, listOf(name == "revocation"), port.base.wipesForEndedAccess)
+            assertEquals(name, if (name == "revocation") 1 else 0, port.base.erasedNotices)
             lc.retire()
         }
     }
@@ -1510,6 +1523,7 @@ class KeyringLifecycleTest {
             }
             testScheduler.runCurrent()
             assertEquals("revoked=$revoked", emptyList<String>(), port.removed)
+            assertEquals("nothing is called deleted yet", 0, port.base.erasedNotices)
             assertEquals("revoked=$revoked ${lc.state.value}", KeyringLifecycle.STORAGE_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
             lc.retire()
         }

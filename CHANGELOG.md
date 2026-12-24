@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- When this phone no longer has access to your account, its open screens close and the sign-in screen says that its messages, keys and drafts were deleted from the phone, once that is finished.
+- If saved data can't be opened, you can now remove everything from this phone and start again.
+- While an account is signed in, another one can sign in only after you sign out. The sign-out question also mentions drafts that haven't been sent.
 - Sign-out and local storage recovery: a sign-out that could not be saved yet is retried and finished before the account opens again, chats are deleted only after everything that writes to them has ended, a reset of saved contact keys stays visible after a restart, and a new sign-in never replaces an account whose sign-out is unfinished.
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
 

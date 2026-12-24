@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -93,6 +94,8 @@ class KeyringLockGateInstrumentedTest {
     private var bootstrapResponseJson: String = """{"rooms":[]}"""
     @Volatile
     private var keyMasterResponseJson: String? = null
+    @Volatile
+    private var accessEnded = false
     private lateinit var testOrigin: String
     @Volatile
     private var nativeKeyringPk: String = ""
@@ -104,6 +107,7 @@ class KeyringLockGateInstrumentedTest {
         forbiddenApiHits.clear()
         bootstrapResponseJson = """{"rooms":[]}"""
         keyMasterResponseJson = null
+        accessEnded = false
         val srv = LoopbackHttpsServer.bind()
         httpsServer = srv
         val ss = srv.serverSocket
@@ -138,6 +142,8 @@ class KeyringLockGateInstrumentedTest {
                             reqBody = String(buf, 0, off)
                         }
                         val (status, respJson) = when {
+                            accessEnded && path != "/api/settings" ->
+                                401 to """{"code":"device_revoked","error":"Device revoked"}"""
                             path == "/api/sso/kyidentity/native/start" -> {
                                 val req = JSONObject(reqBody)
                                 nativeKeyringPk = req.getString("keyring_pk")
@@ -433,6 +439,53 @@ class KeyringLockGateInstrumentedTest {
             assertTrue("the session is classified as self-hosted", classified?.keyringClassified == true && !classified.hostedKeyring)
             assertNull("the stale unclassified account still gets nothing", app.peekChatEngine(selfHosted))
             assertNotNull("once classified, the self-hosted engine opens as before", app.peekChatEngine(classified!!))
+        }
+    }
+
+    @Test
+    fun anOpenRoomClosesWhenTheAccessEndsAndTheSignInScreenSaysWhatWasDeleted() {
+        val room = "ENDED_ACCESS_ROOM"
+        val message = "ENDED_ACCESS_PLAINTEXT"
+        seedLocalPlaintextCache(room, message)
+        bootstrapResponseJson = """{"rooms":[{"id":"room-1","kind":"channel","name":"$room","topic":"topic","is_private":true,"last_seq":1,"last_read_seq":0,"unread_count":1,"closed":false}]}"""
+        val account = StoredAccount(
+            origin = testOrigin,
+            pin = null,
+            authMode = AuthMode.SESSION,
+            userId = "u-gate",
+            username = "alice",
+            displayName = "Alice",
+            role = "user",
+            orgId = "",
+            sessionToken = "tok-ending",
+            deviceName = "TestDevice",
+            hostedKeyring = false,
+        )
+        installHarness(account, StaticVault(SubkeyLoadStart.Missing, hasCached = false))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            assertTrue(awaitComposeTexts(scenario, requiredText = room, timeoutMs = 20_000L).any { it.contains(room) })
+            scenario.onActivity { activity -> clickText(activity, room) }
+            val open = awaitComposeTexts(scenario, requiredText = message, timeoutMs = 20_000L)
+            assertTrue("the room must be open; saw $open", open.any { it.contains(message) })
+            assertTrue(AndroidChatStorage.hasStoredData(app.filesDir, testOrigin, "u-gate"))
+
+            accessEnded = true
+            app.signInController.validateRestoredSession()
+
+            val notice = app.getString(R.string.signin_account_ended)
+            val after = awaitComposeTexts(scenario, requiredText = notice, timeoutMs = 20_000L)
+            assertTrue("the sign-in screen must say what happened; saw $after", after.any { it == notice })
+            assertFalse("nothing of the account stays on the screen: $after", after.any { it.contains(room) || it.contains(message) })
+            assertFalse(AndroidChatStorage.hasStoredData(app.filesDir, testOrigin, "u-gate"))
+            assertFalse(AndroidCryptoStorage.hasStoredData(app.filesDir, testOrigin, "u-gate"))
+
+            // The next account opens on its own first screen, without the old notice.
+            accessEnded = false
+            val demo = app.signInController
+            scenario.onActivity { demo.enterDemo() }
+            val next = awaitComposeTexts(scenario, requiredText = "product-design", timeoutMs = 20_000L)
+            assertTrue("the next account opens its chats; saw $next", next.any { it.contains("product-design") })
+            assertFalse(app.accountEndedNotice.value)
         }
     }
 
@@ -920,6 +973,18 @@ class KeyringLockGateInstrumentedTest {
             Thread.sleep(100)
         }
         return last
+    }
+
+    /** Presses the innermost button or row that shows [text]. */
+    private fun clickText(activity: Activity, text: String) {
+        val nodes = allViews(activity.window.decorView).filterIsInstance<ViewRootForTest>()
+            .flatMap { allSemantics(it.semanticsOwner.unmergedRootSemanticsNode) }
+        val target = nodes.last { node ->
+            node.config.getOrNull(SemanticsActions.OnClick) != null && allSemantics(node).any { n ->
+                n.config.getOrNull(SemanticsProperties.Text)?.any { it.text.contains(text) } == true
+            }
+        }
+        target.config[SemanticsActions.OnClick].action!!.invoke()
     }
 
     private fun collectComposeTexts(activity: Activity): List<String> {

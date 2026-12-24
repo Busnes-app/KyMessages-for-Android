@@ -15,6 +15,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -209,6 +210,96 @@ class SessionLifecycleEndToEndTest {
         } finally {
             meRelease.countDown()
             ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun anotherAccountIsRefusedAndItsSessionEndedWhileOneIsSignedIn() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        // Which account the pairing gives, and whether the open one is paused.
+        for ((user, paused) in listOf("u-2" to false, "u-2" to true, "u-1" to true)) {
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val ended = CopyOnWriteArrayList<String?>()
+                logoutHandler = { ex -> ended += ex.requestHeaders.getFirst("Authorization"); respondJson(ex, 200, "{}") }
+                meHandler = { ex ->
+                    val id = if (ex.requestHeaders.getFirst("Authorization") == "Bearer tok-new") user else "u-1"
+                    respondJson(ex, 200, """{"authenticated":true,"user":{"id":"$id","username":"a","display_name":"A","role":"user"}}""")
+                }
+                val mine = ordinaryAccount(token = "tok-mine", sessionId = "sid-mine", reauthRequired = paused)
+                var persisted: StoredAccount? = mine
+                val changes = mutableListOf<String?>()
+                val controller = SignInController(
+                    authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                    loadSession = { persisted },
+                    saveSession = { persisted = it },
+                    clearSession = { persisted = null },
+                    onBeforeAccountChange = { _, next -> changes += next?.userId },
+                    advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                )
+                changes.clear()
+                controller.pairDevice(PairPayload(origin = origin, secret = "0123456789abcdef".repeat(3)), deviceName = "Phone")
+                advanceUntilIdle()
+
+                if (user == "u-1") {
+                    assertEquals("the same person signs in again", "tok-new", persisted?.sessionToken)
+                    assertEquals(emptyList<String?>(), ended)
+                } else {
+                    assertEquals("paused=$paused", "tok-mine", persisted?.sessionToken)
+                    assertEquals("u-1", controller.account.value?.userId)
+                    assertFalse("drafts stay: $changes", user in changes)
+                    assertEquals(KeyringLifecycle.ANOTHER_ACCOUNT_REASON, controller.error.value)
+                    assertEquals(listOf<String?>("Bearer tok-new"), ended)
+                }
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun anEndedAccountIsCalledDeletedOnlyOnceEverythingIsVerifiedGone() = runTest {
+        for (erased in listOf(true, false)) {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                roomsHandler = { ex -> respondJson(ex, 401, """{"code":"device_revoked","error":"revoked"}""") }
+                suiteAppsHandler = { ex -> respondJson(ex, 401, """{"code":"device_revoked","error":"revoked"}""") }
+                val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+                var persisted: StoredAccount? = ordinaryAccount(token = "tok-end", sessionId = "sid-end")
+                val journal = WipeJournal(File(tempDir, "ended-$erased"))
+                val owner = AccountSessionOwner()
+                val notices = AtomicInteger(0)
+                SignInController(
+                    authApi = api,
+                    loadSession = { persisted },
+                    saveSession = { persisted = it },
+                    clearSession = { persisted = null },
+                    clearSessionIfMatches = { persisted = null; true },
+                    wipeOrdinaryLocalStoresVerified = { erased },
+                    advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = owner,
+                    wipeJournal = journal,
+                    onEndedAccountErased = { notices.incrementAndGet() },
+                )
+                advanceUntilIdle()
+                assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-end").first)
+                advanceUntilIdle()
+
+                assertEquals("erased=$erased", if (erased) 1 else 0, notices.get())
+                assertEquals(if (erased) AccessState.NONE else AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+                // What is left over is tried again at the next start, and can still say why.
+                assertEquals(
+                    if (erased) emptyList() else listOf(WipeJournal.REASON_ACCESS_ENDED),
+                    journal.committedEntries().map { it.reason },
+                )
+            } finally {
+                scope.cancel()
+            }
         }
     }
 
@@ -1625,26 +1716,44 @@ class SessionLifecycleEndToEndTest {
             restorableForBuild = usable,
             isPausePersistPending = { false },
             isSigningOutPersistPending = { false },
+            finishRemoval = removal::finish,
         )
+
+        val messages = File(dir, "messages").apply { writeText("sealed") }
+        var stuck = false
+        var recordFails = false
+        val removal = org.kysecurity.messages.core.session.LocalRemoval(
+            marker = File(dir, "remove"),
+            eraseVerified = {
+                assertTrue("recorded before anything is deleted", File(dir, "remove").exists())
+                file.delete()
+                File(dir, "wipes").delete()
+                !stuck && messages.delete()
+            },
+            write = { !recordFails && it.createNewFile() },
+        )
+
+        fun retry(paused: Boolean = false) = org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
+            sessionOwner = owner,
+            wipeJournal = journal,
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            wipeStoresVerified = { true },
+            inspectStoredSession = { org.kysecurity.messages.core.session.StoredSessionCheck.Unreadable },
+            loadSessionResult = { store.loadResult() },
+            restorableForBuild = usable,
+            isPausePersistPending = { paused },
+            isSigningOutPersistPending = { false },
+            finishRemoval = removal::finish,
+            onRestored = { restored = it },
+        )
+
+        fun remove() = org.kysecurity.messages.core.session.StartupSessionLoader.removeEverything(owner, removal::record) { retry() }
 
         fun signInAgain() = org.kysecurity.messages.core.session.StartupSessionLoader.recoverForSignIn(
             sessionOwner = owner,
             wipeJournal = journal,
             setSessionAside = { store.setAsideCorrupt() != null },
-        ) { paused ->
-            org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
-                sessionOwner = owner,
-                wipeJournal = journal,
-                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
-                wipeStoresVerified = { true },
-                inspectStoredSession = { org.kysecurity.messages.core.session.StoredSessionCheck.Unreadable },
-                loadSessionResult = { store.loadResult() },
-                restorableForBuild = usable,
-                isPausePersistPending = { paused },
-                isSigningOutPersistPending = { false },
-                onRestored = { restored = it },
-            )
-        }
+        ) { paused -> retry(paused) }
 
         fun controller() = SignInController(
             authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
@@ -1759,6 +1868,89 @@ class SessionLifecycleEndToEndTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun aRemovalIsRecordedFirstAndGoesOnUntilNothingIsLeft() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val env = UnopenedSession("removed", scope, dispatcher)
+            env.keyFails = true
+            env.start()
+            val controller = env.controller()
+            env.recordFails = true
+            env.remove()
+            assertArrayEquals("not recorded, so nothing is deleted", env.before, env.file.readBytes())
+            assertTrue(env.messages.exists())
+            assertEquals(
+                org.kysecurity.messages.core.session.StartupSessionLoader.REMOVAL_NOT_SAVED_REASON,
+                env.owner.snapshot.value.storageErrorReason,
+            )
+
+            env.recordFails = false
+            env.stuck = true
+            env.remove()
+            val unfinished = org.kysecurity.messages.core.session.StartupSessionLoader.REMOVAL_UNFINISHED_REASON
+            assertEquals(unfinished, env.owner.snapshot.value.storageErrorReason)
+            assertEquals(unfinished, env.owner.newSessionRefusal())
+            env.signIn(controller)
+            runCurrent()
+            assertNull("no sign-in while it is unfinished", controller.account.value)
+            assertFalse(env.file.exists())
+
+            // The next start finds the session file gone, but not that all is done.
+            env.owner.savedSessionUnread = false
+            env.start()
+            assertEquals(unfinished, env.owner.newSessionRefusal())
+            env.stuck = false
+            env.retry()
+            assertEquals(AccessState.NONE, env.owner.snapshot.value.access)
+            assertFalse(env.messages.exists())
+            assertFalse(env.removal.recorded)
+            env.keyFails = false
+            env.signIn(controller)
+            runCurrent()
+            assertEquals("tok-new", controller.account.value?.sessionToken)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun aRemovalDeletesNothingIfTheSessionOpensOrIsSigningOut() = runTest {
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val opens = UnopenedSession("opens-after-all", scope, StandardTestDispatcher(testScheduler))
+        opens.keyFails = true
+        opens.start()
+        opens.keyFails = false
+        opens.remove()
+        assertEquals("sid-old", opens.restored?.sessionId)
+        assertTrue(opens.messages.exists())
+        assertFalse(opens.removal.recorded)
+
+        val leaving = UnopenedSession("signing-out", scope, StandardTestDispatcher(testScheduler))
+        leaving.keyFails = true
+        leaving.start()
+        leaving.owner.recordPendingSignOut("sid-old", leaving.old)
+        leaving.remove()
+        assertTrue(leaving.messages.exists())
+        assertFalse(leaving.removal.recorded)
+        scope.cancel()
+    }
+
+    @Test
+    fun aRemovalAlsoTakesADamagedListOfRemovals() = runTest {
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val env = UnopenedSession("removed-damaged-list", scope, StandardTestDispatcher(testScheduler))
+        File(env.dir, "wipes").writeText("damaged")
+        env.start()
+        env.remove()
+        assertEquals(AccessState.NONE, env.owner.snapshot.value.access)
+        assertFalse(env.messages.exists())
+        assertFalse(env.file.exists())
+        assertNull(env.owner.newSessionRefusal())
+        scope.cancel()
     }
 
     @Test

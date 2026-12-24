@@ -715,6 +715,12 @@ class KeyringLifecycle(
 
     private fun handoff(e: Event.Handoff) {
         if (e.epoch != epoch) return dispose(e)
+        if (isAnotherAccount(e.session)) {
+            e.subkey.fill(0)
+            logout(e.session)
+            setState(anotherAccountLocked(e.session.origin))
+            return
+        }
         val previous = lastSession
         if (previous != null && !sameAccount(previous, e.session) && sameStorageNamespace(previous, e.session)) {
             if (!wipePreviousAccountBeforeReplace(previous)) {
@@ -1246,11 +1252,11 @@ class KeyringLifecycle(
         // Step 1: seal durably BEFORE changing live state or deleting stores.
         val sealOutcome = SessionSeal.sealBeforeChange(
             intent = SealIntent.WIPE,
-            persistPrimary = { app.recordWipeCommitted(last) },
+            persistPrimary = { app.recordWipeCommitted(last, accessEnded = true) },
             clearFallbackMarker = {
                 last.sessionId.isBlank() || app.clearWipePersistPending(last.sessionId)
             },
-            persistFallbackMarker = { app.markWipePersistPending(last) },
+            persistFallbackMarker = { app.markWipePersistPending(last, accessEnded = true) },
             destroySessionKey = { app.destroySessionKey() },
         )
         val journalCommitted = sealOutcome is SealOutcome.SealedPrimary
@@ -1305,6 +1311,7 @@ class KeyringLifecycle(
             if (clearingLive) {
                 session = null
                 ringSnapshot = null to epoch
+                app.onEndedAccountErased()
                 setState(KeyringUiState.Idle)
             }
         } else {
@@ -1928,6 +1935,12 @@ class KeyringLifecycle(
     private fun otherEndpoint(endpoint: ConfirmEndpoint): ConfirmEndpoint =
         if (endpoint == ConfirmEndpoint.SUITE_APPS) ConfirmEndpoint.ME else ConfirmEndpoint.SUITE_APPS
 
+    /** The account on this phone has to sign out first: its messages and drafts would go with the sign-in. */
+    private fun isAnotherAccount(next: HostedSession): Boolean = session?.let { !sameAccount(it, next) } == true
+
+    private fun anotherAccountLocked(origin: String) =
+        locked(ANOTHER_ACCOUNT_REASON, origin).copy(errorCode = ANOTHER_ACCOUNT_ERROR_CODE)
+
     private fun sameAccount(a: HostedSession, b: HostedSession): Boolean =
         KeyringOriginPolicy.normalizeOrigin(a.origin) == KeyringOriginPolicy.normalizeOrigin(b.origin) &&
             a.profile.id == b.profile.id &&
@@ -2033,6 +2046,9 @@ class KeyringLifecycle(
         const val REAUTH_REQUIRED_ERROR_CODE = "reauth_required"
         const val SIGNING_OUT_ERROR_CODE = "signing_out"
         const val STORAGE_ERROR_CODE = "storage_error"
+        const val ANOTHER_ACCOUNT_ERROR_CODE = "another_account"
+        const val ANOTHER_ACCOUNT_REASON =
+            "Another account is signed in on this phone. Sign out of it first, then sign in again."
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
         const val SIGN_OUT_PENDING_REASON = "Could not finish signing out with the server yet. Please try again when connected."
         const val STORAGE_ERROR_REASON = "Could not verify local session or data cleanup. Unlock your device and tap Retry."

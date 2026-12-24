@@ -270,6 +270,17 @@ internal open class FakeApp : HostedAppPort {
     var ensureNamespaceClean: (HostedSession) -> Boolean = { true }
     var ensureNamespaceCleanCalls = 0
 
+    /** For each wipe recorded: whether the server ended the access. */
+    val wipesForEndedAccess = mutableListOf<Boolean>()
+    var erasedNotices = 0
+    override fun recordWipeCommitted(session: HostedSession, accessEnded: Boolean): Boolean {
+        wipesForEndedAccess += accessEnded
+        return true
+    }
+    override fun onEndedAccountErased() {
+        erasedNotices++
+    }
+
     override fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean {
         ensureNamespaceCleanCalls++
         return ensureNamespaceClean(session)

@@ -531,6 +531,28 @@ class PreferencesStore(context: Context) {
     fun clearVaultWipePending(): Boolean =
         prefs.edit().remove(KEY_VAULT_WIPE_PENDING).commit()
 
+    /** What the sign-in screen says until the next account opens: the last one was erased from here. */
+    fun accountEndedNotice(): Boolean = prefs.getBoolean(KEY_ACCOUNT_ENDED_NOTICE, false)
+
+    fun setAccountEndedNotice(shown: Boolean) {
+        prefs.edit().putBoolean(KEY_ACCOUNT_ENDED_NOTICE, shown).apply()
+    }
+
+    /** Drops every note about a saved session. Only when nothing of any account is left. */
+    @CheckResult
+    fun clearSessionMarkers(): Boolean {
+        val prefixes = listOf(
+            KEY_PAUSE_PENDING_PREFIX,
+            KEY_SIGNING_OUT_PENDING_PREFIX,
+            KEY_DENIED_PENDING_PREFIX,
+            KEY_WIPE_PENDING_PREFIX,
+            KEY_VAULT_WIPE_PENDING,
+        )
+        val editor = prefs.edit()
+        prefs.all.keys.filter { key -> prefixes.any { key.startsWith(it) } }.forEach { editor.remove(it) }
+        return editor.commit()
+    }
+
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
         // Stored entries are canonicalized on read too, so an entry saved in an older form still matches.
@@ -559,6 +581,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_SIGNING_OUT_PENDING_PREFIX = "signing_out_pending_"
         private const val KEY_DENIED_PENDING_PREFIX = "denied_pending_"
         private const val KEY_WIPE_PENDING_PREFIX = "wipe_pending_"
+        private const val KEY_ACCOUNT_ENDED_NOTICE = "account_ended_notice"
         private const val KEY_VAULT_WIPE_PENDING = "vault_wipe_pending"
     }
 }

@@ -245,6 +245,9 @@ class WipeJournal(
     companion object {
         const val FILENAME = "wipe_journal.json"
 
+        /** [WipeJournalEntry.reason] when two endpoints said this phone no longer has access. */
+        const val REASON_ACCESS_ENDED = "confirmed_revocation"
+
         private fun defaultWriteAtomically(
             target: File,
             bytes: ByteArray,

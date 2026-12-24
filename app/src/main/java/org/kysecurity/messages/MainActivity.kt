@@ -79,6 +79,7 @@ import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
 import org.kysecurity.messages.ui.KeyringLockScreen
 import org.kysecurity.messages.ui.KyMessagesTheme
+import org.kysecurity.messages.ui.RemoveFromPhoneButton
 import org.kysecurity.messages.ui.SettingsScreen
 import org.kysecurity.messages.ui.SignInScreen
 import org.kysecurity.messages.ui.TopDestination
@@ -317,13 +318,15 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             KyMessagesTheme(selection = themeSelection) {
-                var showSettings by rememberSaveable { mutableStateOf(false) }
-                var destination by rememberSaveable { mutableStateOf(TopDestination.CHATS) }
-                var selectedRoomId by rememberSaveable { mutableStateOf<String?>(null) }
                 val sessionSnap by app.sessionOwner.snapshot.collectAsState()
                 val active = app.signInController.account.collectAsState().value
+                // Whatever ends an account, its open screens end with it and never open for the next one.
+                var showSettings by rememberSaveable(active?.origin, active?.userId) { mutableStateOf(false) }
+                var destination by rememberSaveable(active?.origin, active?.userId) { mutableStateOf(TopDestination.CHATS) }
+                var selectedRoomId by rememberSaveable(active?.origin, active?.userId) { mutableStateOf<String?>(null) }
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
+                val accountEnded by app.accountEndedNotice.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 val pendingMfa by app.signInController.pendingMfa.collectAsState()
                 val keyringState by app.keyring.state.collectAsState()
@@ -373,6 +376,7 @@ class MainActivity : ComponentActivity() {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                RemoveFromPhoneButton(onRemove = { app.removeEverythingFromPhone() })
                             }
                         }
                     }
@@ -381,6 +385,7 @@ class MainActivity : ComponentActivity() {
                         authApi = app.authApi,
                         signInBusy = signInBusy,
                         signInError = signInError,
+                        accountEnded = accountEnded,
                         awaitingSsoPair = awaitingSsoPair,
                         pendingMfa = pendingMfa,
                         pendingScannedPayload = scannedPairPayload,

@@ -692,7 +692,7 @@ class SealFailureMatrixAndLockOrderTest {
                     override fun markSigningOutPersistPending(sessionId: String): Boolean = env.markSignOut(sessionId)
                     override fun clearSigningOutPersistPending(sessionId: String): Boolean = env.clearSignOut(sessionId)
 
-                    override fun markWipePersistPending(session: HostedSession): Boolean =
+                    override fun markWipePersistPending(session: HostedSession, accessEnded: Boolean): Boolean =
                         env.markWipe(
                             WipeJournalEntry(
                                 sessionId = session.sessionId,
@@ -712,7 +712,7 @@ class SealFailureMatrixAndLockOrderTest {
                         storageErrors += reason
                     }
 
-                    override fun recordWipeCommitted(session: HostedSession): Boolean {
+                    override fun recordWipeCommitted(session: HostedSession, accessEnded: Boolean): Boolean {
                         if (tc.failRecordWipe) return false
                         val entry = WipeJournalEntry(
                             sessionId = session.sessionId,
@@ -2792,7 +2792,7 @@ class SealFailureMatrixAndLockOrderTest {
     }
 
     @Test
-    fun hostedAccountSwitchWithSameOriginAndUserDifferentIssuerWipesOldStoresBeforePersistingNewSession() = runTest {
+    fun anotherIssuersAccountDeletesNothingAndOpensOnlyAfterASignOut() = runTest {
         val dir = File(tempDir, "hosted-switch-diff-issuer").apply { mkdirs() }
         val env = FaultablePersistence(dir)
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -2836,7 +2836,7 @@ class SealFailureMatrixAndLockOrderTest {
                     return super.wipeLocalStoresVerified(session)
                 }
 
-                override fun recordWipeCommitted(session: HostedSession): Boolean {
+                override fun recordWipeCommitted(session: HostedSession, accessEnded: Boolean): Boolean {
                     val entry = WipeJournalEntry(
                         sessionId = session.sessionId,
                         origin = session.origin,
@@ -2879,11 +2879,23 @@ class SealFailureMatrixAndLockOrderTest {
             assertTrue(lc.deliverCallback(server.callback()).await())
             advanceUntilIdle()
 
+            assertEquals(KeyringLifecycle.ANOTHER_ACCOUNT_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+            assertTrue("the account on this phone keeps everything", oldStoresPresent)
+            assertEquals("sid-issuer-a", (env.sessionStore.peekResult() as SessionLoadResult.Loaded).account.sessionId)
+            assertTrue("nothing was deleted or replaced; events=$events", events.isEmpty())
+
+            lc.signOut()
+            advanceUntilIdle()
+            assertTrue(lc.beginSignIn(req))
+            advanceUntilIdle()
+            assertTrue(lc.deliverCallback(server.callback()).await())
+            advanceUntilIdle()
+
             assertTrue("expected Ready for new issuer account, got ${lc.state.value}", lc.state.value is KeyringUiState.Ready)
             assertFalse("old issuer's stores MUST be deleted before new session becomes Ready", oldStoresPresent)
             assertTrue("journal cleaned up after verified wipe", env.journal.committedEntries().isEmpty())
             val wipeIdx = events.indexOfFirst { it.startsWith("wipe:sid-issuer-a:") }
-            val persistIdx = events.indexOfFirst { it.startsWith("persist:") }
+            val persistIdx = events.indexOfFirst { it.startsWith("persist:") && it != "persist:sid-issuer-a" }
             assertTrue("old wipe must happen BEFORE persisting replacement session; events=$events", wipeIdx in 0 until persistIdx)
         } finally {
             testScope.cancel()
