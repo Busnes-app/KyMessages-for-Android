@@ -13,11 +13,19 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class DirectLinksTest {
     private class Host : DirectLinks.Host {
+        var onAsked: () -> Unit = {}
+        var onAskedDirect: () -> Unit = {}
         var direct = true
         var moving = false
         val said = ArrayList<String>()
-        override fun isDirect() = direct
-        override fun isMoving() = moving
+        override fun isDirect(): Boolean {
+            onAskedDirect()
+            return direct
+        }
+        override fun isMoving(): Boolean {
+            onAsked()
+            return moving
+        }
         override fun sendIceFailed() { said += "ice_failed" }
         override fun sendFailedTo(peerId: String) { said += "link_failed to $peerId" }
         override fun reportNeverWorked(peerId: String) { said += "never worked $peerId" }
@@ -64,6 +72,25 @@ class DirectLinksTest {
         after(5_000)
         assertEquals(listOf("ice_failed", "link_failed to bob", "never worked bob", "given up"), host.said)
         assertEquals(DirectCallTexts.CALL_BLOCKED, links.whyOver())
+    }
+
+    @Test
+    fun aLinkThatConnectsWhileItsTimeRunsOutIsNotGivenUp() = rules { links ->
+        links.onEvent("bob", 1, DirectLinkEvent.OPENED)
+        links.onEvent("bob", 1, DirectLinkEvent.ANSWERED)
+        host.onAsked = { links.onEvent("bob", 1, DirectLinkEvent.CONNECTED) }
+        after(20_000)
+        assertEquals(listOf("ice_failed", "link_failed to bob"), host.said)
+        assertNull(links.state("bob"))
+    }
+
+    @Test
+    fun aLinkThatConnectsJustBeforeItsReportIsNotReported() = rules { links ->
+        links.onEvent("bob", 1, DirectLinkEvent.OPENED)
+        host.onAskedDirect = { links.onEvent("bob", 1, DirectLinkEvent.CONNECTED) }
+        after(60_000)
+        assertEquals(emptyList<String>(), host.said)
+        assertNull(links.state("bob"))
     }
 
     @Test

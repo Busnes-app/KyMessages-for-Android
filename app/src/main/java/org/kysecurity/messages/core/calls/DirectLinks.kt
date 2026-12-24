@@ -16,6 +16,8 @@ object DirectCallTexts {
     const val VIDEO_WAITS = "The call moves to the call server first. Then your camera turns on."
     const val VIDEO_STAYS_OFF = "The call could not move to the call server, so your camera and screen stay off. The call goes on."
 
+    const val NO_MICROPHONE = "Could not turn on the microphone"
+
     fun videoFull(max: Int) = "Video works with up to $max people. Continue with voice, or make the group smaller."
 
     fun notSent(what: String, err: Throwable): String {
@@ -83,6 +85,9 @@ internal class DirectLinks(
         var reported = false
         var failed = false
         var timer: Job? = null
+
+        /** Counts the timers: one that was stopped after it fired has no say any more. */
+        var timerNo = 0
     }
 
     private val lock = Any()
@@ -94,10 +99,10 @@ internal class DirectLinks(
         var changed = false
         synchronized(lock) {
             if (event == DirectLinkEvent.OPENED) {
-                links.remove(peerId)?.let { it.timer?.cancel() }
+                links.remove(peerId)?.let(::stopTimerLocked)
                 val link = Link(peerId, linkId)
                 links[peerId] = link
-                startTimerLocked(link, limits.answerMs) { linkFailed(link) }
+                startTimerLocked(link, limits.answerMs) { linkFailed(link, it) }
                 return
             }
             // An event of a link that was replaced meanwhile says nothing about the new one.
@@ -106,19 +111,17 @@ internal class DirectLinks(
                 DirectLinkEvent.OPENED -> Unit
                 DirectLinkEvent.ANSWERED -> if (!link.answered && !link.connected) {
                     link.answered = true
-                    startTimerLocked(link, limits.connectMs) { linkFailed(link) }
+                    startTimerLocked(link, limits.connectMs) { linkFailed(link, it) }
                 }
                 DirectLinkEvent.CONNECTED -> {
-                    link.timer?.cancel()
-                    link.timer = null
+                    stopTimerLocked(link)
                     link.connected = true
                     link.failed = false
                     changed = true
                 }
                 DirectLinkEvent.FAILED -> failedLink = link
                 DirectLinkEvent.CLOSED -> {
-                    link.timer?.cancel()
-                    link.timer = null
+                    stopTimerLocked(link)
                     links.remove(peerId)
                     closed += link
                 }
@@ -134,23 +137,32 @@ internal class DirectLinks(
         (links[peerId] ?: closed.lastOrNull { it.peerId == peerId })?.reported = true
     }
 
-    private fun startTimerLocked(link: Link, afterMs: Long, action: () -> Unit) {
-        link.timer?.cancel()
+    private fun startTimerLocked(link: Link, afterMs: Long, action: (timerNo: Int) -> Unit) {
+        stopTimerLocked(link)
+        val no = link.timerNo
         link.timer = scope.launch {
             delay(afterMs)
-            action()
+            action(no)
         }
     }
 
-    private fun isCurrentLocked(link: Link) = links[link.peerId] === link
+    private fun stopTimerLocked(link: Link) {
+        link.timer?.cancel()
+        link.timer = null
+        link.timerNo++
+    }
+
+    /** [timerNo] is null for what the link itself said. */
+    private fun mayFailLocked(link: Link, timerNo: Int?) =
+        links[link.peerId] === link && !link.failed && (timerNo == null || timerNo == link.timerNo)
 
     /** Tells the server, which may move the call, and the other side; if nothing comes, gives up. */
-    private fun linkFailed(link: Link) {
+    private fun linkFailed(link: Link, timerNo: Int? = null) {
         val direct = host.isDirect()
         val tellThem = synchronized(lock) {
-            if (!isCurrentLocked(link) || link.failed) return
+            if (!mayFailLocked(link, timerNo)) return
             // Links that are only prepared have their own time limit.
-            startTimerLocked(link, limits.graceMs) { if (direct) giveUp(link) else linkFailed(link) }
+            startTimerLocked(link, limits.graceMs) { if (direct) giveUp(link, it) else linkFailed(link, it) }
             if (!direct) return
             if (link.answered) link.reported = true
             link.answered
@@ -159,15 +171,15 @@ internal class DirectLinks(
         if (tellThem) host.sendFailedTo(link.peerId)
     }
 
-    private fun giveUp(link: Link) {
+    private fun giveUp(link: Link, timerNo: Int) {
         val wait = host.isMoving() || !host.isDirect()
         val neverWorked = synchronized(lock) {
-            if (!isCurrentLocked(link) || link.failed) return
+            if (!mayFailLocked(link, timerNo)) return
             if (wait) {
-                startTimerLocked(link, limits.graceMs) { giveUp(link) }
+                startTimerLocked(link, limits.graceMs) { giveUp(link, it) }
                 return
             }
-            link.timer = null
+            stopTimerLocked(link)
             link.failed = true
             link.answered && !link.connected
         }

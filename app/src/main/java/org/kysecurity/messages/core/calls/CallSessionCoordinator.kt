@@ -157,6 +157,9 @@ interface CallMediaBackend {
     suspend fun close()
 }
 
+/** `call.migrate` reason: somebody can be signalled now. Its peers name only them. */
+private const val PEER_READY = "peer_signaling_ready"
+
 /**
  * Pure-JVM hybrid call state machine matching `KyMessages-Native/web/src/rtc/hybridCall.ts`
  * (spec §7 + KM-1 + E6 PR 2):
@@ -234,7 +237,10 @@ class CallSessionCoordinator(
                 val (rId, cId) = stateLock.withLock { roomId to callId }
                 signalSocket()?.sendCallLinkFailed(rId, cId, peerId)
             }
-            override fun onLinkChanged() = emit()
+
+            // Off WebRTC's thread: showing it waits for the manager's lock, whose holder may be
+            // closing a link and waiting for that thread.
+            override fun onLinkChanged() { scope.launch { emit() } }
             override fun onLinkGivenUp() {
                 // After whatever the call is doing now: a new person's link may still work.
                 scope.launch { transitionMutex.withLock { endIfNoLinkWorks() } }
@@ -474,6 +480,10 @@ class CallSessionCoordinator(
                     reconcileP2PLinks()
                 }
             } catch (t: Throwable) {
+                if (hasRelayAccess && t !is CancellationException) {
+                    lost(DirectCallTexts.CALL_LOST) // the seat is ours, so they may join again
+                    return@withLock
+                }
                 withContext(NonCancellable) { disposeInternal() }
                 throw t
             }
@@ -899,7 +909,7 @@ class CallSessionCoordinator(
     }
 
     private fun preValidateAndRevokeOnMigrate(mig: CallMigratePayload) {
-        if (mig.peers.isEmpty()) return
+        if (mig.peers.isEmpty() || mig.reason == PEER_READY) return
         var keysToRevoke: CallKeys? = null
         var nextMembers: Map<String, String>? = null
         var departedPeers: Set<String> = emptySet()
@@ -1236,15 +1246,16 @@ class CallSessionCoordinator(
                 val prot = protectIp || protectIpPending
                 Data4(p2p, prot, roomId, callId)
             }
-            if (mig.peers.isNotEmpty()) {
+            // This one names only the person who is ready now; the others are still here.
+            val peerReady = mig.reason == PEER_READY
+            if (mig.peers.isNotEmpty() && !peerReady) {
                 syncPeersMeta(mig.peers)
             }
             if (wasP2P) {
-                if (mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
-                    reconcileP2PLinks()
-                }
-                if (mig.reason == "peer_signaling_ready") {
+                if (peerReady) {
                     resendUnanswered(mig.peers)
+                } else if (mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
+                    reconcileP2PLinks()
                 }
                 if (!stateLock.withLock { disposed }) emit()
                 return null
@@ -1487,6 +1498,7 @@ class CallSessionCoordinator(
             val committed = stateLock.withLock {
                 if (disposed) return@withLock false
                 audioEnabled = next
+                if (next && notice.startsWith(DirectCallTexts.NO_MICROPHONE)) notice = ""
                 true
             }
             if (committed) {
@@ -1535,7 +1547,10 @@ class CallSessionCoordinator(
             return
         }
         val committed = stateLock.withLock {
-            if (!disposed) videoEnabled = on
+            if (!disposed) {
+                videoEnabled = on
+                if (on) notice = ""
+            }
             !disposed
         }
         if (committed) {

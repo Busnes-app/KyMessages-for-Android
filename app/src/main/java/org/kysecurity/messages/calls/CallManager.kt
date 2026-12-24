@@ -41,6 +41,7 @@ import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.storage.StoredAccount
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -314,6 +315,9 @@ class CallManager internal constructor(
 
             var joinAttemptedOnServer = false
             var localCoord: CallSessionCoordinator? = null
+
+            // [handleLost] then gives the seat back, as lost: a second, plain leave could take the new one.
+            val lostHere = AtomicBoolean(false)
             var localMedia: CallMediaBackend? = null
             try {
                 val stateResp = runCatching { withContext(Dispatchers.IO) { callApi.getCallState(roomId) } }.getOrNull()
@@ -434,6 +438,7 @@ class CallManager internal constructor(
                         }
                     },
                     onLost = { hadVideo, why ->
+                        lostHere.set(true)
                         handleLost(expectedEpoch = myEpoch, lost = createdCoord, roomId = roomId, video = hadVideo, why = why)
                     },
                     onKeyFailure = { restart, message ->
@@ -508,7 +513,7 @@ class CallManager internal constructor(
                         runCatching { coord.dispose() }
                         if (callEpoch.get() == myEpoch) {
                             leaveCallLocked(fallbackRoomId = roomId)
-                        } else {
+                        } else if (!lostHere.get()) {
                             runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                         }
                     }
@@ -578,6 +583,7 @@ class CallManager internal constructor(
         expectedEpoch: Long?,
         expectedCoordinator: CallSessionCoordinator?,
         lost: Boolean = false,
+        thenShow: LostCall? = null,
     ): Long? {
         // Atomically bump callEpoch, detach any active or in-flight call, and register the
         // room's pending server-leave job BEFORE waiting on opMutex so:
@@ -621,6 +627,7 @@ class CallManager internal constructor(
             }
             _activeCall.value = null
             _renderState.value = null
+            if (thenShow != null) _lostCall.value = thenShow
             stopForegroundService()
             CallTeardownTarget(epochNow, room, coord, media)
         }
@@ -728,19 +735,20 @@ class CallManager internal constructor(
         coordinator?.toggleProtectIp()
     }
 
-    /** The connection is gone for good and media is already stopped: leave, then say why. */
+    /**
+     * The connection is gone for good and media is already stopped: say why, and leave. Joining
+     * again waits for that leave, because a late one would take the new seat.
+     */
     private fun handleLost(expectedEpoch: Long, lost: CallSessionCoordinator?, roomId: String, video: Boolean, why: String) {
-        teardownScope.launch {
-            if (lost == null) return@launch
-            // The old place is given back first: a late leave would take the new one.
-            val leaveEpoch = leaveCallInternal(
+        if (lost == null) return
+        // Undispatched: the call is claimed before a start() that is still running looks at it.
+        teardownScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            leaveCallInternal(
                 expectedEpoch = expectedEpoch,
                 expectedCoordinator = lost,
                 lost = true,
-            ) ?: return@launch
-            synchronized(callStateLock) {
-                if (!closed && callEpoch.get() == leaveEpoch) _lostCall.value = LostCall(roomId, video, why)
-            }
+                thenShow = LostCall(roomId, video, why),
+            )
         }
     }
 

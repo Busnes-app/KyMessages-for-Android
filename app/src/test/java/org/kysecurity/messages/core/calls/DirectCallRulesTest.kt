@@ -128,6 +128,7 @@ class DirectCallRulesTest {
     private val wire = Wire()
     private val lost = CopyOnWriteArrayList<Pair<Boolean, String>>()
     @Volatile private var shown: CallSnapshot? = null
+    @Volatile private var onShown: () -> Unit = {}
     private var coord: CallSessionCoordinator? = null
     private var server: HttpServer? = null
 
@@ -162,7 +163,7 @@ class DirectCallRulesTest {
         val c = CallSessionCoordinator(
             localUserId = "alice", localDisplayName = "Alice", isGuest = false, sfuAvailableInitial = false,
             crypto = Crypto, media = media, sharedSocket = { wire }, rejoin = rejoin,
-            onChange = { shown = it }, onLost = { hadVideo, why -> lost += hadVideo to why }, directLimits = limits,
+            onChange = { onShown(); shown = it }, onLost = { hadVideo, why -> lost += hadVideo to why }, directLimits = limits,
         )
         coord = c
         c.start(join, InitialCallMedia(video = video))
@@ -188,6 +189,14 @@ class DirectCallRulesTest {
                 peers = if (others.isEmpty()) emptyList() else listOf(person("alice")) + others,
             ),
         )
+
+    /** As the server sends it: it names only the person who is ready now. */
+    private suspend fun CallSessionCoordinator.ready(newcomer: CallPeer) = handleMigrateSync(
+        CallMigratePayload(
+            callId = "c1", roomId = "r1", epoch = 1, targetMode = CallMode.P2P_MESH, reason = "peer_signaling_ready",
+            livekitUrl = null, livekitToken = null, livekitRoom = null, iceServers = emptyList(), peers = listOf(newcomer),
+        ),
+    )
 
     private suspend fun until(what: String, check: () -> Boolean) = try {
         withTimeout(10_000) { while (!check()) delay(5) }
@@ -282,7 +291,7 @@ class DirectCallRulesTest {
         assertEquals(2, wire.asking())
         c.hear(CallSignalKind.ICE, "gast")
         assertEquals(2, wire.asking())
-        c.migrate("peer_signaling_ready", CallMode.P2P_MESH, 1, person("gast", guest = true))
+        c.ready(person("gast", guest = true))
         assertEquals(3, wire.asking())
     }
 
@@ -293,6 +302,39 @@ class DirectCallRulesTest {
         until("bob is named") { shown!!.unlinkedNames == listOf("bob") }
         c.roster(person("bob"), person("gast", guest = true))
         assertTrue(lost.isEmpty())
+    }
+
+    @Test
+    fun aThirdPersonWhoIsReadyLeavesTheOtherLinksAlone() = runBlocking {
+        val c = start(seat(person("bob")))
+        media.tell("bob", DirectLinkEvent.CONNECTED)
+        c.roster(person("bob"), person("carol"))
+        val links = media.open.toMap()
+        c.ready(person("carol"))
+        assertEquals(links, media.open.toMap())
+        assertEquals(listOf("alice", "bob", "carol"), shown!!.tiles.map { it.id })
+        assertEquals(1, media.resends)
+    }
+
+    /** The manager's lock can be held by somebody who closes a link and waits for WebRTC's thread. */
+    @Test
+    fun aLinksThreadNeverWaitsForTheScreen() = runBlocking {
+        start(seat(person("bob")))
+        val busy = java.util.concurrent.CountDownLatch(1)
+        onShown = { busy.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        val webRtc = kotlin.concurrent.thread { media.tell("bob", DirectLinkEvent.CONNECTED) }
+        webRtc.join(2_000)
+        val waited = webRtc.isAlive
+        busy.countDown()
+        assertFalse("WebRTC's thread waits for the screen", waited)
+        until("the link shows as working") { shown!!.tiles.last().link == null }
+    }
+
+    @Test
+    fun aCallServerThatCannotBeReachedAtTheStartLosesTheCall() = runBlocking {
+        media.sfuError = IllegalStateException("no route")
+        start(seat(person("bob"), mode = CallMode.SFU_LIVEKIT), video = true)
+        assertEquals(listOf(true to DirectCallTexts.CALL_LOST), lost)
     }
 
     // ---- room for video
@@ -307,6 +349,7 @@ class DirectCallRulesTest {
         c.roster(person("bob"))
         c.toggleVideo()
         assertTrue(shown!!.video)
+        assertEquals("the refusal is over", "", shown!!.notice)
     }
 
     @Test

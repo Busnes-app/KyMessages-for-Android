@@ -1298,6 +1298,7 @@ class CallManagerTest {
     @Test
     fun aCallThatWasLostGivesItsSeatBackAsLostAndSaysWhy() = runBlocking {
         val left = CopyOnWriteArrayList<String>()
+        val leaving = java.util.concurrent.CountDownLatch(1)
         lateinit var links: (String, Long, DirectLinkEvent) -> Unit
         val fake = FakeBackend()
         val backend = object : CallMediaBackend by fake {
@@ -1314,7 +1315,10 @@ class CallManagerTest {
                     peers = listOf(alicePeer(), alicePeer().copy(peerId = "bob", userId = "bob", displayName = "Bob")),
                 )
             override fun leaveCall(roomId: String) { left += "left $roomId" }
-            override fun leaveLostCall(roomId: String) { left += "lost $roomId" }
+            override fun leaveLostCall(roomId: String) {
+                leaving.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                left += "lost $roomId"
+            }
             override fun escalateCall(roomId: String, reason: String) = null
         }
         val manager = CallManager(
@@ -1328,10 +1332,55 @@ class CallManagerTest {
             links("bob", 1, DirectLinkEvent.FAILED)
             val lost = withTimeout(15_000) { manager.lostCall.first { it != null } }!! // after the 5 s for a move
             assertEquals(CallManager.LostCall("room_1", false, DirectCallTexts.CALL_LOST), lost)
-            assertEquals(listOf("lost room_1"), left.toList())
+            assertEquals("the reason is there before the server heard of it", emptyList<String>(), left.toList())
             assertNull(manager.activeCall.value)
-            manager.startOrJoinCall(roomId = "room_1", video = false)
+            val again = launch(Dispatchers.Default) { manager.startOrJoinCall(roomId = "room_1", video = false) }
+            delay(300)
+            assertNull("joining again waits for the old seat", manager.activeCall.value)
+            leaving.countDown()
+            again.join()
+            assertEquals(listOf("lost room_1"), left.toList())
+            assertEquals("room_1", manager.activeCall.value?.roomId)
             assertNull("a new call takes the old notice away", manager.lostCall.value)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun aCallServerThatCannotBeReachedAtTheStartIsALostCallAndLeavesOnce() = runBlocking {
+        val left = CopyOnWriteArrayList<String>()
+        val fake = FakeBackend()
+        val backend = object : CallMediaBackend by fake {
+            override suspend fun connectSfu(
+                url: String, token: String, myPeerId: String, iceServers: List<CallIceServer>, e2ee: Boolean,
+                keyFanout: KeyFanout?, audioEnabled: Boolean, videoEnabled: Boolean, mediaVersion: Long,
+                onDisconnected: (reason: String) -> Unit,
+            ): Unit = throw IllegalStateException("no route")
+        }
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String) = CallStateResponse(call = null, sfuAvailable = false, iceServers = emptyList())
+            override fun joinCall(roomId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) =
+                CallJoinResponse(
+                    callWsPath = null, callId = "c1", roomId = roomId, peerId = "alice", mode = CallMode.SFU_LIVEKIT, epoch = 1,
+                    sfuSticky = false, iceServers = emptyList(), livekitUrl = "wss://rtc.example.com", livekitToken = "t",
+                    livekitRoom = null, peers = listOf(alicePeer()),
+                )
+            override fun leaveCall(roomId: String) { left += "left $roomId" }
+            override fun leaveLostCall(roomId: String) { left += "lost $roomId" }
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+        val manager = CallManager(
+            appContext = null, account = testAccount(), callApi = fakeApi, callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { backend }, onForegroundService = { _, _ -> }, sharedSocketOverride = NoopTransport(),
+        )
+        try {
+            manager.startOrJoinCall(roomId = "room_1", video = false)
+            assertEquals(CallManager.LostCall("room_1", false, DirectCallTexts.CALL_LOST), manager.lostCall.value)
+            withTimeout(5_000) { while (left.isEmpty()) delay(10) }
+            delay(200)
+            assertEquals(listOf("lost room_1"), left.toList())
+            assertNull(manager.callError.value)
         } finally {
             manager.close()
         }

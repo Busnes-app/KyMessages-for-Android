@@ -94,6 +94,19 @@ class SourceRulesTest {
         assertEquals(listOf("KyMessagesApp.kt"), wipers)
     }
 
+    /** Others may have joined since the camera was asked for. WebRTC does not run in these tests. */
+    @Test
+    fun theRoomForVideoIsAskedRightBeforeACameraGoesOnALink() {
+        val source = sources.single { it.name == "AndroidCallMediaBackend.kt" }.readLines()
+        val adds = source.indices.filter { ".addTrack(" in source[it] && "p2pAudioTrack" !in source[it] && "remote" !in source[it] }
+        assertEquals("a new way onto a link needs the question too", 2, adds.size)
+        for (line in adds) {
+            assertTrue("line ${line + 1}", source.subList(maxOf(0, line - 3), line + 1).any { "mayAddVideo()" in it })
+        }
+        val publish = source.indexOfFirst { "p2pVideoEnabled = true" in it }
+        assertTrue("camera switched on", source.subList(maxOf(0, publish - 12), publish).any { "!mayAddVideo()" in it })
+    }
+
     @Test
     fun coreHasNoAndroidImports() {
         val core = sources.filter { it.path.contains("/core/") }
