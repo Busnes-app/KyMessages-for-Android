@@ -1285,29 +1285,22 @@ class KeyringLifecycle(
             session = updated
         }
         lastSession = updated
+        // The same refusal again, while the pause could not be saved: only the saving is still to be done.
+        val repeated = wasPaused && updated == base
         // Seal durably BEFORE publishing Locked state: SessionStore -> fallback marker -> Keystore key deletion.
-        val sealOutcome = if (updated != base) {
-            SessionSeal.sealBeforeChange(
-                intent = SealIntent.PAUSE,
-                persistPrimary = { app.persistSessionChecked(updated) },
-                clearFallbackMarker = {
-                    updated.sessionId.isBlank() || app.clearPausePersistPending(updated.sessionId)
-                },
-                persistFallbackMarker = {
-                    updated.sessionId.isNotBlank() && app.markPausePersistPending(updated.sessionId)
-                },
-                destroySessionKey = { app.destroySessionKey() },
-            )
-        } else {
+        val sealOutcome = if (repeated && !app.isPauseUnsaved(updated.sessionId)) {
             SealOutcome.SealedPrimary(fallbackMarkerLeft = false)
+        } else {
+            sealPause(updated)
         }
-        val lockedState = if (sealOutcome is SealOutcome.Failed) {
+        val unsaved = sealOutcome is SealOutcome.Failed && !repeated
+        val lockedState = if (unsaved) {
             app.publishStorageError(updated, STORAGE_ERROR_REASON)
             storageErrorLocked(updated.origin)
         } else {
             pausedLocked(updated.origin)
         }
-        if (!wasPaused || newlyRecordedPending || sealOutcome is SealOutcome.Failed) {
+        if (!wasPaused || newlyRecordedPending || unsaved) {
             bump(settle = null, clearSessionSnapshot = false)
             // The server has just answered, and a check of a new marker is the caller's.
             interrupted = false
@@ -1319,6 +1312,27 @@ class KeyringLifecycle(
             }
         }
         return updated
+    }
+
+    /** The marker names no revocation still to be confirmed, so the app keeps the pause until the file has it. */
+    private fun sealPause(paused: HostedSession): SealOutcome = app.withPersistenceLock {
+        val outcome = SessionSeal.sealBeforeChange(
+            intent = SealIntent.PAUSE,
+            persistPrimary = { app.persistSessionChecked(paused) },
+            clearFallbackMarker = {
+                paused.sessionId.isBlank() || app.clearPausePersistPending(paused.sessionId)
+            },
+            persistFallbackMarker = {
+                paused.sessionId.isNotBlank() && app.markPausePersistPending(paused.sessionId)
+            },
+            destroySessionKey = { app.destroySessionKey() },
+        )
+        if (outcome is SealOutcome.Failed || outcome is SealOutcome.SealedFallback) {
+            app.keepUnsavedPause(paused)
+        } else {
+            app.forgetUnsavedPause(paused.sessionId)
+        }
+        outcome
     }
 
     /** Confirmed two-endpoint revocation (Tier 1): seals durably and verifies session + store wipe BEFORE publishing Idle. */
@@ -1693,7 +1707,8 @@ class KeyringLifecycle(
     }
 
     /** The end of a pause. Its marker goes only once the open session is saved, or the next start would pause again. */
-    private fun persistResumed(resumed: HostedSession) {
+    private fun persistResumed(resumed: HostedSession) = app.withPersistenceLock {
+        app.forgetUnsavedPause(resumed.sessionId)
         if (app.persistSessionChecked(resumed) && resumed.sessionId.isNotBlank()) {
             app.clearPausePersistPending(resumed.sessionId) // one that stays only asks the server first
         }
@@ -1871,6 +1886,7 @@ class KeyringLifecycle(
             if (!canCommit()) return@withPersistenceLock Commit.REFUSED
             try {
                 app.persistSession(kept)
+                app.forgetUnsavedPause(kept.sessionId) // the file has it now, if it goes on
                 Commit.SAVED
             } catch (_: Exception) {
                 Commit.NOT_SAVED

@@ -148,6 +148,14 @@ interface HostedAppPort {
 
     /** That sign-out is on disk now, or done. */
     fun clearPendingSignOut(sessionId: String) = Unit
+
+    /** Remembers for the life of the process a pause that is not in the session file yet, and keeps trying to save it. */
+    fun keepUnsavedPause(session: HostedSession) = Unit
+
+    /** That pause is saved, or the server ended it. */
+    fun forgetUnsavedPause(sessionId: String) = Unit
+
+    fun isPauseUnsaved(sessionId: String): Boolean = false
     fun clearSession()
     fun clearSessionChecked(): Boolean = runCatching {
         clearSession()
