@@ -597,10 +597,14 @@ class SignInController(
                 val existingPending = current.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
                 if (existingPending != null && normalizePath(existingPending) != triggerPath) {
                     // Two distinct HTTP endpoints returned explicit revocation codes.
-                    scope.launch(ioDispatcher) {
-                        wipeRevokedOrdinaryAccount(sessionId, snap.accessEpoch, current)
+                    val closedEpoch = closeForRemoval(sessionId, snap.accessEpoch)
+                    if (closedEpoch != null) {
+                        scope.launch(ioDispatcher) {
+                            wipeRevokedOrdinaryAccount(sessionId, closedEpoch, current)
+                        }
+                        return
                     }
-                    return
+                    // The session changed just now, so the first answer no longer counts: this one is the first.
                 }
                 val pausedSnap = pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = triggerPath) ?: return
                 val pausedAcct = pausedSnap.account ?: return
@@ -1103,12 +1107,24 @@ class SignInController(
         return (baseDelayMs * factor).toLong().coerceAtLeast(1L)
     }
 
+    /**
+     * Raises the access epoch of a session whose removal is confirmed, so an answer still under way can't
+     * open it again. Returns the new epoch, or null if [startAccessEpoch] is no longer current.
+     */
+    private fun closeForRemoval(sessionId: String, startAccessEpoch: Long): Long? = persistUnlessRetired(null) {
+        val snap = sessionOwner.snapshot.value
+        val live = snap.account
+        if (live == null || !sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return@persistUnlessRetired null
+        // Refused only in a state no answer opens again (signing out, wiping, a storage error).
+        sessionOwner.publishPaused(sessionId, live, snap.pausePersistPending)?.accessEpoch ?: startAccessEpoch
+    }
+
     private suspend fun wipeRevokedOrdinaryAccount(
         sessionId: String,
-        startAccessEpoch: Long,
+        requestEpoch: Long,
         account: StoredAccount,
     ) {
-        if (retired || !sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
+        val startAccessEpoch = closeForRemoval(sessionId, requestEpoch) ?: return
         val journal = wipeJournal
         val teardown = {
             synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }

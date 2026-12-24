@@ -365,6 +365,55 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun signOutQueuesTheSessionStillBeingVerifiedToo() = runTest {
+        for (signedInBefore in listOf(true, false)) for (full in listOf(false, true)) {
+            val app = FakeApp().apply { verifyGate = CompletableDeferred() }
+            val queued = mutableListOf<String>()
+            var queuedAtWipe: List<String>? = null
+            val port = object : HostedAppPort by app {
+                override fun enqueueServerLogoutResult(origin: String, pin: String?, token: String): HostedAppPort.LogoutEnqueueResult {
+                    if (full && token != "tok-0") return HostedAppPort.LogoutEnqueueResult.QUEUE_FULL
+                    if (token !in queued) queued += token
+                    return HostedAppPort.LogoutEnqueueResult.QUEUED
+                }
+                override fun recordWipeCommitted(session: HostedSession): Boolean {
+                    if (queuedAtWipe == null) queuedAtWipe = queued.toList()
+                    return app.recordWipeCommitted(session)
+                }
+            }
+            val server = FakeServer()
+            val d = StandardTestDispatcher(testScheduler)
+            val lc = KeyringLifecycle(
+                server = server, vault = FakeVault(), app = port, restored = if (signedInBefore) Fx.session("tok-0") else null,
+                scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
+                actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+                sessionPaths = setOf("/api/auth/me"), clockMs = { nowMs }, jitterFactor = { 1.0 },
+            )
+            assertTrue(lc.beginSignIn(request()))
+            advanceUntilIdle()
+            lc.deliverCallback(server.callback())
+            advanceUntilIdle()
+            assertEquals(KeyringUiState.Unlocking, lc.state.value)
+
+            lc.signOut()
+            advanceUntilIdle()
+            val case = "signed in before: $signedInBefore, queue full: $full"
+            val old = if (signedInBefore) listOf("tok-0") else emptyList()
+            // The check is still held, so nothing else has ended the new session yet.
+            assertEquals(case, if (full) old else old + "tok-new-1", queuedAtWipe)
+            assertEquals(case, KeyringUiState.Idle, lc.state.value)
+            if (full) assertEquals(case, listOf("tok-new-1"), server.logouts)
+
+            // Ending it a second time changes nothing.
+            app.verifyGate!!.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(case, KeyringUiState.Idle, lc.state.value)
+            assertNull(case, app.persisted)
+            assertEquals(case, if (full) old else old + "tok-new-1", queued)
+        }
+    }
+
+    @Test
     fun signOutCancelsAReplacementSignInEvenAfterARevocation() = runTest {
         // Revoked, then a new sign-in starts, then sign-out, then the old sign-in completes.
         vault.seed()

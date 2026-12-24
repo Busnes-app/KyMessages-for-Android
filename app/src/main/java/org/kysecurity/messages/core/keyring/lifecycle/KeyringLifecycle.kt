@@ -1349,7 +1349,10 @@ class KeyringLifecycle(
      */
     private fun signOutNow() {
         val live = session
+        // A sign-in still being verified has a server session too. Queued here, it also ends if the app is closed now.
+        val unfinished = verifying?.takeIf { it.token != live?.token }
         if (live == null) {
+            unfinished?.let(::logout)
             completeLocalSignOutWipe(alreadyHandledServerLogout = true)
             return
         }
@@ -1384,6 +1387,7 @@ class KeyringLifecycle(
         } else {
             app.enqueueServerLogoutResult(live.origin, live.pin, live.token)
         }
+        unfinished?.let(::logout)
         when (enqueueResult) {
             HostedAppPort.LogoutEnqueueResult.QUEUED -> {
                 if (live.sessionId.isNotBlank()) signOutServerSettledForId = live.sessionId

@@ -1,6 +1,7 @@
 package org.kysecurity.messages
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -56,6 +57,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SessionLifecycleEndToEndTest {
@@ -1058,6 +1061,76 @@ class SessionLifecycleEndToEndTest {
             assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
         } finally {
             releaseHeldThread.countDown()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun anAnswerStillUnderWayDoesNotOpenASessionWhoseRemovalIsConfirmed() {
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // Runs everything at once until told to hold: the removal then starts after the late answer is done.
+        val running = AtomicInteger(0)
+        val held = CopyOnWriteArrayList<Runnable>()
+        val holding = AtomicBoolean(false)
+        val io = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (holding.get()) {
+                    held += block
+                    return
+                }
+                running.incrementAndGet()
+                Dispatchers.IO.dispatch(context) { try { block.run() } finally { running.decrementAndGet() } }
+            }
+        }
+        fun waitUntil(what: String, done: () -> Boolean) {
+            repeat(500) { if (done()) return else Thread.sleep(10) }
+            error("$what: never happened")
+        }
+        val beforeSave = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val owner = AccountSessionOwner()
+            val cleared = AtomicInteger(0)
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { ordinaryAccount(userId = "u-1", token = "tok-race", sessionId = "sid-race-2") },
+                saveSession = { },
+                clearSession = { cleared.incrementAndGet() },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = io,
+                scope = ioScope,
+                sessionOwner = owner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            waitUntil("the session is open") { owner.snapshot.value.access == AccessState.ACTIVE && running.get() == 0 }
+            controller.beforeOrdinarySessionSaveLockForTest = {
+                beforeSave.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+            }
+
+            // One endpoint refuses, the confirmation at the other says the session is fine and is about to be saved.
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-race").first)
+            assertTrue(beforeSave.await(5, TimeUnit.SECONDS))
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+
+            // Now that one refuses as well.
+            suiteAppsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+            holding.set(true)
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/suite/apps", "GET", "tok-race").first)
+            release.countDown()
+            waitUntil("the late answer is done") { running.get() == 0 }
+            assertEquals("it stays closed", AccessState.PAUSED, owner.snapshot.value.access)
+
+            holding.set(false)
+            held.forEach { io.dispatch(EmptyCoroutineContext, it) }
+            waitUntil("the account is removed") { owner.snapshot.value.access == AccessState.NONE }
+            assertTrue(cleared.get() > 0)
+            assertNull(controller.account.value)
+        } finally {
+            release.countDown()
             ioScope.cancel()
         }
     }
