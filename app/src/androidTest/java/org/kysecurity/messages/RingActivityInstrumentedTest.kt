@@ -84,7 +84,7 @@ class RingActivityInstrumentedTest {
             override fun schedulePendingDeclineJob() = Unit
             override fun cancelPendingDeclineJob() = Unit
         },
-        resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, false, port) { _, _ -> } },
+        resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, false, port) },
         currentSessionAndEpoch = { identity to 1L },
         scope = scope,
         workDispatcher = Dispatchers.Default,
