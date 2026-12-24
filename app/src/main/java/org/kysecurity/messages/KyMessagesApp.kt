@@ -823,13 +823,15 @@ class KyMessagesApp : Application() {
     ): Boolean {
         var allOk = true
         for (ns in WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring, keepOrdinaryStores)) {
-            val locks = storeLocksFor(origin, userId, ns)
-            val nsOk = locks.withCryptoThenCache {
-                val cryptoOk = AndroidCryptoStorage.wipeVerified(this, origin, userId, ns)
-                val chatOk = AndroidChatStorage.wipeVerified(this, origin, userId, ns)
-                cryptoOk && chatOk
+            for (named in WipeJournalExecutor.originsToWipeFor(origin)) {
+                val locks = storeLocksFor(named, userId, ns)
+                val nsOk = locks.withCryptoThenCache {
+                    val cryptoOk = AndroidCryptoStorage.wipeVerified(this, named, userId, ns)
+                    val chatOk = AndroidChatStorage.wipeVerified(this, named, userId, ns)
+                    cryptoOk && chatOk
+                }
+                if (!nsOk) allOk = false
             }
-            if (!nsOk) allOk = false
         }
         return allOk
     }
@@ -1436,6 +1438,11 @@ class KyMessagesApp : Application() {
                 keyringOrgId = session.account?.orgId?.ifBlank { null },
             )
             return wipeJournal.recordIntended(entry) && wipeJournal.promoteToCommitted(session.sessionId)
+        }
+
+        override fun isWipeRecorded(session: HostedSession): Boolean {
+            if (!::wipeJournal.isInitialized || session.sessionId.isBlank()) return false
+            return (wipeJournal.committedEntries() + preferencesStore.loadPendingWipes()).any { it.sessionId == session.sessionId }
         }
 
         override suspend fun verify(

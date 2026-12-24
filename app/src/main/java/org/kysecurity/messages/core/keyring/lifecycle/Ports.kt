@@ -219,6 +219,9 @@ interface HostedAppPort {
     /** Records a durable `COMMITTED` wipe journal entry BEFORE clearing the session file. */
     fun recordWipeCommitted(session: HostedSession): Boolean = true
 
+    /** True if the next start would delete [session]'s data, also when recording that reported a failure. */
+    fun isWipeRecorded(session: HostedSession): Boolean = false
+
     /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
     fun wipeLocalStores(session: HostedSession)
 

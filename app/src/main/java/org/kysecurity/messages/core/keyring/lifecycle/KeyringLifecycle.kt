@@ -1766,6 +1766,8 @@ class KeyringLifecycle(
     /**
      * Deletes [previous]'s session and stores. The cached key and the journal entry stay: the caller
      * deletes the key, then the entry ([removeReplacementRecord]). Null if something could not be deleted.
+     * Once the removal is recorded it is final, also then: no answer from the server opens [previous] again,
+     * and the next sign-in or start finishes the removal.
      */
     private fun removeReplacedAccount(previous: HostedSession): ReplacedAccount? {
         if (!endEngine(locked("Signing in to another account.", previous.origin))) return null
@@ -1775,7 +1777,10 @@ class KeyringLifecycle(
         } else {
             false
         }
-        if (!journaled && !fallbackMarked) return null
+        val recorded = journaled || fallbackMarked
+        // A write that failed may still have left a record, and the next start works that off too.
+        if (recorded || runCatching { app.isWipeRecorded(previous) }.getOrDefault(true)) closeForGood(previous)
+        if (!recorded) return null
         val sessionCleared = if (previous.sessionId.isNotBlank()) {
             runCatching { app.clearSessionIfMatches(previous.sessionId) }.getOrDefault(false)
         } else {
@@ -1784,6 +1789,14 @@ class KeyringLifecycle(
         if (!sessionCleared) return null
         val wiped = runCatching { app.wipeLocalStoresVerified(previous) }.getOrDefault(false)
         return if (wiped) ReplacedAccount(previous, journaled, fallbackMarked) else null
+    }
+
+    /** [lastSession] stays, so the next sign-in tries the removal again. A sign-out under way already is final. */
+    private fun closeForGood(removed: HostedSession) {
+        if (lastSession?.identity != removed.identity || applied >= Severity.SIGNING_OUT) return
+        applied = Severity.REVOKED
+        cancelBackgroundChecks()
+        pendingRevocationEndpoint = null
     }
 
     private fun removeReplacementRecord(replaced: ReplacedAccount): Boolean {

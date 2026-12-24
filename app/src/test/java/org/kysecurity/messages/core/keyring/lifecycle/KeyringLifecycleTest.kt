@@ -1776,10 +1776,10 @@ class KeyringLifecycleTest {
         assertEquals(1, app.enqueuedLogouts.size)
     }
 
-    private fun TestScope.lifecycleWith(port: HostedAppPort): KeyringLifecycle {
+    private fun TestScope.lifecycleWith(port: HostedAppPort, restored: HostedSession? = null): KeyringLifecycle {
         val d = StandardTestDispatcher(testScheduler)
         return KeyringLifecycle(
-            server = server, vault = vault, app = port, restored = null,
+            server = server, vault = vault, app = port, restored = restored,
             scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
             actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
         )
@@ -1885,15 +1885,26 @@ class KeyringLifecycleTest {
         var cleanUntil = Int.MAX_VALUE
         val keyAtRemoval = mutableListOf<Boolean>()
         var hasKey: () -> Boolean = { false }
-        override fun recordWipeCommitted(session: HostedSession): Boolean = journal.add(session.sessionId).let { true }
+        var sessionStays = false
+        var storesStay = false
+        /** The record is written, but its writer reports a failure. */
+        var recordingFails = false
+        override fun recordWipeCommitted(session: HostedSession): Boolean = journal.add(session.sessionId).let { !recordingFails }
+        override fun isWipeRecorded(session: HostedSession): Boolean = session.sessionId in journal
         override fun removeWipeJournalEntry(sessionId: String): Boolean {
             if (journal.remove(sessionId)) keyAtRemoval += hasKey()
             return true
         }
         override fun markVaultWipePending(): Boolean = true.also { isVaultWipePending = true }
         override fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean = cleanChecks++ < cleanUntil
-        override fun clearSessionIfMatches(sessionId: String): Boolean = true.also { base.clearSession() }
-        override fun wipeLocalStoresVerified(session: HostedSession): Boolean = true.also { base.wipeLocalStores(session) }
+        override fun clearSessionIfMatches(sessionId: String): Boolean {
+            if (!sessionStays) base.clearSession()
+            return !sessionStays
+        }
+        override fun wipeLocalStoresVerified(session: HostedSession): Boolean {
+            if (!storesStay) base.wipeLocalStores(session)
+            return !storesStay
+        }
     }
 
     /** The same user ID and stores as the next sign-in, but of another organisation. */
@@ -2025,6 +2036,96 @@ class KeyringLifecycleTest {
             val locked = lc.state.value as KeyringUiState.Locked
             if (fails) assertEquals(name, KeyringLifecycle.STORAGE_ERROR_CODE, locked.errorCode)
         }
+    }
+
+    @Test
+    fun anAccountWhoseRemovalIsRecordedNeverOpensAgain() = runAndStop {
+        val stops = linkedMapOf<String, (Records) -> Unit>(
+            "session stays" to { it.sessionStays = true },
+            "stores stay" to { it.storesStay = true },
+            "recording reported a failure" to { it.recordingFails = true },
+            "key stays" to { vault.wipeFails = true },
+        )
+        val ways = listOf("sign-in with other stores", "sign-in with the same stores", "adoption")
+        for ((stop, set) in stops) for (way in ways) for (withMarker in listOf(true, false)) {
+            // With other stores the old key goes only once the new session is saved.
+            if (stop == "key stays" && way == "sign-in with other stores") continue
+            val name = "$stop, $way, marker: $withMarker"
+            server.check = SessionCheck.TRANSIENT_ERROR
+            server.profileError = java.io.IOException("offline")
+            val previous = if (way == "sign-in with the same stores") sameStores else otherUser
+            val (lc, held, port) = replacing(previous)
+            lc.reject("tok-0", 401, if (withMarker) "session_revoked" else "session_expired")
+            runCurrent()
+            assertEquals(name, SavedSessionState.PAUSED, held.persisted?.sessionState)
+
+            set(port)
+            server.profileError = null
+            server.profileResult = Fx.profile
+            if (way == "adoption") {
+                lc.adoptSession(Fx.session("tok-2").copy(sessionId = "sid-2")) { true }
+            } else {
+                openBrowser(lc)
+                lc.deliverCallback(server.callback())
+            }
+            runCurrent()
+            assertEquals(name, KeyringLifecycle.STORAGE_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+            assertEquals(name, setOf("sid-0"), port.journal)
+            val saves = held.persistCount
+
+            // Now the server finds the old session good, on both endpoints.
+            server.check = SessionCheck.VALID
+            server.profileResult = Fx.profile.copy(id = previous.profile.id)
+            advanceTimeBy(120_000L)
+            lc.onHostActivityResumed()
+            runCurrent()
+            lc.triggerSessionCheck()
+            runCurrent()
+            lc.unlock()
+            runCurrent()
+            assertEquals(name, KeyringLifecycle.STORAGE_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+            assertEquals("$name: saved again", saves, held.persistCount)
+            assertEquals(name, 0, held.publishCount)
+            assertEquals(name, setOf("sid-0"), port.journal)
+
+            // The next sign-in finishes the removal.
+            port.sessionStays = false
+            port.storesStay = false
+            port.recordingFails = false
+            vault.wipeFails = false
+            server.profileResult = Fx.profile
+            openBrowser(lc)
+            lc.deliverCallback(server.callback())
+            runCurrent()
+            assertTrue(name, lc.state.value is KeyringUiState.Ready)
+            assertTrue(name, port.journal.isEmpty())
+            lc.retire()
+        }
+    }
+
+    @Test
+    fun anAccountWhoseRemovalCouldNotBeRecordedStaysPaused() = runAndStop {
+        server.check = SessionCheck.TRANSIENT_ERROR
+        val held = FakeApp()
+        val port = object : HostedAppPort by Records(held) {
+            override fun recordWipeCommitted(session: HostedSession) = false
+        }
+        vault.seed()
+        server.profileError = java.io.IOException("offline")
+        val lc = lifecycleWith(port, restored = otherUser)
+        lc.reject("tok-0", 401, "session_expired")
+        runCurrent()
+        server.profileError = null
+        openBrowser(lc)
+        lc.deliverCallback(server.callback())
+        runCurrent()
+        assertEquals(KeyringLifecycle.STORAGE_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+        assertTrue(held.wipedStores.isEmpty())
+
+        server.profileResult = Fx.profile.copy(id = otherUser.profile.id)
+        lc.onHostActivityResumed()
+        runCurrent()
+        assertEquals("nothing is recorded, so a good answer ends the pause", SavedSessionState.ACTIVE, held.persisted?.sessionState)
     }
 
     // ---- A pause goes on being asked about, whatever else is started ----
