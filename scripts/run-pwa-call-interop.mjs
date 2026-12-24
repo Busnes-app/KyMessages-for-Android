@@ -172,6 +172,9 @@ async function main() {
     // Start the encrypted call in the PWA!
     await page.getByRole('button', { name: 'Video call', exact: true }).click();
     const encBadge = page.locator('.ky-call-encryption');
+    const addressNotice = page.getByRole('dialog', { name: 'Before your first call' });
+    await addressNotice.or(encBadge).first().waitFor({ state: 'visible', timeout: 20_000 });
+    if (await addressNotice.isVisible()) await addressNotice.getByRole('button', { name: 'Join call' }).click();
     await encBadge.waitFor({ state: 'visible', timeout: 20_000 });
     const initialEnc = (await encBadge.textContent() || '').trim();
     if (initialEnc !== 'End-to-end encrypted') {
