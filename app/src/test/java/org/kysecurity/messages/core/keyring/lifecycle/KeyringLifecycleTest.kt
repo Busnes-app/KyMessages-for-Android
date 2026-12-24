@@ -947,6 +947,26 @@ class KeyringLifecycleTest {
         assertEquals(listOf("tok-signout"), app.enqueuedLogouts)
     }
 
+    /** Android stopped the app while the browser was open; the old session then pauses at the next start. */
+    @Test
+    fun aPauseKeepsTheSignInThatWaitsInTheBrowser() = runTest {
+        val old = lifecycle(restored = Fx.session("tok-old"))
+        assertTrue(old.beginSignIn(request()))
+        advanceUntilIdle()
+        assertTrue(old.state.value is KeyringUiState.AwaitingBrowser)
+
+        val lc = lifecycle(restored = Fx.session("tok-old"))
+        lc.reject("tok-old", 401, "session_expired")
+        advanceUntilIdle()
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+
+        val verdict = lc.deliverCallback(server.callback())
+        advanceUntilIdle()
+        assertTrue("the browser's answer was refused", verdict.await())
+        assertTrue("${lc.state.value}", lc.state.value is KeyringUiState.Ready)
+        assertNull("used once", vault.pending)
+    }
+
     @Test
     fun processDeathWhilePausedStaysLockedUntilHealthySameUserAnswer() = runTest {
         vault.seed()

@@ -244,6 +244,23 @@ class SourceRulesTest {
     }
 
     /** §5.7: a remote track that stops or goes, or whose transport closes, stops counting towards a stall. */
+    /** `RingScreen` and `RingProtocol` hold the behaviour (`RingScreenTest`); this pins what feeds them. */
+    @Test
+    fun ringActivityAndPushServiceFeedTheRingGuards() {
+        val activity = File("src/main/java/org/kysecurity/messages/ring/RingActivity.kt").readText()
+        fun body(name: String) = activity.substringAfter("fun $name(").substringBefore("\n    }\n")
+        assertTrue(body("onCreate").contains("screen.awaitRingEnd(app.ringController.endedRingEvents)"))
+        assertTrue(body("onNewIntent").contains("showRing(intent)"))
+        for (callback in listOf("onReceive", "onStart", "onResume", "onWindowFocusChanged")) {
+            assertTrue(callback, body(callback).contains("screen.refreshKeyguard()"))
+        }
+        assertTrue(body("onStop").contains("screen.hideCaller()"))
+
+        val push = File("src/main/java/org/kysecurity/messages/ring/KyMessagesUnifiedPushService.kt").readText()
+        assertTrue(push.contains("RingProtocol.parseWakePayload(message.content)"))
+        assertFalse("content must not be decoded outside the size check", push.contains("String(message.content"))
+    }
+
     @Test
     fun everyRemoteTrackEndReachesTheStallWatch() {
         val backend = File("src/main/java/org/kysecurity/messages/calls/AndroidCallMediaBackend.kt").readText()

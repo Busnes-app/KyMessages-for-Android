@@ -1000,6 +1000,7 @@ class SessionOwnerAndJournalTest {
             activeTaskGens: Set<Long>,
             nowMs: Long,
         ): TakeWakeResult = TakeWakeResult.AlreadyHandledOrBusy
+        override fun countWakesWithWindowEnd(afterMs: Long, untilMs: Long): Int = 0
         override fun renewWakeLease(wakeHash: String, owner: String, taskGen: Long, newLeaseUntilMs: Long): Boolean = false
         override fun markWakeRetry(wakeHash: String, owner: String, taskGen: Long, retryAfterMs: Long, attempts: Int): Boolean = false
         override fun markWakeTerminal(wakeHash: String, owner: String, taskGen: Long, state: WakeState, nowMs: Long): Boolean = true

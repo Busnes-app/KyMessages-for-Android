@@ -126,6 +126,11 @@ class SqliteRingStore(context: Context) : RingStore {
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+        /** Not a new version: an earlier build must still be able to open the database. */
+        override fun onOpen(db: SQLiteDatabase) {
+            if (!db.isReadOnly) db.execSQL(WAKE_WINDOW_INDEX)
+        }
     }
 
     private fun nextCounter(db: SQLiteDatabase, name: String, step: Int): Int {
@@ -219,6 +224,13 @@ class SqliteRingStore(context: Context) : RingStore {
         } finally {
             db.endTransaction()
         }
+    }
+
+    override fun countWakesWithWindowEnd(afterMs: Long, untilMs: Long): Int = synchronized(dbLock) {
+        helper.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM ring_wakes WHERE window_end > ? AND window_end <= ?",
+            arrayOf(afterMs.toString(), untilMs.toString()),
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
     }
 
     override fun renewWakeLease(wakeHash: String, owner: String, taskGen: Long, newLeaseUntilMs: Long): Boolean =
@@ -727,5 +739,8 @@ class SqliteRingStore(context: Context) : RingStore {
     companion object {
         private const val DB_NAME = "kymessages_ring_state.db"
         private const val DB_VERSION = 1
+
+        /** Every push counts the wakes of the last window ([countWakesWithWindowEnd]). */
+        private const val WAKE_WINDOW_INDEX = "CREATE INDEX IF NOT EXISTS ring_wakes_window_end ON ring_wakes(window_end)"
     }
 }
