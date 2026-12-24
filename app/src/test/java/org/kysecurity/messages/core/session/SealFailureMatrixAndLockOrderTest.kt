@@ -2923,6 +2923,56 @@ class SealFailureMatrixAndLockOrderTest {
         assertFalse(bakFile.exists())
     }
 
+    @Test
+    fun aSessionCountsAsSavedOnlyOnceTheNewFileIsInPlace() {
+        val dir = File(tempDir, "session-move").apply { mkdirs() }
+        val file = File(dir, SessionStore.FILENAME)
+        var moveFails = false
+        val store = SessionStore(
+            file = file,
+            sealBytes = { p, _ -> p },
+            openBytes = { s, _ -> s },
+            moveFile = { from, to -> if (moveFails) throw java.io.IOException("not moved") else AtomicFileOps.moveReplacing(from, to) },
+        )
+        assertTrue(store.saveChecked(ordinaryAccount("sid-older")))
+        moveFails = true
+        assertFalse(store.saveChecked(ordinaryAccount("sid-newer")))
+        assertTrue(runCatching { store.save(ordinaryAccount("sid-newer")) }.isFailure)
+        assertEquals("sid-older", store.load()?.sessionId)
+        assertEquals(listOf(SessionStore.FILENAME), dir.list()?.toList())
+
+        // What an interrupted save left goes with the next save, and with the session.
+        moveFails = false
+        val leftovers = listOf(".tmp", ".new", ".bak").map { File(file.path + it) }
+        leftovers.forEach { it.writeText("old") }
+        assertTrue(store.saveChecked(ordinaryAccount("sid-newer")))
+        assertEquals(listOf(SessionStore.FILENAME), dir.list()?.toList())
+        leftovers.forEach { it.writeText("old") }
+        assertTrue(store.clearIfSessionMatches("sid-newer"))
+        assertEquals(emptyList<String>(), dir.list()?.toList())
+        File("${file.path}.tmp").writeText("old")
+        assertTrue(store.clearIfSessionMatches("sid-newer"))
+        assertEquals(emptyList<String>(), dir.list()?.toList())
+        // One that can't be deleted is reported.
+        File("${file.path}.tmp").apply { mkdirs() }.resolve("x").writeText("x")
+        assertFalse(store.clearChecked())
+    }
+
+    @Test
+    fun aWipeOfTheEncryptionStoreTakesAnUnfinishedSaveAlong() {
+        val dir = File(tempDir, "e2ee").apply { mkdirs() }
+        val prefix = org.kysecurity.messages.storage.AndroidCryptoStorage.filePrefix("https://chat.example.test", "u-1", "hosted")
+        for (name in listOf("state", "picklekey")) for (end in listOf("", ".tmp", ".new", ".bak")) {
+            File(dir, "$prefix.$name.sealed$end").writeText("x")
+        }
+        assertTrue(
+            org.kysecurity.messages.storage.AndroidCryptoStorage.wipeVerifiedAt(
+                tempDir, "https://chat.example.test", "u-1", "hosted", deleteKeyAlias = {}, hasKeyAlias = { false },
+            ),
+        )
+        assertEquals(emptyList<String>(), dir.list()?.toList())
+    }
+
     // -------------------------------------------------------------------------
     // A sign-out of which nothing could be written survives recovery in the same process
     // -------------------------------------------------------------------------

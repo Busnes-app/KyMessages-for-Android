@@ -26,6 +26,7 @@ import org.kysecurity.messages.core.keyring.BrowserSelection
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.KeyringUserAuthRequiredException
+import org.kysecurity.messages.core.keyring.SavedSessionState
 
 /**
  * Deterministic tests of [KeyringLifecycle] on a virtual-time dispatcher. Every long operation
@@ -1798,5 +1799,231 @@ class KeyringLifecycleTest {
         lc.retire() // first: the sign-out keeps retrying, and a failed check would never end
         assertEquals(1, refused)
         assertNotEquals("tok-2", app.persisted?.token)
+    }
+
+    // ---- A session that arrives paused ----
+
+    private fun pausedOrdinary(marker: String?) = Fx.session("tok-1").copy(
+        sessionId = "sid-1",
+        account = null,
+        reauthRequired = true,
+        pendingRevocationEndpoint = marker,
+        sessionState = SavedSessionState.PAUSED,
+    )
+
+    @Test
+    fun anAdoptedPauseAsksTheOtherEndpointAndEndsOnlyWithItsAnswer() = runTest {
+        for (answer in listOf(SessionCheck.REVOKED, SessionCheck.VALID)) {
+            val port = FakeApp()
+            server.checkedEndpoints.clear()
+            server.check = SessionCheck.TRANSIENT_ERROR
+            val profilesBefore = server.profileCalls
+            val lc = lifecycleWith(port)
+            lc.adoptSession(pausedOrdinary(ConfirmEndpoint.ME.path)) { true }
+            runCurrent()
+            assertEquals(listOf(ConfirmEndpoint.SUITE_APPS), server.checkedEndpoints)
+            assertEquals(ConfirmEndpoint.ME.path, port.persisted?.pendingRevocationEndpoint)
+            assertEquals(SavedSessionState.PAUSED, port.persisted?.sessionState)
+            assertEquals(true, port.persisted?.reauthRequired)
+            assertEquals(KeyringLifecycle.REAUTH_REQUIRED_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+            lc.unlock()
+            runCurrent()
+            assertEquals("no unlock while paused", KeyringLifecycle.REAUTH_REQUIRED_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+            assertEquals(profilesBefore, server.profileCalls)
+            assertTrue(port.wipedStores.isEmpty())
+
+            server.check = answer
+            advanceUntilIdle()
+            if (answer == SessionCheck.REVOKED) {
+                assertEquals(listOf("chat-u1"), port.wipedStores)
+                assertNull(port.persisted)
+            } else {
+                assertTrue(port.wipedStores.isEmpty())
+                assertEquals(SavedSessionState.ACTIVE, port.persisted?.sessionState)
+                assertNull(port.persisted?.pendingRevocationEndpoint)
+                assertEquals(false, port.persisted?.reauthRequired)
+            }
+            lc.retire()
+        }
+    }
+
+    @Test
+    fun anAdoptedPauseWithoutAMarkerStaysUntilTheServerKnowsTheUser() = runTest {
+        server.profileError = java.io.IOException("offline")
+        val lc = lifecycleWith(app)
+        lc.adoptSession(pausedOrdinary(null)) { true }
+        advanceUntilIdle()
+        assertEquals(SavedSessionState.PAUSED, app.persisted?.sessionState)
+        assertEquals(KeyringLifecycle.REAUTH_REQUIRED_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+        assertEquals("the server was asked", 1, server.profileCalls)
+
+        server.profileError = null
+        lc.refreshProfile()
+        advanceUntilIdle()
+        assertEquals(SavedSessionState.ACTIVE, app.persisted?.sessionState)
+        assertEquals(false, app.persisted?.reauthRequired)
+        assertTrue(app.wipedStores.isEmpty())
+    }
+
+    @Test
+    fun anAdoptedSignOutIsFinished() = runTest {
+        val lc = lifecycleWith(app)
+        lc.adoptSession(Fx.session("tok-1").copy(sessionId = "sid-1", sessionState = SavedSessionState.SIGNING_OUT)) { true }
+        advanceUntilIdle()
+        assertNull(app.persisted)
+        assertEquals(listOf("chat-u1"), app.wipedStores)
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    // ---- Another account takes the place of the one signed in ----
+
+    /** Keeps the journal and the marker of a wipe of the key alone, the way the app does. */
+    private class Records(val base: FakeApp) : HostedAppPort by base {
+        val journal = linkedSetOf<String>()
+        var isVaultWipePending = false
+        var cleanChecks = 0
+        var cleanUntil = Int.MAX_VALUE
+        val keyAtRemoval = mutableListOf<Boolean>()
+        var hasKey: () -> Boolean = { false }
+        override fun recordWipeCommitted(session: HostedSession): Boolean = journal.add(session.sessionId).let { true }
+        override fun removeWipeJournalEntry(sessionId: String): Boolean {
+            if (journal.remove(sessionId)) keyAtRemoval += hasKey()
+            return true
+        }
+        override fun markVaultWipePending(): Boolean = true.also { isVaultWipePending = true }
+        override fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean = cleanChecks++ < cleanUntil
+        override fun clearSessionIfMatches(sessionId: String): Boolean = true.also { base.clearSession() }
+        override fun wipeLocalStoresVerified(session: HostedSession): Boolean = true.also { base.wipeLocalStores(session) }
+    }
+
+    /** The same user ID and stores as the next sign-in, but of another organisation. */
+    private val sameStores = Fx.session("tok-0").copy(
+        sessionId = "sid-0",
+        account = Fx.account.copy(orgId = "kyid-org-1"),
+        storageNamespace = KeyringLifecycle.HOSTED_STORAGE_NAMESPACE,
+    )
+    private val otherUser = Fx.session("tok-0", userId = "chat-u0").copy(
+        sessionId = "sid-0",
+        account = Fx.account.copy(subject = "kyid-sub-0"),
+        storageNamespace = KeyringLifecycle.HOSTED_STORAGE_NAMESPACE,
+    )
+
+    private fun TestScope.replacing(previous: HostedSession, set: (FakeApp, Records) -> Unit = { _, _ -> }): Triple<KeyringLifecycle, FakeApp, Records> {
+        vault.commitError = null
+        vault.wipeFails = false
+        vault.seed()
+        val held = FakeApp()
+        val port = Records(held)
+        port.hasKey = { vault.hasCachedSubkey() }
+        val d = StandardTestDispatcher(testScheduler)
+        val lc = KeyringLifecycle(
+            server = server, vault = vault, app = port, restored = previous,
+            scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
+            actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"), clockMs = { nowMs },
+        )
+        advanceUntilIdle()
+        set(held, port)
+        return Triple(lc, held, port)
+    }
+
+    @Test
+    fun aReplacedAccountsKeyGoesBeforeItsStoresAreUsedAgain() = runTest {
+        val (lc, held, port) = replacing(sameStores) { app, _ -> app.outcome = VerifyOutcome.Failed("offline") }
+        signIn(lc)
+        assertEquals("offline", (lc.state.value as KeyringUiState.Locked).reason)
+        assertFalse(vault.hasCachedSubkey())
+        assertEquals(false, lc.hasCachedSubkey.value)
+        assertEquals(listOf("chat-u1"), held.wipedStores)
+        assertNull(held.persisted)
+        assertEquals("the entry goes only after the key", listOf(false), port.keyAtRemoval)
+        assertTrue(port.journal.isEmpty())
+    }
+
+    @Test
+    fun aReplacedAccountsKeyThatCannotBeDeletedStaysRecorded() = runTest {
+        val (lc, held, port) = replacing(sameStores) { _, _ -> vault.wipeFails = true }
+        val logouts = server.logouts.size
+        signIn(lc)
+        assertEquals(KeyringLifecycle.STORAGE_ERROR_CODE, (lc.state.value as KeyringUiState.Locked).errorCode)
+        assertEquals(setOf("sid-0"), port.journal)
+        assertEquals("nothing was opened for the new account", 0, held.verifyCalls)
+        assertNull(held.persisted)
+        assertEquals(logouts + 1, server.logouts.size)
+
+        // Once it can be deleted, the next sign-in does that and works.
+        vault.wipeFails = false
+        signIn(lc)
+        assertTrue(lc.state.value is KeyringUiState.Ready)
+        assertTrue(port.journal.isEmpty())
+    }
+
+    @Test
+    fun anAdoptionTakesTheReplacedAccountsKeyAlong() = runTest {
+        val next = Fx.session("tok-2").copy(sessionId = "sid-2", account = null)
+        for (fails in listOf(false, true)) {
+            val (lc, held, port) = replacing(otherUser) { _, _ -> vault.wipeFails = fails }
+            val refusals = mutableListOf<String?>()
+            lc.adoptSession(next, onRefused = { refusals += it }) { true }
+            advanceUntilIdle()
+            assertEquals(fails, vault.hasCachedSubkey())
+            if (fails) {
+                assertEquals(setOf("sid-0"), port.journal)
+                assertEquals(listOf<String?>(KeyringLifecycle.STORAGE_ERROR_REASON), refusals)
+                assertNull(held.persisted)
+            } else {
+                assertTrue(port.journal.isEmpty())
+                assertEquals("tok-2", held.persisted?.token)
+            }
+        }
+    }
+
+    @Test
+    fun aSignInOfAnotherUserThatFailsItsCheckLeavesTheFirstAccountWhole() = runTest {
+        val (lc, held, port) = replacing(otherUser) { app, _ -> app.outcome = VerifyOutcome.Failed("offline") }
+        signIn(lc)
+        assertTrue(vault.hasCachedSubkey())
+        assertArrayEquals(Fx.subkey, vault.activeSubkey())
+        assertTrue(held.wipedStores.isEmpty())
+        assertTrue(port.journal.isEmpty())
+        assertEquals(0, held.clears)
+    }
+
+    @Test
+    fun aSavedSignInOfAnotherUserEndsTheRecordOfTheFirst() = runTest {
+        val (lc, held, port) = replacing(otherUser)
+        signIn(lc)
+        assertTrue(lc.state.value is KeyringUiState.Ready)
+        assertEquals(listOf("chat-u0"), held.wipedStores)
+        assertEquals("tok-new-${server.tokenCount}", held.persisted?.token)
+        assertTrue(vault.hasCachedSubkey())
+        assertEquals("only once the new key is in place", listOf(true), port.keyAtRemoval)
+        assertTrue(port.journal.isEmpty())
+        assertFalse(port.isVaultWipePending)
+    }
+
+    @Test
+    fun noWayOutOfAnUnsavedSignInLeavesAKeyThatNothingRemembers() = runTest {
+        val ways = mapOf<String, (FakeApp, Records) -> Unit>(
+            "session not saved" to { app, _ -> app.persistError = java.io.IOException("storage full") },
+            "key not saved" to { _, _ -> vault.commitError = java.io.IOException("storage full") },
+            "stores not clean" to { _, port -> port.cleanUntil = 1 },
+        )
+        for ((way, set) in ways) for (fails in listOf(false, true)) {
+            val name = "$way, wipe fails=$fails"
+            val (lc, held, port) = replacing(otherUser) { app, port ->
+                set(app, port)
+                vault.wipeFails = fails
+            }
+            val logouts = server.logouts.size
+            signIn(lc)
+            assertNull(name, held.persisted)
+            assertEquals(name, fails, vault.hasCachedSubkey())
+            assertEquals(name, fails, port.isVaultWipePending)
+            assertEquals(name, if (fails) setOf("sid-0") else emptySet<String>(), port.journal)
+            assertEquals("$name: the new session is ended once", logouts + 1, server.logouts.size)
+            assertNull(name, lc.currentRingSession().first)
+            val locked = lc.state.value as KeyringUiState.Locked
+            if (fails) assertEquals(name, KeyringLifecycle.STORAGE_ERROR_CODE, locked.errorCode)
+        }
     }
 }

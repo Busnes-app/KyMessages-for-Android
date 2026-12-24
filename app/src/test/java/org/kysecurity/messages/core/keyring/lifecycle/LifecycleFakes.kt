@@ -152,6 +152,7 @@ internal class FakeVault : SubkeyVault {
     val discarded = mutableListOf<String>()
     var wipes = 0
     var wipeFails: Boolean = false
+    var commitError: Exception? = null
     var sealGates = ArrayDeque<CompletableDeferred<Unit>>()
     var sealError: Exception? = null
     var openGate: CompletableDeferred<Unit>? = null
@@ -204,6 +205,7 @@ internal class FakeVault : SubkeyVault {
     }
 
     override fun commit(sealed: SealedSubkey) {
+        commitError?.let { throw it }
         active?.let { if (it.ownerId != sealed.ownerId) plain.remove(it.ownerId) }
         active = sealed
         commits += sealed.ownerId

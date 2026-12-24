@@ -458,8 +458,11 @@ class SignInController(
         val detectedMode = advertisesKeyring(current.origin, current.pin)
         when (detectedMode) {
             ServerMode.KEYRING -> {
-                handOverOrdinaryToKeyring(sessionId, startEpoch, current)
-                return
+                // A revocation still to be confirmed comes first; a valid answer hands over afterwards.
+                if (current.pendingRevocationEndpoint.isNullOrBlank()) {
+                    handOverOrdinaryToKeyring(sessionId, startEpoch, current)
+                    return
+                }
             }
             ServerMode.DENIED -> {
                 clearDeniedOrdinarySession(sessionId, startEpoch, restored)
@@ -488,6 +491,11 @@ class SignInController(
                 delayMs = 0L,
                 resetAttempt = true,
             )
+            return
+        }
+        if (detectedMode == ServerMode.KEYRING) {
+            // Confirmed meanwhile.
+            handOverOrdinaryToKeyring(sessionId, meStartEpoch, current)
             return
         }
 

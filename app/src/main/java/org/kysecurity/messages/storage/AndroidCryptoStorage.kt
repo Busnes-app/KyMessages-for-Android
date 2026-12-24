@@ -6,6 +6,7 @@ import androidx.core.util.AtomicFile
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
 import org.kysecurity.messages.core.crypto.SealedReplayJournal
+import org.kysecurity.messages.core.session.AtomicFileOps
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -96,28 +97,19 @@ class AndroidCryptoStorage(
     override fun clear() {
         AtomicFile(stateFile).delete()
         AtomicFile(keyFile).delete()
+        listOf(stateFile, keyFile).forEach { File("${it.path}.tmp").delete() }
         seenJournal.clear()
     }
 
     /**
-     * Writes [bytes] durably using [AtomicFile]: syncs the temporary file to storage before
-     * atomically replacing [target], preserving the previous file intact on failure.
+     * Writes [bytes] durably: syncs the temporary file to storage before atomically replacing
+     * [target]. Throws if [target] was not replaced, and leaves the previous file as it was.
      */
     private fun writeAtomic(target: File, bytes: ByteArray) {
-        val atomic = AtomicFile(target)
-        val fos = atomic.startWrite()
-        try {
-            fos.write(bytes)
-            fos.flush()
-            fos.fd.sync()
-            atomic.finishWrite(fos)
-        } catch (e: IOException) {
-            atomic.failWrite(fos)
-            throw e
-        } catch (e: RuntimeException) {
-            atomic.failWrite(fos)
-            throw e
-        }
+        // A `.bak` of an older version would be read before the file written here.
+        val backup = File("${target.path}.bak")
+        if (backup.exists()) AtomicFileOps.moveReplacing(backup, target)
+        if (!AtomicFileOps.writeAtomically(target, bytes)) throw IOException("Could not replace ${target.name}.")
     }
 
     companion object {
@@ -166,9 +158,11 @@ class AndroidCryptoStorage(
             val dir = File(filesDir, "e2ee")
             val targets = listOf(
                 "$prefix.state.sealed",
+                "$prefix.state.sealed.tmp",
                 "$prefix.state.sealed.new",
                 "$prefix.state.sealed.bak",
                 "$prefix.picklekey.sealed",
+                "$prefix.picklekey.sealed.tmp",
                 "$prefix.picklekey.sealed.new",
                 "$prefix.picklekey.sealed.bak",
                 "$prefix.seen.log",

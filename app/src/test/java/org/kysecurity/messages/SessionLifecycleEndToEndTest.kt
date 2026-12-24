@@ -2300,4 +2300,77 @@ class SessionLifecycleEndToEndTest {
         assertEquals(AccessState.NONE, env.owner.snapshot.value.access)
         scope.cancel()
     }
+
+    @Test
+    fun aRevocationStillToBeConfirmedComesBeforeTheChangeToKeyring() = runTest {
+        for (revoked in listOf(true, false)) {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            val store = org.kysecurity.messages.storage.SessionStore(
+                file = File(tempDir, "marker-$revoked.sealed"),
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            assertTrue(store.saveChecked(ordinaryAccount(reauthRequired = true).copy(pendingRevocationEndpoint = "/api/auth/me")))
+            val asked = AtomicInteger(0)
+            suiteAppsHandler = { ex -> asked.incrementAndGet(); respondJson(ex, 503, """{"code":"unavailable","error":"unavailable"}""") }
+            val adopted = CopyOnWriteArrayList<StoredAccount>()
+            val wiped = AtomicInteger(0)
+            val hostedOwner = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adopted += account
+                }
+            }
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { store.load() },
+                saveSession = { store.save(it) },
+                saveSessionChecked = { store.saveChecked(it) },
+                clearSession = { store.clear() },
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                hosted = hostedOwner,
+                wipeOrdinaryLocalStoresVerified = { wiped.incrementAndGet(); true },
+                advertisesKeyring = { _, _ -> ServerMode.KEYRING },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                confirmationBackoffMs = listOf(1_000L),
+                jitterFactor = { 1.0 },
+            )
+            try {
+                runCurrent()
+                advanceTimeBy(2_500L)
+                runCurrent()
+                assertTrue("the second endpoint is asked again and again", asked.get() >= 2)
+                // Another check meanwhile changes nothing either.
+                controller.validateRestoredSession()
+                runCurrent()
+                assertTrue(adopted.isEmpty())
+                assertEquals("/api/auth/me", store.load()?.pendingRevocationEndpoint)
+                assertEquals(org.kysecurity.messages.core.keyring.SavedSessionState.PAUSED, store.load()?.sessionState)
+                assertEquals(0, wiped.get())
+
+                suiteAppsHandler = if (revoked) {
+                    { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"Session revoked"}""") }
+                } else {
+                    null
+                }
+                advanceUntilIdle()
+                if (revoked) {
+                    assertTrue(adopted.isEmpty())
+                    assertEquals(1, wiped.get())
+                    assertNull(store.load())
+                } else {
+                    assertEquals(1, adopted.size)
+                    assertEquals(0, wiped.get())
+                    assertTrue("only the hosted side ends the pause", adopted.single().reauthRequired)
+                    assertEquals("/api/auth/me", adopted.single().pendingRevocationEndpoint)
+                }
+            } finally {
+                scope.cancel()
+                suiteAppsHandler = null
+            }
+        }
+    }
 }
