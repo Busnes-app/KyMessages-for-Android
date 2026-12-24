@@ -625,7 +625,6 @@ class SignInControllerTest {
         until("signed out") { controller.account.value == null }
         controller.pairDevice(PairPayload(origin, "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
         until("the second account is in") { controller.account.value?.sessionToken == "tok-pair-1" }
-        runBlocking { controller.awaitChecks() }
 
         api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-pair-1", refusal("session_expired"), "/api/v1/rooms/r1"))
         until("the second account is paused") { controller.account.value?.reauthRequired == true }

@@ -162,12 +162,22 @@ class CallManager internal constructor(
 
     private val originHost: String? = runCatching { PairPayload.hostPort(URI(account.origin))?.first }.getOrNull()
 
+    /** What the foreground service was last started for; null while it is stopped. */
+    private var serviceCamera: Boolean? = null
+
     private fun startForegroundService(cameraActive: Boolean) {
-        onForegroundService?.invoke(true, cameraActive)
-            ?: appContext?.let { CallForegroundService.start(it, cameraActive = cameraActive) }
+        if (serviceCamera == cameraActive) return
+        val started = if (onForegroundService != null) {
+            onForegroundService.invoke(true, cameraActive)
+            true
+        } else {
+            appContext?.let { CallForegroundService.start(it, cameraActive = cameraActive) } == true
+        }
+        if (started) serviceCamera = cameraActive
     }
 
     private fun stopForegroundService() {
+        serviceCamera = null
         onForegroundService?.invoke(false, false)
             ?: appContext?.let { CallForegroundService.stop(it) }
     }
@@ -441,6 +451,7 @@ class CallManager internal constructor(
                         lostHere.set(true)
                         handleLost(expectedEpoch = myEpoch, lost = createdCoord, roomId = roomId, video = hadVideo, why = why)
                     },
+                    onUnavailable = { endCallAsUnavailable() },
                     onKeyFailure = { restart, message ->
                         handleKeyFailure(
                             expectedEpoch = myEpoch,
@@ -534,9 +545,9 @@ class CallManager internal constructor(
                             runCatching { localMedia.close() }
                         }
                     }
-                    // A refused join (the call is full, this app is too old) took no place, and
-                    // leaving could end the call this person is in on another device.
-                    if (joinAttemptedOnServer && (e as? CallApiException)?.statusCode != 409) {
+                    // A refused join took no place, and leaving could end the call this person is
+                    // in on another device. Without the server's answer there may be a place.
+                    if (joinAttemptedOnServer && (e as? CallApiException)?.isRefusal != true) {
                         runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                     }
                 }
@@ -583,6 +594,7 @@ class CallManager internal constructor(
         expectedEpoch: Long?,
         expectedCoordinator: CallSessionCoordinator?,
         lost: Boolean = false,
+        seatRefused: Boolean = false,
         thenShow: LostCall? = null,
     ): Long? {
         // Atomically bump callEpoch, detach any active or in-flight call, and register the
@@ -618,7 +630,7 @@ class CallManager internal constructor(
                     if (coord == null && media != null) {
                         runCatching { media.close() }
                     }
-                    runCatching { if (lost) callApi.leaveLostCall(room) else callApi.leaveCall(room) }
+                    if (!seatRefused) runCatching { if (lost) callApi.leaveLostCall(room) else callApi.leaveCall(room) }
                     refreshRoomCallState(room)
                 }
                 pendingLeaveByRoom[room] = job
@@ -747,8 +759,23 @@ class CallManager internal constructor(
                 expectedEpoch = expectedEpoch,
                 expectedCoordinator = lost,
                 lost = true,
+                seatRefused = lost.seatRefused,
                 thenShow = LostCall(roomId, video, why),
             )
+        }
+    }
+
+    /** The server ended this person's call, because it can't serve the session for now. The session stays. */
+    private fun endCallAsUnavailable() {
+        val epoch = synchronized(callStateLock) {
+            if (closed || (coordinator == null && inFlightRoomId.get() == null)) return
+            callEpoch.get()
+        }
+        teardownScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val left = leaveCallInternal(expectedEpoch = epoch, expectedCoordinator = null) ?: return@launch
+            synchronized(callStateLock) {
+                if (!closed && callEpoch.get() == left) _callError.value = CALL_UNAVAILABLE
+            }
         }
     }
 
@@ -874,6 +901,7 @@ class CallManager internal constructor(
             is CallWireEvent.AuthRevoked -> {
                 teardownScope.launch { leaveCall() }
             }
+            is CallWireEvent.Unavailable -> endCallAsUnavailable()
             is CallWireEvent.RoomClosed -> {
                 _activeCallsByRoom.update { it - event.roomId }
                 if (_activeCall.value?.roomId == event.roomId || inFlightRoomId.get() == event.roomId) {
@@ -941,6 +969,8 @@ class CallManager internal constructor(
     )
 
     internal companion object {
+        const val CALL_UNAVAILABLE = "The call ended because the service is temporarily unavailable."
+
         /**
          * The canonical host a call URL (the account's socket or the server-supplied LiveKit URL)
          * connects to, with the account's leaf pin when it is the account's own host. Throws for an
