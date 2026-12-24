@@ -2,6 +2,7 @@ package org.kysecurity.messages.calls
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -36,6 +37,8 @@ import org.kysecurity.messages.core.crypto.CallKey
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -1351,12 +1354,21 @@ class CallManagerTest {
     fun aCallServerThatCannotBeReachedAtTheStartIsALostCallAndLeavesOnce() = runBlocking {
         val left = CopyOnWriteArrayList<String>()
         val fake = FakeBackend()
+        // Every IO thread is busy, so what is only launched there comes after the start has returned.
+        val returned = CountDownLatch(1)
+        val busy = CoroutineScope(Dispatchers.IO)
+        val ioThreads = maxOf(64, Runtime.getRuntime().availableProcessors())
         val backend = object : CallMediaBackend by fake {
             override suspend fun connectSfu(
                 url: String, token: String, myPeerId: String, iceServers: List<CallIceServer>, e2ee: Boolean,
                 keyFanout: KeyFanout?, audioEnabled: Boolean, videoEnabled: Boolean, mediaVersion: Long,
                 onDisconnected: (reason: String) -> Unit,
-            ): Unit = throw IllegalStateException("no route")
+            ) {
+                val taken = CountDownLatch(ioThreads)
+                repeat(ioThreads) { busy.launch { taken.countDown(); returned.await(3, TimeUnit.SECONDS) } }
+                taken.await(1, TimeUnit.SECONDS)
+                throw IllegalStateException("no route")
+            }
         }
         val fakeApi = object : CallServerClient {
             override fun getCallState(roomId: String) = CallStateResponse(call = null, sfuAvailable = false, iceServers = emptyList())
@@ -1377,11 +1389,13 @@ class CallManagerTest {
         try {
             manager.startOrJoinCall(roomId = "room_1", video = false)
             assertEquals(CallManager.LostCall("room_1", false, DirectCallTexts.CALL_LOST), manager.lostCall.value)
+            returned.countDown()
             withTimeout(5_000) { while (left.isEmpty()) delay(10) }
             delay(200)
             assertEquals(listOf("lost room_1"), left.toList())
             assertNull(manager.callError.value)
         } finally {
+            returned.countDown()
             manager.close()
         }
     }
