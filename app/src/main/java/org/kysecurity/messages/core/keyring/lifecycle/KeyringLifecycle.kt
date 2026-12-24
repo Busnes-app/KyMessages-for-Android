@@ -10,6 +10,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -212,9 +213,11 @@ class KeyringLifecycle(
     /** The epoch [confirmationJob] belongs to; an answer from another one is dropped. */
     private var confirmationEpoch = -1L
 
-    /** [confirmationJob] waits for its next try and has sent nothing yet. */
-    @Volatile
-    private var confirmationWaits = false
+    /** Of [confirmationJob]; each job writes only its own, also one that was cancelled. */
+    private var confirmationAsk = ConfirmationAsk(waits = false, refusals = 0L)
+
+    /** [waits]: for its next try, nothing sent yet. [refusals]: how many there were when it was sent. */
+    private class ConfirmationAsk(@Volatile var waits: Boolean, @Volatile var refusals: Long)
 
     /** The one profile request under way, for [refreshEpoch]. */
     private var refreshJob: Job? = null
@@ -240,10 +243,8 @@ class KeyringLifecycle(
     @Volatile
     private var refusals = 0L
 
-    /** [refusals] when [refreshJob] and [confirmationJob] were sent. */
+    /** [refusals] when [refreshJob] was sent. */
     private var refreshRefusals = 0L
-    @Volatile
-    private var confirmationRefusals = 0L
     private val started = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** Held for one [step]; [retire] takes it, so no step of a replaced lifecycle runs after that. */
@@ -1278,8 +1279,8 @@ class KeyringLifecycle(
 
     /** Asks at once, instead of after the present wait. A confirmation already asking is left to finish. */
     private fun confirmNow(s: HostedSession, endpoint: ConfirmEndpoint) {
-        if (confirmationJob?.isActive == true && confirmationEpoch == epoch && !confirmationWaits &&
-            confirmationRefusals == refusals
+        if (confirmationJob?.isActive == true && confirmationEpoch == epoch && !confirmationAsk.waits &&
+            confirmationAsk.refusals == refusals
         ) return
         confirmationAttempt = 0
         launchConfirmation(s, endpoint, delayMs = 0L)
@@ -1289,17 +1290,18 @@ class KeyringLifecycle(
         confirmationJob?.cancel()
         val ep = epoch
         confirmationEpoch = ep
-        confirmationWaits = delayMs > 0L
-        confirmationRefusals = refusals
+        val ask = ConfirmationAsk(waits = delayMs > 0L, refusals = refusals)
+        confirmationAsk = ask
         val id = ++confirmationId
         confirmationJob = scope.launch(workDispatcher) {
             if (delayMs > 0L) {
                 delay(delayMs)
+                ensureActive()
                 trackCheck(currentCoroutineContext().job)
-                confirmationWaits = false
+                ask.waits = false
             }
             val seen = refusals
-            confirmationRefusals = seen
+            ask.refusals = seen
             val check = try {
                 server.checkSession(s.origin, s.token, s.pin, endpoint)
             } catch (x: Exception) {
@@ -1370,7 +1372,7 @@ class KeyringLifecycle(
         val id = ++confirmationId
         confirmationJob?.cancel()
         confirmationEpoch = ep
-        confirmationWaits = false
+        confirmationAsk = ConfirmationAsk(waits = false, refusals = seen)
         confirmationJob = scope.launch(workDispatcher) {
             val asked = clock()
             val outcome = try {
