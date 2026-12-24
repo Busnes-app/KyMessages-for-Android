@@ -47,9 +47,10 @@ jobs:
       - name: safety-number vectors match ky-primitives
         run: |
           set -euo pipefail
-          # A pinned commit, so that a change there cannot fail pull requests here.
-          # To take over new vectors, raise the commit and copy the file.
-          curl -fsSL --retry 3 https://raw.githubusercontent.com/Busnes-app/ky-primitives/5b951d94d65b25ca6d512070059217c894212f48/kt/testdata/safety-number.json \
+          # The commit the copy was taken from, so that a change there cannot fail pull requests here.
+          # To take over new vectors, copy the file and write its commit next to it.
+          pin=$(cat app/src/test/resources/kt/safety-number.commit)
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/Busnes-app/ky-primitives/${pin}/kt/testdata/safety-number.json" \
             | cmp - app/src/test/resources/kt/safety-number.json
       - name: Check hosted certificate pin generation
         run: python3 scripts/test-chat-pins.py
@@ -214,7 +215,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Busnes-app/KyMessages-Native
-          ref: main
+          ref: 6be39061e0f48c94f3069dbb2b9a2a0b91f410c8 # main, 24 Dec 2026: the rules for direct calls
           path: .ci-kymessages-native
           persist-credentials: false
       - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1

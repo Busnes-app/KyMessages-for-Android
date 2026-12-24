@@ -124,6 +124,9 @@ fun EncryptionSettingsCard(
         scope.launch {
             try {
                 check()
+                if (crypto.backupFull.value) {
+                    withContext(Dispatchers.IO) { runCatching { crypto.flushBackup(retryRefused = true) } }
+                }
             } finally {
                 busy = false
             }

@@ -6,6 +6,7 @@ import androidx.core.util.AtomicFile
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
 import org.kysecurity.messages.core.crypto.SealedReplayJournal
+import org.kysecurity.messages.core.session.AtomicFileOps
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -31,6 +32,7 @@ class AndroidCryptoStorage(
     private val stateFile = File(dir, "$filePrefix.state.sealed")
     private val keyFile = File(dir, "$filePrefix.picklekey.sealed")
     private val seenFile = File(dir, "$filePrefix.seen.log")
+    private val onlyHereFile = File(dir, "$filePrefix$ONLY_HERE_SUFFIX")
     private val cipher = KeystoreCipher(keyAlias(origin, userId, storageNamespace))
     private val aadScope = if (storageNamespace.isBlank()) accountHash else "$storageNamespace/$accountHash"
     private val stateAad = "org.kysecurity.messages/e2ee-state/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
@@ -78,7 +80,9 @@ class AndroidCryptoStorage(
     override fun save(snapshot: CryptoSnapshot) {
         val plaintext = snapshot.toJsonString().toByteArray(StandardCharsets.UTF_8)
         try {
-            writeAtomic(stateFile, cipher.seal(plaintext, stateAad))
+            markKeysOnlyHere(onlyHereFile, snapshot.hasKeysOnlyHere) {
+                writeAtomic(stateFile, cipher.seal(plaintext, stateAad))
+            }
         } finally {
             plaintext.fill(0)
         }
@@ -96,31 +100,41 @@ class AndroidCryptoStorage(
     override fun clear() {
         AtomicFile(stateFile).delete()
         AtomicFile(keyFile).delete()
+        onlyHereFile.delete()
+        listOf(stateFile, keyFile).forEach { File("${it.path}.tmp").delete() }
         seenJournal.clear()
     }
 
     /**
-     * Writes [bytes] durably using [AtomicFile]: syncs the temporary file to storage before
-     * atomically replacing [target], preserving the previous file intact on failure.
+     * Writes [bytes] durably: syncs the temporary file to storage before atomically replacing
+     * [target]. Throws if [target] was not replaced, and leaves the previous file as it was.
      */
     private fun writeAtomic(target: File, bytes: ByteArray) {
-        val atomic = AtomicFile(target)
-        val fos = atomic.startWrite()
-        try {
-            fos.write(bytes)
-            fos.flush()
-            fos.fd.sync()
-            atomic.finishWrite(fos)
-        } catch (e: IOException) {
-            atomic.failWrite(fos)
-            throw e
-        } catch (e: RuntimeException) {
-            atomic.failWrite(fos)
-            throw e
-        }
+        // A `.bak` of an older version would be read before the file written here.
+        val backup = File("${target.path}.bak")
+        if (backup.exists()) AtomicFileOps.moveReplacing(backup, target)
+        if (!AtomicFileOps.writeAtomically(target, bytes)) throw IOException("Could not replace ${target.name}.")
     }
 
     companion object {
+        /** An empty file: some room keys are stored nowhere else. Readable while the keys are locked. */
+        private const val ONLY_HERE_SUFFIX = ".only-here"
+
+        /** The mark is set before and cleared after [save], so an interrupted save asks once too often, never too rarely. */
+        internal fun markKeysOnlyHere(mark: File, onlyHere: Boolean, save: () -> Unit) {
+            if (onlyHere && !mark.exists()) mark.createNewFile()
+            save()
+            if (!onlyHere) mark.delete()
+        }
+
+        /** Whether erasing this account's stores would delete room keys that no backup has. */
+        fun hasKeysOnlyHere(
+            filesDir: File,
+            origin: String,
+            userId: String,
+            storageNamespace: String = "",
+        ): Boolean = File(File(filesDir, "e2ee"), filePrefix(origin, userId, storageNamespace) + ONLY_HERE_SUFFIX).exists()
+
         fun accountHash(origin: String, userId: String): String = MessageDigest.getInstance("SHA-256")
             .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
@@ -166,12 +180,15 @@ class AndroidCryptoStorage(
             val dir = File(filesDir, "e2ee")
             val targets = listOf(
                 "$prefix.state.sealed",
+                "$prefix.state.sealed.tmp",
                 "$prefix.state.sealed.new",
                 "$prefix.state.sealed.bak",
                 "$prefix.picklekey.sealed",
+                "$prefix.picklekey.sealed.tmp",
                 "$prefix.picklekey.sealed.new",
                 "$prefix.picklekey.sealed.bak",
                 "$prefix.seen.log",
+                "$prefix$ONLY_HERE_SUFFIX",
             ).map { File(dir, it) }
             var ok = true
             for (f in targets) {

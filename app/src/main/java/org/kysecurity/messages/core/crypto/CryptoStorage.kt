@@ -109,12 +109,17 @@ class CryptoSnapshot(
     val inboundSessions: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
     val backupCovers: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
     val backupQueue: MutableSet<String> = LinkedHashSet(),
+    /** Room keys the key backup did not take because it is full; no longer in [backupQueue]. */
+    val backupRefused: MutableSet<String> = LinkedHashSet(),
     val seenIndices: MutableMap<String, String> = LinkedHashMap(),
     val devicePins: MutableMap<String, DevicePin> = LinkedHashMap(),
     val pinRecords: MutableMap<String, ContactPinRecord> = LinkedHashMap(),
     val pinsMarks: MutableMap<String, Long> = LinkedHashMap(),
     val trustState: TrustState = TrustState(),
 ) {
+    /** Whether some room keys are stored nowhere but on this device. */
+    val hasKeysOnlyHere: Boolean get() = backupQueue.isNotEmpty() || backupRefused.isNotEmpty()
+
     fun toJsonString(): String {
         val root = JSONObject()
             .put("v", 1)
@@ -189,6 +194,7 @@ class CryptoSnapshot(
         root.put("inbound_sessions", encodeInboundMap(inboundSessions))
         root.put("backup_covers", encodeInboundMap(backupCovers))
         root.put("backup_queue", JSONArray(backupQueue.toList()))
+        root.put("backup_refused", JSONArray(backupRefused.toList()))
         root.put("seen_indices", JSONObject(seenIndices))
         root.put(
             "device_pins",
@@ -345,6 +351,9 @@ class CryptoSnapshot(
             decodeInboundMap(root.optJSONObject("backup_covers"), snap.backupCovers)
             root.optJSONArray("backup_queue")?.let { arr ->
                 for (i in 0 until arr.length()) snap.backupQueue += arr.optString(i, "")
+            }
+            root.optJSONArray("backup_refused")?.let { arr ->
+                for (i in 0 until arr.length()) snap.backupRefused += arr.optString(i, "")
             }
             root.optJSONObject("seen_indices")?.let { obj ->
                 val keys = obj.keys()

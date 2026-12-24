@@ -45,9 +45,16 @@ data class WipeJournalEntry(
     val keyringSubject: String? = null,
     /** Optional KyIdentity org ID for hosted keyring sessions, used to scope shared vault wipes. */
     val keyringOrgId: String? = null,
+    /** Never saved: set for one wipe while another session uses the account's ordinary stores. */
+    val keepOrdinaryStores: Boolean = false,
 ) {
     val namespaceKey: AccountNamespaceKey
         get() = AccountNamespaceKey.of(origin, userId, storageNamespace)
+
+    /** Every namespace this wipe deletes, [namespaceKey] first. */
+    val wipedNamespaceKeys: List<AccountNamespaceKey>
+        get() = WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring, keepOrdinaryStores)
+            .map { AccountNamespaceKey.of(origin, userId, it) }
 
     /** True iff startup MUST resolve this entry before restoring any session. */
     val mustResolveOnStartup: Boolean
@@ -87,6 +94,16 @@ sealed interface StoredSessionCheck {
 
     /** Persisted session file exists but cannot be read/decrypted — never delete stores. */
     data object Unreadable : StoredSessionCheck
+
+    /**
+     * The file is there, but its key was destroyed and is verifiably gone, so nobody will ever read it again.
+     * It belongs to the session that is [open], if there is one. Never used for a locked device or a failed read.
+     */
+    data class KeyGone(val open: Present? = null) : StoredSessionCheck
+
+    /** What this means for a removal of [sessionId]: without its key, a file only counts for another open session. */
+    fun forRemovalOf(sessionId: String): StoredSessionCheck =
+        if (this is KeyGone) open?.takeIf { it.sessionId != sessionId } ?: Absent else this
 }
 
 /**
@@ -95,6 +112,9 @@ sealed interface StoredSessionCheck {
  * Written atomically (`*.tmp` + `fd.sync()` + atomic rename + parent directory fsync). Never
  * treats an unreadable journal file as empty and never deletes local stores until a
  * [WipeStage.COMMITTED] entry exists for that exact [WipeJournalEntry.sessionId].
+ *
+ * Origins are kept exactly as the session was saved with, because the stores are named from that form.
+ * They are compared only through [WipeJournalEntry.namespaceKey].
  */
 class WipeJournal(
     private val file: File,
@@ -112,17 +132,18 @@ class WipeJournal(
             val entries = ArrayList<WipeJournalEntry>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
-                val sessionId = obj.getString("sessionId").trim()
-                val origin = obj.getString("origin").trim()
-                val userId = obj.getString("userId").trim()
+                // Exactly as saved: files, key aliases and locks are named from these.
+                val sessionId = obj.getString("sessionId")
+                val origin = obj.getString("origin")
+                val userId = obj.getString("userId")
                 val stage = WipeStage.valueOf(obj.getString("stage").trim())
-                if (sessionId.isEmpty() || origin.isEmpty() || userId.isEmpty()) {
+                if (sessionId.isBlank() || origin.isBlank() || userId.isBlank()) {
                     throw IllegalArgumentException("Malformed wipe journal entry at index $i")
                 }
                 entries.add(
                     WipeJournalEntry(
                         sessionId = sessionId,
-                        origin = KeyringOriginPolicy.normalizeOrigin(origin),
+                        origin = origin,
                         userId = userId,
                         storageNamespace = obj.optString("storageNamespace", "").trim(),
                         hostedKeyring = obj.optBoolean("hostedKeyring", false),
@@ -148,12 +169,8 @@ class WipeJournal(
     @Synchronized
     fun recordIntended(entry: WipeJournalEntry): Boolean {
         val loaded = loadResult() as? WipeJournalLoadResult.Loaded ?: return false
-        val normalized = entry.copy(
-            origin = KeyringOriginPolicy.normalizeOrigin(entry.origin),
-            storageNamespace = entry.storageNamespace.trim(),
-            stage = WipeStage.INTENDED,
-        )
-        val updated = loaded.entries.filterNot { it.sessionId == normalized.sessionId } + normalized
+        val intended = entry.copy(storageNamespace = entry.storageNamespace.trim(), stage = WipeStage.INTENDED)
+        val updated = loaded.entries.filterNot { it.sessionId == intended.sessionId } + intended
         return writeEntriesLocked(updated)
     }
 
@@ -268,6 +285,9 @@ object WipeJournalExecutor {
         /** A different account/namespace is persisted on disk: keep that session & its hosted vault, wipe only this entry's per-account stores. */
         WIPE_OTHER_NAMESPACE_ONLY,
 
+        /** Another session uses the ordinary stores this hosted wipe would delete too: keep those, wipe the rest. */
+        WIPE_KEEPING_ORDINARY_STORES,
+
         /** A newer live session owns this exact namespace — do NOT wipe; drop this stale entry. */
         STALE_DROP_ONLY,
 
@@ -282,13 +302,44 @@ object WipeJournalExecutor {
      * stores locked on disk without deleting them during the flip. When the hosted account later
      * signs out for good or is confirmed revoked, both `"hosted"` and any sealed pre-switch `""`
      * stores for that `(origin, userId)` are wiped together so no old data remains on the device.
+     * [keepOrdinaryStores] leaves out `""` while another session uses it ([ordinaryStoresInUse]).
      */
-    fun namespacesToWipeFor(storageNamespace: String, hostedKeyring: Boolean): List<String> =
-        if (hostedKeyring && storageNamespace.isNotBlank()) {
+    fun namespacesToWipeFor(
+        storageNamespace: String,
+        hostedKeyring: Boolean,
+        keepOrdinaryStores: Boolean = false,
+    ): List<String> =
+        if (hostedKeyring && storageNamespace.isNotBlank() && !keepOrdinaryStores) {
             listOf(storageNamespace, "")
         } else {
             listOf(storageNamespace)
         }
+
+    /**
+     * Every form of [origin] that may name stores of its accounts: as saved, canonical, and with the
+     * default port written out. A session saved before its server switched to keyring sign-in, or an
+     * entry from an older version, may have another form than the account that is wiped now.
+     */
+    fun originsToWipeFor(origin: String): Set<String> {
+        val canonical = KeyringOriginPolicy.normalizeOrigin(origin)
+        return setOfNotNull(origin, canonical, KeyringOriginPolicy.withDefaultPort(canonical))
+    }
+
+    /**
+     * Returns `true` if the saved session is not [sessionId] but uses the ordinary stores that a
+     * hosted wipe of [wiped] would delete together with its own.
+     */
+    fun ordinaryStoresInUse(
+        wiped: AccountNamespaceKey,
+        sessionId: String,
+        storedSession: StoredSessionCheck,
+    ): Boolean {
+        val stored = storedSession.forRemovalOf(sessionId)
+        return stored is StoredSessionCheck.Present &&
+            wiped.storageNamespace.isNotBlank() &&
+            stored.namespaceKey == wiped.copy(storageNamespace = "") &&
+            stored.sessionId != sessionId
+    }
 
     /**
      * Returns `true` iff wiping [entry] may clear the shared hosted subkey vault without
@@ -299,30 +350,31 @@ object WipeJournalExecutor {
         storedSession: StoredSessionCheck,
     ): Boolean {
         if (!entry.hostedKeyring) return false
-        return when (storedSession) {
-            StoredSessionCheck.Absent -> true
+        return when (val stored = storedSession.forRemovalOf(entry.sessionId)) {
+            StoredSessionCheck.Absent, is StoredSessionCheck.KeyGone -> true
             StoredSessionCheck.Unreadable -> false
-            is StoredSessionCheck.Present ->
-                !storedSession.hostedKeyring || storedSession.sessionId == entry.sessionId
+            is StoredSessionCheck.Present -> !stored.hostedKeyring || stored.sessionId == entry.sessionId
         }
     }
 
     private fun evaluateAgainstStoredSession(
         entry: WipeJournalEntry,
         storedSession: StoredSessionCheck,
-    ): EntryStoreDecision = when (storedSession) {
-        StoredSessionCheck.Absent -> EntryStoreDecision.WIPE_MATCHING_SESSION
+    ): EntryStoreDecision = when (val stored = storedSession.forRemovalOf(entry.sessionId)) {
+        StoredSessionCheck.Absent, is StoredSessionCheck.KeyGone -> EntryStoreDecision.WIPE_MATCHING_SESSION
         StoredSessionCheck.Unreadable -> EntryStoreDecision.BLOCKED_UNREADABLE
         is StoredSessionCheck.Present -> {
             when {
-                storedSession.namespaceKey != entry.namespaceKey ->
+                stored.namespaceKey !in entry.wipedNamespaceKeys ->
                     EntryStoreDecision.WIPE_OTHER_NAMESPACE_ONLY
-                storedSession.sessionId.isBlank() -> {
+                stored.sessionId.isBlank() -> {
                     // A blank saved sessionId is an unfinished legacy migration, never proof of a
                     // newer replacement session: keep the wipe pending and block restore.
                     EntryStoreDecision.BLOCKED_UNREADABLE
                 }
-                storedSession.sessionId != entry.sessionId -> EntryStoreDecision.STALE_DROP_ONLY
+                ordinaryStoresInUse(entry.namespaceKey, entry.sessionId, stored) ->
+                    EntryStoreDecision.WIPE_KEEPING_ORDINARY_STORES
+                stored.sessionId != entry.sessionId -> EntryStoreDecision.STALE_DROP_ONLY
                 else -> EntryStoreDecision.WIPE_MATCHING_SESSION
             }
         }
@@ -336,6 +388,8 @@ object WipeJournalExecutor {
      *   unless [clearSessionIfMatches] returns `true`.
      * - For [EntryStoreDecision.WIPE_OTHER_NAMESPACE_ONLY], the live session file belonging to
      *   another account is never touched; only this entry's own per-account stores are wiped.
+     * - For [EntryStoreDecision.WIPE_KEEPING_ORDINARY_STORES], [wipeStoresVerified] gets the entry
+     *   with [WipeJournalEntry.keepOrdinaryStores] set and must leave the ordinary stores alone.
      */
     private fun processEntryLocked(
         entry: WipeJournalEntry,
@@ -348,15 +402,20 @@ object WipeJournalExecutor {
     ): Boolean {
         val storedCheck = inspectStoredSession()
         afterInspectForTest?.invoke(entry)
-        return when (evaluateAgainstStoredSession(entry, storedCheck)) {
+        return when (val decision = evaluateAgainstStoredSession(entry, storedCheck)) {
             EntryStoreDecision.BLOCKED_UNREADABLE -> false
             EntryStoreDecision.STALE_DROP_ONLY -> {
                 val removed = journal?.removeEntry(entry.sessionId) ?: true
                 val fallbackCleared = clearFallbackPendingWipe(entry.sessionId)
                 removed && fallbackCleared
             }
-            EntryStoreDecision.WIPE_OTHER_NAMESPACE_ONLY -> {
-                val verified = runCatching { wipeStoresVerified(entry) }.getOrDefault(false)
+            EntryStoreDecision.WIPE_OTHER_NAMESPACE_ONLY,
+            EntryStoreDecision.WIPE_KEEPING_ORDINARY_STORES,
+            -> {
+                val wiped = entry.copy(
+                    keepOrdinaryStores = decision == EntryStoreDecision.WIPE_KEEPING_ORDINARY_STORES,
+                )
+                val verified = runCatching { wipeStoresVerified(wiped) }.getOrDefault(false)
                 val removed = if (verified) (journal?.removeEntry(entry.sessionId) ?: true) else false
                 val fallbackCleared = if (verified && removed) {
                     clearFallbackPendingWipe(entry.sessionId)
@@ -399,12 +458,13 @@ object WipeJournalExecutor {
      * - Confirmed [WipeStage.INTENDED] and [WipeStage.COMMITTED] entries:
      *   - Serialized under [persistenceLock] with sign-in commits.
      *   - If [inspectStoredSession] reports [StoredSessionCheck.Unreadable] → never deletes stores;
-     *     entry remains pending.
+     *     entry remains pending. A file whose key is gone ([StoredSessionCheck.KeyGone]) doesn't block.
      *   - If [inspectStoredSession] reports a live session in the same namespace with a DIFFERENT
      *     `sessionId` → never deletes stores; drops the out-of-date entry (counts as done only if
      *     `removeEntry` succeeds durably).
      *   - If [inspectStoredSession] reports a live session in a DIFFERENT namespace → keeps that
      *     session file (and its hosted subkey vault) intact and wipes only this entry's own stores.
+     *     Of those, ordinary stores that the live session uses are kept.
      *   - Otherwise → clears `SessionStore` only if `sessionId` matches (skipping store deletion
      *     if session clearing fails), deletes & verifies files + both Keystore aliases, and counts
      *     the entry as done ONLY when both verification AND `journal.removeEntry(entry.sessionId)`
@@ -489,9 +549,17 @@ object WipeJournalExecutor {
      * to commit, the fallback marker or disk-free Keystore key destruction guarantees an offline
      * restart can never reopen the old active session.
      *
+     * If only the key of the live session could be destroyed, nothing would remember the removal, so its
+     * stores are deleted in the same step, and so are those of a session that has ended already. If that fails
+     * too, or not even the key could be destroyed, [owner] keeps the entry for the next recovery.
+     *
      * Returns `true` ONLY when session deletion, store verification, AND durable `removeEntry`
-     * all succeed (or when skipped because another session already replaced [entry.sessionId]).
+     * all succeed (or when the caller was replaced before anything was recorded).
      * Returns `false` and seals [entry.namespaceKey] with [AccessState.STORAGE_ERROR] otherwise.
+     *
+     * The session may have ended just before, for example by a sign-out, which keeps the stores.
+     * The removal is confirmed all the same: the entry is recorded and worked off against the saved
+     * session, and stays until the stores are verified gone. The live state is left alone then.
      */
     suspend fun executeJournaledWipe(
         owner: AccountSessionOwner,
@@ -504,15 +572,16 @@ object WipeJournalExecutor {
         markWipePersistPending: (WipeJournalEntry) -> Boolean = { false },
         clearWipePersistPending: (sessionId: String) -> Boolean = { true },
         destroySessionKey: () -> Boolean = { false },
+        /** Deletes the live session's file once its key is destroyed: nobody can read it any more. */
+        discardSessionWithoutKey: () -> Boolean = { false },
         /** Checked once the transition lock is held: false when the caller was replaced meanwhile. */
         stillWanted: () -> Boolean = { true },
         afterStageForTest: ((WipeStage) -> Unit)? = null,
         afterInspectForTest: ((WipeJournalEntry) -> Unit)? = null,
     ): Boolean = owner.transitionMutex.withLock {
-        val live = owner.snapshot.value
-        if (live.sessionId != entry.sessionId || !stillWanted()) {
-            return@withLock true
-        }
+        if (!stillWanted()) return@withLock true
+        // No sign-in is saved while this lock is held, so an ended session stays ended.
+        val isLive = owner.snapshot.value.sessionId == entry.sessionId
         // Seal the confirmed wipe durably BEFORE teardown so process death at INTENDED still
         // resolves the wipe on startup instead of restoring the revoked session.
         val confirmedIntended = entry.copy(stage = WipeStage.INTENDED, confirmed = true)
@@ -521,10 +590,38 @@ object WipeJournalExecutor {
             persistPrimary = { journal.recordIntended(confirmedIntended) },
             clearFallbackMarker = { clearWipePersistPending(confirmedIntended.sessionId) },
             persistFallbackMarker = { markWipePersistPending(confirmedIntended.copy(stage = WipeStage.COMMITTED)) },
-            destroySessionKey = destroySessionKey,
+            // The key may already protect another saved session.
+            destroySessionKey = { isLive && destroySessionKey() },
         )
+        fun processEntry(toProcess: WipeJournalEntry, recordedIn: WipeJournal?) = synchronized(owner.persistenceLock) {
+            processEntryLocked(
+                entry = toProcess,
+                journal = recordedIn,
+                clearSessionIfMatches = clearSessionIfMatches,
+                wipeStoresVerified = wipeStoresVerified,
+                inspectStoredSession = inspectStoredSession,
+                clearFallbackPendingWipe = clearWipePersistPending,
+                afterInspectForTest = afterInspectForTest,
+            )
+        }
+        // Nobody can read the session file without its key, so it goes first: it would block the stores.
+        fun wipeWithoutKey(recordedIn: WipeJournal?): Boolean = synchronized(owner.persistenceLock) {
+            runCatching { discardSessionWithoutKey() }.getOrDefault(false) && processEntry(confirmedIntended, recordedIn)
+        }
         if (intendedSeal !is SealOutcome.SealedPrimary) {
+            val recorded = intendedSeal is SealOutcome.SealedFallback
+            if (!isLive) {
+                if (recorded) return@withLock false
+                val done = processEntry(confirmedIntended, null)
+                if (!done) owner.keepUnrecordedWipe(confirmedIntended)
+                return@withLock done
+            }
+            val keyDestroyed = intendedSeal is SealOutcome.SealedByKeyDestruction
+            if (keyDestroyed) owner.beginWiping(entry.sessionId) // nothing opens the stores again
             teardownOutsideGate()
+            if (!recorded && !(keyDestroyed && wipeWithoutKey(null))) {
+                owner.keepUnrecordedWipe(confirmedIntended)
+            }
             val sealSuffix = if (intendedSeal is SealOutcome.Failed) {
                 " Storage and key cleanup both failed."
             } else {
@@ -540,11 +637,8 @@ object WipeJournalExecutor {
         afterStageForTest?.invoke(WipeStage.INTENDED)
 
         if (owner.beginWiping(entry.sessionId) == null) {
-            val cleanedUp = journal.removeEntry(entry.sessionId)
-            if (!cleanedUp) {
-                // INTENDED entries never delete stores on startup and will be dropped next drain.
-            }
-            return@withLock true
+            // Kept if this fails: worked off at the next unlock or start, or before the next sign-in.
+            return@withLock processEntry(confirmedIntended, journal)
         }
 
         // All teardown runs strictly outside gateLock.
@@ -558,6 +652,8 @@ object WipeJournalExecutor {
             destroySessionKey = destroySessionKey,
         )
         if (commitSeal !is SealOutcome.SealedPrimary) {
+            // What fails here stays in the journal.
+            if (commitSeal is SealOutcome.SealedByKeyDestruction) wipeWithoutKey(journal)
             owner.publishStorageError(
                 reason = "Could not finalize local data cleanup. Tap Retry to try again.",
                 sealedAccount = entry.namespaceKey,
@@ -567,22 +663,14 @@ object WipeJournalExecutor {
         }
         afterStageForTest?.invoke(WipeStage.COMMITTED)
 
-        val done = synchronized(owner.persistenceLock) {
-            processEntryLocked(
-                entry = entry,
-                journal = journal,
-                clearSessionIfMatches = clearSessionIfMatches,
-                wipeStoresVerified = wipeStoresVerified,
-                inspectStoredSession = inspectStoredSession,
-                clearFallbackPendingWipe = clearWipePersistPending,
-                afterInspectForTest = afterInspectForTest,
-            )
-        }
+        val done = processEntry(entry, journal)
         if (done) {
             val remainingForSame = journal.hasCommittedEntryFor(entry.namespaceKey)
             if (!remainingForSame && owner.snapshot.value.unverifiedWipeSealedAccount == entry.namespaceKey) {
                 owner.setUnverifiedWipeSealedAccount(null)
             }
+            // The server ended this session itself, so a sign-out that began meanwhile owes nothing.
+            owner.clearPendingSignOut(entry.sessionId)
             owner.finishToNone(entry.sessionId)
             true
         } else {
@@ -596,9 +684,9 @@ object WipeJournalExecutor {
     }
 
     /**
-     * Ensures no open [WipeStage.COMMITTED] journal entry remains for [key] before signing in
-     * for the same `(origin, userId, storageNamespace)`. Entries for OTHER accounts/namespaces do
-     * not block [key].
+     * Ensures no open [WipeStage.COMMITTED] journal entry that would delete [key]'s stores remains
+     * before signing in for that `(origin, userId, storageNamespace)`: also a hosted one, which
+     * takes the ordinary stores along. Entries for OTHER accounts/namespaces do not block [key].
      *
      * Returns `true` ONLY when every matching entry has verified session & store removal AND has
      * been durably removed from [journal] (never deleting stores if [inspectStoredSession] reports
@@ -617,8 +705,8 @@ object WipeJournalExecutor {
         afterInspectForTest: ((WipeJournalEntry) -> Unit)? = null,
     ): Boolean = synchronized(persistenceLock) {
         val loaded = journal.loadResult() as? WipeJournalLoadResult.Loaded ?: return@synchronized false
-        val journalMatching = loaded.entries.filter { it.mustResolveOnStartup && it.namespaceKey == key }
-        val fallbackMatching = loadFallbackPendingWipes().filter { it.namespaceKey == key }
+        val journalMatching = loaded.entries.filter { it.mustResolveOnStartup && key in it.wipedNamespaceKeys }
+        val fallbackMatching = loadFallbackPendingWipes().filter { key in it.wipedNamespaceKeys }
         if (journalMatching.isEmpty() && fallbackMatching.isEmpty()) return@synchronized true
         if (inspectStoredSession() is StoredSessionCheck.Unreadable) return@synchronized false
         var allClean = true

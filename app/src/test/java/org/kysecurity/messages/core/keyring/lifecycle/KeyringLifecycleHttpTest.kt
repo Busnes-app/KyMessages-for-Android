@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -236,7 +238,7 @@ class KeyringLifecycleHttpTest {
         workDispatcher = Dispatchers.IO,
         callbackHosts = setOf("127.0.0.1"),
         allowLoopbackHttp = true,
-        clockMs = { nowMs },
+        clock = { Fx.at(nowMs) },
     )
 
     private fun request(advert: KeyringAdvert?, isRetry: Boolean = false) = SignInRequest(
@@ -379,8 +381,10 @@ class KeyringLifecycleHttpTest {
 
         // Outage recovers -> /api/auth/me returns 200 authenticated:true for same user -> auto-resumes!
         meResponder = null
-        lc.refreshProfile()
+        // A tap while the refused request is still being read shares that request, so tap until it is done.
+        val tapping = launch { while (true) { lc.refreshProfile(); kotlinx.coroutines.delay(50) } }
         assertEquals(KeyringUiState.Ready(2), lc.await { it is KeyringUiState.Ready })
+        tapping.cancelAndJoin()
         assertFalse(app.persisted!!.reauthRequired)
 
         // 8a. First endpoint says session_revoked, second says 401 Authentication required -> NOT wiped!

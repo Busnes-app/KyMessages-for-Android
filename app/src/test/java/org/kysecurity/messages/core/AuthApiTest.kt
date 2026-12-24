@@ -198,7 +198,7 @@ class AuthApiTest {
     @Test
     fun redeemsPairingPayloadAndFetchesProfileWithBearerToken() {
         val payload = PairPayload(origin = origin, secret = VALID_SECRET)
-        val session = api.redeemPairing(payload, deviceName = "Pixel 9")
+        val session = api.completePairing(api.verifyPairing(payload, deviceName = "Pixel 9"))
         assertTrue(session.paired)
         assertEquals("paired-token-123", session.sessionToken)
         assertEquals("Pixel 9", session.deviceName)

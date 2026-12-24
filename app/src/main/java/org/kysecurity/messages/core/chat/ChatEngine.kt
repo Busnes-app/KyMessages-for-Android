@@ -62,6 +62,10 @@ class ChatEngine(
     private val reconcileOlderCursorByRoom = ConcurrentHashMap<String, Int>()
     private val roomSyncLocks = ConcurrentHashMap<String, ReentrantLock>()
 
+    /** Names from the last directory answer, so that an error text never waits for the server. */
+    @Volatile
+    private var directoryNames: Map<String, String> = emptyMap()
+
     @Volatile
     var lastBootstrapCalls: Map<String, CallState> = emptyMap()
         private set
@@ -148,9 +152,18 @@ class ChatEngine(
         return result
     }
 
+    /**
+     * Takes in the room keys that wait on the server and backs them up at once, so that somebody
+     * who only reads can restore those messages too. Neither step ever stops a sync.
+     */
+    private fun receiveKeys() {
+        runCatching { crypto.receiveToDevice() }
+        runCatching { crypto.flushBackup() }
+    }
+
     override fun syncBootstrap(): List<RoomSummary> {
         // Drain any pending to-device room keys before updating room summaries.
-        runCatching { crypto.receiveToDevice() }
+        receiveKeys()
         val myBootstrapGen = bootstrapGeneration.incrementAndGet()
         val startedAtVersion = roomMutationVersion.get()
         val boot = chatApi.bootstrap()
@@ -209,11 +222,13 @@ class ChatEngine(
         return rooms
     }
 
-    override fun listDirectoryUsers(): List<DirectoryUser> = chatApi.listUsers()
+    override fun listDirectoryUsers(): List<DirectoryUser> = chatApi.listUsers().also { users ->
+        directoryNames = users.associate { it.id to it.displayName.ifBlank { it.username } }
+    }
 
     override fun roomContactKeys(roomId: String): List<RoomContactKey> {
         val members = resolveVerifiedMembers(roomId).filter { it != userId }
-        val names = runCatching { chatApi.listUsers().associate { it.id to it.displayName.ifBlank { it.username } } }.getOrDefault(emptyMap())
+        val names = if (runCatching { listDirectoryUsers() }.isSuccess) directoryNames else emptyMap()
         val keys = crypto.contactKeys().associateBy { it.userId }
         return members.map { RoomContactKey(it, names[it] ?: it, keys[it]) }
     }
@@ -352,7 +367,7 @@ class ChatEngine(
         limit: Int,
         markRead: Boolean,
     ): RoomSyncPage = roomSyncLock(roomId).withLock {
-        runCatching { crypto.receiveToDevice() }
+        receiveKeys()
         val (prevSyncedSeq, existingCached) = withCacheRead { snap ->
             ensureRoomReadableLocked(snap, roomId)
             val synced = snap.syncedSeqByRoom[roomId] ?: 0L
@@ -593,7 +608,7 @@ class ChatEngine(
                 }
                 return@withLock RoomSyncPage(messages = existing, hasMore = false, syncedSeq = synced)
             }
-            runCatching { crypto.receiveToDevice() }
+            receiveKeys()
             val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
             val matched = page.messages.filter { it.roomId == roomId }
             val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
@@ -726,10 +741,11 @@ class ChatEngine(
         require(clean.isNotEmpty()) { "Message cannot be empty." }
         // Fetched again when the cache doesn't say what an edit must carry: an earlier version of the
         // app didn't record it.
-        val existing = withCacheRead { snap -> snap.messagesByRoom[roomId]?.get(messageId) }
+        val cachedNow = withCacheRead { snap -> snap.messagesByRoom[roomId]?.get(messageId) }
+        val existing = cachedNow
             ?.takeIf { it.state == DecryptState.DELETED || (it.state == DecryptState.DECRYPTED && it.provenanceJson != null) }
             ?: chatApi.getMessage(roomId, messageId)
-                .takeIf { it.roomId == roomId && it.id == messageId }
+                .takeIf { it.roomId == roomId && it.id == messageId && (cachedNow == null || it.senderId == cachedNow.senderId) }
                 ?.let { openWireMessage(roomId, it) }
         // An edit names the files the message was sent with, never their keys: it goes to whoever is
         // in the room now.
@@ -746,7 +762,7 @@ class ChatEngine(
         )
         val envelope = encryptForRoom(roomId, members, inner)
         val wire = chatApi.editMessage(roomId, messageId, envelope)
-        if (wire.roomId != roomId || wire.id != messageId) {
+        if (wire.roomId != roomId || wire.id != messageId || wire.senderId != existing.senderId) {
             throw IllegalStateException("Server returned an unexpected edit response for room ${wire.roomId}, message ${wire.id}.")
         }
         val cached = openWireMessage(roomId, wire)
@@ -776,11 +792,17 @@ class ChatEngine(
         throw IllegalStateException(listOfNotNull(changed, unreachable).joinToString(" "), e)
     }
 
-    /** Names the people whose key changed, as far as the directory knows them. */
+    /** Names the people whose key changed when the app already has all their names. It never asks the server. */
     private fun changedKeysText(userIds: List<String>): String {
-        val directory = runCatching { chatApi.listUsers().associate { it.id to it.displayName.ifBlank { it.username } } }
-            .getOrDefault(emptyMap())
-        val names = userIds.map { id -> directory[id]?.takeIf { it.isNotBlank() } }
+        val directory = directoryNames
+        val names = withCacheRead { snap ->
+            userIds.map { id ->
+                directory[id]?.takeIf { it.isNotBlank() }
+                    ?: snap.messagesByRoom.values.asSequence().flatMap { it.values }
+                        .filter { it.senderId == id && it.senderName.isNotBlank() && it.senderName != id }
+                        .maxByOrNull { it.createdAtMs }?.senderName
+            }
+        }
         return when {
             null in names -> "The encryption keys of people in this room changed. Check them in Settings before you send."
             names.size == 1 -> "${names.single()}'s encryption key changed. Check it in Settings before you send."
@@ -960,7 +982,7 @@ class ChatEngine(
 
     /**
      * Merges [incoming] into [map] without letting an older concurrent fetch resurrect a deleted
-     * message, revert a newer edit, or take away what this device can already open of the message.
+     * message, change who sent a message, revert a newer edit, or take away what this device can already open of the message.
      * An [incoming] made from [madeFrom] itself has settled the last point, unless the entry changed since.
      */
     private fun applyCachedUpdate(
@@ -980,6 +1002,7 @@ class ChatEngine(
             return false
         }
         if (existing != null && incoming.state != DecryptState.DELETED) {
+            if (incoming.senderId != existing.senderId) return false
             val existingEdited = existing.editedAtMs
             val incomingEdited = incoming.editedAtMs
             if (existingEdited != null && (incomingEdited == null || incomingEdited < existingEdited)) {
@@ -1125,6 +1148,7 @@ class ChatEngine(
 
     /** This message with the files [earlier] had already opened, when it names the same ones and can't show them itself. */
     private fun CachedMessage.keepingOpenedFilesOf(earlier: CachedMessage): CachedMessage {
+        if (senderId != earlier.senderId) return this
         val prov = Provenance.parse(provenanceJson) as? Provenance.E5 ?: return this
         val lost = state == DecryptState.DECRYPTED && filesJson == null
         if (!lost || earlier.filesJson == null || Provenance.parse(earlier.provenanceJson) != prov) return this
@@ -1137,6 +1161,8 @@ class ChatEngine(
      * envelope stays; one the server sends later still replaces it as soon as it opens.
      */
     private fun CachedMessage.keepingFilesOf(earlier: CachedMessage): CachedMessage {
+        // Files belong to the sender's own message, whatever another sender's envelope names.
+        if (senderId != earlier.senderId) return this
         // Before any edit the message's own envelope is the first one.
         val unedited = earlier.rawEnvelope.takeIf { earlier.editedAtMs == null }
         val first = earlier.rawOriginal ?: unedited
