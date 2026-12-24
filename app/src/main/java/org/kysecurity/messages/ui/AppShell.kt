@@ -39,6 +39,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.kysecurity.messages.R
+import org.kysecurity.messages.PendingRoomAttachment
 import org.kysecurity.messages.RoomComposerDraft
 import org.kysecurity.messages.core.calls.CallSnapshot
 import org.kysecurity.messages.core.calls.CallState
@@ -77,8 +78,16 @@ fun AppShell(
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
+    onRetryPendingAttachment: (roomId: String, PendingRoomAttachment) -> Unit = { _, _ -> },
+    onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     keyringLockedBanner: String? = null,
+    serverModeNoticeBanner: String? = null,
+    onServerModeSignIn: () -> Unit = {},
+    syncPaused: Boolean = false,
+    onRetrySyncConnection: () -> Unit = {},
+    onReauthenticatePaused: () -> Unit = {},
+    cacheRetrySignal: Long = 0L,
     deviceReregisteredBanner: String? = null,
     onDismissDeviceReregisteredBanner: () -> Unit = {},
 ) {
@@ -97,6 +106,12 @@ fun AppShell(
                         VerticalDivider(color = MaterialTheme.colorScheme.outline)
                     }
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        if (syncPaused) {
+                            SyncPausedBanner(
+                                onRetry = onRetrySyncConnection,
+                                onSignInAgain = onReauthenticatePaused,
+                            )
+                        }
                         if (!keyringLockedBanner.isNullOrBlank()) {
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -109,6 +124,12 @@ fun AppShell(
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                                 )
                             }
+                        }
+                        if (!serverModeNoticeBanner.isNullOrBlank()) {
+                            ServerModeNoticeBanner(
+                                message = serverModeNoticeBanner,
+                                onSignIn = onServerModeSignIn,
+                            )
                         }
                         if (!deviceReregisteredBanner.isNullOrBlank()) {
                             DeviceReregisteredBanner(
@@ -139,8 +160,12 @@ fun AppShell(
                                 onUpdateRoomDraft = onUpdateRoomDraft,
                                 onSendTextMessage = onSendTextMessage,
                                 onRequestPickAttachment = onRequestPickAttachment,
+                                onRetryPendingAttachment = onRetryPendingAttachment,
+                                onClearPendingAttachment = onClearPendingAttachment,
                                 onDownloadAttachment = onDownloadAttachment,
                                 onStartCall = onStartCall,
+                                syncPaused = syncPaused,
+                                cacheRetrySignal = cacheRetrySignal,
                             )
                         }
                         AccountFooter(
@@ -189,6 +214,12 @@ fun AppShell(
             ) { innerPadding ->
                 // The screens inside have their own Scaffold; without consuming, they would add the bars again.
                 Column(modifier = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
+                    if (syncPaused) {
+                        SyncPausedBanner(
+                            onRetry = onRetrySyncConnection,
+                            onSignInAgain = onReauthenticatePaused,
+                        )
+                    }
                     if (!keyringLockedBanner.isNullOrBlank()) {
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -201,6 +232,12 @@ fun AppShell(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                             )
                         }
+                    }
+                    if (!serverModeNoticeBanner.isNullOrBlank()) {
+                        ServerModeNoticeBanner(
+                            message = serverModeNoticeBanner,
+                            onSignIn = onServerModeSignIn,
+                        )
                     }
                     if (!deviceReregisteredBanner.isNullOrBlank()) {
                         DeviceReregisteredBanner(
@@ -231,11 +268,71 @@ fun AppShell(
                             onUpdateRoomDraft = onUpdateRoomDraft,
                             onSendTextMessage = onSendTextMessage,
                             onRequestPickAttachment = onRequestPickAttachment,
+                            onRetryPendingAttachment = onRetryPendingAttachment,
+                            onClearPendingAttachment = onClearPendingAttachment,
                             onDownloadAttachment = onDownloadAttachment,
                             onStartCall = onStartCall,
+                            syncPaused = syncPaused,
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncPausedBanner(
+    onRetry: () -> Unit,
+    onSignInAgain: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.session_paused_banner),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onRetry) {
+                Text(stringResource(R.string.keyring_try_again))
+            }
+            TextButton(onClick = onSignInAgain) {
+                Text(stringResource(R.string.session_paused_sign_in_again))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ServerModeNoticeBanner(
+    message: String,
+    onSignIn: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onSignIn) {
+                Text(stringResource(R.string.server_mode_changed_action))
             }
         }
     }
@@ -319,8 +416,12 @@ private fun DestinationContent(
     onUpdateRoomDraft: (roomId: String, RoomComposerDraft) -> Unit,
     onSendTextMessage: suspend (roomId: String, text: String, replyToId: String?) -> Unit,
     onRequestPickAttachment: (roomId: String, replyToId: String?) -> Unit,
+    onRetryPendingAttachment: (roomId: String, PendingRoomAttachment) -> Unit = { _, _ -> },
+    onClearPendingAttachment: (roomId: String) -> Unit = {},
     onDownloadAttachment: (FileAttachmentDescriptor) -> Unit,
     onStartCall: (roomId: String, video: Boolean) -> Unit,
+    syncPaused: Boolean = false,
+    cacheRetrySignal: Long = 0L,
 ) {
     when (destination) {
         TopDestination.CHATS -> ChatsTabContent(
@@ -333,8 +434,12 @@ private fun DestinationContent(
             onUpdateRoomDraft = onUpdateRoomDraft,
             onSendTextMessage = onSendTextMessage,
             onRequestPickAttachment = onRequestPickAttachment,
+            onRetryPendingAttachment = onRetryPendingAttachment,
+            onClearPendingAttachment = onClearPendingAttachment,
             onDownloadAttachment = onDownloadAttachment,
             onStartCall = onStartCall,
+            syncPaused = syncPaused,
+            cacheRetrySignal = cacheRetrySignal,
         )
         TopDestination.SEARCH -> OnDeviceSearchScreen(
             chatEngine = chatSession,

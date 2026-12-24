@@ -21,6 +21,7 @@ import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.calls.HttpCallServerClient
 import org.kysecurity.messages.core.chat.HttpChatServerClient
 import org.kysecurity.messages.core.crypto.HttpKeyServerClient
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 import java.net.InetSocketAddress
@@ -108,12 +109,14 @@ class SignInControllerTest {
                 400 to """{"error":"pairing secret already consumed"}"""
             }
             val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(code, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/auth/me") { ex ->
+            ex.responseHeaders.set("Content-Type", "application/json")
             if (unauthMeCallsRemaining.getAndDecrement() > 0) {
-                val err = """{"authenticated":false,"error":"session expired"}""".toByteArray(StandardCharsets.UTF_8)
+                val err = """{"code":"session_expired","error":"Session expired"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(401, err.size.toLong())
                 ex.responseBody.use { it.write(err) }
                 return@createContext
@@ -138,6 +141,7 @@ class SignInControllerTest {
             val call = settingsCalls.incrementAndGet()
             settingsGate?.invoke(call)
             val settingsKeyring = settingsModeFor?.invoke(call) ?: settingsKeyring
+            ex.responseHeaders.set("Content-Type", "application/json")
             if (settingsDown) {
                 val err = """{"error":"down"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(503, err.size.toLong())
@@ -157,6 +161,7 @@ class SignInControllerTest {
         server.createContext("/api/auth/logout") { ex ->
             logoutCalls.incrementAndGet()
             val body = """{"logged_out":true}""".toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -164,6 +169,7 @@ class SignInControllerTest {
             suiteAppsEntered?.countDown()
             suiteAppsRelease?.await(5, TimeUnit.SECONDS)
             val body = suiteAppsBody.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(suiteAppsStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -175,11 +181,13 @@ class SignInControllerTest {
                 roomsStatus to roomsBody
             }
             val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(code, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/v1/keys/master") { ex ->
             val body = masterBody.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(masterStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -263,7 +271,7 @@ class SignInControllerTest {
     }
 
     @Test
-    fun retainsVerifiedPairingTokenWhenSessionPersistenceFailsSoRetryDoesNotReRedeemSecret() {
+    fun aPairingThatCannotBeSavedEndsItsSessionAndNeedsANewCode() {
         val failSaveRemaining = AtomicInteger(1)
         var persisted: StoredAccount? = null
         val controller = SignInController(
@@ -287,16 +295,16 @@ class SignInControllerTest {
         // First attempt consumes the secret and fetches /api/auth/me, then fails during saveSession.
         controller.pairDevice(payload, deviceName = "TestPhone")
         assertNull(controller.account.value)
-        assertEquals("storage full", controller.error.value)
+        assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, controller.error.value)
         assertEquals(1, verifyCalls.get())
+        assertEquals(1, logoutCalls.get())
 
-        // Retry reuses the retained verified pairing token without re-redeeming the single-use secret.
+        // The first token is dead, so the retry must not use it.
         controller.pairDevice(payload, deviceName = "TestPhone")
-        assertEquals(1, verifyCalls.get())
-        assertNull(controller.error.value)
-        assertNotNull(controller.account.value)
-        assertEquals("tok-pair-1", controller.account.value!!.sessionToken)
-        assertEquals(controller.account.value, persisted)
+        assertEquals(2, verifyCalls.get())
+        assertEquals("pairing secret already consumed", controller.error.value)
+        assertNull(controller.account.value)
+        assertNull(persisted)
     }
 
     @Test
@@ -323,8 +331,10 @@ class SignInControllerTest {
             scope = scope,
         )
 
-        assertNull(controller.account.value)
-        assertNull(persisted)
+        // Plain unauthenticated /api/auth/me pauses instead of clearing local state.
+        assertEquals(true, controller.account.value?.reauthRequired)
+        assertEquals(true, persisted?.reauthRequired)
+        assertEquals("Syncing is paused. Sign in again to continue.", controller.error.value)
     }
 
     @Test
@@ -342,6 +352,7 @@ class SignInControllerTest {
             sessionToken = "valid-tok",
             deviceName = "TestPhone",
             keyringClassified = true,
+            sessionId = "sid-stable-1",
         )
         var persisted: StoredAccount? = stored
         val controller = SignInController(
@@ -406,7 +417,7 @@ class SignInControllerTest {
         roomsBody = """{"code":"session_revoked","error":"revoked"}"""
         runCatching { HttpChatServerClient(api, origin, "tok-live").listRooms() }
         masterStatus = 401
-        masterBody = """{"error":"unauthorized"}"""
+        masterBody = """{"error":"Authentication required"}"""
         runCatching { HttpKeyServerClient(api, origin, "tok-live").getMaster() }
         callStateStatus = 401
         callStateBody = """{"code":"session_expired","error":"expired"}"""
@@ -414,7 +425,12 @@ class SignInControllerTest {
         masterStatus = 403
         masterBody = """{"code":"reauthentication_required","error":"step up"}"""
         runCatching { HttpKeyServerClient(api, origin, "tok-live").getMaster() }
-        api.notifyAuthenticatedRejection(origin, "tok-live", 401, "session_revoked", "/api/v1/ws")
+        val wsRevoked = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"code":"session_revoked","error":"revoked"}""",
+        )!!
+        api.notifyAuthenticatedRejection(origin, "tok-live", wsRevoked, "/api/v1/ws")
 
         val seen = owner.rejections.map { Triple(it.statusCode, it.errorCode, it.path) }
         assertEquals(
@@ -428,7 +444,8 @@ class SignInControllerTest {
         )
         assertTrue(owner.rejections.all { it.bearerToken == "tok-live" })
         assertEquals("the controller never writes a hosted session", 0, writes.get())
-        assertEquals("only the lifecycle clears a hosted session", hosted, controller.account.value)
+        assertEquals("only the lifecycle clears a hosted session", hosted.sessionToken, controller.account.value?.sessionToken)
+        assertEquals(hosted.hostedKeyring, controller.account.value?.hostedKeyring)
     }
 
     @Test
@@ -506,7 +523,8 @@ class SignInControllerTest {
         settingsKeyring = true
         assertEquals(1, start(api, account("tok-a", hosted = false)).second.adopted.size)
 
-        // The server now says "not keyring", even for a session already marked classified.
+        // The server now says "not keyring": the remembered origin wins even for a previously
+        // classified ordinary session (once keyring, always keyring).
         settingsKeyring = false
         val (_, owner) = start(api, account("tok-b", hosted = false).copy(keyringClassified = true))
         assertEquals("a downgrade is ignored: still keyring", 1, owner.adopted.size)
@@ -545,12 +563,14 @@ class SignInControllerTest {
                 scope = ioScope,
             )
             assertFalse("the stored flag is not trusted before this start's check", controller.account.value!!.keyringClassified)
+            assertFalse("sessionOwner stays closed in CLASSIFYING until checked", controller.sessionOwner.snapshot.value.isActive)
             assertTrue(settingsEntered!!.await(5, TimeUnit.SECONDS))
             assertFalse("still closed while the check is slow", controller.account.value!!.keyringClassified)
             settingsRelease!!.countDown()
             val deadline = System.currentTimeMillis() + 5_000
             while (controller.account.value?.keyringClassified != true && System.currentTimeMillis() < deadline) Thread.sleep(20)
             assertTrue("open once the check succeeds", controller.account.value!!.keyringClassified)
+            assertTrue(controller.sessionOwner.snapshot.value.isActive)
         } finally {
             ioScope.cancel()
         }
@@ -562,6 +582,7 @@ class SignInControllerTest {
         settingsDown = true
         val (controller, owner) = start(api, account("tok-a", hosted = false).copy(keyringClassified = true))
         assertFalse(controller.account.value!!.keyringClassified)
+        assertFalse(controller.sessionOwner.snapshot.value.isActive)
         assertTrue(owner.adopted.isEmpty())
     }
 

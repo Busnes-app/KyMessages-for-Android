@@ -158,7 +158,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -210,7 +210,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform1,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -234,7 +234,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform2,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port2) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port2) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -283,7 +283,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -333,7 +333,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform1,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -366,7 +366,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform2,
-            resolveAuth = { RingAuthContext.Authorized(identity, 2L, null, true, port2) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 2L, null, true, port2) },
             currentSessionAndEpoch = { identity to 2L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -401,7 +401,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -449,7 +449,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, epoch.get(), null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, epoch.get(), null, true, port) },
             currentSessionAndEpoch = { identity to epoch.get() },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -492,7 +492,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -523,7 +523,7 @@ class RingControllerTest {
         val restored = Fx.session("tok-signout-1")
         val baseServer = FakeServer()
         val server = object : KeyringServer by baseServer {
-            override suspend fun logout(origin: String, token: String, pin: String?) {
+            override suspend fun logout(origin: String, token: String, pin: String?): Boolean {
                 // Simulate blocked/failing server logout: local teardown must still clear ringSnapshot!
                 throw java.io.IOException("server logout failed")
             }
@@ -559,7 +559,7 @@ class RingControllerTest {
                 if (s == null) {
                     RingAuthContext.Refused
                 } else {
-                    RingAuthContext.Authorized(s.identity, ep, null, true, wakePort) { _, _, _ -> }
+                    RingAuthContext.Authorized(s.identity, ep, null, true, wakePort)
                 }
             },
             currentSessionAndEpoch = {
@@ -651,7 +651,7 @@ class RingControllerTest {
             store = flakyStore,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -693,7 +693,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -741,7 +741,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(ordinaryIdentity, 1L, null, false, wakePort) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(ordinaryIdentity, 1L, null, false, wakePort) },
             currentSessionAndEpoch = { ordinaryIdentity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -796,12 +796,17 @@ class RingControllerTest {
                     allowLoopbackHttp = true,
                 ),
             )
+            val expectedRejection = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"code":"session_expired","error":"session expired"}""",
+            )!!
             assertEquals(
-                RingClaimResult.Unauthorized(401, "session_expired"),
+                RingClaimResult.Unauthorized(expectedRejection),
                 api.claimWake(origin, "tok-expired", validWake1),
             )
             assertEquals(
-                RingDeclineResult.Unauthorized(401, "session_expired"),
+                RingDeclineResult.Unauthorized(expectedRejection),
                 api.declineRing(origin, "tok-expired", "ring-1"),
             )
         } finally {
@@ -848,7 +853,7 @@ class RingControllerTest {
             platform = racingPlatform,
             resolveAuth = {
                 val snap = currentSnap ?: return@RingController RingAuthContext.Refused
-                RingAuthContext.Authorized(snap.first, snap.second, null, true, livePort) { _, _, _ -> }
+                RingAuthContext.Authorized(snap.first, snap.second, null, true, livePort)
             },
             currentSessionAndEpoch = { currentSnap },
             scope = CoroutineScope(dispatcher),
@@ -909,7 +914,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -963,7 +968,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1009,7 +1014,7 @@ class RingControllerTest {
                 if (authUnavailable) {
                     RingAuthContext.TransientUnavailable
                 } else {
-                    RingAuthContext.Authorized(identity, 1L, null, false, port) { _, _, _ -> }
+                    RingAuthContext.Authorized(identity, 1L, null, false, port)
                 }
             },
             currentSessionAndEpoch = { identity to 1L },
@@ -1065,7 +1070,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { currentSnap },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1122,7 +1127,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1189,7 +1194,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1259,7 +1264,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1312,7 +1317,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1769,7 +1774,7 @@ class RingControllerTest {
                 },
                 resolveAuth = {
                     currentSnap?.let { (id, ep) ->
-                        RingAuthContext.Authorized(id, ep, null, false, port) { _, _, _ -> }
+                        RingAuthContext.Authorized(id, ep, null, false, port)
                     } ?: RingAuthContext.Refused
                 },
                 currentSessionAndEpoch = { currentSnap },
@@ -1865,7 +1870,7 @@ class RingControllerTest {
                 },
                 resolveAuth = {
                     currentSnap?.let { (id, ep) ->
-                        RingAuthContext.Authorized(id, ep, null, false, port) { _, _, _ -> }
+                        RingAuthContext.Authorized(id, ep, null, false, port)
                     } ?: RingAuthContext.Refused
                 },
                 currentSessionAndEpoch = { currentSnap },
@@ -2037,7 +2042,7 @@ class RingControllerTest {
             },
             resolveAuth = {
                 currentSnap?.let { (id, ep) ->
-                    RingAuthContext.Authorized(id, ep, null, false, port) { _, _, _ -> }
+                    RingAuthContext.Authorized(id, ep, null, false, port)
                 } ?: RingAuthContext.Refused
             },
             currentSessionAndEpoch = { currentSnap },

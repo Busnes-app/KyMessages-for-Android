@@ -38,7 +38,7 @@ internal object Fx {
     )
 }
 
-internal class FakeServer : KeyringServer {
+internal open class FakeServer : KeyringServer {
     var startCount = 0
     var lastFresh = false
     var lastKeyringPk = ""
@@ -51,10 +51,14 @@ internal class FakeServer : KeyringServer {
     var advertOverride: KeyringAdvert? = Fx.advert
     var advertCalls = 0
     var check = SessionCheck.UNAUTHENTICATED
+    var checkHandler: (suspend (ConfirmEndpoint) -> SessionCheck)? = null
     var checkGate: CompletableDeferred<Unit>? = null
     var checkCalls = 0
+    val checkedEndpoints = mutableListOf<ConfirmEndpoint>()
     var profileGate: CompletableDeferred<Unit>? = null
+    var profileError: Exception? = null
     var profileResult = Fx.profile
+    var profileCalls = 0
     val logouts = mutableListOf<String>()
 
     override suspend fun advert(origin: String, pin: String?): KeyringAdvert? {
@@ -88,21 +92,34 @@ internal class FakeServer : KeyringServer {
     }
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+        profileCalls++
         profileGate?.await()
+        profileError?.let { throw it }
         return profileResult
     }
 
     override suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding =
         binding().copy(handoffExpected = bindingHandoffExpected, orgId = bindingOrg)
 
-    override suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck {
+    override suspend fun checkSession(
+        origin: String,
+        token: String,
+        pin: String?,
+        endpoint: ConfirmEndpoint,
+    ): SessionCheck {
         checkCalls++
+        checkedEndpoints += endpoint
         checkGate?.await()
-        return check
+        return checkHandler?.invoke(endpoint) ?: check
     }
 
-    override suspend fun logout(origin: String, token: String, pin: String?) {
+    var logoutResult: Boolean = true
+    var logoutGate: CompletableDeferred<Unit>? = null
+
+    override suspend fun logout(origin: String, token: String, pin: String?): Boolean {
         logouts += token
+        logoutGate?.await()
+        return logoutResult
     }
 
     fun binding() = KeyringBinding(
@@ -134,6 +151,8 @@ internal class FakeVault : SubkeyVault {
     val commits = mutableListOf<String>()
     val discarded = mutableListOf<String>()
     var wipes = 0
+    var wipeFails: Boolean = false
+    var commitError: Exception? = null
     var sealGates = ArrayDeque<CompletableDeferred<Unit>>()
     var sealError: Exception? = null
     var openGate: CompletableDeferred<Unit>? = null
@@ -186,6 +205,7 @@ internal class FakeVault : SubkeyVault {
     }
 
     override fun commit(sealed: SealedSubkey) {
+        commitError?.let { throw it }
         active?.let { if (it.ownerId != sealed.ownerId) plain.remove(it.ownerId) }
         active = sealed
         commits += sealed.ownerId
@@ -197,10 +217,12 @@ internal class FakeVault : SubkeyVault {
         plain.remove(ownerId)
     }
 
-    override fun wipe() {
+    override fun wipe(): Boolean {
         wipes++
+        if (wipeFails) return false
         active = null
         plain.clear()
+        return true
     }
 
     override fun savePendingFlow(flow: PendingNativeFlow) {
@@ -223,7 +245,7 @@ internal class FakeVault : SubkeyVault {
  * The app half. [store] stands for the local E2EE store: verification writes to it only
  * through the fence, the way the real verification context does.
  */
-internal class FakeApp : HostedAppPort {
+internal open class FakeApp : HostedAppPort {
     var persisted: HostedSession? = null
     var persistCount = 0
     var persistError: Exception? = null
@@ -248,6 +270,27 @@ internal class FakeApp : HostedAppPort {
     var lastFence: WriteFence? = null
     var verifiedSubkeys = mutableListOf<ByteArray>()
     var fencedWritesRefused = 0
+    val enqueuedLogouts = mutableListOf<String>()
+    var ensureNamespaceClean: (HostedSession) -> Boolean = { true }
+    var ensureNamespaceCleanCalls = 0
+
+    override fun ensureNamespaceCleanBeforeSignIn(session: HostedSession): Boolean {
+        ensureNamespaceCleanCalls++
+        return ensureNamespaceClean(session)
+    }
+
+    override fun enqueueServerLogout(origin: String, pin: String?, token: String): Boolean {
+        enqueuedLogouts += token
+        return false
+    }
+
+    /** Session ids whose pause is noted outside the session file; null when that isn't possible either. */
+    var pauseMarkers: MutableSet<String>? = null
+    override fun markPausePersistPending(sessionId: String) = pauseMarkers?.add(sessionId) ?: false
+    override fun clearPausePersistPending(sessionId: String): Boolean {
+        pauseMarkers?.remove(sessionId)
+        return true
+    }
 
     override fun persistSession(session: HostedSession) {
         persistError?.let { throw it }

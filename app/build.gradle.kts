@@ -220,6 +220,7 @@ android {
         abortOnError = true
         fatal += listOf(
             "UnknownIssueId",
+            "CheckResult",
             "ExportedService",
             "ExportedReceiver",
             "ExportedContentProvider",

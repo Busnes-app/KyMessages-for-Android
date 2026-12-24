@@ -54,6 +54,10 @@ fun KeyringLockScreen(
     gate: SessionShellGate,
     keyringState: KeyringUiState,
     hasCachedSubkey: Boolean,
+    hasUnsentDrafts: Boolean = false,
+    onRetryPausedConnection: () -> Unit = {},
+    onRetrySignOut: () -> Unit = {},
+    onReauthenticatePaused: () -> Unit = {},
     onUnlockWithDeviceLock: () -> Unit,
     onReauthenticate: (fresh: Boolean) -> Unit,
     onPickBrowser: (AllowedBrowser) -> Unit,
@@ -105,7 +109,59 @@ fun KeyringLockScreen(
                         )
                     }
 
-                    if (gate == SessionShellGate.KEYRING_UNLOCKING) {
+                    if (gate == SessionShellGate.SESSION_SIGNING_OUT) {
+                        Text(
+                            text = stringResource(R.string.session_signing_out_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.session_signing_out_body),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onRetrySignOut,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.session_signing_out_retry))
+                        }
+                    } else if (gate == SessionShellGate.SESSION_PAUSED) {
+                        Text(
+                            text = stringResource(R.string.session_paused_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.session_paused_banner),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onReauthenticatePaused,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.session_paused_sign_in_again))
+                        }
+                        OutlinedButton(
+                            onClick = onRetryPausedConnection,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.keyring_try_again))
+                        }
+                        if (hasUnsentDrafts) {
+                            Text(
+                                text = stringResource(R.string.keyring_unsent_drafts_account_switch_warning),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    } else if (gate == SessionShellGate.KEYRING_UNLOCKING) {
                         Text(
                             text = stringResource(R.string.keyring_unlocking_title),
                             style = MaterialTheme.typography.titleLarge,
@@ -285,6 +341,14 @@ fun KeyringLockScreen(
                                         Text(stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME))
                                     }
                                 }
+                                if (hasUnsentDrafts) {
+                                    Text(
+                                        text = stringResource(R.string.keyring_unsent_drafts_account_switch_warning),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
                             }
 
                             else -> {
@@ -304,35 +368,37 @@ fun KeyringLockScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(4.dp))
+                    if (gate != SessionShellGate.SESSION_SIGNING_OUT) {
+                        Spacer(modifier = Modifier.height(4.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = onOpenSettings,
-                            modifier = Modifier.weight(1f),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Settings,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.size(6.dp))
-                            Text(stringResource(R.string.action_settings))
-                        }
-                        OutlinedButton(
-                            onClick = onSignOut,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Logout,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.size(6.dp))
-                            Text(stringResource(R.string.action_sign_out))
+                            OutlinedButton(
+                                onClick = onOpenSettings,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text(stringResource(R.string.action_settings))
+                            }
+                            OutlinedButton(
+                                onClick = onSignOut,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text(stringResource(R.string.action_sign_out))
+                            }
                         }
                     }
                 }

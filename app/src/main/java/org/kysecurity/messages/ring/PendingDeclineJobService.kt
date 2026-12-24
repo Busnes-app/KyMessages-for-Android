@@ -31,18 +31,28 @@ class PendingDeclineJobService : JobService() {
 
     override fun onStartJob(params: JobParameters): Boolean {
         val app = applicationContext as? KyMessagesApp ?: return false
+        val snap = app.sessionOwner.snapshot.value
+        if (!snap.isActive) {
+            cancel(this)
+            return false
+        }
+        val startedEpoch = snap.accessEpoch
         app.ringController.onStart()
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             // Keep expedited job alive while unexpired pending_declines remain (bounded to <= 65s).
             val deadline = System.currentTimeMillis() + 65_000L
             while (System.currentTimeMillis() < deadline) {
+                if (!app.sessionOwner.isActive(startedEpoch)) {
+                    hasPendingDeclinesSnapshot = false
+                    break
+                }
                 val remaining = app.ringStore.hasPendingDeclines()
                 hasPendingDeclinesSnapshot = remaining
                 if (!remaining) break
                 delay(1_000L)
             }
-            hasPendingDeclinesSnapshot = app.ringStore.hasPendingDeclines()
+            hasPendingDeclinesSnapshot = app.sessionOwner.isActive(startedEpoch) && app.ringStore.hasPendingDeclines()
             jobFinished(params, false)
         }
         return true

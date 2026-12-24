@@ -258,6 +258,7 @@ class KeyringDeviceProofTest {
         val ss = httpsServer.serverSocket
         val origin = httpsServer.origin
 
+        val serverRevoked = java.util.concurrent.atomic.AtomicBoolean(false)
         val serverThread = Thread {
             while (running.get()) {
                 val sock = try {
@@ -269,7 +270,7 @@ class KeyringDeviceProofTest {
                     sock.use { s ->
                         val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
                         val reqLine = reader.readLine() ?: return@use
-                        val path = reqLine.split(" ").getOrNull(1) ?: "/"
+                        val path = reqLine.split(" ").getOrNull(1)?.substringBefore('?') ?: "/"
                         var contentLength = 0
                         while (true) {
                             val line = reader.readLine() ?: break
@@ -286,7 +287,7 @@ class KeyringDeviceProofTest {
                             off += n
                         }
                         val body = String(bodyChars, 0, off)
-                        val respJson = when (path) {
+                        val (statusLine, respJson) = when (path) {
                             "/api/sso/kyidentity/native/start" -> {
                                 val req = JSONObject(body)
                                 lastPk = req.getString("keyring_pk")
@@ -296,28 +297,37 @@ class KeyringDeviceProofTest {
                                     "&code_challenge_method=S256" +
                                     "&redirect_uri=${URLEncoder.encode("$origin/auth/android/callback", "UTF-8")}" +
                                     "&state=$state"
-                                JSONObject().put("authorize_url", authUrl).put("state", state).toString()
+                                "HTTP/1.1 200 OK" to JSONObject().put("authorize_url", authUrl).put("state", state).toString()
                             }
-                            "/api/sso/kyidentity/native/exchange" -> JSONObject()
+                            "/api/sso/kyidentity/native/exchange" -> "HTTP/1.1 200 OK" to JSONObject()
                                 .put("token", "device-bearer-tok")
                                 .put("user_id", "u-dev-1")
                                 .put("org_id", "org-dev-1")
                                 .put("handoff_expected", true)
                                 .toString()
-                            "/api/auth/me" -> JSONObject()
-                                .put("authenticated", true)
-                                .put("keyring", "ready")
-                                .put(
-                                    "user",
-                                    JSONObject()
-                                        .put("id", "u-dev-1")
-                                        .put("username", "alice")
-                                        .put("display_name", "Alice")
-                                        .put("role", "user")
-                                        .put("org_id", "org-dev-1"),
-                                )
-                                .toString()
-                            "/api/auth/sso/keyring-binding" -> JSONObject()
+                            "/api/auth/me" -> if (serverRevoked.get()) {
+                                "HTTP/1.1 401 Unauthorized" to """{"code":"session_revoked","error":"revoked"}"""
+                            } else {
+                                "HTTP/1.1 200 OK" to JSONObject()
+                                    .put("authenticated", true)
+                                    .put("keyring", "ready")
+                                    .put(
+                                        "user",
+                                        JSONObject()
+                                            .put("id", "u-dev-1")
+                                            .put("username", "alice")
+                                            .put("display_name", "Alice")
+                                            .put("role", "user")
+                                            .put("org_id", "org-dev-1"),
+                                    )
+                                    .toString()
+                            }
+                            "/api/v1/suite/apps" -> if (serverRevoked.get()) {
+                                "HTTP/1.1 401 Unauthorized" to """{"code":"session_revoked","error":"revoked"}"""
+                            } else {
+                                "HTTP/1.1 200 OK" to """{"apps":[]}"""
+                            }
+                            "/api/auth/sso/keyring-binding" -> "HTTP/1.1 200 OK" to JSONObject()
                                 .put("handoff_expected", true)
                                 .put("issuer", origin)
                                 .put("org_id", "kyid-org-dev")
@@ -328,11 +338,11 @@ class KeyringDeviceProofTest {
                                 .put("nonce", nonce)
                                 .put("keyring_pk", lastPk)
                                 .toString()
-                            else -> """{"error":"not found"}"""
+                            else -> "HTTP/1.1 404 Not Found" to """{"error":"not found"}"""
                         }
                         val respBytes = respJson.toByteArray(StandardCharsets.UTF_8)
                         val out = s.getOutputStream()
-                        val headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${respBytes.size}\r\nConnection: close\r\n\r\n"
+                        val headers = "$statusLine\r\nContent-Type: application/json\r\nContent-Length: ${respBytes.size}\r\nConnection: close\r\n\r\n"
                         out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                         out.write(respBytes)
                         out.flush()
@@ -410,13 +420,25 @@ class KeyringDeviceProofTest {
             assertTrue(store.hasCachedSubkey())
             assertNull("the seed is single-use", store.loadPendingFlow(System.currentTimeMillis()))
 
-            // Expired keeps the Keystore subkey; a later revocation of the same session still wipes it.
-            lc.onRejection(origin, "device-bearer-tok", 401, "session_expired", "/api/v1/rooms")
-            awaitTrue { port.persisted == null }
+            // Expired pauses and keeps the Keystore subkey; a confirmed two-endpoint revocation wipes it.
+            val expired = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"code":"session_expired","error":"expired"}""",
+            )!!
+            val revoked = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"code":"session_revoked","error":"revoked"}""",
+            )!!
+            lc.onRejection(origin, "device-bearer-tok", expired, "/api/v1/rooms")
+            awaitTrue { port.persisted?.reauthRequired == true }
             assertTrue(store.hasCachedSubkey())
-            lc.onRejection(origin, "device-bearer-tok", 401, "session_revoked", "/api/v1/rooms")
-            // The Tier 1 wipe ends with the store wipe; wait for that, then check everything.
+            serverRevoked.set(true)
+            lc.onRejection(origin, "device-bearer-tok", revoked, "/api/v1/rooms")
+            // Confirmed via /api/v1/suite/apps returning 401 session_revoked -> full Tier 1 wipe.
             awaitTrue { port.wipedStores == 1 }
+            assertNull(port.persisted)
             assertFalse(store.hasCachedSubkey())
             assertEquals(emptyList<String>(), keyringArtifacts(context))
         } finally {
