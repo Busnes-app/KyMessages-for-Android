@@ -52,7 +52,7 @@ class VerifiedMarkSyncTest {
         // Bob's key changes: no number to compare while it is pending; once accepted, the new key
         // reads as not verified on both devices.
         val bobV2 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage()).setupIdentity(reset = true)
-        tablet.encryptRoomMessage("rm_v", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_v", "text", "sees v2"))
+        assertRefusedForAChangedIdentity { tablet.encryptRoomMessage("rm_v", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_v", "text", "sees v2")) }
         assertTrue(tablet.contactKeys().none { it.userId == "usr_bob" })
         tablet.acceptIdentityChange("usr_bob", bobFp, bobV2.fingerprintHex)
         assertEquals(ContactKey("usr_bob", aliceFp, bobV2.fingerprintHex, false), tablet.bobKey())

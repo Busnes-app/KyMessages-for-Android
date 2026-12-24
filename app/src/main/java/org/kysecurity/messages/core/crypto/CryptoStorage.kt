@@ -4,9 +4,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
 
+/**
+ * A device's keys as first seen. [vouched]: its user's identity signed them. A pin without it is from
+ * an earlier version, which also stored keys nobody had vouched for.
+ */
 data class DevicePin(
     val curve25519: String,
     val ed25519: String,
+    val vouched: Boolean = false,
 )
 
 data class OlmSessionEntry(
@@ -104,12 +109,17 @@ class CryptoSnapshot(
     val inboundSessions: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
     val backupCovers: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
     val backupQueue: MutableSet<String> = LinkedHashSet(),
+    /** Room keys the key backup did not take because it is full; no longer in [backupQueue]. */
+    val backupRefused: MutableSet<String> = LinkedHashSet(),
     val seenIndices: MutableMap<String, String> = LinkedHashMap(),
     val devicePins: MutableMap<String, DevicePin> = LinkedHashMap(),
     val pinRecords: MutableMap<String, ContactPinRecord> = LinkedHashMap(),
     val pinsMarks: MutableMap<String, Long> = LinkedHashMap(),
     val trustState: TrustState = TrustState(),
 ) {
+    /** Whether some room keys are stored nowhere but on this device. */
+    val hasKeysOnlyHere: Boolean get() = backupQueue.isNotEmpty() || backupRefused.isNotEmpty()
+
     fun toJsonString(): String {
         val root = JSONObject()
             .put("v", 1)
@@ -184,12 +194,13 @@ class CryptoSnapshot(
         root.put("inbound_sessions", encodeInboundMap(inboundSessions))
         root.put("backup_covers", encodeInboundMap(backupCovers))
         root.put("backup_queue", JSONArray(backupQueue.toList()))
+        root.put("backup_refused", JSONArray(backupRefused.toList()))
         root.put("seen_indices", JSONObject(seenIndices))
         root.put(
             "device_pins",
             JSONObject().apply {
                 for ((k, p) in devicePins) {
-                    put(k, JSONObject().put("c", p.curve25519).put("e", p.ed25519))
+                    put(k, JSONObject().put("c", p.curve25519).put("e", p.ed25519).put("v", p.vouched))
                 }
             },
         )
@@ -213,6 +224,7 @@ class CryptoSnapshot(
                 for ((k, v) in pinsMarks) put(k, v)
             },
         )
+        root.put("pins_marks_checked", true)
         root.put(
             "trust",
             JSONObject()
@@ -340,6 +352,9 @@ class CryptoSnapshot(
             root.optJSONArray("backup_queue")?.let { arr ->
                 for (i in 0 until arr.length()) snap.backupQueue += arr.optString(i, "")
             }
+            root.optJSONArray("backup_refused")?.let { arr ->
+                for (i in 0 until arr.length()) snap.backupRefused += arr.optString(i, "")
+            }
             root.optJSONObject("seen_indices")?.let { obj ->
                 val keys = obj.keys()
                 while (keys.hasNext()) {
@@ -352,7 +367,7 @@ class CryptoSnapshot(
                 while (keys.hasNext()) {
                     val k = keys.next()
                     val p = obj.optJSONObject(k) ?: continue
-                    snap.devicePins[k] = DevicePin(p.optString("c", ""), p.optString("e", ""))
+                    snap.devicePins[k] = DevicePin(p.optString("c", ""), p.optString("e", ""), p.optBoolean("v", false))
                 }
             }
             root.optJSONObject("pin_records")?.let { obj ->
@@ -374,7 +389,9 @@ class CryptoSnapshot(
                     }
                 }
             }
-            root.optJSONObject("pins_marks")?.let { obj ->
+            // An earlier version also stored counts the server only claimed, which could block every later sync.
+            // Its marks are dropped once; the next set that opens under this account's key sets them again.
+            root.optJSONObject("pins_marks")?.takeIf { root.optBoolean("pins_marks_checked", false) }?.let { obj ->
                 val keys = obj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()

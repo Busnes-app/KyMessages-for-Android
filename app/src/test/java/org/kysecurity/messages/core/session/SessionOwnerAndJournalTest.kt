@@ -115,6 +115,23 @@ class SessionOwnerAndJournalTest {
         return files
     }
 
+    /** [AccountSessionOwner.snapshot] changes only once something runs; what opens a thing asks the clock. */
+    @Test
+    fun aHostedSessionIsNotActiveOnceItsConfirmationRanOut() {
+        for (hosted in listOf(true, false)) {
+            val owner = AccountSessionOwner()
+            var confirmed = true
+            owner.hostedConfirmed = { confirmed }
+            val account = sampleAccount(hostedKeyring = hosted)
+            val epoch = owner.publishSession(account, AccessState.ACTIVE).accessEpoch
+            fun open() = listOf(owner.current().isActive, owner.isActive(epoch), owner.isActiveFor(account.origin, account.userId))
+            assertEquals(listOf(true, true, true), open())
+            confirmed = false
+            assertEquals(List(3) { !hosted }, open())
+            assertEquals("the ring then waits for the server", if (hosted) AccessState.CLASSIFYING else AccessState.ACTIVE, owner.current().access)
+        }
+    }
+
     @Test
     fun strictClassifierMatchesKyMessagesNativeAndTreatsUnknownOrProxyAsOutage() {
         // Explicit server revocation
@@ -139,6 +156,10 @@ class SessionOwnerAndJournalTest {
         assertEquals(
             ClassifiedAuthResponse.Pause(null),
             AuthResponseClassifier.classifyHttpError(401, "application/json", """{"error":"Authentication required"}"""),
+        )
+        assertEquals(
+            ClassifiedAuthResponse.Pause("org_not_active"),
+            AuthResponseClassifier.classifyHttpError(403, "application/json", """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""),
         )
         assertEquals(
             ClassifiedAuthResponse.Pause("password_change_required"),
@@ -705,7 +726,6 @@ class SessionOwnerAndJournalTest {
                         override suspend fun claim(wakeId: String) = RingClaimResult.NotFound
                         override suspend fun decline(ringId: String) = RingDeclineResult.Done(ringId, "declined")
                     },
-                    onUnauthorized = { _, _ -> },
                 )
             },
             currentSessionAndEpoch = {
@@ -853,6 +873,7 @@ class SessionOwnerAndJournalTest {
                 restorableForBuild = { it },
                 isPausePersistPending = { false },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = { restoredFromRetry = it },
             )
             assertTrue(retryWhileLocked is StartupAccountLoadResult.SessionUnreadable)
@@ -878,6 +899,7 @@ class SessionOwnerAndJournalTest {
                 restorableForBuild = { null },
                 isPausePersistPending = { false },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = { restoredFromRetry = it },
             )
             assertTrue(rejectedResult is StartupAccountLoadResult.RejectedForBuild)
@@ -897,6 +919,7 @@ class SessionOwnerAndJournalTest {
                 restorableForBuild = { it },
                 isPausePersistPending = { false },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = {
                     restoredFromRetry = it
                     owner.publishSession(it, AccessState.ACTIVE)
@@ -922,6 +945,7 @@ class SessionOwnerAndJournalTest {
                     restorableForBuild = { it },
                     isPausePersistPending = { false },
                     isSigningOutPersistPending = { false },
+                    onSignedOut = {},
                     onRestored = { restoredFromRetry = it },
                 )
                 assertNull(restoredFromRetry)
@@ -941,6 +965,7 @@ class SessionOwnerAndJournalTest {
                 restorableForBuild = { it },
                 isPausePersistPending = { false },
                 isSigningOutPersistPending = { false },
+                onSignedOut = {},
                 onRestored = { restoredFromRetry = it },
             )
             assertEquals(StartupAccountLoadResult.Empty, emptyRecovery)
@@ -995,6 +1020,7 @@ class SessionOwnerAndJournalTest {
             activeTaskGens: Set<Long>,
             nowMs: Long,
         ): TakeWakeResult = TakeWakeResult.AlreadyHandledOrBusy
+        override fun countWakesWithWindowEnd(afterMs: Long, untilMs: Long): Int = 0
         override fun renewWakeLease(wakeHash: String, owner: String, taskGen: Long, newLeaseUntilMs: Long): Boolean = false
         override fun markWakeRetry(wakeHash: String, owner: String, taskGen: Long, retryAfterMs: Long, attempts: Int): Boolean = false
         override fun markWakeTerminal(wakeHash: String, owner: String, taskGen: Long, state: WakeState, nowMs: Long): Boolean = true
@@ -1143,5 +1169,69 @@ class SessionOwnerAndJournalTest {
             assertEquals(listOf(listOf("hosted", ""), listOf("hosted", "")), wiped)
             assertTrue(journal.committedEntries().isEmpty())
         }
+    }
+
+    @Test
+    fun aSuspensionLastsOnlyWhileItIsTheLatestAnswerAndHidesNoRevocation() {
+        fun after(previous: String?, answered: String?, pending: Boolean = false) =
+            AuthResponseClassifier.pauseReasonAfter(previous, answered, pending)
+        assertEquals("org_not_active", after(null, "org_not_active"))
+        assertEquals("org_not_active", after("session_expired", "org_not_active"))
+        assertEquals("session_expired", after("org_not_active", "session_expired"))
+        assertNull("a plain refusal asks for a sign-in again", after("org_not_active", null))
+        assertEquals("session_expired", after("session_expired", null))
+        assertEquals("session_revoked", after("session_revoked", "org_not_active", pending = true))
+    }
+
+    @Test
+    fun aWipeFinishedFromTheJournalFindsTheStoresOfAnOriginWithADefaultPort() {
+        val saved = "https://chat.example.test:443"
+        val canonical = "https://chat.example.test"
+        // How the stores are named and how the entry names them; an older version wrote it canonical.
+        val cases = listOf(saved to saved, saved to canonical, canonical to saved, canonical to canonical)
+        for ((stored, recorded) in cases) for (namespace in listOf("", "hosted")) {
+            val name = "$stored, recorded as $recorded, '$namespace'"
+            val aliases = mutableSetOf<String>()
+            // The hosted wipe also takes the stores from before the server switched, saved in the other form.
+            val files = seedStores(stored, "u-1", namespace, aliases) + seedStores(saved, "u-1", "", aliases)
+            val other = seedStores(saved, "u-2", namespace, aliases)
+            val file = File(tempDir, "journal-port-${name.hashCode()}")
+            val entry = WipeJournalEntry("sid-1", recorded, "u-1", namespace, namespace.isNotEmpty(), WipeStage.INTENDED, "test", 100L, confirmed = true)
+            assertTrue(WipeJournal(file).recordIntended(entry))
+
+            val journal = WipeJournal(file)
+            assertEquals(name, recorded, journal.committedEntries().single().origin)
+            assertTrue(name, journal.hasCommittedEntryFor(AccountNamespaceKey.of(canonical, "u-1", namespace)))
+            var goneBeforeTheEntry = false
+            val drained = WipeJournalExecutor.drainOnStartup(
+                journal = journal,
+                clearSessionIfMatches = { true },
+                wipeStoresVerified = { e ->
+                    val ok = WipeJournalExecutor.namespacesToWipeFor(e.storageNamespace, e.hostedKeyring).all { ns ->
+                        WipeJournalExecutor.originsToWipeFor(e.origin).all { o ->
+                            AndroidCryptoStorage.wipeVerifiedAt(tempDir, o, e.userId, ns, { aliases.remove(it) }, { it in aliases }) &&
+                                AndroidChatStorage.wipeVerifiedAt(tempDir, o, e.userId, ns, { aliases.remove(it) }, { it in aliases })
+                        }
+                    }
+                    goneBeforeTheEntry = files.none { it.exists() } && journal.committedEntries().size == 1
+                    ok
+                },
+            )
+            assertTrue(name, drained is WipeDrainResult.Completed && drained.remainingCommitted.isEmpty())
+            assertTrue(name, goneBeforeTheEntry)
+            assertEquals("$name: only the other account's keys are left", 2, aliases.size)
+            assertTrue("$name: the other account is kept", other.all { it.exists() })
+            assertTrue(name, journal.committedEntries().isEmpty())
+        }
+    }
+
+    @Test
+    fun theFormsOfAnOriginThatNameStores() {
+        val https = "https://chat.example.test"
+        assertEquals(setOf(https, "$https:443"), WipeJournalExecutor.originsToWipeFor(https))
+        assertEquals(setOf(https, "$https:443"), WipeJournalExecutor.originsToWipeFor("$https:443"))
+        assertEquals(setOf("$https:8443"), WipeJournalExecutor.originsToWipeFor("$https:8443"))
+        assertEquals(setOf("http://127.0.0.1", "http://127.0.0.1:80"), WipeJournalExecutor.originsToWipeFor("http://127.0.0.1"))
+        assertEquals(setOf("not an origin"), WipeJournalExecutor.originsToWipeFor("not an origin"))
     }
 }

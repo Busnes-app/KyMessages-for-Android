@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -58,9 +59,14 @@ fun VerifyKeysDialog(chat: ChatSession, roomId: String, onDismiss: () -> Unit) {
     var loadError by remember(roomId) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(chat, roomId, tick) {
+        // Nothing of an earlier answer stays on screen while a check runs.
+        members = null
+        loadError = null
         try {
             members = withContext(Dispatchers.IO) { chat.roomContactKeys(roomId) }
-            loadError = null
+        } catch (e: CancellationException) {
+            // Another check has taken over; this one says nothing.
+            throw e
         } catch (e: Exception) {
             members = null
             loadError = e.message ?: "Could not load keys."

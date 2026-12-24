@@ -7,6 +7,9 @@ import org.kysecurity.messages.core.SessionCheckStatus
 import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
+import org.kysecurity.messages.core.crypto.IdentityMismatchException
+import org.kysecurity.messages.core.crypto.IdentityMissingException
+import org.kysecurity.messages.core.crypto.IdentityNotFoundException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
 import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
@@ -66,6 +69,7 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
             SessionCheckStatus.REVOKED -> SessionCheck.REVOKED
             SessionCheckStatus.EXPIRED -> SessionCheck.EXPIRED
             SessionCheckStatus.UNAUTHENTICATED -> SessionCheck.UNAUTHENTICATED
+            SessionCheckStatus.ORG_NOT_ACTIVE -> SessionCheck.ORG_NOT_ACTIVE
             SessionCheckStatus.TRANSIENT_ERROR -> SessionCheck.TRANSIENT_ERROR
         }
 
@@ -129,6 +133,7 @@ fun StoredAccount.toHostedSession() = HostedSession(
     storageNamespace = storageNamespace,
     sessionState = sessionState,
     pauseReason = pauseReason,
+    verified = keyringVerified,
 )
 
 fun HostedSession.toStoredAccount() = StoredAccount(
@@ -155,6 +160,7 @@ fun HostedSession.toStoredAccount() = StoredAccount(
     storageNamespace = storageNamespace,
     sessionState = sessionState,
     pauseReason = pauseReason,
+    keyringVerified = verified,
 )
 
 /** A [CryptoStorage] whose every access goes through [fence], so nothing lands after a wipe. */
@@ -172,8 +178,14 @@ object ChatKeyringCrypto {
      * Derives Chat's `master` and `backup` wrap secrets from [subkey] and verifies, restores or
      * provisions the identity, zeroing both secrets. Spec D2: a verified local identity is still
      * checked against the server's keyring envelope, and a legacy one is never overwritten.
+     * [usedBefore] asks the person before a first identity is made; after a yes, nothing is.
      */
-    fun unlockOrProvision(crypto: CryptoEngine, scope: KeyringSubkeyScope, subkey: ByteArray): Int {
+    fun unlockOrProvision(
+        crypto: CryptoEngine,
+        scope: KeyringSubkeyScope,
+        subkey: ByteArray,
+        usedBefore: () -> Boolean,
+    ): Int {
         val secrets = KeyringProtocol.deriveChatWrapSecrets(
             subkey = subkey,
             orgId = scope.orgId,
@@ -181,20 +193,31 @@ object ChatKeyringCrypto {
             keyVersion = scope.keyVersion,
         )
         try {
-            return when (crypto.identityStatus().state) {
+            val status = crypto.identityStatus()
+            return when (status.state) {
                 IdentityState.VERIFIED -> {
                     crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
                     0
                 }
                 IdentityState.NO_IDENTITY -> {
+                    if (usedBefore()) throw IdentityNotFoundException()
                     // Cross-signing needs this device registered with the key server first.
                     crypto.publishKeys()
                     crypto.setupIdentityWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup, reset = false)
                     0
                 }
+                IdentityState.IDENTITY_MISSING -> throw IdentityMissingException()
                 IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> {
+                    if (status.holdsIdentity) crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
                     crypto.publishKeys()
-                    crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup).restoredSessions
+                    try {
+                        crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup).restoredSessions
+                    } catch (e: IdentityMismatchException) {
+                        // The device list or pin set the server shows is not usable. What this device holds stays
+                        // readable; it shows as not verified, and every send makes the same check and refuses.
+                        if (!status.holdsIdentity) throw e
+                        0
+                    }
                 }
             }
         } finally {
@@ -203,7 +226,13 @@ object ChatKeyringCrypto {
     }
 
     /** Runs [ChatKeyringCrypto.unlockOrProvision] on an engine opened by [open], always closing it. */
-    fun verify(fence: WriteFence, open: () -> CryptoEngine, scope: KeyringSubkeyScope, subkey: ByteArray): VerifyOutcome {
+    fun verify(
+        fence: WriteFence,
+        open: () -> CryptoEngine,
+        scope: KeyringSubkeyScope,
+        subkey: ByteArray,
+        usedBefore: () -> Boolean,
+    ): VerifyOutcome {
         val crypto = try {
             open()
         } catch (e: Exception) {
@@ -211,7 +240,7 @@ object ChatKeyringCrypto {
         }
         fence.onClose { crypto.close() }
         return try {
-            VerifyOutcome.Verified(unlockOrProvision(crypto, scope, subkey))
+            VerifyOutcome.Verified(unlockOrProvision(crypto, scope, subkey, usedBefore))
         } catch (_: LegacyKeyIdentityException) {
             VerifyOutcome.LegacyKey
         } catch (_: KeyServerStepUpException) {

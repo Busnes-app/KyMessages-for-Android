@@ -6,6 +6,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -48,6 +49,171 @@ class RingControllerTest {
         assertNull(RingProtocol.parseWakePayload("""{"w":"short"}"""))
         assertNull(RingProtocol.parseWakePayload("""{"w":"${validWake1.dropLast(1)}="}"""))
         assertNull(RingProtocol.parseWakePayload("not-json"))
+    }
+
+    @Test
+    fun `oversized push content is refused before parsing`() {
+        val padding = RingProtocol.MAX_WAKE_PAYLOAD_BYTES - """{"w":"$validWake1"}""".length
+        val largest = """{"w":"$validWake1"${" ".repeat(padding)}}""".toByteArray()
+        assertEquals(RingProtocol.MAX_WAKE_PAYLOAD_BYTES, largest.size)
+        assertEquals(validWake1, RingProtocol.parseWakePayload("""{"w":"$validWake1"}""".toByteArray()))
+        assertEquals(validWake1, RingProtocol.parseWakePayload(largest))
+        // Still valid JSON around a valid wake, so only the size can refuse it.
+        assertNull(RingProtocol.parseWakePayload("""{"w":"$validWake1"${" ".repeat(padding + 1)}}""".toByteArray()))
+    }
+
+    @Test
+    fun `burst of unique wakes is capped per window before anything is sealed or stored`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val store = InMemoryRingStore()
+        val sealer = FakeWakeSealer()
+        val claims = AtomicInteger(0)
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult {
+                claims.incrementAndGet()
+                return RingClaimResult.NotFound
+            }
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+        fun process(owner: String) = RingController(
+            store = store,
+            sealer = sealer,
+            platform = FakePlatformPort(),
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+            ownerId = owner,
+        )
+        fun wake(n: Int) = n.toString().padStart(43, 'W')
+        fun stored(n: Int) = store.snapshotWake(RingProtocol.sha256Hex(wake(n)))
+        val max = RingController.MAX_WAKES_PER_WINDOW
+
+        val first = process("proc-1")
+        repeat(max * 3) { first.onWakeReceived(wake(it)) }
+        assertNotNull(stored(max - 1))
+        assertNull(stored(max), "a wake over the cap must not be stored")
+        advanceTimeBy(100L)
+        assertEquals(max, claims.get(), "a wake over the cap must not reach the server")
+        assertEquals(max, sealer.sealed, "a wake over the cap must not be sealed")
+
+        // Finished wakes and a restarted process don't reopen the window.
+        val second = process("proc-2")
+        second.onWakeReceived(wake(max))
+        assertNull(stored(max))
+
+        // The next window does.
+        clock.addAndGet(RingController.WAKE_WINDOW_MS)
+        second.onWakeReceived(wake(max))
+        assertNotNull(stored(max))
+
+        // A clock set back must not leave the old rows blocking calls.
+        clock.set(1_000L)
+        second.onWakeReceived(wake(max + 1))
+        assertNotNull(stored(max + 1))
+    }
+
+    @Test
+    fun `wakes a day old are deleted while new ones arrive, but never while a call rings`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val purges = AtomicInteger(0)
+        val memory = InMemoryRingStore()
+        val store = object : RingStore by memory {
+            override fun purge(owner: String, activeTaskGens: Set<Long>, nowMs: Long): PurgeReport {
+                purges.incrementAndGet()
+                return memory.purge(owner, activeTaskGens, nowMs)
+            }
+        }
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult = when {
+                wakeId.startsWith("S") -> RingClaimResult.LiveRing("ring-1", "room-1", "u-1", "Caller", false, clock.get() + 60_000L, false)
+                wakeId.startsWith("E") -> RingClaimResult.FinalState("ring_end", "ring-1", "answered_elsewhere")
+                else -> RingClaimResult.NotFound
+            }
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+        val controller = RingController(
+            store = store,
+            sealer = FakeWakeSealer(),
+            platform = FakePlatformPort(),
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { clock.get() },
+        )
+        fun wake(name: String) = name.padStart(43, name[0])
+        fun stored(name: String) = memory.snapshotWake(RingProtocol.sha256Hex(wake(name))) != null
+        fun receive(name: String) {
+            controller.onWakeReceived(wake(name))
+            runCurrent()
+        }
+
+        repeat(5) { receive("W$it") }
+        assertEquals(1, purges.get(), "at most one purge a minute")
+        val day = 24L * 60 * 60 * 1000
+        clock.addAndGet(day - 1)
+        receive("X1")
+        assertEquals(2, purges.get())
+        assertTrue(stored("W0"), "not a day old yet")
+
+        receive("S1")
+        assertTrue(controller.hasActiveRings())
+        // The phone's clock jumps ahead while it rings.
+        clock.addAndGet(2 * day)
+        receive("X2")
+        assertTrue(stored("S1") && stored("W0"), "nothing goes while a call rings")
+
+        receive("E1")
+        assertFalse(controller.hasActiveRings())
+        clock.addAndGet(RingController.PURGE_EVERY_MS)
+        receive("X3")
+        assertFalse(stored("W0") || stored("X1") || stored("S1"), "a day old, without a restart")
+        assertTrue(stored("X2"))
+    }
+
+    /** 20 rings an hour with an end each (design §4.5), for several accounts, all in one minute. */
+    @Test
+    fun `everything the server may send in an hour gets through at once`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val ended = mutableListOf<String>()
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult {
+                val n = wakeId.trimStart('S', 'E')
+                return if (wakeId.startsWith("S")) {
+                    RingClaimResult.LiveRing("ring-$n", "room-$n", "u-$n", "Caller $n", false, 60_000L, false)
+                } else {
+                    ended += n
+                    RingClaimResult.FinalState("ring_end", "ring-$n", "answered_elsewhere")
+                }
+            }
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+        val controller = RingController(
+            store = InMemoryRingStore(),
+            sealer = FakeWakeSealer(),
+            platform = FakePlatformPort(),
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
+            currentSessionAndEpoch = { identity to 1L },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { 10_000L },
+        )
+        val rings = 20 * 10
+        repeat(rings) {
+            controller.onWakeReceived("$it".padStart(43, 'S'))
+            runCurrent()
+            controller.onWakeReceived("$it".padStart(43, 'E'))
+            runCurrent()
+        }
+        assertEquals(rings, ended.size, "an end wake was refused, so its call would keep ringing")
+        assertFalse(controller.hasActiveRings())
     }
 
     @Test
@@ -158,7 +324,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -210,7 +376,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform1,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -234,7 +400,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform2,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port2) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port2) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -283,7 +449,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -333,7 +499,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform1,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port1) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -366,7 +532,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform2,
-            resolveAuth = { RingAuthContext.Authorized(identity, 2L, null, true, port2) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 2L, null, true, port2) },
             currentSessionAndEpoch = { identity to 2L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -401,7 +567,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -449,7 +615,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, epoch.get(), null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, epoch.get(), null, true, port) },
             currentSessionAndEpoch = { identity to epoch.get() },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -492,7 +658,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -509,6 +675,82 @@ class RingControllerTest {
         assertEquals(listOf("ring-doze"), platform.stoppedRings)
         assertEquals(RingSlotState.ENDED, store.getSlot("ring-doze")?.state)
         assertEquals(1, platform.missedCalls.size)
+    }
+
+    @Test
+    fun `a ring ends without a missed call when the server's confirmation runs out`() = runTest {
+        for (renewed in listOf(false, true)) {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val start = testScheduler.currentTime
+            val now = { testScheduler.currentTime - start }
+            val confirmedUntil = AtomicLong(20_000L)
+            val platform = FakePlatformPort()
+            val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+            val port = object : RingWakePort {
+                override suspend fun claim(wakeId: String): RingClaimResult =
+                    RingClaimResult.LiveRing("ring-day", "room-7", "u1", "Alice", false, 45_000L, false)
+
+                override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+            }
+            val controller = RingController(
+                store = InMemoryRingStore(),
+                sealer = FakeWakeSealer(),
+                platform = platform,
+                resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
+                currentSessionAndEpoch = { identity to 1L },
+                scope = CoroutineScope(dispatcher),
+                workDispatcher = dispatcher,
+                nowMs = now,
+                confirmedForMs = { (confirmedUntil.get() - now()).coerceAtLeast(0L) },
+            )
+            controller.onWakeReceived(validWake1)
+            advanceTimeBy(10_000L)
+            assertEquals(1, platform.startedRings.size)
+            if (renewed) confirmedUntil.set(100_000L)
+            advanceTimeBy(9_999L)
+            assertTrue(platform.stoppedRings.isEmpty())
+            advanceTimeBy(2L)
+            assertEquals(if (renewed) emptyList() else listOf("ring-day"), platform.stoppedRings)
+            advanceTimeBy(30_000L)
+            assertEquals(listOf("ring-day"), platform.stoppedRings)
+            assertEquals(if (renewed) 1 else 0, platform.missedCalls.size)
+        }
+    }
+
+    @Test
+    fun `a ring whose session changes while it starts tells an open screen`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val epoch = AtomicLong(1L)
+        val platform = object : FakePlatformPort() {
+            override suspend fun startRinging(record: ActiveRingRecord, localHandle: String): Boolean {
+                epoch.incrementAndGet()
+                return super.startRinging(record, localHandle)
+            }
+        }
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-late", "room-7", "u1", "Alice", false, 55_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+        val controller = RingController(
+            store = InMemoryRingStore(),
+            sealer = FakeWakeSealer(),
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
+            currentSessionAndEpoch = { identity to epoch.get() },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { 10_000L },
+        )
+        val ended = mutableListOf<String>()
+        backgroundScope.launch(dispatcher) { controller.endedRingEvents.collect { ended += it } }
+        runCurrent()
+        controller.onWakeReceived(validWake1)
+        runCurrent()
+        assertEquals(listOf("ring-late"), platform.stoppedRings)
+        assertEquals(listOf("ring-late"), ended)
     }
 
     @Test
@@ -540,6 +782,7 @@ class RingControllerTest {
 
         lateinit var controller: RingController
         val lifecycle = KeyringLifecycle(
+            clock = { Fx.at(Fx.START_MS) },
             server = server,
             vault = vault,
             app = appPort,
@@ -559,7 +802,7 @@ class RingControllerTest {
                 if (s == null) {
                     RingAuthContext.Refused
                 } else {
-                    RingAuthContext.Authorized(s.identity, ep, null, true, wakePort) { _, _ -> }
+                    RingAuthContext.Authorized(s.identity, ep, null, true, wakePort)
                 }
             },
             currentSessionAndEpoch = {
@@ -593,6 +836,7 @@ class RingControllerTest {
         var hookCalled = false
 
         val lifecycle = KeyringLifecycle(
+            clock = { Fx.at(Fx.START_MS) },
             server = server,
             vault = vault,
             app = appPort,
@@ -651,7 +895,7 @@ class RingControllerTest {
             store = flakyStore,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -693,7 +937,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, wakePort) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -741,7 +985,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(ordinaryIdentity, 1L, null, false, wakePort) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(ordinaryIdentity, 1L, null, false, wakePort) },
             currentSessionAndEpoch = { ordinaryIdentity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -750,6 +994,7 @@ class RingControllerTest {
 
         // Hosted lifecycle has NEVER held a hosted session (restored = null).
         val lifecycle = KeyringLifecycle(
+            clock = { Fx.at(Fx.START_MS) },
             server = FakeServer(),
             vault = FakeVault(),
             app = FakeApp(),
@@ -853,7 +1098,7 @@ class RingControllerTest {
             platform = racingPlatform,
             resolveAuth = {
                 val snap = currentSnap ?: return@RingController RingAuthContext.Refused
-                RingAuthContext.Authorized(snap.first, snap.second, null, true, livePort) { _, _ -> }
+                RingAuthContext.Authorized(snap.first, snap.second, null, true, livePort)
             },
             currentSessionAndEpoch = { currentSnap },
             scope = CoroutineScope(dispatcher),
@@ -879,8 +1124,11 @@ class RingControllerTest {
 
     private class FakeWakeSealer : WakeSealer {
         var deleted = false
-        override fun seal(rawWakeId: String, wakeHash: String): ByteArray =
-            "$wakeHash:$rawWakeId".toByteArray(StandardCharsets.UTF_8)
+        var sealed = 0
+        override fun seal(rawWakeId: String, wakeHash: String): ByteArray {
+            sealed++
+            return "$wakeHash:$rawWakeId".toByteArray(StandardCharsets.UTF_8)
+        }
 
         override fun open(sealed: ByteArray, wakeHash: String): String? {
             if (deleted) return null
@@ -914,7 +1162,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -968,7 +1216,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1014,7 +1262,7 @@ class RingControllerTest {
                 if (authUnavailable) {
                     RingAuthContext.TransientUnavailable
                 } else {
-                    RingAuthContext.Authorized(identity, 1L, null, false, port) { _, _ -> }
+                    RingAuthContext.Authorized(identity, 1L, null, false, port)
                 }
             },
             currentSessionAndEpoch = { identity to 1L },
@@ -1070,7 +1318,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { currentSnap },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1127,7 +1375,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1194,7 +1442,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1264,7 +1512,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1317,7 +1565,7 @@ class RingControllerTest {
             store = store,
             sealer = sealer,
             platform = platform,
-            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) { _, _ -> } },
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
             currentSessionAndEpoch = { identity to 1L },
             scope = CoroutineScope(dispatcher),
             workDispatcher = dispatcher,
@@ -1774,7 +2022,7 @@ class RingControllerTest {
                 },
                 resolveAuth = {
                     currentSnap?.let { (id, ep) ->
-                        RingAuthContext.Authorized(id, ep, null, false, port) { _, _ -> }
+                        RingAuthContext.Authorized(id, ep, null, false, port)
                     } ?: RingAuthContext.Refused
                 },
                 currentSessionAndEpoch = { currentSnap },
@@ -1870,7 +2118,7 @@ class RingControllerTest {
                 },
                 resolveAuth = {
                     currentSnap?.let { (id, ep) ->
-                        RingAuthContext.Authorized(id, ep, null, false, port) { _, _ -> }
+                        RingAuthContext.Authorized(id, ep, null, false, port)
                     } ?: RingAuthContext.Refused
                 },
                 currentSessionAndEpoch = { currentSnap },
@@ -2042,7 +2290,7 @@ class RingControllerTest {
             },
             resolveAuth = {
                 currentSnap?.let { (id, ep) ->
-                    RingAuthContext.Authorized(id, ep, null, false, port) { _, _ -> }
+                    RingAuthContext.Authorized(id, ep, null, false, port)
                 } ?: RingAuthContext.Refused
             },
             currentSessionAndEpoch = { currentSnap },

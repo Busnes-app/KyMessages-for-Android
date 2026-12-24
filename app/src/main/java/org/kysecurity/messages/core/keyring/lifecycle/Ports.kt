@@ -35,6 +35,16 @@ data class KeyringAccount(
 
 data class SessionIdentity(val origin: String, val token: String)
 
+/** The phone's clocks, read together. */
+data class PhoneTime(
+    /** The wall clock, which the person can set. */
+    val wallMs: Long,
+    /** Since the phone started, asleep or not; nobody can set it. */
+    val elapsedMs: Long,
+    /** Which start of the phone [elapsedMs] counts from. */
+    val boot: Int,
+)
+
 /** A hosted keyring session. Only [KeyringLifecycle] creates, persists or clears one. */
 data class HostedSession(
     val origin: String,
@@ -62,6 +72,8 @@ data class HostedSession(
     },
     /** Optional machine-readable reason when [sessionState] is [SavedSessionState.PAUSED]. */
     val pauseReason: String? = null,
+    /** When the server last accepted this session; null if never or not known, which keeps it closed. */
+    val verified: PhoneTime? = null,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
 }
@@ -81,7 +93,7 @@ data class NativeExchange(
     val handoffExpected: Boolean,
 )
 
-enum class SessionCheck { VALID, REVOKED, EXPIRED, UNAUTHENTICATED, TRANSIENT_ERROR }
+enum class SessionCheck { VALID, REVOKED, EXPIRED, UNAUTHENTICATED, ORG_NOT_ACTIVE, TRANSIENT_ERROR }
 
 class KeyringServerException(
     val statusCode: Int,
@@ -136,6 +148,9 @@ sealed class VerifyOutcome {
  */
 interface HostedAppPort {
     fun persistSession(session: HostedSession)
+
+    /** Saves [session], which differs from the saved one only in [HostedSession.verified]. */
+    fun persistConfirmation(session: HostedSession) = persistSession(session)
     fun persistSessionChecked(session: HostedSession): Boolean = runCatching {
         persistSession(session)
         true
@@ -148,6 +163,14 @@ interface HostedAppPort {
 
     /** That sign-out is on disk now, or done. */
     fun clearPendingSignOut(sessionId: String) = Unit
+
+    /** Remembers for the life of the process a pause that is not in the session file yet, and keeps trying to save it. */
+    fun keepUnsavedPause(session: HostedSession) = Unit
+
+    /** That pause is saved, or the server ended it. */
+    fun forgetUnsavedPause(sessionId: String) = Unit
+
+    fun isPauseUnsaved(sessionId: String): Boolean = false
     fun clearSession()
     fun clearSessionChecked(): Boolean = runCatching {
         clearSession()
@@ -171,6 +194,9 @@ interface HostedAppPort {
     fun markWipePersistPending(session: HostedSession, accessEnded: Boolean = false): Boolean = false
 
     fun clearWipePersistPending(sessionId: String): Boolean = true
+
+    /** Remembers for the life of the process a confirmed removal that is neither recorded nor finished. */
+    fun keepUnrecordedWipe(session: HostedSession, accessEnded: Boolean = false) = Unit
 
     /** Disk-free last-resort seal: deletes `SessionStore`'s Keystore key so restart cannot reopen the old session. */
     fun destroySessionKey(): Boolean = false
@@ -224,6 +250,9 @@ interface HostedAppPort {
 
     /** Everything of the account whose access ended is verified gone, and no account is open. */
     fun onEndedAccountErased() {}
+
+    /** True if the next start would delete [session]'s data, also when recording that reported a failure. */
+    fun isWipeRecorded(session: HostedSession): Boolean = false
 
     /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
     fun wipeLocalStores(session: HostedSession)

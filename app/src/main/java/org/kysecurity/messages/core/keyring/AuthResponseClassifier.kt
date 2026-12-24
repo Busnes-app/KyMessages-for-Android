@@ -20,7 +20,7 @@ sealed interface ClassifiedAuthResponse {
 
     /**
      * Definite session-level pause (`session_expired`, `device_expired`, `Authentication required`,
-     * `password_change_required`, `Organization is suspended or inactive`, or `200 /api/auth/me`
+     * `password_change_required`, `org_not_active`, `Organization is suspended or inactive`, or `200 /api/auth/me`
      * `{"authenticated":false}`). Pauses access while keeping keys and local stores sealed.
      */
     data class Pause(val code: String?) : ClassifiedAuthResponse
@@ -70,6 +70,24 @@ object AuthResponseClassifier {
 
     private const val EXACT_UNAUTH_ERROR = "Authentication required"
     private const val EXACT_ORG_INACTIVE_ERROR = "Organization is suspended or inactive"
+
+    /**
+     * `403` code for a suspended or inactive organization (KyMessages-Native PR 168). The server
+     * keeps the session, so access returns without a new sign-in once the organization is active.
+     */
+    const val ORG_NOT_ACTIVE = "org_not_active"
+
+    /** Waits (ms) between checks whether a suspended organization is active again; the last repeats. */
+    val ORG_RECHECK_BACKOFF_MS: List<Long> = listOf(30_000L, 60_000L, 120_000L, 300_000L, 900_000L)
+
+    /**
+     * The reason to store for a pause. [ORG_NOT_ACTIVE] lasts only as long as it is the latest
+     * answer, and never hides a revocation that still waits for its second answer.
+     */
+    fun pauseReasonAfter(previous: String?, answered: String?, revocationPending: Boolean): String? {
+        val kept = previous?.takeIf { it != ORG_NOT_ACTIVE }
+        return if (revocationPending && answered == ORG_NOT_ACTIVE) kept else answered ?: kept
+    }
 
     private val REVOCATION_CODES = setOf("session_revoked", "device_revoked")
     private val PAUSE_401_CODES = setOf("session_expired", "device_expired")
@@ -121,7 +139,7 @@ object AuthResponseClassifier {
      * - `401` + `code` ∈ `{"session_revoked", "device_revoked"}` → [ClassifiedAuthResponse.Revoked].
      * - `401` + `code` ∈ `{"session_expired", "device_expired"}` → [ClassifiedAuthResponse.Pause].
      * - `401` + absent `code` + exact `error == "Authentication required"` → [ClassifiedAuthResponse.Pause].
-     * - `403` + `code == "password_change_required"` → [ClassifiedAuthResponse.Pause].
+     * - `403` + `code` ∈ `{"password_change_required", "org_not_active"}` → [ClassifiedAuthResponse.Pause].
      * - `403` + absent `code` + exact `error == "Organization is suspended or inactive"` → [ClassifiedAuthResponse.Pause].
      * - Any other `403` JSON → [ClassifiedAuthResponse.NonSessionForbidden].
      * - Everything else (including `token_expired`, `503 {"code":"unavailable"}`, unknown `401`
@@ -149,7 +167,7 @@ object AuthResponseClassifier {
                 else -> ClassifiedAuthResponse.Outage
             }
             403 -> when {
-                code == "password_change_required" -> ClassifiedAuthResponse.Pause(code)
+                code == "password_change_required" || code == ORG_NOT_ACTIVE -> ClassifiedAuthResponse.Pause(code)
                 code == null && errorMsg == EXACT_ORG_INACTIVE_ERROR -> ClassifiedAuthResponse.Pause(null)
                 else -> ClassifiedAuthResponse.NonSessionForbidden
             }

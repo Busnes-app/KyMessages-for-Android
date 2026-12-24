@@ -56,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -525,14 +526,14 @@ private fun RoomConversationScreen(
     LaunchedEffect(chatEngine, roomId, displayedSyncedSeq, lifecycleOwner, syncPaused) {
         if (syncPaused || displayedSyncedSeq <= 0L) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var retryDelayMs = 2_000L
+            val retryDelay = org.kysecurity.messages.core.RetryDelay(firstMs = 2_000L, capMs = 30_000L)
+            var attempt = 0
             while (isActive) {
                 val outcome = withContext(Dispatchers.IO) {
                     chatEngine.acknowledgeRoomReadUpToSynced(roomId, maxSeq = displayedSyncedSeq)
                 }
                 if (outcome != ReadAckResult.FAILED) break
-                delay(retryDelayMs)
-                retryDelayMs = (retryDelayMs * 2L).coerceAtMost(30_000L)
+                delay(retryDelay.forAttempt(attempt++))
             }
         }
     }
@@ -993,13 +994,32 @@ private fun MessageBubble(
                 )
             }
 
-            for (att in message.attachments()) {
+            val files = remember(message) { message.files() }
+            for (att in files.sealed) {
                 OutlinedButton(
                     onClick = { onDownloadAttachment(att) },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("${att.name} (${att.blob.plaintextSize} B)")
                 }
+            }
+            val notes = files.missing.map { stringResource(R.string.chat_file_missing, it.name) } +
+                files.plain.map { stringResource(R.string.chat_file_not_encrypted, it) } +
+                listOfNotNull(
+                    files.unreadable?.let { reason ->
+                        val what = files.unreadableCount
+                            ?.let { pluralStringResource(R.plurals.chat_files_unavailable, it, it) }
+                            ?: stringResource(R.string.chat_files_unavailable_unknown)
+                        "$what $reason"
+                    },
+                    files.unnamed.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.chat_files_hidden, it, it) },
+                )
+            for (note in notes) {
+                Text(
+                    text = note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

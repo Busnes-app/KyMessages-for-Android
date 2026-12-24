@@ -1,6 +1,19 @@
 package org.kysecurity.messages
 
 import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -34,6 +47,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.lifecycle.FakeApp
 import org.kysecurity.messages.core.keyring.lifecycle.FakeServer
 import org.kysecurity.messages.core.keyring.lifecycle.FakeVault
+import org.kysecurity.messages.core.keyring.lifecycle.Fx
 import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringProfile
@@ -43,20 +57,12 @@ import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.core.session.AccountSessionOwner
 import org.kysecurity.messages.core.session.WipeJournal
 import org.kysecurity.messages.keyring.ServerMode
+import org.kysecurity.messages.keyring.toHostedSession
+import org.kysecurity.messages.keyring.toStoredAccount
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
-import java.io.File
-import java.net.InetSocketAddress
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SessionLifecycleEndToEndTest {
@@ -199,7 +205,7 @@ class SessionLifecycleEndToEndTest {
             // explicitly JOIN the background validation job so assertions run strictly AFTER
             // validateNow() finishes processing the late response.
             meRelease.countDown()
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
 
             // Confirm pause & revocation marker stayed intact after the late /me completed.
             assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
@@ -260,7 +266,7 @@ class SessionLifecycleEndToEndTest {
                 assertFalse("no store opens before the answer", controller.account.value!!.keyringClassified)
 
                 release.countDown()
-                runBlocking { controller.joinActiveValidationsForTest() }
+                runBlocking { controller.awaitChecks() }
                 assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
                 assertEquals(pendingFrom, owner.snapshot.value.pendingRevocationEndpoint)
                 assertEquals("u-1", controller.account.value!!.userId)
@@ -294,7 +300,7 @@ class SessionLifecycleEndToEndTest {
             try {
                 val owner = AccountSessionOwner()
                 val controller = startSelfHosted(owner, ioScope, canSave)
-                runBlocking { controller.joinActiveValidationsForTest() }
+                runBlocking { controller.awaitChecks() }
                 assertEquals(name, AccessState.ACTIVE, owner.snapshot.value.access)
                 assertTrue(name, controller.account.value!!.keyringClassified)
             } finally {
@@ -482,6 +488,188 @@ class SessionLifecycleEndToEndTest {
         }
     }
 
+    private fun pausedByTheRooms(
+        scope: CoroutineScope,
+        retryAfterMs: Long,
+        owner: AccountSessionOwner = AccountSessionOwner(),
+    ): Pair<AuthApi, SignInController> {
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        var persisted: StoredAccount? = ordinaryAccount()
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            wipeOrdinaryLocalStoresVerified = { true },
+            advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            sessionOwner = owner,
+            confirmationBackoffMs = listOf(retryAfterMs),
+            jitterFactor = { 1.0 },
+        )
+        kotlinx.coroutines.runBlocking { controller.awaitChecks() }
+        assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+        assertTrue(controller.account.value!!.reauthRequired)
+        return api to controller
+    }
+
+    private fun waitFor(what: String, done: () -> Boolean) {
+        repeat(500) { if (done()) return else Thread.sleep(10) }
+        error("$what: never happened")
+    }
+
+    /** After another refusal the answer under way no longer counts, so the next look asks again. Its request goes on. */
+    private fun replaceConfirmation(api: AuthApi, controller: SignInController) {
+        assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+        controller.validateRestoredSession()
+    }
+
+    /** Two confirmations at the second endpoint, the first one replaced; each answers once it is released. */
+    private fun withReplacedConfirmation(
+        first: Pair<Int, String>,
+        second: Pair<Int, String>,
+        then: (controller: SignInController, owner: AccountSessionOwner, answers: List<CountDownLatch>, asked: AtomicInteger) -> Unit,
+    ) {
+        val asked = AtomicInteger(0)
+        val answers = List(2) { CountDownLatch(1) }
+        suiteAppsHandler = { ex ->
+            val n = asked.getAndIncrement()
+            answers.getOrNull(n)?.await(20, TimeUnit.SECONDS)
+            val (code, body) = if (n == 0) first else second
+            respondJson(ex, code, body)
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val owner = AccountSessionOwner()
+            val (api, controller) = pausedByTheRooms(ioScope, retryAfterMs = 60_000L, owner = owner)
+            waitFor("the first check") { asked.get() == 1 }
+            replaceConfirmation(api, controller)
+            waitFor("the second check") { asked.get() == 2 }
+            then(controller, owner, answers, asked)
+        } finally {
+            answers.forEach { it.countDown() }
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aReplacedConfirmationsRefusalDoesNotSpoilTheLaterAnswer() = withReplacedConfirmation(
+        first = 401 to """{"code":"session_expired","error":"expired"}""",
+        second = 200 to """{"apps":[]}""",
+    ) { controller, _, answers, asked ->
+        answers[0].countDown()
+        Thread.sleep(300)
+        answers[1].countDown()
+        waitFor("the later answer opens the session") { controller.account.value?.reauthRequired == false }
+        assertEquals(2, asked.get())
+    }
+
+    @Test
+    fun aReplacedConfirmationThatSaysRevokedErasesTheAccountAlsoAfterAWait() = withReplacedConfirmation(
+        first = 401 to """{"code":"session_revoked","error":"revoked"}""",
+        second = 503 to """{"error":"down"}""",
+    ) { controller, owner, answers, _ ->
+        kotlinx.coroutines.runBlocking { owner.transitionMutex.lock() }
+        val epoch = owner.snapshot.value.accessEpoch
+        answers[0].countDown()
+        waitFor("the removal is confirmed") { owner.snapshot.value.accessEpoch > epoch }
+        Thread.sleep(200)
+        assertNotNull("it waits for the other change", controller.account.value)
+        owner.transitionMutex.unlock()
+        waitFor("the account is gone") { controller.account.value == null }
+    }
+
+    @Test
+    fun waitingForTheChecksIncludesOneThatWasReplaced() = withReplacedConfirmation(
+        first = 503 to """{"error":"down"}""",
+        second = 200 to """{"apps":[]}""",
+    ) { controller, _, answers, _ ->
+        answers[1].countDown()
+        waitFor("the later answer opens the session") { controller.account.value?.reauthRequired == false }
+        kotlinx.coroutines.runBlocking {
+            assertNull(
+                "the first request still runs",
+                kotlinx.coroutines.withTimeoutOrNull(500) { controller.awaitChecks(); true },
+            )
+            answers[0].countDown()
+            kotlinx.coroutines.withTimeout(5_000) { controller.awaitChecks() }
+        }
+    }
+
+    @Test
+    fun aReplacedConfirmationLeavesOnlyOneCheckGoingOn() {
+        val asked = AtomicInteger(0)
+        val answered = AtomicInteger(0)
+        val answers = List(2) { CountDownLatch(1) }
+        val end = CountDownLatch(1)
+        suiteAppsHandler = { ex ->
+            // The first two answer one after the other; every later one stays under way.
+            answers.getOrElse(asked.getAndIncrement()) { end }.await(20, TimeUnit.SECONDS)
+            respondJson(ex, 503, """{"error":"down"}""")
+            answered.incrementAndGet()
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val (api, controller) = pausedByTheRooms(ioScope, retryAfterMs = 2_000L)
+            waitFor("the first check") { asked.get() == 1 }
+            controller.validateRestoredSession()
+            Thread.sleep(300)
+            assertEquals("one that is asking is left to finish", 1, asked.get())
+            replaceConfirmation(api, controller)
+            waitFor("the second check") { asked.get() == 2 }
+
+            answers[0].countDown()
+            waitFor("the first answer") { answered.get() == 1 }
+            Thread.sleep(300)
+            answers[1].countDown()
+            waitFor("the next check") { asked.get() >= 3 }
+            Thread.sleep(1_000)
+            assertEquals("one check goes on, not two", 3, asked.get())
+        } finally {
+            answers.forEach { it.countDown() }
+            end.countDown()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aProbeOfAnEarlierPauseLeavesTheNewerOneInPlace() {
+        val asked = AtomicInteger(0)
+        val answered = AtomicInteger(0)
+        val first = CountDownLatch(1)
+        val end = CountDownLatch(1)
+        suiteAppsHandler = { ex ->
+            (if (asked.incrementAndGet() == 1) first else end).await(20, TimeUnit.SECONDS)
+            respondJson(ex, 503, """{"error":"down"}""")
+            answered.incrementAndGet()
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"error":"Authentication required"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val (api, controller) = pausedByTheRooms(ioScope, retryAfterMs = 60_000L)
+            waitFor("the first probe") { asked.get() == 1 }
+            controller.validateRestoredSession() // a good answer ends the pause
+            waitFor("the session is open again") { controller.account.value?.reauthRequired == false }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            waitFor("the second probe") { asked.get() == 2 }
+
+            first.countDown()
+            waitFor("the first answer") { answered.get() == 1 }
+            Thread.sleep(300)
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            Thread.sleep(300)
+            assertEquals("the second probe is still under way", 2, asked.get())
+        } finally {
+            first.countDown()
+            end.countDown()
+            ioScope.cancel()
+        }
+    }
+
     @Test
     fun aRetiredControllersLateRevocationAnswerWritesNothing() {
         val suiteEntered = CountDownLatch(1)
@@ -515,7 +703,7 @@ class SessionLifecycleEndToEndTest {
             )
             assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
             assertTrue(suiteEntered.await(5, TimeUnit.SECONDS))
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
 
             controller.retire()
             writes.clear()
@@ -705,6 +893,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-1",
@@ -715,6 +904,7 @@ class SessionLifecycleEndToEndTest {
             )
             app.persisted = restored
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -851,12 +1041,119 @@ class SessionLifecycleEndToEndTest {
             assertEquals("/api/v1/ws", owner.snapshot.value.pendingRevocationEndpoint)
             assertEquals("two WS upgrades must never wipe", 0, wiped.get())
 
-            // Second distinct HTTP endpoint (/api/v1/rooms) returns session_revoked -> confirmed wipe!
+            // Another ordinary route is no second word either: the independent check decides.
             roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
             assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-ws-1").first)
             runCurrent()
-            assertEquals("WS upgrade + distinct HTTP endpoint confirms wipe", 1, wiped.get())
+            assertEquals("two ordinary routes must never wipe", 0, wiped.get())
+            assertEquals("/api/v1/ws", owner.snapshot.value.pendingRevocationEndpoint)
+            suiteAppsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+            advanceTimeBy(60_001L)
+            runCurrent()
+            assertEquals("WS upgrade + the independent check confirms wipe", 1, wiped.get())
             assertEquals(AccessState.NONE, owner.snapshot.value.access)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun anOrdinaryRouteNeverConfirmsARevocationOfASelfHostedSessionWhateverCameFirst() {
+        val revoked: (com.sun.net.httpserver.HttpExchange) -> Unit =
+            { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val away: (com.sun.net.httpserver.HttpExchange) -> Unit =
+            { ex -> respondJson(ex, 503, """{"code":"unavailable","error":"unavailable"}""") }
+        for (first in listOf("/api/v1/rooms", "/api/v1/suite/apps", "/api/auth/me")) runTest {
+            meHandler = null
+            suiteAppsHandler = null
+            roomsHandler = revoked
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+                var persisted: StoredAccount? = ordinaryAccount()
+                val wiped = AtomicInteger(0)
+                val owner = AccountSessionOwner()
+                SignInController(
+                    authApi = api,
+                    loadSession = { persisted },
+                    saveSession = { persisted = it },
+                    clearSession = { persisted = null },
+                    wipeOrdinaryLocalStoresVerified = {
+                        wiped.incrementAndGet()
+                        true
+                    },
+                    advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = owner,
+                    confirmationBackoffMs = listOf(60_000L),
+                    jitterFactor = { 1.0 },
+                )
+                advanceUntilIdle()
+                assertEquals(first, AccessState.ACTIVE, owner.snapshot.value.access)
+
+                // The endpoint that speaks first keeps saying so; the other one can't be reached.
+                meHandler = if (first == "/api/auth/me") revoked else away
+                suiteAppsHandler = if (first == "/api/v1/suite/apps") revoked else away
+                for (path in listOf(first, first, "/api/v1/rooms", "/api/v1/rooms/r-1/messages", "/api/v1/rooms")) {
+                    assertEquals(401, api.sendAuthenticatedJson(origin, path, "GET", "tok-1").first)
+                    runCurrent()
+                }
+                advanceTimeBy(130_000L)
+                runCurrent()
+                assertEquals("$first: nothing erased", 0, wiped.get())
+                assertEquals(first, owner.snapshot.value.pendingRevocationEndpoint)
+
+                meHandler = revoked
+                suiteAppsHandler = revoked
+                advanceTimeBy(60_001L)
+                runCurrent()
+                assertEquals("$first: confirmed", 1, wiped.get())
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun aRefusalBeforeTheCheckAtTheStartAsksTheOtherEndpointAndNotTheSameAgain() = runTest {
+        val suiteAsked = AtomicInteger(0)
+        suiteAppsHandler = { ex ->
+            suiteAsked.incrementAndGet()
+            respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""")
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            var persisted: StoredAccount? =
+                ordinaryAccount(reauthRequired = true).copy(pendingRevocationEndpoint = "/api/v1/suite/apps")
+            val wiped = AtomicInteger(0)
+            val owner = AccountSessionOwner()
+            SignInController(
+                authApi = api,
+                loadSession = { persisted },
+                saveSession = { persisted = it },
+                clearSession = { persisted = null },
+                wipeOrdinaryLocalStoresVerified = {
+                    wiped.incrementAndGet()
+                    true
+                },
+                advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                sessionOwner = owner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            // The check at the start hasn't run yet.
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            runCurrent()
+            assertEquals("the endpoint that spoke first isn't asked again", 0, suiteAsked.get())
+            assertEquals("the other one accepts the session: nothing erased", 0, wiped.get())
+            assertNotNull(persisted)
         } finally {
             scope.cancel()
         }
@@ -870,6 +1167,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-pending",
@@ -887,6 +1185,7 @@ class SessionLifecycleEndToEndTest {
             )
             app.persisted = restored
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -1142,13 +1441,83 @@ class SessionLifecycleEndToEndTest {
             // has completely executed (and refused the stale save) before asserting disk state!
             releaseHeldThread.countDown()
             assertTrue(staleAttemptFinished.await(5, TimeUnit.SECONDS))
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
             val reloaded = store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded
             assertTrue("reloaded session on disk MUST still have reauthRequired=true", reloaded.account.reauthRequired)
             assertEquals("/api/v1/rooms", reloaded.account.pendingRevocationEndpoint)
             assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
         } finally {
             releaseHeldThread.countDown()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun anAnswerStillUnderWayDoesNotOpenASessionWhoseRemovalIsConfirmed() {
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // Runs everything at once until told to hold: the removal then starts after the late answer is done.
+        val running = AtomicInteger(0)
+        val held = CopyOnWriteArrayList<Runnable>()
+        val holding = AtomicBoolean(false)
+        val io = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (holding.get()) {
+                    held += block
+                    return
+                }
+                running.incrementAndGet()
+                Dispatchers.IO.dispatch(context) { try { block.run() } finally { running.decrementAndGet() } }
+            }
+        }
+        fun waitUntil(what: String, done: () -> Boolean) {
+            repeat(500) { if (done()) return else Thread.sleep(10) }
+            error("$what: never happened")
+        }
+        val beforeSave = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val owner = AccountSessionOwner()
+            val cleared = AtomicInteger(0)
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { ordinaryAccount(userId = "u-1", token = "tok-race", sessionId = "sid-race-2") },
+                saveSession = { },
+                clearSession = { cleared.incrementAndGet() },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = io,
+                scope = ioScope,
+                sessionOwner = owner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            waitUntil("the session is open") { owner.snapshot.value.access == AccessState.ACTIVE && running.get() == 0 }
+            controller.beforeOrdinarySessionSaveLockForTest = {
+                beforeSave.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+            }
+
+            // One endpoint refuses, the confirmation at the other says the session is fine and is about to be saved.
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-race").first)
+            assertTrue(beforeSave.await(5, TimeUnit.SECONDS))
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+
+            // Now that one refuses as well.
+            suiteAppsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+            holding.set(true)
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/suite/apps", "GET", "tok-race").first)
+            release.countDown()
+            waitUntil("the late answer is done") { running.get() == 0 }
+            assertEquals("it stays closed", AccessState.PAUSED, owner.snapshot.value.access)
+
+            holding.set(false)
+            held.forEach { io.dispatch(EmptyCoroutineContext, it) }
+            waitUntil("the account is removed") { owner.snapshot.value.access == AccessState.NONE }
+            assertTrue(cleared.get() > 0)
+            assertNull(controller.account.value)
+        } finally {
+            release.countDown()
             ioScope.cancel()
         }
     }
@@ -1376,6 +1745,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-so",
@@ -1418,6 +1788,7 @@ class SessionLifecycleEndToEndTest {
             }
 
             val lc1 = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = customApp,
@@ -1449,6 +1820,7 @@ class SessionLifecycleEndToEndTest {
 
             // Simulated restart from persisted SIGNING_OUT session -> stays locked, never unlocks!
             val lc2 = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = customApp,
@@ -1670,6 +2042,64 @@ class SessionLifecycleEndToEndTest {
     }
 
     @Test
+    fun aRemovalKnownOnlyInMemoryIsFinishedBeforeTheSameAccountSignsIn() = runTest {
+        for (works in listOf(false, true)) {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val old = ordinaryAccount(sessionId = "sid-old")
+                val store = org.kysecurity.messages.storage.SessionStore(File(tempDir, "session-kept-$works"), { p, _ -> p }, { s, _ -> s })
+                val owner = AccountSessionOwner()
+                owner.keepUnrecordedWipe(
+                    org.kysecurity.messages.core.session.WipeJournalEntry(
+                        sessionId = old.sessionId,
+                        origin = old.origin,
+                        userId = old.userId,
+                        storageNamespace = old.storageNamespace,
+                        hostedKeyring = false,
+                        stage = org.kysecurity.messages.core.session.WipeStage.INTENDED,
+                        reason = "confirmed_revocation",
+                        createdAtMs = 1_000L,
+                    ),
+                )
+                val wiped = CopyOnWriteArrayList<String>()
+                val controller = SignInController(
+                    authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                    loadSession = { null },
+                    saveSession = { store.save(it) },
+                    saveSessionChecked = {
+                        assertEquals("deleted before the new session is saved", listOf("sid-old"), wiped.toList())
+                        store.saveChecked(it)
+                    },
+                    clearSession = { store.clear() },
+                    clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                    wipeJournal = WipeJournal(File(tempDir, "wipes-kept-$works")),
+                    wipeJournalEntryStoresVerified = { e -> wiped += e.sessionId; works },
+                    clearWipePersistPending = { true },
+                    advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = owner,
+                    confirmationBackoffMs = listOf(60_000L),
+                    jitterFactor = { 1.0 },
+                )
+                controller.pairDevice(
+                    PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"),
+                    deviceName = "Phone",
+                )
+                runCurrent()
+
+                assertEquals("works: $works", listOf("sid-old"), wiped.toList())
+                assertEquals("works: $works", if (works) AccessState.ACTIVE else AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+                assertEquals("works: $works", works, owner.unrecordedWipes().isEmpty())
+                assertEquals("works: $works", works, store.peekResult() is org.kysecurity.messages.storage.SessionLoadResult.Loaded)
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun aSignOutThatBeginsDuringASignInIsNeverReplacedByTheNewSession() = runTest {
         data class Case(val name: String, val mode: ServerMode, val at: String)
         val cases = listOf(
@@ -1718,9 +2148,12 @@ class SessionLifecycleEndToEndTest {
                         }
                     },
                     onBeforeAccountChange = { _, next ->
-                        if (isSigningIn && next != null && case.at == "save") controller.signOut()
                         if (isSigningIn) shown = next?.sessionId
                         wasShown = wasShown || shown != null
+                    },
+                    mintSessionId = {
+                        if (isSigningIn && case.at == "save") controller.signOut()
+                        "sid-new"
                     },
                     advertisesKeyring = { _, _ ->
                         if (isSigningIn && case.at == "discovery") controller.signOut()
@@ -1754,7 +2187,7 @@ class SessionLifecycleEndToEndTest {
                 )
                 assertTrue("${case.name}: nothing adopted", adopted.isEmpty())
                 assertNull("${case.name}: the refused account is not left on screen", shown)
-                assertEquals("${case.name}: shown at all", case.at != "discovery", wasShown)
+                assertFalse("${case.name}: shown at all", wasShown)
                 assertTrue("${case.name}: the new session is ended: $loggedOut", "tok-new" in loggedOut)
                 assertEquals(case.name, SignInController.SIGN_OUT_PENDING_REASON, controller.error.value)
 
@@ -1767,6 +2200,559 @@ class SessionLifecycleEndToEndTest {
             } finally {
                 scope.cancel()
             }
+        }
+    }
+
+    @Test
+    fun aSignInThatCannotBeSavedChangesNothingForTheAccountStillHeld() = runTest {
+        for (mode in listOf(ServerMode.ORDINARY, ServerMode.KEYRING)) for (access in listOf(AccessState.ACTIVE, AccessState.PAUSED, AccessState.NONE)) {
+            val name = "$mode, $access"
+            val isHeld = access != AccessState.NONE
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val loggedOut = CopyOnWriteArrayList<String>()
+                logoutHandler = { ex ->
+                    loggedOut += ex.requestHeaders.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+                    respondJson(ex, 200, "{}")
+                }
+                val old = ordinaryAccount(sessionId = "sid-old").takeIf { isHeld }
+                var isFull = false
+                val file = File(tempDir, "full-$mode-$access")
+                val store = org.kysecurity.messages.storage.SessionStore(
+                    file,
+                    { p, _ -> if (isFull) throw java.io.IOException("No space left") else p },
+                    { s, _ -> s },
+                )
+                if (old != null) assertTrue(store.saveChecked(old))
+                val owner = AccountSessionOwner()
+                val changes = CopyOnWriteArrayList<String?>()
+                val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+                val controller = SignInController(
+                    authApi = api,
+                    loadSession = { old },
+                    saveSession = { store.save(it) },
+                    saveSessionChecked = { store.saveChecked(it) },
+                    clearSession = { store.clear() },
+                    clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                    enqueueServerLogout = { _, _, _ -> false },
+                    hosted = object : HostedSessionOwner {
+                        override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                        override fun signOut() = Unit
+                        override fun adopt(account: StoredAccount) = Unit
+                        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+                            assertTrue(canCommit())
+                            assertFalse(store.saveChecked(account))
+                            onRefused(org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle.SESSION_NOT_SAVED_REASON)
+                        }
+                    },
+                    onBeforeAccountChange = { _, next -> if (isFull) changes += next?.sessionId },
+                    advertisesKeyring = { _, _ -> if (isFull) mode else ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = owner,
+                    confirmationBackoffMs = listOf(60_000L),
+                    jitterFactor = { 1.0 },
+                )
+                runCurrent()
+                var checks = 0
+                if (access == AccessState.PAUSED) {
+                    // Its second check got no answer and is waiting for the next try.
+                    suiteAppsHandler = { ex -> checks++; respondJson(ex, 503, """{"code":"unavailable"}""") }
+                    roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+                    assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+                    runCurrent()
+                    assertEquals(name, 1, checks)
+                }
+                val before = if (isHeld) file.readBytes() else null
+                val epoch = owner.snapshot.value.accessEpoch
+
+                isFull = true
+                controller.pairDevice(
+                    PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"),
+                    deviceName = "Phone",
+                )
+                runCurrent()
+
+                assertEquals(name, org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle.SESSION_NOT_SAVED_REASON, controller.error.value)
+                assertEquals("$name: the new session is ended", listOf("tok-new"), loggedOut.toList())
+                assertTrue("$name: its drafts stay: $changes", changes.isEmpty())
+                assertEquals(name, old?.sessionId, controller.account.value?.sessionId)
+                assertEquals(name, old?.sessionId, owner.snapshot.value.sessionId)
+                assertEquals(name, access, owner.snapshot.value.access)
+                if (before != null) assertTrue(name, before.contentEquals(file.readBytes())) else assertFalse(name, file.exists())
+                val reopened = access == AccessState.ACTIVE && mode == ServerMode.KEYRING
+                assertEquals("$name: its engine opens again", epoch + if (reopened) 1 else 0, owner.snapshot.value.accessEpoch)
+                if (access == AccessState.PAUSED) {
+                    testScheduler.advanceTimeBy(60_001)
+                    runCurrent()
+                    assertEquals("$name: its check goes on", 2, checks)
+                }
+            } finally {
+                logoutHandler = null
+                suiteAppsHandler = null
+                roomsHandler = null
+                scope.cancel()
+            }
+        }
+    }
+
+    /** A controller whose sign-ins this server answers, and what became of each session it got. */
+    private inner class NewSessions(scope: CoroutineScope, name: String) {
+        val loggedOut = CopyOnWriteArrayList<String>()
+        val queued = CopyOnWriteArrayList<String>()
+        val owner = AccountSessionOwner()
+        val journal = WipeJournal(File(tempDir, "wipes-$name"))
+        var saved: StoredAccount? = null
+        var serverEnds = true
+        var mode: () -> ServerMode = { ServerMode.ORDINARY }
+        var beforeAdopt: () -> Unit = {}
+        var beforeAccountChange: () -> Unit = {}
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { null },
+            saveSession = { saved = it },
+            clearSession = { saved = null },
+            enqueueServerLogout = { _, _, token -> queued += token; true },
+            wipeJournal = journal,
+            wipeJournalEntryStoresVerified = { false },
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) = beforeAdopt()
+            },
+            onBeforeAccountChange = { _, _ -> beforeAccountChange() },
+            advertisesKeyring = { _, _ -> mode() },
+            ioDispatcher = Dispatchers.Unconfined,
+            scope = scope,
+            sessionOwner = owner,
+        )
+
+        init {
+            logoutHandler = { ex ->
+                loggedOut += ex.requestHeaders.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+                if (serverEnds) respondJson(ex, 200, "{}") else respondJson(ex, 503, """{"code":"unavailable"}""")
+            }
+        }
+
+        fun pairing(secret: String = "0123456789abcdef0123456789abcdef0123456789abcdef") = PairPayload(origin = origin, secret = secret)
+
+        fun signIn(way: String) = when (way) {
+            "password" -> controller.signInWithPassword(origin, "alice", "secret".toCharArray())
+            "second factor" -> {
+                controller.signInWithPassword(origin, "needs-code", "secret".toCharArray())
+                controller.submitMfa("123456", isRecoveryCode = false)
+            }
+            else -> controller.pairDevice(pairing(), deviceName = "Phone")
+        }
+    }
+
+    private var signInUser = """{"id":"u-1","username":"alice"}"""
+
+    private fun servePasswordSignIn() {
+        server.createContext("/api/settings") { ex -> respondJson(ex, 200, """{"sign_in_mode":"password"}""") }
+        val answer = { ex: com.sun.net.httpserver.HttpExchange ->
+            ex.responseHeaders.add("Set-Cookie", "ky_session=tok-new; Path=/; HttpOnly")
+            respondJson(ex, 200, """{"authenticated":true,"user":$signInUser}""")
+        }
+        server.createContext("/api/auth/login") { ex ->
+            if ("needs-code" in ex.requestBody.readBytes().decodeToString()) {
+                respondJson(ex, 200, """{"mfa_required":true,"mfa_token":"mfa-1","methods":["totp"]}""")
+            } else {
+                answer(ex)
+            }
+        }
+        server.createContext("/api/auth/mfa/totp") { ex -> answer(ex) }
+    }
+
+    private fun withNewSessions(name: String, block: NewSessions.() -> Unit) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            NewSessions(scope, name).block()
+        } finally {
+            logoutHandler = null
+            meHandler = null
+            pairVerifyHandler = null
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun everyNewSessionThatIsNotSavedIsEndedOrQueuedOnce() {
+        servePasswordSignIn()
+        for (way in listOf("password", "second factor", "pairing")) {
+            for (fault in listOf("cleanup", "discovery", "denied", "adoption")) for (serverEnds in listOf(true, false)) {
+                val name = "$way, $fault, server ends it: $serverEnds"
+                withNewSessions(name.filter { it.isLetter() }) {
+                    this.serverEnds = serverEnds
+                    when (fault) {
+                        "cleanup" -> {
+                            val left = org.kysecurity.messages.core.session.WipeJournalEntry(
+                                sessionId = "sid-before",
+                                origin = origin,
+                                userId = "u-1",
+                                storageNamespace = "",
+                                hostedKeyring = false,
+                                stage = org.kysecurity.messages.core.session.WipeStage.INTENDED,
+                                reason = "test",
+                                createdAtMs = 1L,
+                            )
+                            assertTrue(journal.recordIntended(left))
+                            assertTrue(journal.promoteToCommitted("sid-before"))
+                        }
+                        "discovery" -> mode = { throw IllegalStateException("broken") }
+                        "denied" -> mode = { ServerMode.DENIED }
+                        "adoption" -> {
+                            mode = { ServerMode.KEYRING }
+                            beforeAdopt = { throw IllegalStateException("broken") }
+                        }
+                    }
+                    signIn(way)
+                    assertNull(name, saved)
+                    assertNull(name, controller.account.value)
+                    assertNotNull(name, controller.error.value)
+                    assertEquals(name, listOf("tok-new"), loggedOut.toList())
+                    assertEquals(name, if (serverEnds) emptyList() else listOf("tok-new"), queued.toList())
+                    if (fault == "cleanup") assertEquals(name, AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+                }
+            }
+            withNewSessions("saved$way") {
+                signIn(way)
+                assertEquals(way, "tok-new", saved?.sessionToken)
+                controller.retire()
+                assertTrue("$way: a saved session is never ended", loggedOut.isEmpty() && queued.isEmpty())
+            }
+            withNewSessions("savedthenfailed$way") {
+                beforeAccountChange = { throw IllegalStateException("broken") }
+                signIn(way)
+                beforeAccountChange = {}
+                assertEquals(way, "tok-new", saved?.sessionToken)
+                assertNotNull(way, controller.error.value)
+                controller.retire()
+                assertTrue("$way: saved, so not ended by a later error", loggedOut.isEmpty() && queued.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun aSessionInAnAnswerTheAppCannotUseIsEnded() {
+        servePasswordSignIn()
+        signInUser = """{"id":"","username":""}"""
+        for (way in listOf("password", "second factor")) {
+            withNewSessions("unusable$way") {
+                signIn(way)
+                assertNull(saved)
+                assertNotNull(controller.error.value)
+                assertEquals(way, listOf("tok-new"), loggedOut.toList())
+            }
+        }
+    }
+
+    @Test
+    fun aPairingKeptForARetryIsEndedOnceNobodyCanRetryIt() {
+        servePasswordSignIn()
+        val ways = mapOf<String, NewSessions.() -> Unit>(
+            "retire" to { controller.retire() },
+            "sign-out" to { controller.signOut() },
+            "demo" to { controller.enterDemo() },
+            "another code" to {
+                pairVerifyHandler = { ex -> respondJson(ex, 400, """{"error":"used"}""") }
+                controller.pairDevice(pairing("fedcba9876543210fedcba9876543210fedcba9876543210"), deviceName = "Phone")
+            },
+            "browser sign-in" to { controller.publishHostedAccount(ordinaryAccount(token = "tok-b", sessionId = "sid-b").copy(hostedKeyring = true)) },
+            "password sign-in" to {
+                server.removeContext("/api/auth/login")
+                server.createContext("/api/auth/login") { ex ->
+                    ex.responseHeaders.add("Set-Cookie", "ky_session=tok-pw; Path=/; HttpOnly")
+                    respondJson(ex, 200, """{"authenticated":true,"user":$signInUser}""")
+                }
+                controller.signInWithPassword(origin, "alice", "secret".toCharArray())
+                assertEquals("tok-pw", saved?.sessionToken)
+            },
+        )
+        for ((way, end) in ways) {
+            withNewSessions("kept${way.filter { it.isLetter() }}") {
+                meHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable"}""") }
+                signIn("pairing")
+                assertNotNull(way, controller.error.value)
+                assertTrue("$way: kept for a retry", loggedOut.isEmpty() && queued.isEmpty())
+                end()
+                assertEquals(way, listOf("tok-new"), loggedOut + queued)
+            }
+        }
+        withNewSessions("replacedmeanwhile") {
+            meHandler = { ex ->
+                controller.retire()
+                respondJson(ex, 503, """{"code":"unavailable"}""")
+            }
+            signIn("pairing")
+            assertEquals("nothing is kept by a controller that was replaced", listOf("tok-new"), loggedOut + queued)
+        }
+        // The retry with the same code uses it, and it is the saved session from then on.
+        withNewSessions("retried") {
+            meHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable"}""") }
+            signIn("pairing")
+            meHandler = null
+            signIn("pairing")
+            assertEquals("tok-new", saved?.sessionToken)
+            controller.retire()
+            assertTrue(loggedOut.isEmpty() && queued.isEmpty())
+        }
+    }
+
+    @Test
+    fun aRefusedAdoptionEndsTheNewSessionAlsoAfterItsControllerWasReplaced() {
+        for (retiredFirst in listOf(false, true)) {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            try {
+                val loggedOut = CopyOnWriteArrayList<String>()
+                logoutHandler = { ex ->
+                    loggedOut += ex.requestHeaders.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+                    respondJson(ex, 200, "{}")
+                }
+                val queued = CopyOnWriteArrayList<String>()
+                var refuse: ((String?) -> Unit)? = null
+                val owner = AccountSessionOwner()
+                val controller = SignInController(
+                    authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                    loadSession = { null },
+                    saveSession = { throw AssertionError("saved") },
+                    clearSession = {},
+                    enqueueServerLogout = { _, _, token -> queued += token; true },
+                    hosted = object : HostedSessionOwner {
+                        override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                        override fun signOut() = Unit
+                        override fun adopt(account: StoredAccount) = Unit
+                        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+                            refuse = onRefused
+                        }
+                    },
+                    advertisesKeyring = { _, _ -> ServerMode.KEYRING },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    scope = scope,
+                    sessionOwner = owner,
+                )
+                controller.pairDevice(PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "Phone")
+                assertTrue("still with the hosted lifecycle", loggedOut.isEmpty() && queued.isEmpty())
+                if (retiredFirst) controller.retire()
+                val before = owner.snapshot.value
+                refuse!!(if (retiredFirst) null else "not cleaned up")
+                assertEquals(if (retiredFirst) emptyList() else listOf("tok-new"), loggedOut.toList())
+                assertEquals(if (retiredFirst) listOf("tok-new") else emptyList(), queued.toList())
+                assertEquals(if (retiredFirst) null else "not cleaned up", controller.error.value)
+                assertEquals(before, owner.snapshot.value)
+            } finally {
+                logoutHandler = null
+                scope.cancel()
+            }
+        }
+    }
+
+    /** An ordinary session whose server wants keyring sign-in now, with the real lifecycle and a storage that can be full. */
+    private inner class HandOver(name: String, val afterPause: Boolean, dispatcher: kotlinx.coroutines.CoroutineDispatcher, val scope: CoroutineScope) {
+        val file = File(tempDir, "hand-over-$name")
+        var isFull = false
+        var fillsUp = true
+        var isSigningIn = false
+        var mode = if (afterPause) ServerMode.ORDINARY else ServerMode.KEYRING
+        var saves = 0
+        var engineCloses = 0
+        val changes = mutableListOf<String?>()
+        val store = org.kysecurity.messages.storage.SessionStore(
+            file,
+            { p, _ -> if (isFull) throw java.io.IOException("No space left") else p },
+            { s, _ -> s },
+        )
+        val old = ordinaryAccount(sessionId = "sid-old").also { assertTrue(store.saveChecked(it)) }
+        val owner = AccountSessionOwner()
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        private val port = org.kysecurity.messages.core.keyring.lifecycle.FakeApp()
+        val lifecycle: KeyringLifecycle = KeyringLifecycle(
+            server = org.kysecurity.messages.core.keyring.lifecycle.FakeServer(),
+            vault = org.kysecurity.messages.core.keyring.lifecycle.FakeVault(),
+            app = object : org.kysecurity.messages.core.keyring.lifecycle.HostedAppPort by port {
+                override fun <T> withPersistenceLock(block: () -> T): T = synchronized(owner.persistenceLock) { block() }
+                override fun persistSession(session: org.kysecurity.messages.core.keyring.lifecycle.HostedSession) {
+                    store.save(session.toStoredAccount())
+                    saves++
+                    controller.publishHostedAccount(session.toStoredAccount())
+                }
+            },
+            restored = null,
+            scope = scope,
+            actorDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+            callbackHosts = setOf("chat.example.test"),
+            clock = { Fx.at(Fx.START_MS) },
+        )
+        val controller: SignInController = SignInController(
+            authApi = api,
+            loadSession = { old },
+            saveSession = { store.save(it) },
+            saveSessionChecked = { store.saveChecked(it) },
+            clearSession = { store.clear() },
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            enqueueServerLogout = { _, _, _ -> true },
+            onOrdinaryPaused = { engineCloses++ },
+            onBeforeAccountChange = { previous, next -> if (previous != null) changes += next?.sessionId },
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                override fun signOut() = lifecycle.signOut()
+                override fun canTakeOver() = !isSigningIn
+                override fun adopt(account: StoredAccount) = lifecycle.adoptSession(account.toHostedSession())
+                override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+                    if (!canCommit()) return onRefused(null)
+                    lifecycle.adoptSession(account.toHostedSession(), onRefused, canCommit)
+                }
+            },
+            advertisesKeyring = { _, _ ->
+                // The storage fills up just before the first hand-over.
+                if (mode == ServerMode.KEYRING && fillsUp) isFull = true.also { fillsUp = false }
+                mode
+            },
+            ioDispatcher = dispatcher,
+            scope = scope,
+            sessionOwner = owner,
+            confirmationBackoffMs = listOf(10_000L, 60_000L),
+            jitterFactor = { 1.0 },
+        )
+
+        fun saved() = (store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded).account
+        fun isRefused() = controller.handOverRefusal.value?.appliesTo(owner.snapshot.value) == true
+    }
+
+    private fun handOverRefused(name: String, afterPause: Boolean, then: HandOver.(kotlinx.coroutines.test.TestCoroutineScheduler) -> Unit) = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            suiteAppsHandler = { ex -> respondJson(ex, 200, """{"apps":[]}""") }
+            roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+            with(HandOver("$name-$afterPause", afterPause, dispatcher, scope)) {
+                runCurrent()
+                if (afterPause) {
+                    // The pause is on disk; its second check is valid, but the server wants keyring sign-in by then.
+                    assertEquals(AccessState.ACTIVE, owner.snapshot.value.access)
+                    mode = ServerMode.KEYRING
+                    assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+                    runCurrent()
+                    assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+                }
+                assertTrue("$name: the hand-over was tried", isFull)
+                assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, controller.handOverRefusal.value?.reason)
+                assertTrue(isRefused())
+                assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, (lifecycle.state.value as KeyringUiState.Locked).reason)
+                assertTrue("the ordinary engine is closed", engineCloses > 0)
+                assertTrue("nothing changed hands: $changes", changes.isEmpty())
+                assertFalse(controller.account.value!!.hostedKeyring)
+                assertFalse("the session on disk stays", saved().hostedKeyring)
+                assertEquals("sid-old", saved().sessionId)
+                assertEquals(afterPause, saved().pendingRevocationEndpoint != null)
+                then(testScheduler)
+            }
+        } finally {
+            suiteAppsHandler = null
+            roomsHandler = null
+            scope.cancel()
+        }
+    }
+
+    private fun HandOver.assertHandedOverOnce(scheduler: kotlinx.coroutines.test.TestCoroutineScheduler) {
+        scheduler.advanceTimeBy(300_000)
+        scheduler.runCurrent()
+        assertEquals("handed over once", 1, saves)
+        assertEquals("told once", listOf<String?>("sid-old"), changes)
+        assertTrue(saved().hostedKeyring)
+        assertTrue(controller.account.value!!.hostedKeyring)
+        assertFalse(isRefused())
+    }
+
+    @Test
+    fun aHandOverThatCannotBeSavedSaysWhyAndWorksWhenTheAppComesBack() {
+        for (afterPause in listOf(false, true)) {
+            handOverRefused("comes-back", afterPause) { scheduler ->
+                isFull = false
+                // The app comes back and "Try again" is tapped before either has an answer.
+                controller.validateRestoredSession()
+                controller.validateRestoredSession()
+                scheduler.runCurrent()
+                assertEquals(1, saves)
+                assertHandedOverOnce(scheduler)
+            }
+        }
+    }
+
+    @Test
+    fun aHandOverThatCannotBeSavedIsTriedAgainByItself() {
+        for (afterPause in listOf(false, true)) {
+            handOverRefused("by-itself", afterPause) { scheduler ->
+                scheduler.advanceTimeBy(10_001)
+                scheduler.runCurrent()
+                assertTrue("still full", isRefused())
+                isFull = false
+                scheduler.advanceTimeBy(59_000)
+                scheduler.runCurrent()
+                assertEquals("the second wait is longer", 0, saves)
+                scheduler.advanceTimeBy(1_001)
+                scheduler.runCurrent()
+                assertEquals(1, saves)
+                assertHandedOverOnce(scheduler)
+            }
+        }
+    }
+
+    @Test
+    fun aHandOverIsNotTriedAgainAfterASignOut() {
+        for (afterPause in listOf(false, true)) {
+            handOverRefused("signed-out", afterPause) { scheduler ->
+                isFull = false
+                controller.signOut()
+                scheduler.runCurrent()
+                controller.validateRestoredSession()
+                scheduler.advanceTimeBy(300_000)
+                scheduler.runCurrent()
+                assertEquals(0, saves)
+                assertFalse(isRefused())
+                assertEquals(AccessState.NONE, owner.snapshot.value.access)
+                assertEquals(org.kysecurity.messages.storage.SessionLoadResult.Empty, store.peekResult())
+            }
+        }
+    }
+
+    @Test
+    fun aPauseBetweenTwoTriesIsSettledBeforeTheHandOver() {
+        handOverRefused("paused-between", afterPause = false) { scheduler ->
+            isFull = false
+            suiteAppsHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable"}""") }
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            scheduler.advanceTimeBy(5_000)
+            scheduler.runCurrent()
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+            assertFalse(isRefused())
+            scheduler.advanceTimeBy(65_000)
+            scheduler.runCurrent()
+            assertEquals("the pause is not settled", 0, saves)
+            assertEquals("/api/v1/rooms", saved().pendingRevocationEndpoint)
+            suiteAppsHandler = null
+            scheduler.advanceTimeBy(60_000)
+            scheduler.runCurrent()
+            assertHandedOverOnce(scheduler)
+        }
+    }
+
+    @Test
+    fun aHandOverWaitsWhileThePersonSignsIn() {
+        handOverRefused("signing-in", afterPause = false) { scheduler ->
+            isFull = false
+            isSigningIn = true
+            controller.validateRestoredSession()
+            scheduler.advanceTimeBy(300_000)
+            scheduler.runCurrent()
+            assertEquals("the sign-in is not disturbed", 0, saves)
+            assertTrue("the reason stays", isRefused())
+            isSigningIn = false
+            scheduler.advanceTimeBy(60_001)
+            scheduler.runCurrent()
+            assertHandedOverOnce(scheduler)
         }
     }
 
@@ -1834,6 +2820,7 @@ class SessionLifecycleEndToEndTest {
             isPausePersistPending = { paused },
             isSigningOutPersistPending = { false },
             finishRemoval = removal::finish,
+            onSignedOut = {},
             onRestored = { restored = it },
         )
 
@@ -1843,6 +2830,7 @@ class SessionLifecycleEndToEndTest {
             sessionOwner = owner,
             wipeJournal = journal,
             setSessionAside = { store.setAsideCorrupt() != null },
+            onSignedOut = {},
         ) { paused -> retry(paused) }
 
         fun controller() = SignInController(
@@ -2068,5 +3056,127 @@ class SessionLifecycleEndToEndTest {
         assertNull(env.restored)
         assertEquals(AccessState.NONE, env.owner.snapshot.value.access)
         scope.cancel()
+    }
+
+    @Test
+    fun aRevocationStillToBeConfirmedComesBeforeTheChangeToKeyring() = runTest {
+        for (revoked in listOf(true, false)) {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            val store = org.kysecurity.messages.storage.SessionStore(
+                file = File(tempDir, "marker-$revoked.sealed"),
+                sealBytes = { p, _ -> p },
+                openBytes = { s, _ -> s },
+            )
+            assertTrue(store.saveChecked(ordinaryAccount(reauthRequired = true).copy(pendingRevocationEndpoint = "/api/auth/me")))
+            val asked = AtomicInteger(0)
+            suiteAppsHandler = { ex -> asked.incrementAndGet(); respondJson(ex, 503, """{"code":"unavailable","error":"unavailable"}""") }
+            val adopted = CopyOnWriteArrayList<StoredAccount>()
+            val wiped = AtomicInteger(0)
+            val hostedOwner = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adopted += account
+                }
+            }
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { store.load() },
+                saveSession = { store.save(it) },
+                saveSessionChecked = { store.saveChecked(it) },
+                clearSession = { store.clear() },
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                hosted = hostedOwner,
+                wipeOrdinaryLocalStoresVerified = { wiped.incrementAndGet(); true },
+                advertisesKeyring = { _, _ -> ServerMode.KEYRING },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                confirmationBackoffMs = listOf(1_000L),
+                jitterFactor = { 1.0 },
+            )
+            try {
+                runCurrent()
+                advanceTimeBy(2_500L)
+                runCurrent()
+                assertTrue("the second endpoint is asked again and again", asked.get() >= 2)
+                // Another check meanwhile changes nothing either.
+                controller.validateRestoredSession()
+                runCurrent()
+                assertTrue(adopted.isEmpty())
+                assertEquals("/api/auth/me", store.load()?.pendingRevocationEndpoint)
+                assertEquals(org.kysecurity.messages.core.keyring.SavedSessionState.PAUSED, store.load()?.sessionState)
+                assertEquals(0, wiped.get())
+
+                suiteAppsHandler = if (revoked) {
+                    { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"Session revoked"}""") }
+                } else {
+                    null
+                }
+                advanceUntilIdle()
+                if (revoked) {
+                    assertTrue(adopted.isEmpty())
+                    assertEquals(1, wiped.get())
+                    assertNull(store.load())
+                } else {
+                    assertEquals(1, adopted.size)
+                    assertEquals(0, wiped.get())
+                    assertTrue("only the hosted side ends the pause", adopted.single().reauthRequired)
+                    assertEquals("/api/auth/me", adopted.single().pendingRevocationEndpoint)
+                }
+            } finally {
+                scope.cancel()
+                suiteAppsHandler = null
+            }
+        }
+    }
+
+    @Test
+    fun aRefusalThatComesWhileAPauseEndsIsAskedAboutToo() = runTest {
+        // The answer that ends a pause stops the checks of that pause, but not those of a new one.
+        for (marker in listOf("/api/auth/me", null)) {
+            val name = "marker: $marker"
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            var saved: StoredAccount? = ordinaryAccount(reauthRequired = true).copy(pendingRevocationEndpoint = marker)
+            val wiped = AtomicInteger(0)
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { saved },
+                saveSession = { saved = it },
+                saveSessionChecked = { saved = it; true },
+                clearSession = { saved = null },
+                clearSessionIfMatches = { saved = null; true },
+                wipeOrdinaryLocalStoresVerified = { wiped.incrementAndGet(); true },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                confirmationBackoffMs = listOf(1_000L),
+                jitterFactor = { 1.0 },
+            )
+            // In the very step that opens the session again, another request is refused.
+            var refusals = 0
+            val watch = launch(Dispatchers.Unconfined) {
+                controller.account.collect { account ->
+                    if (account?.reauthRequired == false && refusals++ == 0) {
+                        suiteAppsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+                        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+                        api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1")
+                    }
+                }
+            }
+            try {
+                advanceUntilIdle()
+                assertEquals(name, 1, refusals)
+                assertEquals("$name: the second endpoint was asked, and both say so", 1, wiped.get())
+                assertNull(name, saved)
+            } finally {
+                watch.cancel()
+                scope.cancel()
+                suiteAppsHandler = null
+                roomsHandler = null
+            }
+        }
     }
 }

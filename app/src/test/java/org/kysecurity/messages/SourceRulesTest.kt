@@ -71,6 +71,16 @@ class SourceRulesTest {
     }
 
     @Test
+    fun everyWipeOfAnAccountsStoresCoversEveryFormOfItsOrigin() {
+        val app = File("src/main/java/org/kysecurity/messages/KyMessagesApp.kt").readText()
+        val calls = Regex("""Android(Crypto|Chat)Storage\.wipeVerified\((.*)\)""")
+        assertEquals(List(2) { "this, named, userId, ns" }, calls.findAll(app).map { it.groupValues[2] }.toList())
+        assertTrue(app.contains("for (named in WipeJournalExecutor.originsToWipeFor(origin)) {"))
+        val others = sources.filter { it.name != "KyMessagesApp.kt" && calls.containsMatchIn(it.readText()) }.map { it.name }
+        assertEquals(emptyList<String>(), others)
+    }
+
+    @Test
     fun keyringLifecycleIsAppNeutralAndTheOnlyVaultCaller() {
         // The core that Notes, Mail and Drive copy: no Chat, Android or app-storage types.
         val allowed = listOf("kotlin.", "kotlinx.coroutines.", "java.", "org.kysecurity.messages.core.keyring.")
@@ -92,6 +102,19 @@ class SourceRulesTest {
         // Tier 1 store wipes happen only in the lifecycle's app port.
         val wipers = sources.filter { Regex("""Android(Crypto|Chat)Storage\.wipe(Verified)?\(""").containsMatchIn(it.readText()) }.map { it.name }
         assertEquals(listOf("KyMessagesApp.kt"), wipers)
+    }
+
+    /** Others may have joined since the camera was asked for. WebRTC does not run in these tests. */
+    @Test
+    fun theRoomForVideoIsAskedRightBeforeACameraGoesOnALink() {
+        val source = sources.single { it.name == "AndroidCallMediaBackend.kt" }.readLines()
+        val adds = source.indices.filter { ".addTrack(" in source[it] && "p2pAudioTrack" !in source[it] && "remote" !in source[it] }
+        assertEquals("a new way onto a link needs the question too", 2, adds.size)
+        for (line in adds) {
+            assertTrue("line ${line + 1}", source.subList(maxOf(0, line - 3), line + 1).any { "mayAddVideo()" in it })
+        }
+        val publish = source.indexOfFirst { "p2pVideoEnabled = true" in it }
+        assertTrue("camera switched on", source.subList(maxOf(0, publish - 12), publish).any { "!mayAddVideo()" in it })
     }
 
     @Test
@@ -244,6 +267,23 @@ class SourceRulesTest {
     }
 
     /** §5.7: a remote track that stops or goes, or whose transport closes, stops counting towards a stall. */
+    /** `RingScreen` and `RingProtocol` hold the behaviour (`RingScreenTest`); this pins what feeds them. */
+    @Test
+    fun ringActivityAndPushServiceFeedTheRingGuards() {
+        val activity = File("src/main/java/org/kysecurity/messages/ring/RingActivity.kt").readText()
+        fun body(name: String) = activity.substringAfter("fun $name(").substringBefore("\n    }\n")
+        assertTrue(body("onCreate").contains("screen.awaitRingEnd(app.ringController.endedRingEvents)"))
+        assertTrue(body("onNewIntent").contains("showRing(intent)"))
+        for (callback in listOf("onReceive", "onStart", "onResume", "onWindowFocusChanged")) {
+            assertTrue(callback, body(callback).contains("screen.refreshKeyguard()"))
+        }
+        assertTrue(body("onStop").contains("screen.hideCaller()"))
+
+        val push = File("src/main/java/org/kysecurity/messages/ring/KyMessagesUnifiedPushService.kt").readText()
+        assertTrue(push.contains("RingProtocol.parseWakePayload(message.content)"))
+        assertFalse("content must not be decoded outside the size check", push.contains("String(message.content"))
+    }
+
     @Test
     fun everyRemoteTrackEndReachesTheStallWatch() {
         val backend = File("src/main/java/org/kysecurity/messages/calls/AndroidCallMediaBackend.kt").readText()

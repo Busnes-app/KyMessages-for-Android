@@ -41,25 +41,89 @@ data class CachedMessage(
     val filesJson: String? = null,
     val serverAttachmentIds: List<String> = emptyList(),
     val rawEnvelope: String? = null,
+    /** Why the message's files can't be shown ([MessageFiles.note]). */
+    val filesNote: String? = null,
+    /** What an edit of this message must carry ([MessageFiles.provenance]); null: not editable. */
+    val provenanceJson: String? = null,
+    /** An edited message's first envelope, kept while it can still be tried again. */
+    val rawOriginal: String? = null,
+    /** Uploads from before encrypted files that the message vouches for ([MessageFiles.plainIds]). */
+    val plainIds: List<String>? = null,
+    val serverAttachmentNames: Map<String, String> = emptyMap(),
 ) {
-    fun attachments(): List<FileAttachmentDescriptor> {
-        val raw = filesJson ?: return emptyList()
-        val arr = try {
-            JSONArray(raw)
-        } catch (_: Exception) {
-            return emptyList()
+    /** What stays of the message once it is deleted. */
+    fun tombstone(): CachedMessage = copy(
+        body = "",
+        replyToId = null,
+        state = DecryptState.DELETED,
+        filesJson = null,
+        rawEnvelope = null,
+        filesNote = null,
+        provenanceJson = null,
+        rawOriginal = null,
+        plainIds = null,
+        serverAttachmentIds = emptyList(),
+        serverAttachmentNames = emptyMap(),
+    )
+
+    /** The files that can be downloaded: those the message names and the server lists. */
+    fun attachments(): List<FileAttachmentDescriptor> = files().sealed
+
+    /** What to show of the message's files, by the rules of the web client (`attachmentView` in `MessageRow.tsx`). */
+    fun files(): FilesView {
+        if (state != DecryptState.DECRYPTED) return FilesView()
+        val listed = serverAttachmentIds.toSet()
+        filesJson?.let { raw ->
+            val files = parseFiles(raw)
+            val (sealed, missing) = files.partition { it.blob.attachmentId in listed }
+            val named = files.flatMap { listOfNotNull(it.blob.attachmentId, it.thumbAttachmentId) }
+            return FilesView(sealed = sealed, missing = missing, unnamed = (listed - named.toSet()).size)
         }
-        val out = ArrayList<FileAttachmentDescriptor>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val parsed = AttachmentCipher.parseFileDescriptor(obj) ?: continue
-            if (serverAttachmentIds.isEmpty() || parsed.blob.attachmentId in serverAttachmentIds) {
-                out += parsed
-            }
+        // Shown even when the server lists nothing: that is no evidence that there is nothing.
+        filesNote?.let {
+            return FilesView(unreadable = it, unreadableCount = (Provenance.parse(provenanceJson) as? Provenance.E5)?.files)
         }
-        return out
+        val vouched = plainIds ?: return FilesView()
+        val plain = vouched.filter { it in listed }
+        val gone = vouched.size - plain.size
+        return FilesView(
+            plain = plain.map { serverAttachmentNames[it] ?: "file" },
+            unnamed = (listed - vouched.toSet()).size,
+            unreadable = MessageFiles.GONE.takeIf { gone > 0 },
+            unreadableCount = gone.takeIf { it > 0 },
+        )
+    }
+
+    /**
+     * Whether asking the server for this message again can show more of its files: something was
+     * withheld or didn't open, or an earlier version of the app cached it without what is needed now.
+     */
+    fun filesIncomplete(): Boolean {
+        if (state != DecryptState.DECRYPTED) return false
+        if (filesJson == null && filesNote == null && plainIds == null) return serverAttachmentIds.isNotEmpty()
+        val shown = files()
+        return shown.missing.isNotEmpty() || (shown.unreadable != null && shown.unreadable != MessageFiles.UNVERIFIED)
+    }
+
+    private fun parseFiles(raw: String): List<FileAttachmentDescriptor> {
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(AttachmentCipher::parseFileDescriptor) }
     }
 }
+
+/** A message's files as they are shown: every one the message names is in here, available or not. */
+data class FilesView(
+    val sealed: List<FileAttachmentDescriptor> = emptyList(),
+    /** Named by the message, and not listed by the server. */
+    val missing: List<FileAttachmentDescriptor> = emptyList(),
+    /** Names of uploads from before encrypted files. */
+    val plain: List<String> = emptyList(),
+    /** How many uploads the server lists that the message doesn't name. */
+    val unnamed: Int = 0,
+    /** Why files can't be shown, and how many if the message says. */
+    val unreadable: String? = null,
+    val unreadableCount: Int? = null,
+)
 
 class ChatSnapshot(
     val rooms: MutableMap<String, RoomSummary> = LinkedHashMap(),
@@ -208,6 +272,11 @@ class ChatSnapshot(
             .put("files_json", m.filesJson ?: JSONObject.NULL)
             .put("server_att_ids", JSONArray(m.serverAttachmentIds))
             .put("raw_envelope", m.rawEnvelope ?: JSONObject.NULL)
+            .put("files_note", m.filesNote ?: JSONObject.NULL)
+            .put("provenance", m.provenanceJson ?: JSONObject.NULL)
+            .put("raw_original", m.rawOriginal ?: JSONObject.NULL)
+            .put("plain_ids", m.plainIds?.let { JSONArray(it) } ?: JSONObject.NULL)
+            .put("server_att_names", JSONObject(m.serverAttachmentNames))
 
         fun parseRoomMessages(roomId: String, rawArray: String): MutableMap<String, CachedMessage> {
             val arr = JSONArray(rawArray)
@@ -230,7 +299,7 @@ class ChatSnapshot(
                 }
                 val state = DecryptState.entries.firstOrNull { it.name == m.optString("state") }
                     ?: DecryptState.DECRYPTED
-                map[id] = CachedMessage(
+                val stored = CachedMessage(
                     id = id,
                     roomId = m.optString("room_id", roomId),
                     seq = m.optLong("seq", 0L),
@@ -247,7 +316,15 @@ class ChatSnapshot(
                     filesJson = if (m.isNull("files_json")) null else m.optString("files_json"),
                     serverAttachmentIds = attIds,
                     rawEnvelope = if (m.isNull("raw_envelope")) null else m.optString("raw_envelope"),
+                    filesNote = if (m.isNull("files_note")) null else m.optString("files_note"),
+                    provenanceJson = if (m.isNull("provenance")) null else m.optString("provenance"),
+                    rawOriginal = if (m.isNull("raw_original")) null else m.optString("raw_original"),
+                    plainIds = m.optJSONArray("plain_ids")?.let { a -> (0 until a.length()).map(a::getString) },
+                    serverAttachmentNames = m.optJSONObject("server_att_names")
+                        ?.let { o -> o.keys().asSequence().associateWith(o::getString) }.orEmpty(),
                 )
+                // An earlier version kept file names and IDs of deleted messages.
+                map[id] = if (state == DecryptState.DELETED) stored.tombstone() else stored
             }
             return map
         }

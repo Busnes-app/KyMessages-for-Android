@@ -44,6 +44,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,6 +53,7 @@ import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.PendingQrVerification
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.crypto.CryptoEngine
+import org.kysecurity.messages.core.crypto.IdentityNotFoundException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.IdentityStatusSnapshot
 import org.kysecurity.messages.core.crypto.QrVerificationJoin
@@ -85,7 +88,10 @@ fun EncryptionSettingsCard(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    var status by remember { mutableStateOf<IdentityStatusSnapshot?>(null) }
+    // null while a check runs and when one could not be finished: neither verified nor not verified.
+    var status by remember(crypto) { mutableStateOf<IdentityStatusSnapshot?>(null) }
+    var checkFailed by remember(crypto) { mutableStateOf(false) }
+    val checks = remember(crypto) { AtomicInteger() }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -95,14 +101,32 @@ fun EncryptionSettingsCard(
     val activePeer = pendingQrVerification.peer
     val activeJoin = pendingQrVerification.join
 
+    /** Nothing of an earlier answer stays on screen, and only the newest check answers. */
+    suspend fun check() {
+        val mine = checks.incrementAndGet()
+        status = null
+        checkFailed = false
+        val answer = try {
+            withContext(Dispatchers.IO) { crypto.identityStatus() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (mine != checks.get()) return
+        status = answer
+        checkFailed = answer == null
+    }
+
     fun refresh() {
         busy = true
         error = null
         scope.launch {
             try {
-                status = withContext(Dispatchers.IO) { crypto.identityStatus() }
-            } catch (e: Exception) {
-                error = e.message ?: "Could not load encryption status."
+                check()
+                if (crypto.backupFull.value) {
+                    withContext(Dispatchers.IO) { runCatching { crypto.flushBackup(retryRefused = true) } }
+                }
             } finally {
                 busy = false
             }
@@ -145,6 +169,7 @@ fun EncryptionSettingsCard(
                     IdentityState.UNVERIFIED -> stringResource(R.string.e2ee_state_unverified)
                     IdentityState.VERIFIED -> stringResource(R.string.e2ee_state_verified)
                     IdentityState.IDENTITY_MOVED -> stringResource(R.string.e2ee_state_moved)
+                    IdentityState.IDENTITY_MISSING -> stringResource(R.string.e2ee_state_missing)
                 }
                 Text(
                     text = label,
@@ -157,6 +182,17 @@ fun EncryptionSettingsCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            if (snap == null) {
+                Text(
+                    text = stringResource(if (checkFailed) R.string.e2ee_state_unknown else R.string.e2ee_state_checking),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                if (checkFailed) {
+                    OutlinedButton(onClick = ::refresh, enabled = !busy) { Text(stringResource(R.string.chat_engine_retry)) }
                 }
             }
 
@@ -325,22 +361,33 @@ fun EncryptionSettingsCard(
 
             when (snap?.state) {
                 IdentityState.NO_IDENTITY -> if (!isHostedKeyring) {
-                    Button(
-                        onClick = {
-                            busy = true
-                            error = null
-                            message = null
-                            scope.launch {
-                                try {
-                                    onSetupIdentity()
-                                    status = withContext(Dispatchers.IO) { crypto.identityStatus() }
-                                } catch (e: Exception) {
-                                    error = e.message ?: "Encryption setup failed."
-                                } finally {
-                                    busy = false
-                                }
+                    var askFirstUse by remember { mutableStateOf(false) }
+                    fun setUp() {
+                        busy = true
+                        error = null
+                        message = null
+                        scope.launch {
+                            try {
+                                onSetupIdentity()
+                                check()
+                            } catch (e: Exception) {
+                                error = e.message ?: "Encryption setup failed."
+                            } finally {
+                                busy = false
                             }
-                        },
+                        }
+                    }
+                    if (askFirstUse) {
+                        FirstUseDialog(
+                            onAnswer = { usedBefore ->
+                                askFirstUse = false
+                                if (usedBefore) error = IdentityNotFoundException().message else setUp()
+                            },
+                            onDismiss = { askFirstUse = false },
+                        )
+                    }
+                    Button(
+                        onClick = { askFirstUse = true },
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -368,7 +415,7 @@ fun EncryptionSettingsCard(
                                     val res = withContext(Dispatchers.IO) { crypto.restoreWithRecoveryKey(text) }
                                     recoveryInput = ""
                                     message = "Device verified (${res.restoredSessions} sessions restored)."
-                                    status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                                    check()
                                 } catch (e: Exception) {
                                     error = e.message ?: "Recovery failed."
                                 } finally {
@@ -436,7 +483,7 @@ fun EncryptionSettingsCard(
                                         } else {
                                             qrInput = ""
                                             message = "Device verified (${res.restoredSessions} sessions restored)."
-                                            status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                                            check()
                                         }
                                     } catch (e: Exception) {
                                         error = e.message ?: "Could not finish verification."
@@ -590,7 +637,7 @@ fun EncryptionSettingsCard(
                     }
                 }
 
-                null -> Unit
+                IdentityState.IDENTITY_MISSING, null -> Unit
             }
 
             val pendingChanges = snap?.pendingChanges.orEmpty()
@@ -640,7 +687,7 @@ fun EncryptionSettingsCard(
                                                 )
                                             }
                                             message = "Accepted updated identity for ${change.userId}."
-                                            status = withContext(Dispatchers.IO) { crypto.identityStatus() }
+                                            check()
                                         } catch (e: Exception) {
                                             error = e.message ?: "Could not accept identity change."
                                         } finally {

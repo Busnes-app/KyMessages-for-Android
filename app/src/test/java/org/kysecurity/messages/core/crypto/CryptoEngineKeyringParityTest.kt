@@ -154,7 +154,7 @@ class CryptoEngineKeyringParityTest {
             // Spec #422 D2: locally VERIFIED legacy identity MUST NOT bypass keyring-envelope
             // verification — fails closed with LegacyKeyIdentityException and never overwrites.
             assertThrows(LegacyKeyIdentityException::class.java) {
-                ChatKeyringCrypto.unlockOrProvision(legacyDevice, scope, subkey)
+                ChatKeyringCrypto.unlockOrProvision(legacyDevice, scope, subkey) { error("not asked") }
             }
             assertEquals(IdentityState.VERIFIED, legacyDevice.identityStatus().state)
             assertEquals(legacySetup.fingerprintHex, legacyDevice.identityStatus().fingerprintHex)
@@ -172,7 +172,7 @@ class CryptoEngineKeyringParityTest {
             try {
                 assertEquals(IdentityState.UNVERIFIED, secondDevice.identityStatus().state)
                 assertThrows(LegacyKeyIdentityException::class.java) {
-                    ChatKeyringCrypto.unlockOrProvision(secondDevice, scope, subkey)
+                    ChatKeyringCrypto.unlockOrProvision(secondDevice, scope, subkey) { error("not asked") }
                 }
                 assertEquals(1L, server.masterFor("chat-user-legacy")!!.version)
                 assertEquals(originalMaster.masterKey, server.masterFor("chat-user-legacy")!!.masterKey)
@@ -191,10 +191,10 @@ class CryptoEngineKeyringParityTest {
             publish = true,
         )
         try {
-            assertEquals(0, ChatKeyringCrypto.unlockOrProvision(keyringDevice, scope, subkey))
+            assertEquals(0, ChatKeyringCrypto.unlockOrProvision(keyringDevice, scope, subkey) { false })
             assertEquals(IdentityState.VERIFIED, keyringDevice.identityStatus().state)
             // Re-running on VERIFIED verifies the remote keyring envelope and succeeds.
-            assertEquals(0, ChatKeyringCrypto.unlockOrProvision(keyringDevice, scope, subkey))
+            assertEquals(0, ChatKeyringCrypto.unlockOrProvision(keyringDevice, scope, subkey) { error("not asked") })
         } finally {
             keyringDevice.close()
         }

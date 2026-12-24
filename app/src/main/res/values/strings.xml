@@ -93,6 +93,17 @@
     <string name="chat_message_deleted">Message deleted</string>
     <string name="chat_waiting_key">Waiting for decryption key…</string>
     <string name="chat_decrypt_failed">Could not decrypt message</string>
+    <string name="chat_file_missing">%1$s: attachment unavailable</string>
+    <string name="chat_file_not_encrypted">%1$s: file not encrypted. Open it in a browser.</string>
+    <string name="chat_files_unavailable_unknown">Attachments unavailable.</string>
+    <plurals name="chat_files_unavailable">
+        <item quantity="one">Attachment unavailable.</item>
+        <item quantity="other">%1$d attachments unavailable.</item>
+    </plurals>
+    <plurals name="chat_files_hidden">
+        <item quantity="one">An attachment this message does not include was hidden: the server may have added it.</item>
+        <item quantity="other">%1$d attachments this message does not include were hidden: the server may have added them.</item>
+    </plurals>
     <string name="chat_attachment_upload_failed">Could not encrypt and upload attachment.</string>
     <string name="chat_attachment_download_failed">Could not download and decrypt attachment.</string>
     <string name="chat_attachment_saved">Saved %1$s</string>
@@ -105,6 +116,17 @@
     <string name="e2ee_state_demo">Verified device (offline demo)</string>
     <string name="demo_attachment_disabled">Attachments are disabled in demo mode.</string>
     <string name="e2ee_state_moved">Your encryption identity changed on another device</string>
+    <string name="e2ee_first_use_title">Is this your first time using Chat?</string>
+    <string name="e2ee_first_use_body">If it is, Chat will create the key that keeps your messages private.\n\nIf you\'ve used Chat before, don\'t set it up again: a new key can\'t open your earlier messages.</string>
+    <string name="e2ee_first_use_setup">Yes, set up Chat</string>
+    <string name="e2ee_first_use_used_before">No, I\'ve used it before</string>
+    <string name="e2ee_state_missing">The server no longer lists this account\'s encryption key. Nothing was changed on this device. Try again later, or ask your administrator.</string>
+    <string name="e2ee_state_checking">Checking this device…</string>
+    <string name="e2ee_state_unknown">Whether this device is still verified could not be checked just now. Nothing was changed.</string>
+    <string name="backup_full_banner">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If this app\'s data is cleared, you may not be able to read them again.</string>
+    <string name="backup_full_banner_hosted">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If you sign out here, this session ends or this app\'s data is cleared, you may not be able to read them again.</string>
+    <string name="sign_out_loses_keys_title">Sign out anyway?</string>
+    <string name="sign_out_loses_keys_body">Some messages may only be readable on this device, because their keys are not in your key backup. If you sign out, you may not be able to read them again.</string>
     <string name="e2ee_device_reregistered_banner">This device was re-registered for encryption because the server no longer recognized it. Earlier encrypted history for the previous device may not be readable.</string>
     <string name="e2ee_device_reregistered_dismiss">Dismiss</string>
     <string name="e2ee_setup_button">Set up encryption</string>
@@ -161,6 +183,17 @@
     </plurals>
     <string name="call_consent_relay_detail">%1$s joined as a guest. Guests cannot be end-to-end encrypted yet, so on the relay server everyone\'s audio and video are encrypted in transit only, and the server could read them. Nothing goes to the relay until you choose. The server decides who counts as a guest: if this is a colleague, leave the call.</string>
     <string name="call_consent_guests_detail">%1$s joined as a guest. Guests\' audio and video are encrypted in transit only, so the server could read them. The server decides who counts as a guest: if this is a colleague, leave the call.</string>
+    <string name="call_address_guests">Guests take part in this call. In a direct call, guests and members can see each other\'s internet address (IP address).</string>
+    <string name="call_first_title">Before your first call</string>
+    <string name="call_first_address">In a direct call, the other people in the call can see your internet address (IP address), and you can see theirs.</string>
+    <string name="call_first_address_hide">You can hide it with Hide IP during the call; the others may already have seen it.</string>
+    <string name="call_lost_title">Call ended</string>
+    <string name="call_lost_join_again">Join again</string>
+    <string name="call_lost_dismiss">Close</string>
+    <string name="call_alone">You are alone in the call, waiting for others.</string>
+    <string name="call_unlinked">You are not connected with %1$s: the direct link between you does not work.</string>
+    <string name="call_link_connecting">Connecting…</string>
+    <string name="call_link_failed">Not connected</string>
     <string name="call_consent_continue">Continue without end-to-end encryption</string>
     <string name="call_permission_mic_required">Microphone permission is required for voice and video calls.</string>
     <string name="call_permission_cam_required">Camera permission is required to enable video.</string>
@@ -196,6 +229,10 @@
     <string name="session_paused_title">Syncing paused</string>
     <string name="session_paused_banner">Syncing is paused. Sign in again to continue.</string>
     <string name="session_paused_sign_in_again">Sign in again</string>
+    <string name="session_org_inactive_title">Organization suspended</string>
+    <string name="session_org_inactive_body">Your organization\'s access is suspended. Your messages stay on this device, and access returns by itself once the organization is active again.</string>
+    <string name="session_unconfirmed_title">Waiting for the server</string>
+    <string name="session_unconfirmed_body">The server has to confirm this device after a restart, and at least once every 24 hours. Your messages stay on this device and open as soon as it does.</string>
     <string name="session_signing_out_title">Signing out</string>
     <string name="session_signing_out_body">Could not finish signing out yet. Your account remains locked while retrying.</string>
     <string name="session_signing_out_retry">Retry sign-out</string>

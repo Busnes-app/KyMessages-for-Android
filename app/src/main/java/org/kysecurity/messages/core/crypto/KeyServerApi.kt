@@ -302,7 +302,9 @@ class HttpKeyServerClient(
             arr.put(JSONObject().put("user_id", uid).put("device_id", did))
         }
         val json = callObject("POST", "/api/v1/keys/claim", JSONObject().put("devices", arr).toString(), maxBytes = CLAIM_KEYS_MAX_BYTES)
-        val keysArr = json.optJSONArray("keys") ?: return emptyList()
+        // An answer without a list is a failed request, not "no device has a key": the caller skips
+        // the devices that are missing from the list.
+        val keysArr = json.getJSONArray("keys")
         val out = ArrayList<ClaimedOneTimeKey>(keysArr.length())
         for (i in 0 until keysArr.length()) {
             val item = keysArr.optJSONObject(i) ?: continue

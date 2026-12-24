@@ -31,10 +31,14 @@ import org.kysecurity.messages.core.ring.ActiveRingRecord
  * - `VISIBILITY_PRIVATE` with a content-free public version ("Incoming call" / "Missed call").
  * - Full-screen intent attached ONLY when phone is locked or non-interactive AND API 34+
  *   `canUseFullScreenIntent()` is granted.
+ * - A notification that names a caller ends by itself: Android removes it when the server's last
+ *   confirmation of a hosted account runs out ([confirmedForMs], null for a self-hosted account),
+ *   an incoming call already when its ring ends. That works without this app's process.
  */
 class RingNotificationManager(
     private val context: Context,
     private val isSessionActive: () -> Boolean = { true },
+    private val confirmedForMs: () -> Long? = { null },
 ) {
 
     private val nm: NotificationManager =
@@ -127,6 +131,10 @@ class RingNotificationManager(
             .setOnlyAlertOnce(onlyAlertOnce)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
+            // Android ignores this for the notification a running foreground service owns.
+            .setTimeoutAfter(
+                incomingCallTimeoutMs(record.expiresAtMs - System.currentTimeMillis(), confirmedForMs()),
+            )
             .setContentIntent(openPi)
             .setStyle(
                 NotificationCompat.CallStyle.forIncomingCall(callerPerson, declinePi, answerPi)
@@ -185,6 +193,8 @@ class RingNotificationManager(
 
     fun postMissedCall(ringId: String, callerName: String?, roomId: String?) {
         if (!isSessionActive()) return
+        val shownForMs = confirmedForMs()
+        if (shownForMs != null && shownForMs <= 0L) return
         ensureChannels()
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -216,6 +226,7 @@ class RingNotificationManager(
             .setContentIntent(pi)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
+            .apply { shownForMs?.let(::setTimeoutAfter) }
             .build()
         nm.notify("$MISSED_TAG_PREFIX$ringId", MISSED_BASE_ID + (ringId.hashCode() and 0x0FFF), notification)
     }
@@ -282,5 +293,9 @@ class RingNotificationManager(
 
         private const val MISSED_TAG_PREFIX = "missed:"
         private const val MISSED_BASE_ID = 9000
+
+        /** At least 1: Android reads 0 as "never". */
+        internal fun incomingCallTimeoutMs(ringLeftMs: Long, confirmedForMs: Long?): Long =
+            minOf(ringLeftMs, confirmedForMs ?: Long.MAX_VALUE).coerceAtLeast(1L)
     }
 }
