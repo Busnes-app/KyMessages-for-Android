@@ -23,6 +23,7 @@ import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.calls.HttpCallServerClient
 import org.kysecurity.messages.core.chat.HttpChatServerClient
 import org.kysecurity.messages.core.crypto.HttpKeyServerClient
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 import java.net.InetSocketAddress
@@ -294,7 +295,7 @@ class SignInControllerTest {
     }
 
     @Test
-    fun retainsVerifiedPairingTokenWhenSessionPersistenceFailsSoRetryDoesNotReRedeemSecret() {
+    fun aPairingThatCannotBeSavedEndsItsSessionAndNeedsANewCode() {
         val failSaveRemaining = AtomicInteger(1)
         var persisted: StoredAccount? = null
         val controller = SignInController(
@@ -318,16 +319,16 @@ class SignInControllerTest {
         // First attempt consumes the secret and fetches /api/auth/me, then fails during saveSession.
         controller.pairDevice(payload, deviceName = "TestPhone")
         assertNull(controller.account.value)
-        assertEquals("storage full", controller.error.value)
+        assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, controller.error.value)
         assertEquals(1, verifyCalls.get())
+        assertEquals(1, logoutCalls.get())
 
-        // Retry reuses the retained verified pairing token without re-redeeming the single-use secret.
+        // The first token is dead, so the retry must not use it.
         controller.pairDevice(payload, deviceName = "TestPhone")
-        assertEquals(1, verifyCalls.get())
-        assertNull(controller.error.value)
-        assertNotNull(controller.account.value)
-        assertEquals("tok-pair-1", controller.account.value!!.sessionToken)
-        assertEquals(controller.account.value, persisted)
+        assertEquals(2, verifyCalls.get())
+        assertEquals("pairing secret already consumed", controller.error.value)
+        assertNull(controller.account.value)
+        assertNull(persisted)
     }
 
     @Test

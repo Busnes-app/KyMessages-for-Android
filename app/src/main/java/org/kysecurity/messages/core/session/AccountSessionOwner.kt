@@ -231,6 +231,23 @@ class AccountSessionOwner {
         if (sessionId == null) pendingSignOuts.clear() else pendingSignOuts.remove(sessionId)
     }
 
+    /**
+     * Confirmed removals of which nothing could be written and that are not finished yet, by session ID.
+     * The next recovery, unlock or sign-in to the same account works them off.
+     */
+    private val unrecordedWipes = java.util.concurrent.ConcurrentHashMap<String, WipeJournalEntry>()
+
+    fun keepUnrecordedWipe(entry: WipeJournalEntry) {
+        if (entry.sessionId.isNotBlank()) unrecordedWipes[entry.sessionId] = entry.copy(confirmed = true)
+    }
+
+    fun unrecordedWipes(): List<WipeJournalEntry> = unrecordedWipes.values.toList()
+
+    /** That removal is on disk now, or done. */
+    fun forgetUnrecordedWipe(sessionId: String) {
+        unrecordedWipes.remove(sessionId)
+    }
+
     private val _snapshot = MutableStateFlow(SessionSnapshot())
 
     /** Immutable, lock-free stream of the current session state and access epoch. */

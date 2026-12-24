@@ -187,6 +187,9 @@ interface HostedAppPort {
 
     fun clearWipePersistPending(sessionId: String): Boolean = true
 
+    /** Remembers for the life of the process a confirmed removal that is neither recorded nor finished. */
+    fun keepUnrecordedWipe(session: HostedSession) = Unit
+
     /** Disk-free last-resort seal: deletes `SessionStore`'s Keystore key so restart cannot reopen the old session. */
     fun destroySessionKey(): Boolean = false
 
@@ -233,6 +236,9 @@ interface HostedAppPort {
 
     /** Records a durable `COMMITTED` wipe journal entry BEFORE clearing the session file. */
     fun recordWipeCommitted(session: HostedSession): Boolean = true
+
+    /** True if the next start would delete [session]'s data, also when recording that reported a failure. */
+    fun isWipeRecorded(session: HostedSession): Boolean = false
 
     /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
     fun wipeLocalStores(session: HostedSession)

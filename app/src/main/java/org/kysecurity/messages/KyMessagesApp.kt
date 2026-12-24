@@ -827,13 +827,15 @@ class KyMessagesApp : Application() {
     ): Boolean {
         var allOk = true
         for (ns in WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring, keepOrdinaryStores)) {
-            val locks = storeLocksFor(origin, userId, ns)
-            val nsOk = locks.withCryptoThenCache {
-                val cryptoOk = AndroidCryptoStorage.wipeVerified(this, origin, userId, ns)
-                val chatOk = AndroidChatStorage.wipeVerified(this, origin, userId, ns)
-                cryptoOk && chatOk
+            for (named in WipeJournalExecutor.originsToWipeFor(origin)) {
+                val locks = storeLocksFor(named, userId, ns)
+                val nsOk = locks.withCryptoThenCache {
+                    val cryptoOk = AndroidCryptoStorage.wipeVerified(this, named, userId, ns)
+                    val chatOk = AndroidChatStorage.wipeVerified(this, named, userId, ns)
+                    cryptoOk && chatOk
+                }
+                if (!nsOk) allOk = false
             }
-            if (!nsOk) allOk = false
         }
         return allOk
     }
@@ -1215,6 +1217,7 @@ class KyMessagesApp : Application() {
             clearWipePersistPending = { sid -> preferencesStore.clearWipePersistPending(sid) },
             loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
             destroySessionKey = { sessionStore.destroySessionKey() },
+            discardSessionWithoutKey = { sessionStore.clearChecked() },
             inspectStoredSession = ::inspectStoredSessionForJournal,
         )
         // Start the keyring actor only after both `keyring` and `signInController` are assigned so
@@ -1244,15 +1247,17 @@ class KyMessagesApp : Application() {
 
         override fun triggerSessionCheck() = keyring.triggerSessionCheck()
 
+        override fun canTakeOver(): Boolean = keyring.state.value.let { it is KeyringUiState.Idle || it is KeyringUiState.Locked }
+
         override fun adopt(account: StoredAccount) = adopt(account, canCommit = { true }, onRefused = {})
 
-        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: () -> Unit) {
-            if (!canCommit()) return onRefused()
+        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+            if (!canCommit()) return onRefused(null)
             // Leaving ordinary mode without deleting ordinary stores: remember the origin as
             // keyring, close the ordinary engine cleanly, and adopt the hosted session in its own
             // isolated hosted namespace so ordinary stores stay sealed on disk until deleted.
             ordinary.closeForKeyring { preferencesStore.keyringOrigins.remember(account.origin) }
-            if (!canCommit()) return onRefused()
+            if (!canCommit()) return onRefused(null)
             val hostedAccount = account.copy(
                 hostedKeyring = true,
                 storageNamespace = account.storageNamespace.ifBlank { SessionStore.HOSTED_STORAGE_NAMESPACE },
@@ -1355,22 +1360,25 @@ class KyMessagesApp : Application() {
         override fun clearSigningOutPersistPending(sessionId: String): Boolean =
             preferencesStore.clearSigningOutPersistPending(sessionId)
 
+        private fun wipeEntryOf(session: HostedSession, stage: WipeStage) = WipeJournalEntry(
+            sessionId = session.sessionId,
+            origin = session.origin,
+            userId = session.profile.id,
+            storageNamespace = session.storageNamespace,
+            hostedKeyring = true,
+            stage = stage,
+            reason = "hosted_wipe",
+            createdAtMs = System.currentTimeMillis(),
+            confirmed = true,
+            keyringSubject = session.account?.subject?.ifBlank { null },
+            keyringOrgId = session.account?.orgId?.ifBlank { null },
+        )
+
         override fun markWipePersistPending(session: HostedSession): Boolean =
-            preferencesStore.markWipePersistPending(
-                WipeJournalEntry(
-                    sessionId = session.sessionId,
-                    origin = session.origin,
-                    userId = session.profile.id,
-                    storageNamespace = session.storageNamespace,
-                    hostedKeyring = true,
-                    stage = WipeStage.COMMITTED,
-                    reason = "hosted_wipe",
-                    createdAtMs = System.currentTimeMillis(),
-                    confirmed = true,
-                    keyringSubject = session.account?.subject?.ifBlank { null },
-                    keyringOrgId = session.account?.orgId?.ifBlank { null },
-                ),
-            )
+            preferencesStore.markWipePersistPending(wipeEntryOf(session, WipeStage.COMMITTED))
+
+        override fun keepUnrecordedWipe(session: HostedSession) =
+            sessionOwner.keepUnrecordedWipe(wipeEntryOf(session, WipeStage.COMMITTED))
 
         override fun clearWipePersistPending(sessionId: String): Boolean =
             preferencesStore.clearWipePersistPending(sessionId)
@@ -1419,8 +1427,10 @@ class KyMessagesApp : Application() {
                 wipeStoresVerified = ::wipeJournalEntryStoresVerified,
                 inspectStoredSession = ::inspectStoredSessionForJournal,
                 clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
-                loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
-                clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
+                loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() + sessionOwner.unrecordedWipes() },
+                clearFallbackPendingWipe = { sid ->
+                    preferencesStore.clearWipePersistPending(sid).also { if (it) sessionOwner.forgetUnrecordedWipe(sid) }
+                },
                 persistenceLock = sessionOwner.persistenceLock,
             )
             if (!clean) {
@@ -1434,20 +1444,13 @@ class KyMessagesApp : Application() {
 
         override fun recordWipeCommitted(session: HostedSession): Boolean {
             if (!::wipeJournal.isInitialized || session.sessionId.isBlank()) return true
-            val entry = WipeJournalEntry(
-                sessionId = session.sessionId,
-                origin = session.origin,
-                userId = session.profile.id,
-                storageNamespace = session.storageNamespace,
-                hostedKeyring = true,
-                stage = WipeStage.INTENDED,
-                reason = "hosted_wipe",
-                createdAtMs = System.currentTimeMillis(),
-                confirmed = true,
-                keyringSubject = session.account?.subject?.ifBlank { null },
-                keyringOrgId = session.account?.orgId?.ifBlank { null },
-            )
+            val entry = wipeEntryOf(session, WipeStage.INTENDED)
             return wipeJournal.recordIntended(entry) && wipeJournal.promoteToCommitted(session.sessionId)
+        }
+
+        override fun isWipeRecorded(session: HostedSession): Boolean {
+            if (!::wipeJournal.isInitialized || session.sessionId.isBlank()) return false
+            return (wipeJournal.committedEntries() + preferencesStore.loadPendingWipes()).any { it.sessionId == session.sessionId }
         }
 
         override suspend fun verify(

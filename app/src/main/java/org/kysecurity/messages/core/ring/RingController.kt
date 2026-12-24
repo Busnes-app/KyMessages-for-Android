@@ -924,8 +924,9 @@ class RingController(
     }
 
     private fun rearmRetryTimer() {
-        val nextAt = store.earliestPendingDeadlineMs(ownerId, activeTaskGens, nowMs())
         synchronized(lock) {
+            // Read under the lock: an older time must never replace the timer of a newer one.
+            val nextAt = store.earliestPendingDeadlineMs(ownerId, activeTaskGens, nowMs())
             retryTimerJob?.cancel()
             retryTimerJob = if (nextAt != null) {
                 val waitMs = (nextAt - nowMs()).coerceAtLeast(1L)

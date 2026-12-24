@@ -119,8 +119,10 @@ object StartupSessionLoader {
             clearSessionIfMatches = clearSessionIfMatches,
             wipeStoresVerified = wipeStoresVerified,
             inspectStoredSession = inspectStoredSession,
-            loadFallbackPendingWipes = loadFallbackPendingWipes,
-            clearFallbackPendingWipe = clearFallbackPendingWipe,
+            loadFallbackPendingWipes = { loadFallbackPendingWipes() + sessionOwner.unrecordedWipes() },
+            clearFallbackPendingWipe = { sid ->
+                clearFallbackPendingWipe(sid).also { if (it) sessionOwner.forgetUnrecordedWipe(sid) }
+            },
             persistenceLock = sessionOwner.persistenceLock,
         )
         if (drain is WipeDrainResult.JournalUnreadable) {

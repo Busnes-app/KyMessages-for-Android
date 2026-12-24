@@ -159,9 +159,7 @@ class MainActivity : ComponentActivity() {
                 if (!snap.isActive) return
                 val startEpoch = snap.accessEpoch
                 lifecycleScope.launch {
-                    val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active, expectedEpoch = startEpoch) }
-                    val mgr = app.callManagerFor(active, engine, expectedEpoch = startEpoch)
-                    mgr.toggleVideo()
+                    callManagerOrToast(active, startEpoch)?.toggleVideo()
                 }
             } else {
                 Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
@@ -343,7 +341,15 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                val keyringState = if (overdue) KeyringUiState.Unlocking else lifecycleState
+                val handOverRefusal = app.signInController.handOverRefusal.collectAsState().value
+                    ?.takeIf { it.appliesTo(sessionSnap) }
+                // Between two tries the lifecycle is idle for a moment; the reason stays on the screen.
+                val keyringState = when {
+                    overdue -> KeyringUiState.Unlocking
+                    handOverRefusal != null && lifecycleState is KeyringUiState.Idle ->
+                        KeyringUiState.Locked(reason = handOverRefusal.reason, origin = active?.origin)
+                    else -> lifecycleState
+                }
                 val hasCachedSubkey by app.keyring.hasCachedSubkey.collectAsState()
                 LaunchedEffect(keyringState) {
                     val stepUp = keyringState as? KeyringUiState.StepUpRequired ?: return@LaunchedEffect
@@ -572,6 +578,12 @@ class MainActivity : ComponentActivity() {
                             active.sessionState == org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT
                         val shellGate = when {
                             isSigningOut -> SessionShellGate.SESSION_SIGNING_OUT
+                            // The server wants keyring sign-in: the same screen as for a hosted account, with the reason.
+                            handOverRefusal != null -> HostedKeyringAccessGate.evaluate(
+                                hostedKeyring = true,
+                                unverifiedBuild = false,
+                                keyringState = keyringState,
+                            )
                             sessionSnap.access == AccessState.PAUSED && !active.hostedKeyring -> SessionShellGate.SESSION_PAUSED
                             else -> HostedKeyringAccessGate.evaluate(
                                 hostedKeyring = active.hostedKeyring,
@@ -1188,7 +1200,10 @@ class MainActivity : ComponentActivity() {
         if (currentAccount != null && !currentAccount.hostedKeyring && currentAccount.authMode != AuthMode.DEMO &&
             currentAccount.sessionState != org.kysecurity.messages.core.keyring.SavedSessionState.SIGNING_OUT &&
             snap.access != AccessState.SIGNING_OUT &&
-            (currentAccount.reauthRequired || !currentAccount.pendingRevocationEndpoint.isNullOrBlank())
+            (
+                currentAccount.reauthRequired || !currentAccount.pendingRevocationEndpoint.isNullOrBlank() ||
+                    app.signInController.handOverRefusal.value?.appliesTo(snap) == true
+                )
         ) {
             app.signInController.validateRestoredSession()
         }
@@ -1280,6 +1295,31 @@ class MainActivity : ComponentActivity() {
         startCallWithPermissions(roomId, video, ringId)
     }
 
+    /**
+     * Sends a durable decline so the caller and other devices do not keep ringing until expiry;
+     * falls back to local teardown if the ring is no longer active.
+     */
+    private fun declineAnsweredRing(ringId: String) {
+        val controller = (application as? KyMessagesApp)?.ringController ?: return
+        if (!controller.onDeclineByRingId(ringId)) controller.finishAnsweredOrEndedRing(ringId)
+    }
+
+    /** Null, with the reason on screen, when the session was paused or ended meanwhile. */
+    private suspend fun callManagerOrToast(
+        account: org.kysecurity.messages.storage.StoredAccount,
+        epoch: Long,
+    ): org.kysecurity.messages.calls.CallManager? {
+        val app = application as KyMessagesApp
+        return try {
+            val engine = withContext(Dispatchers.IO) { app.chatEngineFor(account, expectedEpoch = epoch) }
+            app.callManagerFor(account, engine, expectedEpoch = epoch)
+        } catch (e: IllegalStateException) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Toast.makeText(this, e.message, Toast.LENGTH_LONG).show()
+            null
+        }
+    }
+
     private fun startCallWithPermissions(roomId: String, video: Boolean, ringId: String? = null) {
         val app = application as KyMessagesApp
         if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
@@ -1291,11 +1331,14 @@ class MainActivity : ComponentActivity() {
         val startEpoch = snap.accessEpoch
         showCallScreen = true
         lifecycleScope.launch {
-            val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active, expectedEpoch = startEpoch) }
+            val mgr = callManagerOrToast(active, startEpoch)
             if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
                 return@launch
             }
-            val mgr = app.callManagerFor(active, engine, expectedEpoch = startEpoch)
+            if (mgr == null) {
+                ringId?.let(::declineAnsweredRing)
+                return@launch
+            }
             mgr.startOrJoinCall(
                 roomId = roomId,
                 video = video,

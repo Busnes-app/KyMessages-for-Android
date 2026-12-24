@@ -190,8 +190,11 @@ class CallSessionCoordinatorTest {
             myPeerId: String,
             peers: List<CallPeer>,
             sendSignal: (toPeerId: String, kind: CallSignalKind, payload: Any?) -> Unit,
-        ) = Unit
+        ) {
+            resentTo += peers.map { it.peerId }
+        }
 
+        val resentTo = CopyOnWriteArrayList<List<String>>()
         val audioUpdates = CopyOnWriteArrayList<Boolean>()
         val videoUpdates = CopyOnWriteArrayList<Boolean>()
         var toggleDelayMs = 0L
@@ -2088,6 +2091,66 @@ class CallSessionCoordinatorTest {
             assertEquals(CallMode.P2P_MESH, coord.currentSnapshot().mode)
             assertEquals("P2P reconciliation must use the migration's updated roster", setOf("carol"), media.lastFramedPeers)
             assertEquals("Snapshot must reflect the migration's updated roster", setOf("alice", "carol"), coord.currentSnapshot().tiles.map { it.id }.toSet())
+        } finally {
+            coord.dispose()
+        }
+    }
+
+    @Test
+    fun aThirdPersonWhoIsReadyLeavesTheOthersInTheCall() = runBlocking {
+        val media = RecordingMediaBackend()
+        val coord = CallSessionCoordinator(
+            localUserId = "alice",
+            localDisplayName = "Alice",
+            isGuest = false,
+            sfuAvailableInitial = false,
+            crypto = FakeCallCrypto(),
+            media = media,
+            sharedSocket = { FakeTransport() },
+            onChange = {},
+        )
+        try {
+            coord.start(
+                CallJoinResponse(
+                    callWsPath = null,
+                    callId = "call_ready",
+                    roomId = "room_1",
+                    peerId = "alice",
+                    mode = CallMode.P2P_MESH,
+                    epoch = 1,
+                    sfuSticky = false,
+                    iceServers = emptyList(),
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    peers = listOf(peer("alice", "Alice"), peer("bob", "Bob"), peer("carol", "Carol")),
+                ),
+                InitialCallMedia(audio = true, video = false),
+            )
+            media.resentTo.clear()
+            val keys = media.attachedFanout
+            val links = media.reconcileCalls.size
+
+            coord.handleMigrateSync(
+                CallMigratePayload(
+                    callId = "call_ready",
+                    roomId = "room_1",
+                    epoch = 1,
+                    targetMode = CallMode.P2P_MESH,
+                    reason = "peer_signaling_ready",
+                    livekitUrl = null,
+                    livekitToken = null,
+                    livekitRoom = null,
+                    iceServers = emptyList(),
+                    peers = listOf(peer("carol", "Carol")),
+                ),
+            )
+
+            assertEquals(setOf("alice", "bob", "carol"), coord.currentSnapshot().tiles.map { it.id }.toSet())
+            assertTrue("Bob's link stays: ${media.revokedP2PPeers}", media.revokedP2PPeers.isEmpty())
+            assertEquals("no link is touched", links, media.reconcileCalls.size)
+            assertEquals(keys, media.attachedFanout)
+            assertEquals(listOf(listOf("carol")), media.resentTo.toList())
         } finally {
             coord.dispose()
         }
