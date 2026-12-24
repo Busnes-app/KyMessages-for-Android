@@ -506,8 +506,15 @@ class SignInController(
 
         try {
             val profile = authApi.fetchMe(current.origin, current.sessionToken, current.pin, notifyRejection = false)
-            if (profile.id.isBlank() || (current.userId.isNotBlank() && profile.id != current.userId)) {
+            if (profile.id.isBlank()) {
                 openIfOrdinary()
+                return
+            }
+            if (current.userId.isNotBlank() && profile.id != current.userId) {
+                // The sign-in belongs to somebody else now: what this user keeps here stays closed.
+                if (sessionOwner.isRequestEpochCurrent(sessionId, meStartEpoch)) {
+                    pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = null)
+                }
                 return
             }
             // Request-epoch fence (Security P2): an answer started before a pause can NEVER end it
