@@ -1736,19 +1736,24 @@ class SealFailureMatrixAndLockOrderTest {
         wipePausedAfterInspect.await()
 
         // Concurrent replacement sign-in attempts to commit under the same transitionMutex + persistenceLock.
+        val hadToWait = CompletableDeferred<Boolean>()
         val signInJob = launch(Dispatchers.Default) {
-            owner.transitionMutex.withLock {
+            val free = owner.transitionMutex.tryLock()
+            hadToWait.complete(!free)
+            if (!free) owner.transitionMutex.lock()
+            try {
                 synchronized(owner.persistenceLock) {
                     events.add("commit-replacement")
                     assertTrue(env.sessionStore.saveChecked(replacementAccount))
                     owner.publishSession(replacementAccount, AccessState.ACTIVE)
                     replacementStoresIntact = true
                 }
+            } finally {
+                owner.transitionMutex.unlock()
             }
         }
 
-        // Give signInJob a brief chance to block on transitionMutex (it must not interleave!).
-        kotlinx.coroutines.yield()
+        assertTrue("the wipe holds the lock when the sign-in reaches it", hadToWait.await())
         assertFalse("replacement sign-in must wait for the in-flight journal wipe", replacementStoresIntact)
 
         resumeWipe.complete(Unit)
