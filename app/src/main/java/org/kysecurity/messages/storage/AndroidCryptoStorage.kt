@@ -78,15 +78,14 @@ class AndroidCryptoStorage(
 
     @Synchronized
     override fun save(snapshot: CryptoSnapshot) {
-        // Set before and cleared after the state, so an interrupted save asks once too often, never too rarely.
-        if (snapshot.hasKeysOnlyHere && !onlyHereFile.exists()) onlyHereFile.createNewFile()
         val plaintext = snapshot.toJsonString().toByteArray(StandardCharsets.UTF_8)
         try {
-            writeAtomic(stateFile, cipher.seal(plaintext, stateAad))
+            markKeysOnlyHere(onlyHereFile, snapshot.hasKeysOnlyHere) {
+                writeAtomic(stateFile, cipher.seal(plaintext, stateAad))
+            }
         } finally {
             plaintext.fill(0)
         }
-        if (!snapshot.hasKeysOnlyHere) onlyHereFile.delete()
     }
 
     @Synchronized
@@ -120,6 +119,13 @@ class AndroidCryptoStorage(
     companion object {
         /** An empty file: some room keys are stored nowhere else. Readable while the keys are locked. */
         private const val ONLY_HERE_SUFFIX = ".only-here"
+
+        /** The mark is set before and cleared after [save], so an interrupted save asks once too often, never too rarely. */
+        internal fun markKeysOnlyHere(mark: File, onlyHere: Boolean, save: () -> Unit) {
+            if (onlyHere && !mark.exists()) mark.createNewFile()
+            save()
+            if (!onlyHere) mark.delete()
+        }
 
         /** Whether erasing this account's stores would delete room keys that no backup has. */
         fun hasKeysOnlyHere(
