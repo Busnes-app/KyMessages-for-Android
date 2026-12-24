@@ -141,6 +141,10 @@ class SessionOwnerAndJournalTest {
             AuthResponseClassifier.classifyHttpError(401, "application/json", """{"error":"Authentication required"}"""),
         )
         assertEquals(
+            ClassifiedAuthResponse.Pause("org_not_active"),
+            AuthResponseClassifier.classifyHttpError(403, "application/json", """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""),
+        )
+        assertEquals(
             ClassifiedAuthResponse.Pause("password_change_required"),
             AuthResponseClassifier.classifyHttpError(403, "application/json", """{"code":"password_change_required","error":"Password change required"}"""),
         )
@@ -1149,5 +1153,17 @@ class SessionOwnerAndJournalTest {
             assertEquals(listOf(listOf("hosted", ""), listOf("hosted", "")), wiped)
             assertTrue(journal.committedEntries().isEmpty())
         }
+    }
+
+    @Test
+    fun aSuspensionLastsOnlyWhileItIsTheLatestAnswerAndHidesNoRevocation() {
+        fun after(previous: String?, answered: String?, pending: Boolean = false) =
+            AuthResponseClassifier.pauseReasonAfter(previous, answered, pending)
+        assertEquals("org_not_active", after(null, "org_not_active"))
+        assertEquals("org_not_active", after("session_expired", "org_not_active"))
+        assertEquals("session_expired", after("org_not_active", "session_expired"))
+        assertNull("a plain refusal asks for a sign-in again", after("org_not_active", null))
+        assertEquals("session_expired", after("session_expired", null))
+        assertEquals("session_revoked", after("session_revoked", "org_not_active", pending = true))
     }
 }

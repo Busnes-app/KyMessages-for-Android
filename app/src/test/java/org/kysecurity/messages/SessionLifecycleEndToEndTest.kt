@@ -198,7 +198,7 @@ class SessionLifecycleEndToEndTest {
             // explicitly JOIN the background validation job so assertions run strictly AFTER
             // validateNow() finishes processing the late response.
             meRelease.countDown()
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
 
             // Confirm pause & revocation marker stayed intact after the late /me completed.
             assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
@@ -424,7 +424,7 @@ class SessionLifecycleEndToEndTest {
             )
             assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
             assertTrue(suiteEntered.await(5, TimeUnit.SECONDS))
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
 
             controller.retire()
             writes.clear()
@@ -1051,7 +1051,7 @@ class SessionLifecycleEndToEndTest {
             // has completely executed (and refused the stale save) before asserting disk state!
             releaseHeldThread.countDown()
             assertTrue(staleAttemptFinished.await(5, TimeUnit.SECONDS))
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
             val reloaded = store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded
             assertTrue("reloaded session on disk MUST still have reauthRequired=true", reloaded.account.reauthRequired)
             assertEquals("/api/v1/rooms", reloaded.account.pendingRevocationEndpoint)

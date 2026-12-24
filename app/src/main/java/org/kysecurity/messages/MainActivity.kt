@@ -673,7 +673,11 @@ class MainActivity : ComponentActivity() {
                                     hasCachedSubkey = hasCachedSubkey,
                                     hasUnsentDrafts = lockRoomDrafts.isNotEmpty(),
                                     onRetryPausedConnection = {
-                                        app.signInController.validateRestoredSession()
+                                        if (active.hostedKeyring) {
+                                            app.keyring.refreshProfile()
+                                        } else {
+                                            app.signInController.validateRestoredSession()
+                                        }
                                     },
                                     onRetrySignOut = {
                                         app.signInController.retryPendingSignOut()

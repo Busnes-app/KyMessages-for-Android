@@ -3,6 +3,7 @@ package org.kysecurity.messages
 import android.app.Activity
 import android.app.Application
 import android.app.KeyguardManager
+import android.app.job.JobScheduler
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -61,6 +62,7 @@ import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.KeyringSubkeyStore
 import org.kysecurity.messages.storage.StoredAccount
+import org.kysecurity.messages.notifications.UnreadPollScheduler
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
@@ -89,6 +91,7 @@ class KeyringLockGateInstrumentedTest {
     private var serverThread: Thread? = null
     private val serverRunning = AtomicBoolean(false)
     private val forbiddenApiHits = CopyOnWriteArrayList<String>()
+    private val meHits = java.util.concurrent.atomic.AtomicInteger()
     @Volatile
     private var bootstrapResponseJson: String = """{"rooms":[]}"""
     @Volatile
@@ -168,7 +171,7 @@ class KeyringLockGateInstrumentedTest {
                                     .toString()
                             }
                             path == "/api/settings" -> 200 to """{"app_name":"Self-hosted","sign_in_mode":"password","sso_enabled":false}"""
-                            path.startsWith("/api/auth/me") -> 200 to JSONObject()
+                            path.startsWith("/api/auth/me") -> 200.also { meHits.incrementAndGet() } to JSONObject()
                                 .put("authenticated", true)
                                 .put(
                                     "user",
@@ -336,9 +339,14 @@ class KeyringLockGateInstrumentedTest {
             assertNull("ChatEngine must NOT be constructed while locked", app.peekChatEngine(account))
 
             // Background unread poll must also stay fail-closed while locked.
+            // It only asks whether the account still has access, and stays scheduled for that.
+            UnreadPollScheduler.schedule(app)
+            val asked = meHits.get()
             val pollDone = CompletableDeferred<Unit>()
             app.launchBackgroundUnreadPoll { pollDone.complete(Unit) }
-            runBlocking { withTimeout(3_000) { pollDone.await() } }
+            runBlocking { withTimeout(10_000) { pollDone.await() } }
+            assertTrue("the account's access is checked while locked", meHits.get() > asked)
+            assertNotNull(app.getSystemService(JobScheduler::class.java).getPendingJob(UnreadPollScheduler.JOB_ID))
             assertNull("Background poll must NOT construct ChatEngine while locked", app.peekChatEngine(account))
 
             // Give any errant LaunchedEffect a short settle window before asserting zero network traffic.

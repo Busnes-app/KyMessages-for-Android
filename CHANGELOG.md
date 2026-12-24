@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When an organization is suspended, Chat keeps the account and its messages on the device, says why access is paused, and opens again by itself once the organization is active.
+- While access is paused or locked, Chat keeps checking in the background whether the account still exists, so the end of an account also takes effect when nobody opens the app.
 - Sign-out and local storage recovery: a sign-out that could not be saved yet is retried and finished before the account opens again, chats are deleted only after everything that writes to them has ended, a reset of saved contact keys stays visible after a restart, and a new sign-in never replaces an account whose sign-out is unfinished.
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
 
