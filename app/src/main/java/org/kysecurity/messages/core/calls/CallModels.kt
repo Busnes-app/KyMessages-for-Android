@@ -155,6 +155,9 @@ sealed interface CallWireEvent {
     data class CallSignalEvent(val roomId: String, val signal: CallSignal) : CallWireEvent
     data class CallMigrateEvent(val roomId: String, val migrate: CallMigratePayload) : CallWireEvent
     data object AuthRevoked : CallWireEvent
+
+    /** The server can't serve this session for now and has ended its calls. The session stays. */
+    data object Unavailable : CallWireEvent
     data class RoomClosed(val roomId: String) : CallWireEvent
 }
 

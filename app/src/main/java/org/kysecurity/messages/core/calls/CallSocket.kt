@@ -67,6 +67,7 @@ class CallSocket(
     private val closed = AtomicBoolean(false)
     private val revoked = AtomicBoolean(false)
     private var hasConnectedOnce = false
+    private var endSaid = false
     private var attempt = 0
     private var ws: WebSocket? = null
     private var pingFuture: ScheduledFuture<*>? = null
@@ -85,6 +86,10 @@ class CallSocket(
     internal fun handleInboundFrame(text: String) {
         if (closed.get()) return
         val event = parseServerFrame(text) ?: return
+        if (event is CallWireEvent.AuthRevoked || event is CallWireEvent.Unavailable) {
+            // The frame comes just before the close that means the same.
+            if (lock.withLock { endSaid.also { endSaid = true } }) return
+        }
         if (event is CallWireEvent.AuthRevoked) {
             // The server's auth.revoked frame carries no code and may be sent for non-revocation
             // reasons; trigger HTTP checks instead of inventing session_revoked or pausing here.
@@ -93,6 +98,21 @@ class CallSocket(
         }
         onEvent(event)
     }
+
+    /** The server closed this socket: with these codes it has also ended the session's calls. */
+    private fun handleServerClose(socket: WebSocket, code: Int, reason: String) {
+        if (closed.get() || lock.withLock { ws !== socket || endSaid.also { if (endsCalls(code, reason)) endSaid = true } }) return
+        if (code == CLOSE_POLICY_VIOLATION) {
+            onSessionCheckRequested()
+            onEvent(CallWireEvent.AuthRevoked)
+        } else if (endsCalls(code, reason)) {
+            onEvent(CallWireEvent.Unavailable)
+        }
+    }
+
+    // 1013 alone also closes overloaded and slow sockets, whose calls go on.
+    private fun endsCalls(code: Int, reason: String) =
+        code == CLOSE_POLICY_VIOLATION || (code == CLOSE_TRY_AGAIN_LATER && reason == CLOSE_REASON_UNAVAILABLE)
 
     fun connect() {
         if (closed.get() || revoked.get()) return
@@ -119,6 +139,7 @@ class CallSocket(
                     val re = hasConnectedOnce
                     hasConnectedOnce = true
                     attempt = 0
+                    endSaid = false
                     liveReady.complete(true)
                     startPingLocked()
                     re
@@ -151,10 +172,12 @@ class CallSocket(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 runCatching { webSocket.close(code, reason) }
+                handleServerClose(webSocket, code, reason)
                 handleDisconnect(webSocket)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                handleServerClose(webSocket, code, reason)
                 handleDisconnect(webSocket)
             }
         }
@@ -302,6 +325,10 @@ class CallSocket(
     }
 
     companion object {
+        private const val CLOSE_POLICY_VIOLATION = 1008
+        private const val CLOSE_TRY_AGAIN_LATER = 1013
+        private const val CLOSE_REASON_UNAVAILABLE = "unavailable"
+
         fun buildWebSocketUrl(origin: String, path: String, allowLoopbackHttp: Boolean): String {
             val uri = URI(origin.trim().trimEnd('/'))
             val scheme = uri.scheme?.lowercase()
@@ -367,6 +394,7 @@ class CallSocket(
                 "hello" -> CallWireEvent.Hello(userId = data?.optString("user_id", "").orEmpty())
                 "pong" -> CallWireEvent.Pong
                 "auth.revoked" -> CallWireEvent.AuthRevoked
+                "unavailable" -> CallWireEvent.Unavailable
                 "room.closed" -> if (roomId.isNotEmpty()) CallWireEvent.RoomClosed(roomId) else null
                 "call.state" -> {
                     if (data == null) return null
