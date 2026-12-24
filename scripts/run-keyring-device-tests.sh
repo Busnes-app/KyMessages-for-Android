@@ -22,29 +22,29 @@ adb shell wm dismiss-keyguard </dev/null || true
 
 # 3) Configure PIN 1234 (idempotent) so isDeviceSecure=true for D1 CryptoObject tests,
 #    then verify the emulator is awake and unlocked immediately before instrumentation starts.
-if ! adb shell locksettings verify --old 1234 </dev/null 2>/dev/null | grep -qi 'verified'; then
+if ! adb shell locksettings verify --old 1234 </dev/null 2>/dev/null | grep -i 'verified' > /dev/null; then
   adb shell locksettings set-pin 1234 </dev/null
 fi
 adb shell input keyevent KEYCODE_WAKEUP </dev/null
-if ! adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
+if ! adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null; then
   adb shell input keyevent KEYCODE_MENU </dev/null
   sleep 1
   adb shell input text 1234 </dev/null
   adb shell input keyevent KEYCODE_ENTER </dev/null
   for _ in $(seq 1 15); do
-    if adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
+    if adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null; then
       break
     fi
     sleep 1
   done
 fi
 adb shell wm dismiss-keyguard </dev/null || true
-adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'
-adb shell dumpsys power </dev/null | grep -q 'mWakefulness=Awake'
+adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null
+adb shell dumpsys power </dev/null | grep 'mWakefulness=Awake' > /dev/null
 
 # 4) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
 ./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
   -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.messages.KeyringLockGateInstrumentedTest,org.kysecurity.messages.KeyringDeviceProofTest,org.kysecurity.messages.OrgInactiveScreenTest,org.kysecurity.messages.ring.RingNotificationEndTest
 
 # 5) Confirm the emulator stayed unlocked throughout the entire test run.
-adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'
+adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null

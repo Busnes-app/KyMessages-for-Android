@@ -147,6 +147,7 @@ Native Android client (`org.kysecurity.messages`) for `KyMessages-Native`: end-t
 - On-device tests (`connectedKrotriPlayDebugAndroidTest` / `am instrument`): `KeyringLockGateInstrumentedTest` and `KeyringDeviceProofTest` (run automatically in CI `keyring-device-tests` via `scripts/run-keyring-device-tests.sh` on KVM API 35 emulator), plus `FrameCryptorDeviceInteropTest`, `SignInFooterTest`, `RingActivityInstrumentedTest`, and optional `LivePwaCallDeviceProofTest` (when passed `interopOrigin`/`interopRoomId`/`interopPass`/`interopCertPin`).
 - Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.messages.core.PairPayloadFuzzTest'`
 - Unsigned release assembly & Play-Services / cert-fixture / JNI ABI checks: `./gradlew :app:assembleRelease`
+- `scripts/emulator-ready.sh` waits until the emulator's first start is over (`settle`) and closes "isn't responding" windows of other apps, never one of ours (`windows`). It and its test are the same files in every Android repository: change them in all.
 - Documentation manual build and local link/fragment check: `mdbook build docs && python3 scripts/check-docs.py`
 
 ## Child DOX Index
