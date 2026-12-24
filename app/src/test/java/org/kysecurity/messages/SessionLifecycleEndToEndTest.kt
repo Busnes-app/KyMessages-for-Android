@@ -397,7 +397,11 @@ class SessionLifecycleEndToEndTest {
         }
     }
 
-    private fun pausedByTheRooms(scope: CoroutineScope, retryAfterMs: Long): Pair<AuthApi, SignInController> {
+    private fun pausedByTheRooms(
+        scope: CoroutineScope,
+        retryAfterMs: Long,
+        owner: AccountSessionOwner = AccountSessionOwner(),
+    ): Pair<AuthApi, SignInController> {
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
         var persisted: StoredAccount? = ordinaryAccount()
         val controller = SignInController(
@@ -405,10 +409,11 @@ class SessionLifecycleEndToEndTest {
             loadSession = { persisted },
             saveSession = { persisted = it },
             clearSession = { persisted = null },
+            wipeOrdinaryLocalStoresVerified = { true },
             advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
             ioDispatcher = Dispatchers.IO,
             scope = scope,
-            sessionOwner = AccountSessionOwner(),
+            sessionOwner = owner,
             confirmationBackoffMs = listOf(retryAfterMs),
             jitterFactor = { 1.0 },
         )
@@ -421,6 +426,85 @@ class SessionLifecycleEndToEndTest {
     private fun waitFor(what: String, done: () -> Boolean) {
         repeat(500) { if (done()) return else Thread.sleep(10) }
         error("$what: never happened")
+    }
+
+    /** After another refusal the answer under way no longer counts, so the next look asks again. Its request goes on. */
+    private fun replaceConfirmation(api: AuthApi, controller: SignInController) {
+        assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+        controller.validateRestoredSession()
+    }
+
+    /** Two confirmations at the second endpoint, the first one replaced; each answers once it is released. */
+    private fun withReplacedConfirmation(
+        first: Pair<Int, String>,
+        second: Pair<Int, String>,
+        then: (controller: SignInController, owner: AccountSessionOwner, answers: List<CountDownLatch>, asked: AtomicInteger) -> Unit,
+    ) {
+        val asked = AtomicInteger(0)
+        val answers = List(2) { CountDownLatch(1) }
+        suiteAppsHandler = { ex ->
+            val n = asked.getAndIncrement()
+            answers.getOrNull(n)?.await(20, TimeUnit.SECONDS)
+            val (code, body) = if (n == 0) first else second
+            respondJson(ex, code, body)
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val owner = AccountSessionOwner()
+            val (api, controller) = pausedByTheRooms(ioScope, retryAfterMs = 60_000L, owner = owner)
+            waitFor("the first check") { asked.get() == 1 }
+            replaceConfirmation(api, controller)
+            waitFor("the second check") { asked.get() == 2 }
+            then(controller, owner, answers, asked)
+        } finally {
+            answers.forEach { it.countDown() }
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aReplacedConfirmationsRefusalDoesNotSpoilTheLaterAnswer() = withReplacedConfirmation(
+        first = 401 to """{"code":"session_expired","error":"expired"}""",
+        second = 200 to """{"apps":[]}""",
+    ) { controller, _, answers, asked ->
+        answers[0].countDown()
+        Thread.sleep(300)
+        answers[1].countDown()
+        waitFor("the later answer opens the session") { controller.account.value?.reauthRequired == false }
+        assertEquals(2, asked.get())
+    }
+
+    @Test
+    fun aReplacedConfirmationThatSaysRevokedErasesTheAccountAlsoAfterAWait() = withReplacedConfirmation(
+        first = 401 to """{"code":"session_revoked","error":"revoked"}""",
+        second = 503 to """{"error":"down"}""",
+    ) { controller, owner, answers, _ ->
+        kotlinx.coroutines.runBlocking { owner.transitionMutex.lock() }
+        val epoch = owner.snapshot.value.accessEpoch
+        answers[0].countDown()
+        waitFor("the removal is confirmed") { owner.snapshot.value.accessEpoch > epoch }
+        Thread.sleep(200)
+        assertNotNull("it waits for the other change", controller.account.value)
+        owner.transitionMutex.unlock()
+        waitFor("the account is gone") { controller.account.value == null }
+    }
+
+    @Test
+    fun waitingForTheChecksIncludesOneThatWasReplaced() = withReplacedConfirmation(
+        first = 503 to """{"error":"down"}""",
+        second = 200 to """{"apps":[]}""",
+    ) { controller, _, answers, _ ->
+        answers[1].countDown()
+        waitFor("the later answer opens the session") { controller.account.value?.reauthRequired == false }
+        kotlinx.coroutines.runBlocking {
+            assertNull(
+                "the first request still runs",
+                kotlinx.coroutines.withTimeoutOrNull(500) { controller.awaitChecks(); true },
+            )
+            answers[0].countDown()
+            kotlinx.coroutines.withTimeout(5_000) { controller.awaitChecks() }
+        }
     }
 
     @Test
@@ -438,9 +522,12 @@ class SessionLifecycleEndToEndTest {
         roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
         val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
-            val (_, controller) = pausedByTheRooms(ioScope, retryAfterMs = 2_000L)
+            val (api, controller) = pausedByTheRooms(ioScope, retryAfterMs = 2_000L)
             waitFor("the first check") { asked.get() == 1 }
-            controller.validateRestoredSession() // asks again and replaces the first one, whose request goes on
+            controller.validateRestoredSession()
+            Thread.sleep(300)
+            assertEquals("one that is asking is left to finish", 1, asked.get())
+            replaceConfirmation(api, controller)
             waitFor("the second check") { asked.get() == 2 }
 
             answers[0].countDown()

@@ -115,9 +115,15 @@ class OrgInactiveScreenTest {
 
     @Test
     fun anEndedSessionStillOffersToSignIn() {
-        show(hosted = false, reason = "session_expired", AtomicInteger()) { await(signInTexts[0]) }
-        show(hosted = true, reason = "reauth_required", AtomicInteger()) { await(signInTexts[1]) }
-        assertNull(find(app.getString(R.string.session_org_inactive_title)))
+        for ((hosted, reason, text) in listOf(
+            Triple(false, "session_expired", signInTexts[0]),
+            Triple(true, "reauth_required", signInTexts[1]),
+        )) {
+            show(hosted, reason, AtomicInteger()) {
+                await(text)
+                assertNull(reason, find(app.getString(R.string.session_org_inactive_title)))
+            }
+        }
     }
 
     private fun find(text: String): AccessibilityNodeInfo? =

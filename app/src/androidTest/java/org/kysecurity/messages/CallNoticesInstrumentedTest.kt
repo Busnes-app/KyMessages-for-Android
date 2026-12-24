@@ -62,6 +62,17 @@ class CallNoticesInstrumentedTest {
         tap(app.getString(R.string.action_cancel))
     }
 
+    @Test
+    fun questionNamesHideIpOnlyWithACallServer() = inApp { scenario ->
+        val told = app.getString(R.string.call_first_address)
+        val manager = manager()
+        scenario.call(ringId = null)
+        waitUntil("the question") { shows(told) }
+        manager.show("_sfuAvailable", true)
+        waitUntil("the sentence about Hide IP") { shows(told + " " + app.getString(R.string.call_first_address_hide)) }
+        tap(app.getString(R.string.action_cancel))
+    }
+
     /** The ring is unknown, so nothing is joined after the answer. */
     @Test
     fun answeredQuestionIsNotAskedAgain() = inApp { scenario ->

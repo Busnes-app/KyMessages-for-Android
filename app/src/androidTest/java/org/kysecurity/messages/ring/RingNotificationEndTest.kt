@@ -82,7 +82,7 @@ class RingNotificationEndTest {
     }
 
     @Test
-    fun anIncomingCallCarriesTheEndOfItsRing() {
+    fun anIncomingCallEndsWithItsRingOrWithTheConfirmationIfThatComesFirst() {
         val record = ActiveRingRecord(
             ringId = "ring-end-test",
             roomId = "room-1",

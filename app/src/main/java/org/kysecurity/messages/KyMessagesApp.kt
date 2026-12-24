@@ -20,7 +20,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.calls.CallManager
@@ -611,9 +610,7 @@ class KyMessagesApp : Application() {
         ringNotificationManager = RingNotificationManager(
             context = this,
             isSessionActive = { sessionOwner.current().isActive },
-            confirmedForMs = {
-                if (sessionOwner.current().account?.hostedKeyring == true) keyring.confirmedForMs() else null
-            },
+            confirmedForMs = ::hostedConfirmedForMs,
         )
         ringTelecomAdapter = RingTelecomAdapter(
             context = this,
@@ -731,6 +728,7 @@ class KyMessagesApp : Application() {
             currentSessionAndEpoch = { currentRingSessionAndEpoch() },
             scope = appScope,
             workDispatcher = Dispatchers.IO,
+            confirmedForMs = ::hostedConfirmedForMs,
         )
         // Local on purpose: only the lifecycle and startup journal drain may reach the vault.
         val vault = KeyringSubkeyStore(
@@ -1065,6 +1063,13 @@ class KyMessagesApp : Application() {
         )
     }
 
+    /** How long the server's last confirmation still counts, null for a self-hosted account. */
+    private fun hostedConfirmedForMs(): Long? =
+        if (sessionOwner.current().account?.hostedKeyring == true) keyring.confirmedForMs() else null
+
+    /** [KeyringLifecycle.watchClock] of the installed [keyring]. */
+    private var clockJob: Job? = null
+
     /** Builds the lifecycle and sign-in controller around one restored session, read once. */
     private fun install(
         vault: SubkeyVault,
@@ -1232,12 +1237,8 @@ class KyMessagesApp : Application() {
         keyring.start()
         if (restored?.hostedKeyring == true) keyring.refreshProfile()
         val lifecycle = keyring
-        appScope.launch {
-            while (true) {
-                delay(lifecycle.nextCheckMs())
-                lifecycle.checkWhenDue()
-            }
-        }
+        clockJob?.cancel()
+        clockJob = appScope.launch { lifecycle.watchClock() }
     }
 
     /** The sign-in controller's view of the lifecycle; hosted sessions are owned there. */
@@ -1651,7 +1652,8 @@ class KyMessagesApp : Application() {
             val snap = sessionOwner.current()
             val active = snap.account
             if (active == null || active.authMode == AuthMode.DEMO) {
-                if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
+                // After a storage error the account is still here, and its end must still be noticed.
+                if (snap.access == AccessState.NONE) UnreadPollScheduler.cancel(this@KyMessagesApp)
                 return@launch
             }
             if (!snap.isActive) {

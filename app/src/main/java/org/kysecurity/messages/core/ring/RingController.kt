@@ -114,6 +114,8 @@ class RingController(
     private val scope: CoroutineScope,
     private val workDispatcher: CoroutineDispatcher,
     private val nowMs: () -> Long = System::currentTimeMillis,
+    /** How long the server's confirmation of a hosted account still counts, null for a self-hosted one. */
+    private val confirmedForMs: () -> Long? = { null },
     val ownerId: String = UUID.randomUUID().toString(),
 ) {
     private val lock = Any()
@@ -696,6 +698,7 @@ class RingController(
                     removeActiveLocked(live.ringId)
                 }
             }
+            _endedRingEvents.tryEmit(live.ringId)
             platform.stopRinging(live.ringId, slot.notificationId)
             store.markSlotEnded(live.ringId, locallyDeclined = false, nowMs = nowMs())
             store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
@@ -766,10 +769,19 @@ class RingController(
         store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_STOPPED, now)
     }
 
+    /** Ends the ring at its own end, or as soon as the server's confirmation has run out; then nobody is named. */
     private fun armRingTimeout(record: ActiveRingRecord) {
         val delayMs = (record.expiresAtMs - nowMs()).coerceAtLeast(0L)
         val job = scope.launch(workDispatcher) {
-            delay(delayMs)
+            var left = delayMs
+            var confirmed = true
+            while (left > 0L && confirmed) {
+                // Read again after each step: the server may have confirmed meanwhile.
+                val step = minOf(left, confirmedForMs() ?: left)
+                confirmed = step > 0L
+                if (confirmed) delay(step)
+                left -= step
+            }
             val removed = synchronized(lock) {
                 val cur = activeByRingId[record.ringId] ?: return@synchronized null
                 if (cur.identity != record.identity || cur.epoch != record.epoch) return@synchronized null
@@ -781,7 +793,7 @@ class RingController(
             _endedRingEvents.tryEmit(removed.ringId)
             val ended = store.markSlotEnded(removed.ringId, locallyDeclined = false, nowMs = nowMs())
             platform.stopRinging(removed.ringId, removed.notificationId)
-            if (ended?.locallyDeclined != true) {
+            if (confirmed && ended?.locallyDeclined != true) {
                 synchronized(notifFence) {
                     val after = currentSessionAndEpoch()
                     if (after != null && after.first == removed.identity && after.second == removed.epoch) {

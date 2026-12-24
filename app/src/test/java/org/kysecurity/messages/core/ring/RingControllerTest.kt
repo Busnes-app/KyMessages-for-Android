@@ -98,6 +98,7 @@ class RingControllerTest {
         assertNull(stored(max), "a wake over the cap must not be stored")
         advanceTimeBy(100L)
         assertEquals(max, claims.get(), "a wake over the cap must not reach the server")
+        assertEquals(max, sealer.sealed, "a wake over the cap must not be sealed")
 
         // Finished wakes and a restarted process don't reopen the window.
         val second = process("proc-2")
@@ -677,6 +678,82 @@ class RingControllerTest {
     }
 
     @Test
+    fun `a ring ends without a missed call when the server's confirmation runs out`() = runTest {
+        for (renewed in listOf(false, true)) {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val start = testScheduler.currentTime
+            val now = { testScheduler.currentTime - start }
+            val confirmedUntil = AtomicLong(20_000L)
+            val platform = FakePlatformPort()
+            val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+            val port = object : RingWakePort {
+                override suspend fun claim(wakeId: String): RingClaimResult =
+                    RingClaimResult.LiveRing("ring-day", "room-7", "u1", "Alice", false, 45_000L, false)
+
+                override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+            }
+            val controller = RingController(
+                store = InMemoryRingStore(),
+                sealer = FakeWakeSealer(),
+                platform = platform,
+                resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
+                currentSessionAndEpoch = { identity to 1L },
+                scope = CoroutineScope(dispatcher),
+                workDispatcher = dispatcher,
+                nowMs = now,
+                confirmedForMs = { (confirmedUntil.get() - now()).coerceAtLeast(0L) },
+            )
+            controller.onWakeReceived(validWake1)
+            advanceTimeBy(10_000L)
+            assertEquals(1, platform.startedRings.size)
+            if (renewed) confirmedUntil.set(100_000L)
+            advanceTimeBy(9_999L)
+            assertTrue(platform.stoppedRings.isEmpty())
+            advanceTimeBy(2L)
+            assertEquals(if (renewed) emptyList() else listOf("ring-day"), platform.stoppedRings)
+            advanceTimeBy(30_000L)
+            assertEquals(listOf("ring-day"), platform.stoppedRings)
+            assertEquals(if (renewed) 1 else 0, platform.missedCalls.size)
+        }
+    }
+
+    @Test
+    fun `a ring whose session changes while it starts tells an open screen`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val epoch = AtomicLong(1L)
+        val platform = object : FakePlatformPort() {
+            override suspend fun startRinging(record: ActiveRingRecord, localHandle: String): Boolean {
+                epoch.incrementAndGet()
+                return super.startRinging(record, localHandle)
+            }
+        }
+        val identity = SessionIdentity("https://chat.krotri.app", "tok-1")
+        val port = object : RingWakePort {
+            override suspend fun claim(wakeId: String): RingClaimResult =
+                RingClaimResult.LiveRing("ring-late", "room-7", "u1", "Alice", false, 55_000L, false)
+
+            override suspend fun decline(ringId: String): RingDeclineResult = RingDeclineResult.Done(ringId, "declined")
+        }
+        val controller = RingController(
+            store = InMemoryRingStore(),
+            sealer = FakeWakeSealer(),
+            platform = platform,
+            resolveAuth = { RingAuthContext.Authorized(identity, 1L, null, true, port) },
+            currentSessionAndEpoch = { identity to epoch.get() },
+            scope = CoroutineScope(dispatcher),
+            workDispatcher = dispatcher,
+            nowMs = { 10_000L },
+        )
+        val ended = mutableListOf<String>()
+        backgroundScope.launch(dispatcher) { controller.endedRingEvents.collect { ended += it } }
+        runCurrent()
+        controller.onWakeReceived(validWake1)
+        runCurrent()
+        assertEquals(listOf("ring-late"), platform.stoppedRings)
+        assertEquals(listOf("ring-late"), ended)
+    }
+
+    @Test
     fun `sign-out with blocked server logout clears ring snapshot and blocks subsequent wakes`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val clock = AtomicLong(10_000L)
@@ -1047,8 +1124,11 @@ class RingControllerTest {
 
     private class FakeWakeSealer : WakeSealer {
         var deleted = false
-        override fun seal(rawWakeId: String, wakeHash: String): ByteArray =
-            "$wakeHash:$rawWakeId".toByteArray(StandardCharsets.UTF_8)
+        var sealed = 0
+        override fun seal(rawWakeId: String, wakeHash: String): ByteArray {
+            sealed++
+            return "$wakeHash:$rawWakeId".toByteArray(StandardCharsets.UTF_8)
+        }
 
         override fun open(sealed: ByteArray, wakeHash: String): String? {
             if (deleted) return null

@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -17,6 +18,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.AuthenticatedRejection
@@ -250,6 +252,15 @@ class SignInController(
 
     /** The access epoch each job asks for. In a later one its answer no longer counts, so it isn't "already asking". */
     private var ordinaryConfirmEpoch = -1L
+
+    /** [ordinaryRefusals] when [ordinaryConfirmJob] was sent. */
+    private var ordinaryConfirmRefusals = 0L
+
+    /** [ordinaryConfirmJob] waits for its next try and has sent nothing yet. */
+    private var ordinaryConfirmWaits = false
+
+    /** The latest confirmation. The answer of an earlier one counts only if it says revoked. */
+    private var ordinaryConfirmId = 0L
     private var ordinaryProbeEpoch = -1L
     private var pausePersistRetryJob: Job? = null
     private var handOverRetryJob: Job? = null
@@ -272,7 +283,8 @@ class SignInController(
     /** Suspends until no check is under way. */
     internal suspend fun awaitChecks() {
         while (true) {
-            val running = runningChecks.filter { it.isActive }
+            // One that was cancelled may still wait for its answer.
+            val running = runningChecks.filter { !it.isCompleted }
             if (running.isEmpty()) break
             running.forEach { it.join() }
         }
@@ -1051,16 +1063,27 @@ class SignInController(
     ) {
         synchronized(stateLock) {
             if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
+            // One that is asking already is left to finish, unless its answer would no longer count.
+            if (delayMs <= 0L && ordinaryConfirmJob?.isActive == true && !ordinaryConfirmWaits &&
+                ordinaryConfirmEpoch == startAccessEpoch && ordinaryConfirmRefusals == ordinaryRefusals
+            ) return
             ordinaryConfirmJob?.cancel()
             if (resetAttempt) ordinaryConfirmAttempt = 0
             ordinaryConfirmEpoch = startAccessEpoch
+            ordinaryConfirmRefusals = ordinaryRefusals
+            ordinaryConfirmWaits = delayMs > 0L
+            val id = ++ordinaryConfirmId
             ordinaryConfirmJob = scope.launch(ioDispatcher, CoroutineStart.LAZY) {
                 if (delayMs > 0L) {
                     delay(delayMs)
                     trackCheck(currentCoroutineContext().job)
                 }
                 if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return@launch
-                val seen = ordinaryRefusals
+                val seen = synchronized(stateLock) {
+                    if (id != ordinaryConfirmId) return@launch
+                    ordinaryConfirmWaits = false
+                    ordinaryRefusals.also { ordinaryConfirmRefusals = it }
+                }
                 val status = try {
                     authApi.checkSessionStatus(
                         origin = account.origin,
@@ -1074,7 +1097,7 @@ class SignInController(
                 } catch (_: Exception) {
                     SessionCheckStatus.TRANSIENT_ERROR
                 }
-                handleOrdinaryConfirmResult(sessionId, startAccessEpoch, account, confirmPath, status, seen)
+                handleOrdinaryConfirmResult(sessionId, startAccessEpoch, account, confirmPath, status, seen, id)
             }.also {
                 if (delayMs <= 0L) trackCheck(it)
                 it.start()
@@ -1089,20 +1112,21 @@ class SignInController(
         confirmPath: String,
         status: SessionCheckStatus,
         seen: Long,
+        id: Long,
     ) {
-        val own = currentCoroutineContext()[Job]
-        synchronized(stateLock) { if (ordinaryConfirmJob === own) ordinaryConfirmJob = null }
+        val latest = synchronized(stateLock) { (id == ordinaryConfirmId).also { if (it) ordinaryConfirmJob = null } }
         if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
         val live = sessionOwner.snapshot.value.account ?: return
         if (!sameSession(live, account)) return
+        if (status == SessionCheckStatus.REVOKED && confirmsRevocation(live, confirmPath)) {
+            wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, live)
+            return
+        }
+        if (!latest) return
         when (status) {
             SessionCheckStatus.REVOKED -> {
-                if (confirmsRevocation(live, confirmPath)) {
-                    wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, live)
-                } else {
-                    val other = confirmPathFor(live.pendingRevocationEndpoint ?: confirmPath)
-                    scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, other)
-                }
+                val other = confirmPathFor(live.pendingRevocationEndpoint ?: confirmPath)
+                scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, other, id)
             }
             SessionCheckStatus.VALID -> {
                 when (tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live, seen)) {
@@ -1111,7 +1135,7 @@ class SignInController(
                     -> Unit
                     OrdinaryResumeOutcome.RETRY_LATER -> {
                         if (sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) {
-                            scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, confirmPath)
+                            scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, confirmPath, id)
                         }
                     }
                 }
@@ -1122,7 +1146,7 @@ class SignInController(
             SessionCheckStatus.ORG_NOT_ACTIVE, // the revocation that waits for its answer stays the reason
             -> {
                 if (status != SessionCheckStatus.TRANSIENT_ERROR) noteOrdinaryRefusal(sessionId, startAccessEpoch)
-                scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, confirmPath)
+                scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, confirmPath, id)
             }
         }
     }
@@ -1348,20 +1372,24 @@ class SignInController(
         }
     }
 
+    /** Nothing if a later confirmation than [after] was started meanwhile. */
     private fun scheduleNextOrdinaryConfirmation(
         sessionId: String,
         startAccessEpoch: Long,
         account: StoredAccount,
         confirmPath: String,
+        after: Long,
     ) {
-        val nextDelay = synchronized(stateLock) {
+        synchronized(stateLock) {
+            if (after != ordinaryConfirmId) return
             if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
             val baseDelay = confirmationBackoffMs
                 .getOrElse(ordinaryConfirmAttempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }
             ordinaryConfirmAttempt++
-            jitteredDelay(baseDelay)
+            launchOrdinaryConfirmation(
+                sessionId, startAccessEpoch, account, confirmPath, delayMs = jitteredDelay(baseDelay), resetAttempt = false,
+            )
         }
-        launchOrdinaryConfirmation(sessionId, startAccessEpoch, account, confirmPath, delayMs = nextDelay, resetAttempt = false)
     }
 
     private fun jitteredDelay(baseDelayMs: Long): Long {
@@ -1382,7 +1410,17 @@ class SignInController(
         sessionOwner.publishPaused(sessionId, live, snap.pausePersistPending)?.accessEpoch ?: startAccessEpoch
     }
 
+    /**
+     * Goes on to its end once it is confirmed: [closeForRemoval] has raised the epoch by then, so
+     * nothing else would finish it before the next start.
+     */
     private suspend fun wipeRevokedOrdinaryAccount(
+        sessionId: String,
+        requestEpoch: Long,
+        account: StoredAccount,
+    ) = withContext(NonCancellable) { wipeRevokedOrdinaryAccountNow(sessionId, requestEpoch, account) }
+
+    private suspend fun wipeRevokedOrdinaryAccountNow(
         sessionId: String,
         requestEpoch: Long,
         account: StoredAccount,
@@ -1493,6 +1531,7 @@ class SignInController(
     }
 
     private fun cancelOrdinaryBackgroundLocked() {
+        ordinaryConfirmId++
         ordinaryConfirmJob?.cancel()
         ordinaryConfirmJob = null
         ordinaryProbeJob?.cancel()

@@ -1723,6 +1723,80 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun theClockIsReadInSmallStepsWhileASessionIsOpen() = runSuspended {
+        vault.seed()
+        app.store += "drafts"
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        val clockScope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()).also { scopes += it }
+        clockScope.launch { lc.watchClock() }
+        lc.unlock()
+        runCurrent()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        val before = server.profileCalls
+        advanceTimeBy(600_000L)
+        runCurrent()
+        assertEquals("reading asks nobody", before, server.profileCalls)
+
+        sleepADay()
+        advanceTimeBy(KeyringLifecycle.CLOCK_READ_EVERY_MS + 1)
+        runCurrent()
+        assertWaiting(lc, "woken after a day, no screen open")
+
+        // It goes on for the next time.
+        server.profileError = null
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        server.profileError = Exception("offline")
+        sleepADay()
+        advanceTimeBy(KeyringLifecycle.CLOCK_READ_EVERY_MS + 1)
+        runCurrent()
+        assertWaiting(lc, "the second day")
+    }
+
+    @Test
+    fun manyReadsAfterTheLimitCloseTheSessionOnce() = runSuspended {
+        vault.seed()
+        server.profileError = Exception("offline")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        scopes.forEach { it.cancel() } // nothing takes the events, so they can be counted
+        advanceUntilIdle()
+        sleepADay()
+        @Suppress("UNCHECKED_CAST")
+        val inbox = KeyringLifecycle::class.java.getDeclaredField("inbox").apply { isAccessible = true }
+            .get(lc) as kotlinx.coroutines.channels.Channel<Any>
+        // Cancelled receivers don't close it.
+        repeat(100) { assertFalse(lc.isConfirmed()) }
+        assertEquals(1, generateSequence { inbox.tryReceive().getOrNull() }.count())
+    }
+
+    @Test
+    fun aSecondEndpointsRevocationCountsAlsoWhenItWasAskedBeforeThePause() = runSuspended {
+        vault.seed()
+        server.check = SessionCheck.TRANSIENT_ERROR
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        val slow = CompletableDeferred<Unit>()
+        server.profileGate = slow
+        lc.refreshProfile()
+        runCurrent()
+        lc.reject("tok-0", 401, "session_revoked")
+        runCurrent()
+        assertTrue("one endpoint only pauses", lc.state.value is KeyringUiState.Locked)
+        assertNotNull(vault.active)
+
+        server.profileError = refusal(401, """{"code":"session_revoked","error":"revoked"}""")
+        slow.complete(Unit)
+        runCurrent()
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+        assertNull(vault.active)
+    }
+
+    @Test
     fun readingTheConfirmationNeverAsksTheServer() = runSuspended {
         vault.seed()
         app.store += "drafts"
@@ -1800,6 +1874,7 @@ class KeyringLifecycleTest {
             runCurrent()
             assertEquals(KeyringUiState.Unlocking, lc.state.value)
             sleepADay()
+            app.prepareStates.clear()
             if (noticed) {
                 lc.checkWhenDue()
                 runCurrent()
@@ -1809,6 +1884,7 @@ class KeyringLifecycleTest {
             open.complete(Unit)
             runCurrent()
             assertWaiting(lc, "noticed: $noticed")
+            assertEquals("no engine is opened for it", emptyList<Any>(), app.prepareStates)
             assertEquals("never open to background work", emptyList<Any>(), app.publishStates)
 
             app.verifyGate = null

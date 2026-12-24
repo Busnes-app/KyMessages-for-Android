@@ -12,7 +12,7 @@ KyMessages for Android supports end-to-end encrypted 1:1 and group voice and vid
 
 Without the call server, media goes directly from phone to phone. These rules are the same in every Chat app:
 
-- Before the first call of each account, the app says that the other people in a direct call can see your internet address (IP address), and you theirs. It asks once per account and device. Cancelling it also declines the call that is ringing.
+- Before the first call of each account, the app says that the other people in a direct call can see your internet address (IP address), and you theirs. It asks once per account and device. Cancelling it also declines the call that is ringing. If the server has a call server, the question also says that **Hide IP** hides it during the call, and that the others may already have seen it by then.
 - A direct link has 45 seconds to be answered and then 15 seconds to connect. One that fails is reported to the server, which can move the call to its call server. If no link works and the call does not move, the call ends, and the screen says why and offers **Join again**.
 - While a link does not work, the call screen names the person you are not connected with. It also says when you are alone in the call.
 - Video in a direct call works up to the number of people the server names. Above that, the camera waits up to 10 seconds for the call to move to the call server. If it does not move, the camera stays off and the call goes on with voice.
