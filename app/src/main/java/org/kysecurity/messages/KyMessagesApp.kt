@@ -1058,13 +1058,6 @@ class KyMessagesApp : Application() {
             pin = acct.pin,
             isHostedKeyring = acct.hostedKeyring,
             port = port,
-            onUnauthorized = { rejection, path ->
-                if (acct.hostedKeyring) {
-                    keyring.onRejection(acct.origin, acct.sessionToken, rejection, path)
-                } else {
-                    authApi.notifyAuthenticatedRejection(acct.origin, acct.sessionToken, rejection, path)
-                }
-            },
         )
     }
 

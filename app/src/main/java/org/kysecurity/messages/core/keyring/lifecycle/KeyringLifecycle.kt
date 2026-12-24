@@ -1040,14 +1040,12 @@ class KeyringLifecycle(
                 if (e.refreshGeneration != null && e.refreshGeneration > lastRefusedRefresh) {
                     lastRefusedRefresh = e.refreshGeneration
                 }
-                val existingPending = pendingRevocationEndpoint
-                if (existingPending != null && normalizePath(existingPending) != triggerPath) {
-                    // Two distinct endpoints have now returned explicit revocation codes.
+                if (confirmsRevocation(triggerPath)) {
                     wipeRevoked(e.identity)
                     return
                 }
                 val paused = pauseSession(e.identity, pendingRevocationFrom = triggerPath, pauseReason = classified.code) ?: return
-                val confirmEndpoint = confirmEndpointFor(triggerPath)
+                val confirmEndpoint = confirmEndpointFor(pendingRevocationEndpoint ?: triggerPath)
                 if (confirmationJob?.isActive != true) {
                     confirmationAttempt = 0
                     launchConfirmation(paused, confirmEndpoint, delayMs = 0L)
@@ -1096,8 +1094,7 @@ class KeyringLifecycle(
         when (e.result) {
             SessionCheck.REVOKED -> {
                 // First explicit revocation came from the probe endpoint; require a second distinct endpoint to confirm.
-                val existingPending = pendingRevocationEndpoint
-                if (existingPending != null && normalizePath(existingPending) != e.endpoint.path) {
+                if (confirmsRevocation(e.endpoint.path)) {
                     wipeRevoked(e.identity)
                     return
                 }
@@ -1142,7 +1139,7 @@ class KeyringLifecycle(
         if (e.identity != last.identity || applied != Severity.PAUSED) return
         if (e.result == SessionCheck.REVOKED) {
             // The second endpoint: this counts whatever happened since, also during a sign-in.
-            if (normalizePath(pending) != e.endpoint.path) return wipeRevoked(e.identity)
+            if (confirmsRevocation(e.endpoint.path)) return wipeRevoked(e.identity)
         }
         if (e.id != confirmationId) return
         confirmationJob = null
@@ -1217,9 +1214,9 @@ class KeyringLifecycle(
 
     private fun confirmSameUserChecked(e: Event.ConfirmSameUserChecked) {
         val last = lastSession ?: return
-        val pending = pendingRevocationEndpoint ?: return
+        if (pendingRevocationEndpoint == null) return
         if (e.identity != last.identity || applied != Severity.PAUSED) return
-        if (e.result == ConfirmSameUserResult.RevokedOnMe && normalizePath(pending) != ConfirmEndpoint.ME.path) {
+        if (e.result == ConfirmSameUserResult.RevokedOnMe && confirmsRevocation(ConfirmEndpoint.ME.path)) {
             return wipeRevoked(e.identity)
         }
         if (e.id != confirmationId) return
@@ -1466,6 +1463,7 @@ class KeyringLifecycle(
         val unfinished = verifying?.takeIf { it.token != live?.token }
         if (live == null) {
             unfinished?.let(::logout)
+            bump(settle = null) // whatever happens to the wipe, no answer from before may open anything
             completeLocalSignOutWipe(alreadyHandledServerLogout = true)
             return
         }
@@ -2120,6 +2118,15 @@ class KeyringLifecycle(
     private fun normalizePath(path: String): String {
         val trimmed = path.trim().substringBefore('?').trimEnd('/')
         return if (trimmed.isEmpty()) "/" else if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+    }
+
+    /**
+     * Whether a "revoked" from [path] confirms the one that is pending. Only the two endpoints of
+     * [ConfirmEndpoint] can, each for any other path. An ordinary route only starts the check.
+     */
+    private fun confirmsRevocation(path: String): Boolean {
+        val pending = pendingRevocationEndpoint?.let(::normalizePath) ?: return false
+        return pending != path && ConfirmEndpoint.entries.any { it.path == path }
     }
 
     private fun confirmEndpointFor(triggerPath: String): ConfirmEndpoint =

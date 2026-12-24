@@ -670,9 +670,7 @@ class SignInController(
 
         when (classified) {
             is ClassifiedAuthResponse.Revoked -> {
-                val existingPending = current.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
-                if (existingPending != null && normalizePath(existingPending) != triggerPath) {
-                    // Two distinct HTTP endpoints returned explicit revocation codes.
+                if (confirmsRevocation(current, triggerPath)) {
                     val closedEpoch = closeForRemoval(sessionId, snap.accessEpoch)
                     if (closedEpoch != null) {
                         scope.launch(ioDispatcher) {
@@ -684,7 +682,7 @@ class SignInController(
                 }
                 val pausedSnap = pauseOrdinaryAccount(sessionId, current, pendingRevocationFrom = triggerPath) ?: return
                 val pausedAcct = pausedSnap.account ?: return
-                val confirmPath = confirmPathFor(triggerPath)
+                val confirmPath = confirmPathFor(pausedAcct.pendingRevocationEndpoint ?: triggerPath)
                 val alreadyConfirming = synchronized(stateLock) {
                     ordinaryConfirmJob?.isActive == true && ordinaryConfirmEpoch == pausedSnap.accessEpoch
                 }
@@ -910,8 +908,7 @@ class SignInController(
         if (!sameSession(live, account)) return
         when (status) {
             SessionCheckStatus.REVOKED -> {
-                val existingPending = live.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
-                if (existingPending != null && normalizePath(existingPending) != normalizePath(probePath)) {
+                if (confirmsRevocation(live, probePath)) {
                     wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, live)
                     return
                 }
@@ -986,7 +983,12 @@ class SignInController(
         if (!sameSession(live, account)) return
         when (status) {
             SessionCheckStatus.REVOKED -> {
-                wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, live)
+                if (confirmsRevocation(live, confirmPath)) {
+                    wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, live)
+                } else {
+                    val other = confirmPathFor(live.pendingRevocationEndpoint ?: confirmPath)
+                    scheduleNextOrdinaryConfirmation(sessionId, startAccessEpoch, live, other)
+                }
             }
             SessionCheckStatus.VALID -> {
                 when (tryResumeOrdinaryFromMe(sessionId, startAccessEpoch, live)) {
@@ -1185,8 +1187,7 @@ class SignInController(
             if (e.classification is ClassifiedAuthResponse.Revoked &&
                 sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)
             ) {
-                val pending = account.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
-                if (pending != null && normalizePath(pending) != PATH_ME) {
+                if (confirmsRevocation(account, PATH_ME)) {
                     wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, account)
                     return OrdinaryResumeOutcome.TERMINATED
                 }
@@ -2091,6 +2092,16 @@ class SignInController(
     private fun normalizePath(path: String): String {
         val trimmed = path.trim().substringBefore('?').trimEnd('/')
         return if (trimmed.isEmpty()) "/" else if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+    }
+
+    /**
+     * Whether a "revoked" from [path] confirms the one [account] has pending. Only `/api/v1/suite/apps`
+     * and `/api/auth/me` can, each for any other path. An ordinary route only starts the check.
+     */
+    private fun confirmsRevocation(account: StoredAccount, path: String): Boolean {
+        val pending = account.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }?.let(::normalizePath) ?: return false
+        val second = normalizePath(path)
+        return pending != second && (second == PATH_SUITE_APPS || second == PATH_ME)
     }
 
     private fun confirmPathFor(triggerPath: String): String =

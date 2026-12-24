@@ -860,12 +860,119 @@ class SessionLifecycleEndToEndTest {
             assertEquals("/api/v1/ws", owner.snapshot.value.pendingRevocationEndpoint)
             assertEquals("two WS upgrades must never wipe", 0, wiped.get())
 
-            // Second distinct HTTP endpoint (/api/v1/rooms) returns session_revoked -> confirmed wipe!
+            // Another ordinary route is no second word either: the independent check decides.
             roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
             assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-ws-1").first)
             runCurrent()
-            assertEquals("WS upgrade + distinct HTTP endpoint confirms wipe", 1, wiped.get())
+            assertEquals("two ordinary routes must never wipe", 0, wiped.get())
+            assertEquals("/api/v1/ws", owner.snapshot.value.pendingRevocationEndpoint)
+            suiteAppsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+            advanceTimeBy(60_001L)
+            runCurrent()
+            assertEquals("WS upgrade + the independent check confirms wipe", 1, wiped.get())
             assertEquals(AccessState.NONE, owner.snapshot.value.access)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun anOrdinaryRouteNeverConfirmsARevocationOfASelfHostedSessionWhateverCameFirst() {
+        val revoked: (com.sun.net.httpserver.HttpExchange) -> Unit =
+            { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val away: (com.sun.net.httpserver.HttpExchange) -> Unit =
+            { ex -> respondJson(ex, 503, """{"code":"unavailable","error":"unavailable"}""") }
+        for (first in listOf("/api/v1/rooms", "/api/v1/suite/apps", "/api/auth/me")) runTest {
+            meHandler = null
+            suiteAppsHandler = null
+            roomsHandler = revoked
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+                var persisted: StoredAccount? = ordinaryAccount()
+                val wiped = AtomicInteger(0)
+                val owner = AccountSessionOwner()
+                SignInController(
+                    authApi = api,
+                    loadSession = { persisted },
+                    saveSession = { persisted = it },
+                    clearSession = { persisted = null },
+                    wipeOrdinaryLocalStoresVerified = {
+                        wiped.incrementAndGet()
+                        true
+                    },
+                    advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = owner,
+                    confirmationBackoffMs = listOf(60_000L),
+                    jitterFactor = { 1.0 },
+                )
+                advanceUntilIdle()
+                assertEquals(first, AccessState.ACTIVE, owner.snapshot.value.access)
+
+                // The endpoint that speaks first keeps saying so; the other one can't be reached.
+                meHandler = if (first == "/api/auth/me") revoked else away
+                suiteAppsHandler = if (first == "/api/v1/suite/apps") revoked else away
+                for (path in listOf(first, first, "/api/v1/rooms", "/api/v1/rooms/r-1/messages", "/api/v1/rooms")) {
+                    assertEquals(401, api.sendAuthenticatedJson(origin, path, "GET", "tok-1").first)
+                    runCurrent()
+                }
+                advanceTimeBy(130_000L)
+                runCurrent()
+                assertEquals("$first: nothing erased", 0, wiped.get())
+                assertEquals(first, owner.snapshot.value.pendingRevocationEndpoint)
+
+                meHandler = revoked
+                suiteAppsHandler = revoked
+                advanceTimeBy(60_001L)
+                runCurrent()
+                assertEquals("$first: confirmed", 1, wiped.get())
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun aRefusalBeforeTheCheckAtTheStartAsksTheOtherEndpointAndNotTheSameAgain() = runTest {
+        val suiteAsked = AtomicInteger(0)
+        suiteAppsHandler = { ex ->
+            suiteAsked.incrementAndGet()
+            respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""")
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            var persisted: StoredAccount? =
+                ordinaryAccount(reauthRequired = true).copy(pendingRevocationEndpoint = "/api/v1/suite/apps")
+            val wiped = AtomicInteger(0)
+            val owner = AccountSessionOwner()
+            SignInController(
+                authApi = api,
+                loadSession = { persisted },
+                saveSession = { persisted = it },
+                clearSession = { persisted = null },
+                wipeOrdinaryLocalStoresVerified = {
+                    wiped.incrementAndGet()
+                    true
+                },
+                advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                sessionOwner = owner,
+                confirmationBackoffMs = listOf(60_000L),
+                jitterFactor = { 1.0 },
+            )
+            // The check at the start hasn't run yet.
+            assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+            runCurrent()
+            assertEquals("the endpoint that spoke first isn't asked again", 0, suiteAsked.get())
+            assertEquals("the other one accepts the session: nothing erased", 0, wiped.get())
+            assertNotNull(persisted)
         } finally {
             scope.cancel()
         }
