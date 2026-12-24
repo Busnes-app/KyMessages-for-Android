@@ -163,6 +163,14 @@ interface HostedAppPort {
 
     /** That sign-out is on disk now, or done. */
     fun clearPendingSignOut(sessionId: String) = Unit
+
+    /** Remembers for the life of the process a pause that is not in the session file yet, and keeps trying to save it. */
+    fun keepUnsavedPause(session: HostedSession) = Unit
+
+    /** That pause is saved, or the server ended it. */
+    fun forgetUnsavedPause(sessionId: String) = Unit
+
+    fun isPauseUnsaved(sessionId: String): Boolean = false
     fun clearSession()
     fun clearSessionChecked(): Boolean = runCatching {
         clearSession()
@@ -186,6 +194,9 @@ interface HostedAppPort {
     fun markWipePersistPending(session: HostedSession): Boolean = false
 
     fun clearWipePersistPending(sessionId: String): Boolean = true
+
+    /** Remembers for the life of the process a confirmed removal that is neither recorded nor finished. */
+    fun keepUnrecordedWipe(session: HostedSession) = Unit
 
     /** Disk-free last-resort seal: deletes `SessionStore`'s Keystore key so restart cannot reopen the old session. */
     fun destroySessionKey(): Boolean = false
@@ -233,6 +244,9 @@ interface HostedAppPort {
 
     /** Records a durable `COMMITTED` wipe journal entry BEFORE clearing the session file. */
     fun recordWipeCommitted(session: HostedSession): Boolean = true
+
+    /** True if the next start would delete [session]'s data, also when recording that reported a failure. */
+    fun isWipeRecorded(session: HostedSession): Boolean = false
 
     /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
     fun wipeLocalStores(session: HostedSession)

@@ -1264,12 +1264,12 @@ class CallSessionCoordinator(
                 pendingP2PStepDown?.takeIf { it.epoch == mig.epoch && it.job.isActive }
             }
             if (existingSameEpoch != null) {
-                val activeJob = if (mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
+                val activeJob = if (!peerReady && mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
                     reconcilePendingP2PStepDownLocked(existingSameEpoch)
                 } else {
                     existingSameEpoch.job
                 }
-                if (mig.reason == "peer_signaling_ready") {
+                if (peerReady) {
                     resendUnanswered(mig.peers)
                 }
                 return activeJob

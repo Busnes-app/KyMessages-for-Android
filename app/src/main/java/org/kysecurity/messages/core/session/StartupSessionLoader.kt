@@ -119,8 +119,10 @@ object StartupSessionLoader {
             clearSessionIfMatches = clearSessionIfMatches,
             wipeStoresVerified = wipeStoresVerified,
             inspectStoredSession = inspectStoredSession,
-            loadFallbackPendingWipes = loadFallbackPendingWipes,
-            clearFallbackPendingWipe = clearFallbackPendingWipe,
+            loadFallbackPendingWipes = { loadFallbackPendingWipes() + sessionOwner.unrecordedWipes() },
+            clearFallbackPendingWipe = { sid ->
+                clearFallbackPendingWipe(sid).also { if (it) sessionOwner.forgetUnrecordedWipe(sid) }
+            },
             persistenceLock = sessionOwner.persistenceLock,
         )
         if (drain is WipeDrainResult.JournalUnreadable) {
@@ -175,7 +177,7 @@ object StartupSessionLoader {
                     )
                     return StartupAccountLoadResult.MigrationSaveFailed(SESSION_MIGRATION_FAILED_REASON, nsKey)
                 }
-                if (isDeniedPersistPending(restorable.sessionId)) {
+                if (isDeniedPersistPending(restorable.sessionId) || sessionOwner.isDenialUnsaved(restorable.sessionId)) {
                     val cleared = runCatching { clearSessionIfMatches(restorable.sessionId) }.getOrDefault(false)
                     val markerCleared = if (cleared) clearDeniedPersistPending(restorable.sessionId) else false
                     if (cleared && markerCleared) {
@@ -204,6 +206,9 @@ object StartupSessionLoader {
                         // Safe: session restores as PAUSED and retries clearing the marker.
                     }
                 }
+                val unsavedPause = sessionOwner.unsavedPause(restorable.sessionId)
+                val pendingRevocation = restorable.pendingRevocationEndpoint?.takeIf { it.isNotBlank() }
+                    ?: unsavedPause?.pendingRevocationEndpoint
                 val effective = when {
                     restorable.sessionState == SavedSessionState.SIGNING_OUT ||
                         signingOutMarkerPresent ->
@@ -214,12 +219,18 @@ object StartupSessionLoader {
                     restorable.sessionState == SavedSessionState.PAUSED ||
                         restorable.reauthRequired ||
                         !restorable.pendingRevocationEndpoint.isNullOrBlank() ||
-                        pauseMarkerPresent ->
+                        pauseMarkerPresent || unsavedPause != null ->
                         restorable.copy(
                             sessionState = SavedSessionState.PAUSED,
                             reauthRequired = true,
+                            pendingRevocationEndpoint = pendingRevocation,
+                            pauseReason = unsavedPause?.pauseReason ?: restorable.pauseReason,
                         )
                     else -> restorable
+                }
+                // Known from a marker or this process only: kept until the file has it.
+                if (effective.sessionState == SavedSessionState.PAUSED && effective != restorable) {
+                    sessionOwner.keepUnsavedPause(effective)
                 }
                 StartupAccountLoadResult.Restored(effective)
             }

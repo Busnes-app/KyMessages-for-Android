@@ -12,7 +12,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
-import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
 import java.security.SecureRandom
 import java.util.Base64
@@ -55,7 +54,6 @@ sealed class RingAuthContext {
         val pin: String?,
         val isHostedKeyring: Boolean,
         val port: RingWakePort,
-        val onUnauthorized: (rejection: VerifiedAuthRejection, path: String) -> Unit,
     ) : RingAuthContext()
 
     /** DENIED origin, guest, demo, or no active account: never claim, never ring. */
@@ -609,7 +607,6 @@ class RingController(
             }
             is RingClaimResult.Unauthorized -> {
                 store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
-                auth.onUnauthorized(claimResult.rejection, "/api/v1/wakes/claim")
             }
             is RingClaimResult.TransientError -> {
                 scheduleWakeRetryOrIgnore(row, taskGen)
@@ -893,7 +890,6 @@ class RingController(
                     }
                     is RingDeclineResult.Unauthorized -> {
                         store.deletePendingDecline(leased.ringId)
-                        auth.onUnauthorized(res.rejection, "/api/v1/rings/decline")
                     }
                     is RingDeclineResult.TransientError -> {
                         val tNow = nowMs()
@@ -924,8 +920,9 @@ class RingController(
     }
 
     private fun rearmRetryTimer() {
-        val nextAt = store.earliestPendingDeadlineMs(ownerId, activeTaskGens, nowMs())
         synchronized(lock) {
+            // Read under the lock: an older time must never replace the timer of a newer one.
+            val nextAt = store.earliestPendingDeadlineMs(ownerId, activeTaskGens, nowMs())
             retryTimerJob?.cancel()
             retryTimerJob = if (nextAt != null) {
                 val waitMs = (nextAt - nowMs()).coerceAtLeast(1L)

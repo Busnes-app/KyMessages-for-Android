@@ -75,6 +75,21 @@ class KeystoreCipher(
         return ks.containsAlias(alias)
     }
 
+    /**
+     * True only if the key certainly doesn't exist. A Keystore that is out of order can also report a key as
+     * absent, so it first has to create another one and find it.
+     */
+    fun isKeyVerifiablyGone(): Boolean = runCatching {
+        if (hasKey()) return@runCatching false
+        val probe = KeystoreCipher("$alias.probe")
+        try {
+            probe.generateKey(strongBox = false)
+            probe.hasKey() && !hasKey()
+        } finally {
+            runCatching { probe.deleteKey() }
+        }
+    }.getOrDefault(false)
+
     fun deleteKey() {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         if (ks.containsAlias(alias)) ks.deleteEntry(alias)

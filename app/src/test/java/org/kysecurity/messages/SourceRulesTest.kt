@@ -71,6 +71,16 @@ class SourceRulesTest {
     }
 
     @Test
+    fun everyWipeOfAnAccountsStoresCoversEveryFormOfItsOrigin() {
+        val app = File("src/main/java/org/kysecurity/messages/KyMessagesApp.kt").readText()
+        val calls = Regex("""Android(Crypto|Chat)Storage\.wipeVerified\((.*)\)""")
+        assertEquals(List(2) { "this, named, userId, ns" }, calls.findAll(app).map { it.groupValues[2] }.toList())
+        assertTrue(app.contains("for (named in WipeJournalExecutor.originsToWipeFor(origin)) {"))
+        val others = sources.filter { it.name != "KyMessagesApp.kt" && calls.containsMatchIn(it.readText()) }.map { it.name }
+        assertEquals(emptyList<String>(), others)
+    }
+
+    @Test
     fun keyringLifecycleIsAppNeutralAndTheOnlyVaultCaller() {
         // The core that Notes, Mail and Drive copy: no Chat, Android or app-storage types.
         val allowed = listOf("kotlin.", "kotlinx.coroutines.", "java.", "org.kysecurity.messages.core.keyring.")

@@ -726,7 +726,6 @@ class SessionOwnerAndJournalTest {
                         override suspend fun claim(wakeId: String) = RingClaimResult.NotFound
                         override suspend fun decline(ringId: String) = RingDeclineResult.Done(ringId, "declined")
                     },
-                    onUnauthorized = { _, _ -> },
                 )
             },
             currentSessionAndEpoch = {
@@ -1182,5 +1181,57 @@ class SessionOwnerAndJournalTest {
         assertNull("a plain refusal asks for a sign-in again", after("org_not_active", null))
         assertEquals("session_expired", after("session_expired", null))
         assertEquals("session_revoked", after("session_revoked", "org_not_active", pending = true))
+    }
+
+    @Test
+    fun aWipeFinishedFromTheJournalFindsTheStoresOfAnOriginWithADefaultPort() {
+        val saved = "https://chat.example.test:443"
+        val canonical = "https://chat.example.test"
+        // How the stores are named and how the entry names them; an older version wrote it canonical.
+        val cases = listOf(saved to saved, saved to canonical, canonical to saved, canonical to canonical)
+        for ((stored, recorded) in cases) for (namespace in listOf("", "hosted")) {
+            val name = "$stored, recorded as $recorded, '$namespace'"
+            val aliases = mutableSetOf<String>()
+            // The hosted wipe also takes the stores from before the server switched, saved in the other form.
+            val files = seedStores(stored, "u-1", namespace, aliases) + seedStores(saved, "u-1", "", aliases)
+            val other = seedStores(saved, "u-2", namespace, aliases)
+            val file = File(tempDir, "journal-port-${name.hashCode()}")
+            val entry = WipeJournalEntry("sid-1", recorded, "u-1", namespace, namespace.isNotEmpty(), WipeStage.INTENDED, "test", 100L, confirmed = true)
+            assertTrue(WipeJournal(file).recordIntended(entry))
+
+            val journal = WipeJournal(file)
+            assertEquals(name, recorded, journal.committedEntries().single().origin)
+            assertTrue(name, journal.hasCommittedEntryFor(AccountNamespaceKey.of(canonical, "u-1", namespace)))
+            var goneBeforeTheEntry = false
+            val drained = WipeJournalExecutor.drainOnStartup(
+                journal = journal,
+                clearSessionIfMatches = { true },
+                wipeStoresVerified = { e ->
+                    val ok = WipeJournalExecutor.namespacesToWipeFor(e.storageNamespace, e.hostedKeyring).all { ns ->
+                        WipeJournalExecutor.originsToWipeFor(e.origin).all { o ->
+                            AndroidCryptoStorage.wipeVerifiedAt(tempDir, o, e.userId, ns, { aliases.remove(it) }, { it in aliases }) &&
+                                AndroidChatStorage.wipeVerifiedAt(tempDir, o, e.userId, ns, { aliases.remove(it) }, { it in aliases })
+                        }
+                    }
+                    goneBeforeTheEntry = files.none { it.exists() } && journal.committedEntries().size == 1
+                    ok
+                },
+            )
+            assertTrue(name, drained is WipeDrainResult.Completed && drained.remainingCommitted.isEmpty())
+            assertTrue(name, goneBeforeTheEntry)
+            assertEquals("$name: only the other account's keys are left", 2, aliases.size)
+            assertTrue("$name: the other account is kept", other.all { it.exists() })
+            assertTrue(name, journal.committedEntries().isEmpty())
+        }
+    }
+
+    @Test
+    fun theFormsOfAnOriginThatNameStores() {
+        val https = "https://chat.example.test"
+        assertEquals(setOf(https, "$https:443"), WipeJournalExecutor.originsToWipeFor(https))
+        assertEquals(setOf(https, "$https:443"), WipeJournalExecutor.originsToWipeFor("$https:443"))
+        assertEquals(setOf("$https:8443"), WipeJournalExecutor.originsToWipeFor("$https:8443"))
+        assertEquals(setOf("http://127.0.0.1", "http://127.0.0.1:80"), WipeJournalExecutor.originsToWipeFor("http://127.0.0.1"))
+        assertEquals(setOf("not an origin"), WipeJournalExecutor.originsToWipeFor("not an origin"))
     }
 }

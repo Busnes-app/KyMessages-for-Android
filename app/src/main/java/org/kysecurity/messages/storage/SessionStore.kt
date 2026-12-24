@@ -2,11 +2,11 @@ package org.kysecurity.messages.storage
 
 import android.content.Context
 import androidx.annotation.CheckResult
-import androidx.core.util.AtomicFile
 import org.json.JSONObject
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.core.keyring.SavedSessionState
 import org.kysecurity.messages.core.keyring.lifecycle.PhoneTime
+import org.kysecurity.messages.core.session.AtomicFileOps
 import org.kysecurity.messages.core.session.WipeJournalEntry
 import org.kysecurity.messages.core.session.WipeStage
 import org.kysecurity.messages.ui.ThemeMode
@@ -14,11 +14,7 @@ import org.kysecurity.messages.ui.ThemeSelection
 import org.kysecurity.messages.ui.Themes
 import java.io.File
 import java.io.IOException
-import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -85,6 +81,9 @@ class SessionStore(
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,
     private val mintSessionId: () -> String = { UUID.randomUUID().toString() },
     private val deleteKeyMaterial: () -> Boolean = { false },
+    /** Only a verified answer counts, never a Keystore that can't be asked just now. */
+    private val isKeyGone: () -> Boolean = { false },
+    private val moveFile: (source: File, destination: File) -> Unit = AtomicFileOps::moveReplacing,
 ) {
     constructor(context: Context) : this(
         file = File(context.filesDir, FILENAME),
@@ -98,9 +97,10 @@ class SessionStore(
         deleteKeyMaterial = {
             runCatching {
                 cipher.deleteKey()
-                !cipher.hasKey()
+                cipher.isKeyVerifiablyGone()
             }.getOrDefault(false)
         },
+        isKeyGone = { cipher.isKeyVerifiablyGone() },
     )
 
     /**
@@ -114,9 +114,7 @@ class SessionStore(
     /**
      * Reads the sealed session file with base-first + `.bak` fallback ordering.
      *
-     * `androidx.core:core` (>= 1.5) `AtomicFile` writes `<name>.new` and renames it over `<name>`,
-     * never creating `.bak`, while its own `openRead()` would blindly rename any leftover `.bak`
-     * over a newer valid base file. Trying `<name>` first keeps a newer valid session intact and
+     * Only old versions of this app left a `.bak`. Trying `<name>` first keeps a newer valid session intact and
      * still recovers a valid `.bak` when `<name>` is absent or damaged.
      */
     private fun peekInternal(): Pair<SessionLoadResult, Boolean> {
@@ -133,7 +131,7 @@ class SessionStore(
             val backup = parseSealedFile(backupFile)
             if (backup != null) {
                 if (runCatching {
-                        org.kysecurity.messages.core.session.AtomicFileOps.moveReplacing(backupFile, file)
+                        AtomicFileOps.moveReplacing(backupFile, file)
                         file.exists()
                     }.getOrDefault(false)
                 ) {
@@ -275,8 +273,8 @@ class SessionStore(
     fun load(): StoredAccount? = (loadResult() as? SessionLoadResult.Loaded)?.account
 
     /**
-     * Persists [account] atomically (`AtomicFile` + `fd.sync()` + parent dir fsync).
-     * Returns `true` iff the write succeeded durably; never corrupts the previous file on failure.
+     * Persists [account] atomically ([AtomicFileOps.writeAtomically]). Returns `true` iff the new file
+     * is in place; on failure the previous one stays as it was, unless nobody could read it any more.
      */
     @CheckResult
     @Synchronized
@@ -324,21 +322,13 @@ class SessionStore(
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         return try {
+            // Sealing makes a new key, which can't open an old file whose key is gone. That file would then look
+            // like one that can't be read just now, so it goes first.
+            if (savedSessionKeyIsGone() && !clearChecked()) return false
             val sealed = sealBytes(plaintext, AAD)
-            file.parentFile?.mkdirs()
-            val atomic = AtomicFile(file)
-            val fos = atomic.startWrite()
-            try {
-                fos.write(sealed)
-                fos.flush()
-                fos.fd.sync()
-                atomic.finishWrite(fos)
-            } catch (t: Throwable) {
-                atomic.failWrite(fos)
-                throw t
-            }
-            syncParentDir(file)
-            true
+            val saved = AtomicFileOps.writeAtomically(file, sealed, moveFile = moveFile)
+            if (saved) deleteLeftovers()
+            saved
         } catch (_: Throwable) {
             false
         } finally {
@@ -361,7 +351,7 @@ class SessionStore(
     @CheckResult
     @Synchronized
     fun clearIfSessionMatches(expectedSessionId: String): Boolean {
-        if (!file.exists() && !File("${file.path}.bak").exists()) return true
+        if (!file.exists() && !File("${file.path}.bak").exists()) return clearChecked()
         val peeked = peekResult()
         if (peeked !is SessionLoadResult.Loaded || peeked.account.sessionId != expectedSessionId) {
             return false
@@ -369,11 +359,31 @@ class SessionStore(
         return clearChecked()
     }
 
+    /** There is a session file, but its key certainly doesn't exist any more: nobody will ever read it again. */
+    @Synchronized
+    fun savedSessionKeyIsGone(): Boolean =
+        (file.exists() || File("${file.path}.bak").exists()) &&
+            runCatching { isKeyGone() }.getOrDefault(false) &&
+            peekResult() is SessionLoadResult.Unreadable
+
+    /**
+     * Like [clearIfSessionMatches], and also deletes a file without a key ([savedSessionKeyIsGone]), unless
+     * another session is open: [openSessionId], null if none is. The file is that session's then.
+     */
+    @CheckResult
+    @Synchronized
+    fun clearIfOwnedBy(expectedSessionId: String, openSessionId: String?): Boolean =
+        if ((openSessionId == null || openSessionId == expectedSessionId) && savedSessionKeyIsGone()) {
+            clearChecked()
+        } else {
+            clearIfSessionMatches(expectedSessionId)
+        }
+
     @CheckResult
     @Synchronized
     fun clearChecked(): Boolean {
         clear()
-        return !file.exists() && !File("${file.path}.bak").exists()
+        return !file.exists() && leftovers().none { it.exists() }
     }
 
     /**
@@ -391,21 +401,19 @@ class SessionStore(
     @CheckResult
     @Synchronized
     fun setAsideCorrupt(nowMs: Long = System.currentTimeMillis()): File? =
-        org.kysecurity.messages.core.session.AtomicFileOps.setAsideUnreadable(file, nowMs)
+        AtomicFileOps.setAsideUnreadable(file, nowMs)
 
     @Synchronized
     fun clear() {
-        AtomicFile(file).delete()
-        syncParentDir(file)
+        file.delete()
+        deleteLeftovers()
+        AtomicFileOps.syncParentDir(file)
     }
 
-    private fun syncParentDir(target: File) {
-        val dir = target.parentFile ?: return
-        if (!dir.isDirectory) return
-        runCatching {
-            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
-        }
-    }
+    /** What an interrupted save, or an older version of the app, may have left beside [file]. */
+    private fun leftovers(): List<File> = listOf(".tmp", ".new", ".bak").map { File(file.path + it) }
+
+    private fun deleteLeftovers() = leftovers().forEach { it.delete() }
 
     companion object {
         const val FILENAME = "kymessages_session.sealed"

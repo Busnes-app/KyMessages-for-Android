@@ -196,7 +196,9 @@ class AccountSessionOwner {
 
     /** [account]: the ordinary session to end; the keyring lifecycle keeps a hosted one itself. */
     fun recordPendingSignOut(sessionId: String, account: StoredAccount? = null) {
-        if (sessionId.isNotBlank()) pendingSignOuts[sessionId] = java.util.Optional.ofNullable(account)
+        if (sessionId.isBlank()) return
+        pendingSignOuts[sessionId] = java.util.Optional.ofNullable(account)
+        forgetUnsavedPause(sessionId) // a sign-out counts more, and nothing may be saved over it
     }
 
     fun isSignOutPending(sessionId: String): Boolean = pendingSignOuts.containsKey(sessionId)
@@ -228,7 +230,63 @@ class AccountSessionOwner {
 
     /** The sign-out of [sessionId] is on disk now, or done. Null: no session is saved any more. */
     fun clearPendingSignOut(sessionId: String?) {
-        if (sessionId == null) pendingSignOuts.clear() else pendingSignOuts.remove(sessionId)
+        if (sessionId == null) {
+            pendingSignOuts.clear()
+            unsavedPauses.clear()
+            unsavedDenials.clear()
+        } else {
+            pendingSignOuts.remove(sessionId)
+            forgetUnsavedPause(sessionId)
+        }
+    }
+
+    /**
+     * Pauses that are not in the session file yet, by session ID, with the revocation still to be confirmed.
+     * Recovery restores such a session only as paused. Lasts as long as the process, like [pendingSignOuts].
+     */
+    private val unsavedPauses = java.util.concurrent.ConcurrentHashMap<String, StoredAccount>()
+
+    fun keepUnsavedPause(account: StoredAccount) {
+        if (account.sessionId.isNotBlank() && !isSignOutPending(account.sessionId)) unsavedPauses[account.sessionId] = account
+    }
+
+    fun unsavedPause(sessionId: String): StoredAccount? = unsavedPauses[sessionId]
+
+    fun unsavedPauses(): List<StoredAccount> = unsavedPauses.values.toList()
+
+    /** The pause is saved, the server confirmed the same person, or the session is gone. */
+    fun forgetUnsavedPause(sessionId: String) {
+        unsavedPauses.remove(sessionId)
+    }
+
+    /** Sessions of a server this app may not use that could be neither deleted nor marked. */
+    private val unsavedDenials = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun keepUnsavedDenial(sessionId: String) {
+        if (sessionId.isNotBlank()) unsavedDenials += sessionId
+    }
+
+    fun isDenialUnsaved(sessionId: String): Boolean = sessionId in unsavedDenials
+
+    fun forgetUnsavedDenial(sessionId: String) {
+        unsavedDenials -= sessionId
+    }
+
+    /**
+     * Confirmed removals of which nothing could be written and that are not finished yet, by session ID.
+     * The next recovery, unlock or sign-in to the same account works them off.
+     */
+    private val unrecordedWipes = java.util.concurrent.ConcurrentHashMap<String, WipeJournalEntry>()
+
+    fun keepUnrecordedWipe(entry: WipeJournalEntry) {
+        if (entry.sessionId.isNotBlank()) unrecordedWipes[entry.sessionId] = entry.copy(confirmed = true)
+    }
+
+    fun unrecordedWipes(): List<WipeJournalEntry> = unrecordedWipes.values.toList()
+
+    /** That removal is on disk now, or done. */
+    fun forgetUnrecordedWipe(sessionId: String) {
+        unrecordedWipes.remove(sessionId)
     }
 
     private val _snapshot = MutableStateFlow(SessionSnapshot())
