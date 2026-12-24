@@ -1302,6 +1302,15 @@ class KyMessagesApp : Application() {
         override fun persistConfirmation(session: HostedSession) =
             synchronized(sessionOwner.persistenceLock) { sessionStore.save(session.toStoredAccount()) }
 
+        override fun keepUnsavedPause(session: HostedSession) {
+            sessionOwner.keepUnsavedPause(session.toStoredAccount())
+            signInController.schedulePausePersistRetry()
+        }
+
+        override fun forgetUnsavedPause(sessionId: String) = sessionOwner.forgetUnsavedPause(sessionId)
+
+        override fun isPauseUnsaved(sessionId: String): Boolean = sessionOwner.unsavedPause(sessionId) != null
+
         override fun persistSessionChecked(session: HostedSession): Boolean =
             synchronized(sessionOwner.persistenceLock) {
                 preferencesStore.keyringOrigins.remember(session.origin)

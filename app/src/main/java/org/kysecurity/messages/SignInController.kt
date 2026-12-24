@@ -302,6 +302,7 @@ class SignInController(
             sessionOwner.publishSession(
                 restored,
                 initialAccess,
+                pausePersistPending = sessionOwner.unsavedPause(restored.sessionId) != null,
                 signingOutPersistPending = sessionOwner.isSignOutPending(restored.sessionId),
             )
             onBeforeAccountChange(null, restored)
@@ -320,6 +321,7 @@ class SignInController(
                 }
             }
         }
+        if (sessionOwner.unsavedPauses().isNotEmpty()) schedulePausePersistRetry()
     }
 
     /**
@@ -447,22 +449,51 @@ class SignInController(
 
     /** Retries persisting an in-memory pause when storage was previously full. */
     fun retryPendingPausePersistence() {
+        if (sessionOwner.unsavedPauses().isEmpty() && !sessionOwner.snapshot.value.pausePersistPending) return
+        scope.launch(ioDispatcher) { savePendingPauses() }
+    }
+
+    /** Tries to save every pause that is not in the session file yet. True once there is none left. */
+    private fun savePendingPauses(): Boolean = persistUnlessRetired(true) {
+        val keptSaved = sessionOwner.unsavedPauses().count { !saveKeptPause(it) } == 0
         val snap = sessionOwner.snapshot.value
-        val sid = snap.sessionId ?: return
-        if (!snap.pausePersistPending || snap.access != AccessState.PAUSED) return
-        val pauseEpoch = snap.accessEpoch
-        scope.launch(ioDispatcher) {
-            persistUnlessRetired(Unit) {
-                val cur = sessionOwner.snapshot.value
-                val acct = cur.account ?: return@persistUnlessRetired
-                if (cur.sessionId != sid || cur.accessEpoch != pauseEpoch || !cur.pausePersistPending || cur.access != AccessState.PAUSED) {
-                    return@persistUnlessRetired
-                }
-                if (saveSessionChecked(acct) && clearPausePersistPending(acct.sessionId)) {
-                    sessionOwner.markPausePersisted(acct.sessionId)
-                }
+        val live = snap.account
+        val allSaved = keptSaved &&
+            if (live != null && snap.access == AccessState.PAUSED && snap.pausePersistPending) {
+                (saveSessionChecked(live) && clearPausePersistPending(live.sessionId))
+                    .also { if (it) sessionOwner.markPausePersisted(live.sessionId) }
+            } else {
+                true
             }
+        // Under the lock, so a pause that is kept right after this starts a new job.
+        if (allSaved) synchronized(stateLock) { pausePersistRetryJob = null }
+        allSaved
+    }
+
+    /** Only over the file of the same session, never over a sign-out. True once nothing is left to save. */
+    private fun saveKeptPause(kept: StoredAccount): Boolean {
+        val sessionId = kept.sessionId
+        val snap = sessionOwner.snapshot.value
+        val live = snap.account?.takeIf { snap.sessionId == sessionId }
+        val ended = live != null && (snap.access == AccessState.SIGNING_OUT || snap.access == AccessState.WIPING)
+        val stored = inspectStoredSession()
+        if (stored is StoredSessionCheck.Unreadable) return false
+        if (ended || (stored as? StoredSessionCheck.Present)?.sessionId != sessionId) {
+            sessionOwner.forgetUnsavedPause(sessionId)
+            return true
         }
+        val paused = live?.takeIf { it.sessionState == SavedSessionState.PAUSED } ?: kept
+        val outcome = SessionSeal.sealBeforeChange(
+            intent = SealIntent.PAUSE,
+            persistPrimary = { saveSessionChecked(paused) },
+            clearFallbackMarker = { clearPausePersistPending(sessionId) },
+            persistFallbackMarker = { markPausePersistPending(sessionId) },
+            destroySessionKey = destroySessionKey,
+        )
+        if (outcome is SealOutcome.Failed || outcome is SealOutcome.SealedFallback) return false
+        sessionOwner.forgetUnsavedPause(sessionId)
+        if (outcome is SealOutcome.SealedPrimary && !outcome.fallbackMarkerLeft) sessionOwner.markPausePersisted(sessionId)
+        return true
     }
 
     /**
@@ -774,6 +805,7 @@ class SignInController(
                 live.pendingRevocationEndpoint == mergedPending && orgInactive == orgInactive(live)
             if (alreadyPausedTheSameWay) {
                 if (_error.value != errorMessage) _error.value = errorMessage
+                if (sessionOwner.unsavedPause(sessionId) != null && !savePendingPauses()) schedulePausePersistRetry()
                 return currentSnap
             }
             val updated = live.copy(
@@ -791,6 +823,12 @@ class SignInController(
                 destroySessionKey = destroySessionKey,
             )
             val persistedOk = sealOutcome is SealOutcome.SealedPrimary && !sealOutcome.fallbackMarkerLeft
+            // The marker names no revocation still to be confirmed, so the pause is kept until the file has it.
+            if (sealOutcome is SealOutcome.Failed || sealOutcome is SealOutcome.SealedFallback) {
+                sessionOwner.keepUnsavedPause(updated)
+            } else {
+                sessionOwner.forgetUnsavedPause(sessionId)
+            }
             val nextSnap = if (sealOutcome is SealOutcome.Failed) {
                 sessionOwner.publishStorageError(
                     reason = PAUSE_SEAL_FAILED_REASON,
@@ -810,8 +848,8 @@ class SignInController(
             Triple(nextSnap, persistedOk, updated)
         }
         onOrdinaryPaused(updatedAccount)
-        if (!saved && published.access == AccessState.PAUSED) {
-            schedulePausePersistRetry(sessionId, published.accessEpoch)
+        if (!saved) {
+            schedulePausePersistRetry()
         }
         recheckWhileOrgInactive(sessionId)
         return published
@@ -874,6 +912,7 @@ class SignInController(
             }
             val resumed = transform(latest)
             if (!saveSessionChecked(resumed)) return@persistUnlessRetired null
+            sessionOwner.forgetUnsavedPause(sessionId)
             if (!clearPausePersistPending(sessionId)) return@persistUnlessRetired null
             val published = sessionOwner.publishResumedIfCurrent(sessionId, startAccessEpoch, resumed)
                 ?: return@persistUnlessRetired null
@@ -899,28 +938,16 @@ class SignInController(
         published
     }
 
-    private fun schedulePausePersistRetry(sessionId: String, pauseEpoch: Long) {
+    /** Goes on until the pause is saved or no longer counts. Also called by the keyring lifecycle's port. */
+    fun schedulePausePersistRetry() {
         synchronized(stateLock) {
             if (pausePersistRetryJob?.isActive == true) return
             pausePersistRetryJob = scope.launch(ioDispatcher) {
-                for (delayMs in confirmationBackoffMs) {
-                    delay(jitteredDelay(delayMs))
-                    val done = persistUnlessRetired(true) {
-                        val snap = sessionOwner.snapshot.value
-                        val acct = snap.account ?: return@persistUnlessRetired true
-                        if (snap.sessionId != sessionId || snap.accessEpoch != pauseEpoch || !snap.pausePersistPending || snap.access != AccessState.PAUSED) {
-                            return@persistUnlessRetired true
-                        }
-                        if (saveSessionChecked(acct)) {
-                            clearPausePersistPending(sessionId)
-                            sessionOwner.markPausePersisted(sessionId)
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if (done) return@launch
-                }
+                var attempt = 0
+                do {
+                    delay(jitteredDelay(confirmationBackoffMs.getOrElse(attempt) { confirmationBackoffMs.lastOrNull() ?: 30_000L }))
+                    attempt++
+                } while (!savePendingPauses())
             }
         }
     }
@@ -1144,6 +1171,7 @@ class SignInController(
         // A storage error took the session's place and says so itself.
         if (!refusal.appliesTo(sessionOwner.snapshot.value)) return@persistUnlessRetired
         _handOverRefusal.value = refusal
+        if (sessionOwner.unsavedPauses().isNotEmpty()) schedulePausePersistRetry()
         synchronized(stateLock) {
             handOverRetryJob?.cancel()
             handOverRetryJob = scope.launch(ioDispatcher) {
@@ -1178,6 +1206,7 @@ class SignInController(
                 persistFallbackMarker = { markDeniedPersistPending(sessionId) },
                 destroySessionKey = destroySessionKey,
             )
+            if (sealOutcome is SealOutcome.Failed) sessionOwner.keepUnsavedDenial(sessionId) else sessionOwner.forgetUnsavedDenial(sessionId)
             val fullyCleared = sealOutcome is SealOutcome.SealedPrimary &&
                 !sealOutcome.fallbackMarkerLeft &&
                 clearPausePersistPending(sessionId) &&
