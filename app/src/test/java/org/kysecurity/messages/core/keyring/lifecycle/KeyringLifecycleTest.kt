@@ -1406,6 +1406,26 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun aGoodAnswerSentBeforeANewerRefusalDoesNotEndThePause() = runSuspended {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        server.profileError = orgInactive
+        lc.reject("tok-0", 403, "org_not_active")
+        runCurrent()
+        server.profileError = null
+        val slow = CompletableDeferred<Unit>()
+        server.profileGate = slow
+        lc.refreshProfile()
+        runCurrent()
+        lc.reject("tok-0", 401, "session_expired") // while the request is on its way
+        runCurrent()
+        slow.complete(Unit)
+        runCurrent()
+        assertEquals(KeyringLifecycle.PAUSED_REAUTH_REASON, (lc.state.value as KeyringUiState.Locked).reason)
+        assertEquals(SavedSessionState.PAUSED, app.persisted?.sessionState)
+    }
+
+    @Test
     fun aRequestFromBeforeAPauseDoesNotStandInForOneAfterIt() = runSuspended {
         vault.seed()
         val lc = lifecycle(restored = Fx.session("tok-0"))
@@ -1682,6 +1702,33 @@ class KeyringLifecycleTest {
         runCurrent()
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
         assertTrue(lc.isConfirmed())
+    }
+
+    @Test
+    fun aSignInFromBeforeTheAppRestartedOutlivesTheClosing() = runSuspended {
+        vault.seed()
+        val held = Fx.session("tok-0").copy(verified = Fx.at(nowMs - KeyringLifecycle.CONFIRM_LIMIT_MS + 300_000L))
+        val firstProcess = lifecycle(restored = held)
+        firstProcess.beginSignIn(request())
+        advanceUntilIdle()
+        assertTrue(firstProcess.state.value.toString(), firstProcess.state.value is KeyringUiState.AwaitingBrowser)
+        scopes.removeAt(scopes.lastIndex).cancel()
+
+        val lc = lifecycle(restored = held)
+        server.profileError = Exception("offline")
+        lc.unlock()
+        runCurrent()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        nowMs += 300_001L
+        assertFalse(lc.isConfirmed())
+        runCurrent()
+        assertEquals(KeyringLifecycle.UNCONFIRMED_REASON, (lc.state.value as KeyringUiState.Locked).reason)
+
+        server.profileError = null
+        lc.deliverCallback(server.callback())
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertNotEquals("the new session is the one in use", "tok-0", app.persisted?.token)
     }
 
     @Test

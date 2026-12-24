@@ -639,6 +639,79 @@ class SignInControllerTest {
     }
 
     @Test
+    fun aRefusalFromBeforeTheSessionOpenedAgainDoesNotPauseItAnew() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var persisted: StoredAccount? = account("tok-live", hosted = false).copy(sessionId = "sid-1", keyringClassified = true)
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+        )
+        runBlocking { controller.awaitChecks() }
+        val first = AtomicInteger(0)
+        meFor = {
+            if (first.getAndIncrement() == 0) {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+            } else {
+                null
+            }
+        }
+        val plain = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"error":"Authentication required"}""",
+        )!!
+        api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-live", plain, "/api/v1/rooms/r1"))
+        assertTrue("the check after the pause is asking", entered.await(5, TimeUnit.SECONDS))
+        assertEquals(true, persisted?.reauthRequired)
+
+        controller.validateRestoredSession() // a later question, answered first
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (persisted?.reauthRequired != false && System.nanoTime() < end) Thread.sleep(5)
+        assertEquals("open again", false, persisted?.reauthRequired)
+        release.countDown()
+        runBlocking { withTimeout(10_000) { controller.awaitChecks() } }
+        assertEquals(false, persisted?.reauthRequired)
+        assertEquals(false, controller.account.value?.reauthRequired)
+    }
+
+    @Test
+    fun tapsDuringACheckSendNoOtherRequestInAnOutage() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        failMeCallsRemaining.set(100) // a good answer would end the waiting checks by itself
+        meGate = {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+        }
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { account("tok-live", hosted = false).copy(sessionId = "sid-1") },
+            saveSession = {},
+            clearSession = {},
+            hosted = RecordingOwner(),
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+        )
+        assertTrue("the startup check is asking", entered.await(5, TimeUnit.SECONDS))
+        repeat(10) { controller.validateRestoredSession() }
+        release.countDown()
+        runBlocking { withTimeout(10_000) { controller.awaitChecks() } }
+        assertEquals(1, meCalls.get())
+    }
+
+    @Test
     fun tapsOnTryAgainShareOneCheckAndNeverReachTheNextAccount() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
