@@ -5,6 +5,8 @@ import org.json.JSONObject
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.DeniedOriginException
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
+import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -21,8 +23,17 @@ object RingProtocol {
     /** Re-registers after 24 h even with unchanged session/token to reconcile 10-target eviction (§5.1). */
     const val REGISTRATION_REFRESH_MS = 24L * 60L * 60L * 1000L
 
+    /** Our payload is 51 bytes; anything above this is refused before it is decoded or parsed. */
+    const val MAX_WAKE_PAYLOAD_BYTES = 256
+
     /** 32 random bytes base64url (unpadded) = 43 characters (§4.4). */
     private val WAKE_ID_RE = Regex("^[A-Za-z0-9_-]{43}$")
+
+    /** [parseWakePayload] for raw push bytes, bounded by [MAX_WAKE_PAYLOAD_BYTES]. */
+    fun parseWakePayload(content: ByteArray): String? {
+        if (content.size > MAX_WAKE_PAYLOAD_BYTES) return null
+        return parseWakePayload(String(content, StandardCharsets.UTF_8))
+    }
 
     /**
      * Parses a push payload. Accepts ONLY `{"w":"<43 base64url chars>"}` with zero extra keys
@@ -96,9 +107,11 @@ sealed class RingClaimResult {
     data object NotFound : RingClaimResult()
 
     data class Unauthorized(
-        val statusCode: Int,
-        val errorCode: String?,
-    ) : RingClaimResult()
+        val rejection: VerifiedAuthRejection,
+    ) : RingClaimResult() {
+        val statusCode: Int get() = rejection.statusCode
+        val errorCode: String? get() = rejection.errorCode
+    }
 
     data object DeniedOrigin : RingClaimResult()
 
@@ -110,7 +123,12 @@ sealed class RingClaimResult {
 
 sealed class RingDeclineResult {
     data class Done(val ringId: String, val state: String) : RingDeclineResult()
-    data class Unauthorized(val statusCode: Int, val errorCode: String?) : RingDeclineResult()
+    data class Unauthorized(
+        val rejection: VerifiedAuthRejection,
+    ) : RingDeclineResult() {
+        val statusCode: Int get() = rejection.statusCode
+        val errorCode: String? get() = rejection.errorCode
+    }
     data object DeniedOrigin : RingDeclineResult()
     data class PermanentFailure(val statusCode: Int) : RingDeclineResult()
     data class TransientError(val statusCode: Int, val retryAfterSec: Long? = null) : RingDeclineResult()
@@ -228,8 +246,8 @@ class HttpRingApiClient(
         wakeId: String,
         pin: String?,
     ): RingClaimResult {
-        val (code, respBody) = try {
-            authApi.sendAuthenticatedJson(
+        val (code, respBody, contentType) = try {
+            authApi.sendAuthenticatedJsonWithContentType(
                 origin = origin,
                 path = "/api/v1/wakes/${enc(wakeId)}/claim",
                 method = "POST",
@@ -240,14 +258,25 @@ class HttpRingApiClient(
         } catch (_: DeniedOriginException) {
             return RingClaimResult.DeniedOrigin
         } catch (e: AuthApiException) {
-            return classifyClaimHttpFailure(e.statusCode, e.errorCode)
+            return classifyClaimHttpFailure(e)
         } catch (_: Exception) {
             return RingClaimResult.TransientError(0)
         }
         return when {
             code in 200..299 -> parseClaimBody(respBody)
             code == 404 -> RingClaimResult.NotFound
-            code == 401 -> RingClaimResult.Unauthorized(code, parseErrorCode(respBody))
+            code == 401 || code == 403 -> {
+                val verified = AuthResponseClassifier.verifyHttpError(
+                    statusCode = code,
+                    contentType = contentType,
+                    body = respBody,
+                )
+                when {
+                    verified != null -> RingClaimResult.Unauthorized(verified)
+                    code == 403 -> RingClaimResult.NotFound
+                    else -> RingClaimResult.TransientError(code)
+                }
+            }
             code == 429 || code in 500..599 -> RingClaimResult.TransientError(code)
             else -> RingClaimResult.NotFound
         }
@@ -259,8 +288,8 @@ class HttpRingApiClient(
         ringId: String,
         pin: String?,
     ): RingDeclineResult {
-        val (code, respBody) = try {
-            authApi.sendAuthenticatedJson(
+        val (code, respBody, contentType) = try {
+            authApi.sendAuthenticatedJsonWithContentType(
                 origin = origin,
                 path = "/api/v1/rings/${enc(ringId)}/decline",
                 method = "POST",
@@ -271,9 +300,12 @@ class HttpRingApiClient(
         } catch (_: DeniedOriginException) {
             return RingDeclineResult.DeniedOrigin
         } catch (e: AuthApiException) {
-            return when (e.statusCode) {
-                401 -> RingDeclineResult.Unauthorized(401, e.errorCode)
-                429, in 500..599 -> RingDeclineResult.TransientError(e.statusCode)
+            val verified = e.verifiedRejection
+            return when {
+                verified != null -> RingDeclineResult.Unauthorized(verified)
+                e.statusCode == 403 -> RingDeclineResult.PermanentFailure(403)
+                e.statusCode == 401 || e.statusCode == 429 || e.statusCode in 500..599 ->
+                    RingDeclineResult.TransientError(e.statusCode)
                 else -> RingDeclineResult.PermanentFailure(e.statusCode)
             }
         } catch (_: Exception) {
@@ -287,7 +319,18 @@ class HttpRingApiClient(
                     state = obj?.optString("state", "declined").orEmpty().ifBlank { "declined" },
                 )
             }
-            code == 401 -> RingDeclineResult.Unauthorized(code, parseErrorCode(respBody))
+            code == 401 || code == 403 -> {
+                val verified = AuthResponseClassifier.verifyHttpError(
+                    statusCode = code,
+                    contentType = contentType,
+                    body = respBody,
+                )
+                when {
+                    verified != null -> RingDeclineResult.Unauthorized(verified)
+                    code == 403 -> RingDeclineResult.PermanentFailure(403)
+                    else -> RingDeclineResult.TransientError(code)
+                }
+            }
             code == 429 || code in 500..599 -> RingDeclineResult.TransientError(code)
             else -> RingDeclineResult.PermanentFailure(code)
         }
@@ -327,11 +370,10 @@ class HttpRingApiClient(
         return RingClaimResult.FinalState(kind = kind, ringId = ringId, state = state)
     }
 
-    private fun classifyClaimHttpFailure(statusCode: Int, errorCode: String?): RingClaimResult = when (statusCode) {
-        401 -> RingClaimResult.Unauthorized(401, errorCode)
-        404 -> RingClaimResult.NotFound
-        429, in 500..599 -> RingClaimResult.TransientError(statusCode)
-        else -> RingClaimResult.TransientError(statusCode)
+    private fun classifyClaimHttpFailure(e: AuthApiException): RingClaimResult = when {
+        e.verifiedRejection != null -> RingClaimResult.Unauthorized(e.verifiedRejection)
+        e.statusCode == 403 || e.statusCode == 404 -> RingClaimResult.NotFound
+        else -> RingClaimResult.TransientError(e.statusCode)
     }
 
     private fun parseErrorCode(body: String): String? = runCatching {

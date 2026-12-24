@@ -89,6 +89,10 @@ class InMemoryRingStore : RingStore {
         TakeWakeResult.Acquired(updated)
     }
 
+    override fun countWakesWithWindowEnd(afterMs: Long, untilMs: Long): Int = synchronized(lock) {
+        wakes.values.count { it.windowEndMs > afterMs && it.windowEndMs <= untilMs }
+    }
+
     override fun renewWakeLease(
         wakeHash: String,
         owner: String,

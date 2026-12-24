@@ -14,6 +14,7 @@ import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringProtocol
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
+import org.kysecurity.messages.core.keyring.lifecycle.ConfirmEndpoint
 import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringAccount
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringAdvert
@@ -49,26 +50,39 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
     }
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile =
-        api().fetchMe(origin, token, pin).toKeyringProfile()
+        mapped { api().fetchMe(origin, token, pin, notifyRejection = false).toKeyringProfile() }
 
     override suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding? =
         mapped { api().claimKeyringBinding(origin, token, pin) }
 
-    override suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck =
-        when (api().checkSessionStatus(origin, token, pin)) {
+    override suspend fun checkSession(
+        origin: String,
+        token: String,
+        pin: String?,
+        endpoint: ConfirmEndpoint,
+    ): SessionCheck =
+        when (api().checkSessionStatus(origin, token, pin, endpoint.path)) {
             SessionCheckStatus.VALID -> SessionCheck.VALID
             SessionCheckStatus.REVOKED -> SessionCheck.REVOKED
             SessionCheckStatus.EXPIRED -> SessionCheck.EXPIRED
             SessionCheckStatus.UNAUTHENTICATED -> SessionCheck.UNAUTHENTICATED
+            SessionCheckStatus.ORG_NOT_ACTIVE -> SessionCheck.ORG_NOT_ACTIVE
             SessionCheckStatus.TRANSIENT_ERROR -> SessionCheck.TRANSIENT_ERROR
         }
 
-    override suspend fun logout(origin: String, token: String, pin: String?) = api().logout(origin, token, pin)
+    override suspend fun logout(origin: String, token: String, pin: String?): Boolean =
+        api().logout(origin, token, pin)
 
     private inline fun <T> mapped(block: () -> T): T = try {
         block()
     } catch (e: AuthApiException) {
-        throw KeyringServerException(e.statusCode, e.message ?: "Request failed (${e.statusCode}).", e.errorCode)
+        throw KeyringServerException(
+            statusCode = e.statusCode,
+            message = e.message ?: "Request failed (${e.statusCode}).",
+            errorCode = e.errorCode,
+            classification = e.classification,
+            verifiedRejection = e.verifiedRejection,
+        )
     }
 }
 
@@ -110,6 +124,13 @@ fun StoredAccount.toHostedSession() = HostedSession(
     unverifiedBuild = keyringUnverifiedBuild,
     account = if (keyringIssuer.isBlank()) null else KeyringAccount(keyringIssuer, keyringOrgId, keyringSubject, keyringClientId),
     keyringState = keyringState,
+    reauthRequired = reauthRequired,
+    pendingRevocationEndpoint = pendingRevocationEndpoint,
+    sessionId = sessionId,
+    storageNamespace = storageNamespace,
+    sessionState = sessionState,
+    pauseReason = pauseReason,
+    verified = keyringVerified,
 )
 
 fun HostedSession.toStoredAccount() = StoredAccount(
@@ -130,6 +151,13 @@ fun HostedSession.toStoredAccount() = StoredAccount(
     keyringSubject = account?.subject.orEmpty(),
     keyringClientId = account?.clientId.orEmpty(),
     keyringState = keyringState,
+    reauthRequired = reauthRequired || sessionState != org.kysecurity.messages.core.keyring.SavedSessionState.ACTIVE,
+    pendingRevocationEndpoint = pendingRevocationEndpoint,
+    sessionId = sessionId,
+    storageNamespace = storageNamespace,
+    sessionState = sessionState,
+    pauseReason = pauseReason,
+    keyringVerified = verified,
 )
 
 /** A [CryptoStorage] whose every access goes through [fence], so nothing lands after a wipe. */

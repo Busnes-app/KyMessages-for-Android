@@ -36,9 +36,11 @@ import androidx.compose.ui.unit.dp
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.R
 import org.kysecurity.messages.core.keyring.AllowedBrowser
+import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SessionShellGate
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.storage.StoredAccount
 
 /**
@@ -54,6 +56,10 @@ fun KeyringLockScreen(
     gate: SessionShellGate,
     keyringState: KeyringUiState,
     hasCachedSubkey: Boolean,
+    hasUnsentDrafts: Boolean = false,
+    onRetryPausedConnection: () -> Unit = {},
+    onRetrySignOut: () -> Unit = {},
+    onReauthenticatePaused: () -> Unit = {},
     onUnlockWithDeviceLock: () -> Unit,
     onReauthenticate: (fresh: Boolean) -> Unit,
     onPickBrowser: (AllowedBrowser) -> Unit,
@@ -105,7 +111,79 @@ fun KeyringLockScreen(
                         )
                     }
 
-                    if (gate == SessionShellGate.KEYRING_UNLOCKING) {
+                    if (gate == SessionShellGate.SESSION_SIGNING_OUT) {
+                        Text(
+                            text = stringResource(R.string.session_signing_out_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.session_signing_out_body),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onRetrySignOut,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.session_signing_out_retry))
+                        }
+                    } else if (orgInactive(account, gate, keyringState) || unconfirmed(keyringState)) {
+                        val waiting = unconfirmed(keyringState)
+                        Text(
+                            text = stringResource(if (waiting) R.string.session_unconfirmed_title else R.string.session_org_inactive_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(if (waiting) R.string.session_unconfirmed_body else R.string.session_org_inactive_body),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onRetryPausedConnection,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.keyring_try_again))
+                        }
+                    } else if (gate == SessionShellGate.SESSION_PAUSED) {
+                        Text(
+                            text = stringResource(R.string.session_paused_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.session_paused_banner),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onReauthenticatePaused,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.session_paused_sign_in_again))
+                        }
+                        OutlinedButton(
+                            onClick = onRetryPausedConnection,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.keyring_try_again))
+                        }
+                        if (hasUnsentDrafts) {
+                            Text(
+                                text = stringResource(R.string.keyring_unsent_drafts_account_switch_warning),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    } else if (gate == SessionShellGate.KEYRING_UNLOCKING) {
                         Text(
                             text = stringResource(R.string.keyring_unlocking_title),
                             style = MaterialTheme.typography.titleLarge,
@@ -285,6 +363,14 @@ fun KeyringLockScreen(
                                         Text(stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME))
                                     }
                                 }
+                                if (hasUnsentDrafts) {
+                                    Text(
+                                        text = stringResource(R.string.keyring_unsent_drafts_account_switch_warning),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
                             }
 
                             else -> {
@@ -304,35 +390,37 @@ fun KeyringLockScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(4.dp))
+                    if (gate != SessionShellGate.SESSION_SIGNING_OUT) {
+                        Spacer(modifier = Modifier.height(4.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = onOpenSettings,
-                            modifier = Modifier.weight(1f),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Settings,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.size(6.dp))
-                            Text(stringResource(R.string.action_settings))
-                        }
-                        OutlinedButton(
-                            onClick = onSignOut,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Logout,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.size(6.dp))
-                            Text(stringResource(R.string.action_sign_out))
+                            OutlinedButton(
+                                onClick = onOpenSettings,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text(stringResource(R.string.action_settings))
+                            }
+                            OutlinedButton(
+                                onClick = onSignOut,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text(stringResource(R.string.action_sign_out))
+                            }
                         }
                     }
                 }
@@ -340,3 +428,15 @@ fun KeyringLockScreen(
         }
     }
 }
+
+/** The session is good and opens by itself, so the screen offers no new sign-in. */
+private fun unconfirmed(state: KeyringUiState): Boolean =
+    (state as? KeyringUiState.Locked)?.errorCode == KeyringLifecycle.UNCONFIRMED_ERROR_CODE
+
+/** A suspended organization keeps its session, so the screen offers no new sign-in (it signs out first). */
+private fun orgInactive(account: StoredAccount, gate: SessionShellGate, state: KeyringUiState): Boolean =
+    if (gate == SessionShellGate.SESSION_PAUSED) {
+        account.pauseReason == AuthResponseClassifier.ORG_NOT_ACTIVE
+    } else {
+        (state as? KeyringUiState.Locked)?.errorCode == AuthResponseClassifier.ORG_NOT_ACTIVE
+    }

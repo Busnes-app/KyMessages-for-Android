@@ -80,13 +80,32 @@ class HostedKeyringAccessGateTest {
         )
         for (state in states) {
             assertEquals(
-                "Self-hosted account must bypass keyring gate for $state",
+                "Self-hosted account must bypass keyring gate when not paused for $state",
                 SessionShellGate.ALLOW_APP_SHELL,
                 HostedKeyringAccessGate.evaluate(hostedKeyring = false, unverifiedBuild = true, keyringState = state),
             )
             assertTrue(
-                "Self-hosted account background sync must remain unchanged for $state",
+                "Self-hosted account background sync must remain unchanged when not paused for $state",
                 HostedKeyringAccessGate.allowBackgroundSync(hostedKeyring = false, unverifiedBuild = true, keyringState = state),
+            )
+            assertEquals(
+                "Paused self-hosted account must be blocked behind SESSION_PAUSED",
+                SessionShellGate.SESSION_PAUSED,
+                HostedKeyringAccessGate.evaluate(
+                    hostedKeyring = false,
+                    unverifiedBuild = false,
+                    keyringState = state,
+                    reauthRequired = true,
+                ),
+            )
+            assertFalse(
+                "Paused self-hosted account must block background sync, notifications, and deep links",
+                HostedKeyringAccessGate.allowBackgroundSync(
+                    hostedKeyring = false,
+                    unverifiedBuild = false,
+                    keyringState = state,
+                    reauthRequired = true,
+                ),
             )
         }
     }

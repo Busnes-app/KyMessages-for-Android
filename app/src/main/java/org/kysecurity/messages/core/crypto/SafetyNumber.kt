@@ -13,7 +13,7 @@ import java.security.MessageDigest
 object SafetyNumber {
     const val DOMAIN = "ky-kt/safety-number/v1"
     const val APP = "kymessages"
-    private val APPS = setOf("kymessages", "kynotes", "kydrive")
+    private val APPS = setOf("kymessages", "kynotes", "kydrive", "kypost")
     private val TEN_TO_60 = BigInteger.TEN.pow(60)
 
     /** The digits for two lowercase-hex fingerprints, in either order. */

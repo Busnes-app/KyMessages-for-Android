@@ -16,6 +16,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.lifecycle.FakeApp
 import org.kysecurity.messages.core.keyring.lifecycle.FakeServer
 import org.kysecurity.messages.core.keyring.lifecycle.FakeVault
+import org.kysecurity.messages.core.keyring.lifecycle.Fx
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
@@ -55,19 +56,28 @@ class KeyringMigrationTest {
     }
 
     @Test
-    fun migratedSessionStaysLockedAndARevocationWipesItsStores() = runTest {
+    fun migratedSessionStaysLockedAndConfirmedRevocationWipesItsStores() = runTest {
         val app = FakeApp()
         val vault = FakeVault()
+        val server = FakeServer().apply {
+            check = org.kysecurity.messages.core.keyring.lifecycle.SessionCheck.REVOKED
+            profileResult = Fx.profile.copy(id = "u-1") // an answer about somebody else confirms nothing
+        }
         val d = StandardTestDispatcher(testScheduler)
         val scope = CoroutineScope(d + SupervisorJob())
         val restored = saved(KeyringOriginPolicy.PROD_CHAT_ORIGIN).migratedToKeyring(false).toHostedSession()
-        val lc = KeyringLifecycle(FakeServer(), vault, app, restored, scope, d, d, callbackHosts = setOf("chat.krotri.app"))
+        val lc = KeyringLifecycle(server, vault, app, restored, scope, d, d, callbackHosts = setOf("chat.krotri.app"), clock = { Fx.at(Fx.START_MS) })
         lc.unlock()
         advanceUntilIdle()
         assertTrue("no cached subkey or scope: locked until a keyring sign-in", lc.state.value is KeyringUiState.Locked)
         assertEquals(0, app.publishCount)
 
-        lc.onRejection(KeyringOriginPolicy.PROD_CHAT_ORIGIN, "tok-old", 401, "session_revoked", "/api/v1/rooms")
+        val revoked = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"code":"session_revoked","error":"revoked"}""",
+        )!!
+        lc.onRejection(KeyringOriginPolicy.PROD_CHAT_ORIGIN, "tok-old", revoked, "/api/v1/rooms")
         advanceUntilIdle()
         assertEquals(listOf("u-1"), app.wipedStores)
         scope.cancel()

@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -21,6 +23,7 @@ import org.kysecurity.messages.core.Tls
 import org.kysecurity.messages.core.calls.HttpCallServerClient
 import org.kysecurity.messages.core.chat.HttpChatServerClient
 import org.kysecurity.messages.core.crypto.HttpKeyServerClient
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 import java.net.InetSocketAddress
@@ -39,6 +42,19 @@ class SignInControllerTest {
     private val verifyCalls = AtomicInteger(0)
     private val failMeCallsRemaining = AtomicInteger(0)
     private val unauthMeCallsRemaining = AtomicInteger(0)
+    /** When set, `/api/auth/me` refuses with this status and body. */
+    @Volatile
+    private var meRefusal: Pair<Int, String>? = null
+    @Volatile
+    private var meGate: (() -> Unit)? = null
+
+    /** Called with the token on each `/api/auth/me`; a status and body refuse it. */
+    @Volatile
+    private var meFor: ((String) -> Pair<Int, String>?)? = null
+    @Volatile
+    private var holdSecond = false
+    private val meCalls = AtomicInteger(0)
+    private val meTokens = CopyOnWriteArrayList<String>()
     @Volatile
     private var suiteAppsStatus = 200
     @Volatile
@@ -108,12 +124,23 @@ class SignInControllerTest {
                 400 to """{"error":"pairing secret already consumed"}"""
             }
             val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(code, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/auth/me") { ex ->
+            ex.responseHeaders.set("Content-Type", "application/json")
+            meCalls.incrementAndGet()
+            meTokens += ex.requestHeaders.getFirst("Authorization").orEmpty()
+            meGate?.invoke()
+            (meFor?.invoke(ex.requestHeaders.getFirst("Authorization").orEmpty()) ?: meRefusal)?.let { (status, text) ->
+                val err = text.toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(status, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
             if (unauthMeCallsRemaining.getAndDecrement() > 0) {
-                val err = """{"authenticated":false,"error":"session expired"}""".toByteArray(StandardCharsets.UTF_8)
+                val err = """{"code":"session_expired","error":"Session expired"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(401, err.size.toLong())
                 ex.responseBody.use { it.write(err) }
                 return@createContext
@@ -138,6 +165,7 @@ class SignInControllerTest {
             val call = settingsCalls.incrementAndGet()
             settingsGate?.invoke(call)
             val settingsKeyring = settingsModeFor?.invoke(call) ?: settingsKeyring
+            ex.responseHeaders.set("Content-Type", "application/json")
             if (settingsDown) {
                 val err = """{"error":"down"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(503, err.size.toLong())
@@ -157,6 +185,7 @@ class SignInControllerTest {
         server.createContext("/api/auth/logout") { ex ->
             logoutCalls.incrementAndGet()
             val body = """{"logged_out":true}""".toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -164,6 +193,7 @@ class SignInControllerTest {
             suiteAppsEntered?.countDown()
             suiteAppsRelease?.await(5, TimeUnit.SECONDS)
             val body = suiteAppsBody.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(suiteAppsStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -175,11 +205,13 @@ class SignInControllerTest {
                 roomsStatus to roomsBody
             }
             val body = text.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(code, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/v1/keys/master") { ex ->
             val body = masterBody.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "application/json")
             ex.sendResponseHeaders(masterStatus, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -263,7 +295,7 @@ class SignInControllerTest {
     }
 
     @Test
-    fun retainsVerifiedPairingTokenWhenSessionPersistenceFailsSoRetryDoesNotReRedeemSecret() {
+    fun aPairingThatCannotBeSavedEndsItsSessionAndNeedsANewCode() {
         val failSaveRemaining = AtomicInteger(1)
         var persisted: StoredAccount? = null
         val controller = SignInController(
@@ -287,16 +319,16 @@ class SignInControllerTest {
         // First attempt consumes the secret and fetches /api/auth/me, then fails during saveSession.
         controller.pairDevice(payload, deviceName = "TestPhone")
         assertNull(controller.account.value)
-        assertEquals("storage full", controller.error.value)
+        assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, controller.error.value)
         assertEquals(1, verifyCalls.get())
+        assertEquals(1, logoutCalls.get())
 
-        // Retry reuses the retained verified pairing token without re-redeeming the single-use secret.
+        // The first token is dead, so the retry must not use it.
         controller.pairDevice(payload, deviceName = "TestPhone")
-        assertEquals(1, verifyCalls.get())
-        assertNull(controller.error.value)
-        assertNotNull(controller.account.value)
-        assertEquals("tok-pair-1", controller.account.value!!.sessionToken)
-        assertEquals(controller.account.value, persisted)
+        assertEquals(2, verifyCalls.get())
+        assertEquals("pairing secret already consumed", controller.error.value)
+        assertNull(controller.account.value)
+        assertNull(persisted)
     }
 
     @Test
@@ -323,8 +355,406 @@ class SignInControllerTest {
             scope = scope,
         )
 
+        // Plain unauthenticated /api/auth/me pauses instead of clearing local state.
+        assertEquals(true, controller.account.value?.reauthRequired)
+        assertEquals(true, persisted?.reauthRequired)
+        assertEquals("Syncing is paused. Sign in again to continue.", controller.error.value)
+    }
+
+    @Test
+    fun aSuspendedOrganizationKeepsTheAccountAndOpensAgainByItself() {
+        fun until(what: String, met: () -> Boolean) {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!met()) {
+                assertTrue(what, System.nanoTime() < end)
+                Thread.sleep(5)
+            }
+        }
+        meRefusal = 403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+        var persisted: StoredAccount? = account("tok-live", hosted = false).copy(sessionId = "sid-org-1", keyringClassified = true)
+        val clears = AtomicInteger(0)
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = {
+                clears.incrementAndGet()
+                persisted = null
+            },
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+            orgRecheckBackoffMs = listOf(20L),
+        )
+        until("pauses for the organization") { persisted?.pauseReason == "org_not_active" }
+        until("says why") { controller.error.value == org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle.ORG_INACTIVE_REASON }
+        val asked = meCalls.get()
+        until("keeps asking") { meCalls.get() > asked + 2 }
+        assertEquals(true, controller.account.value?.reauthRequired)
+        assertEquals("tok-live", persisted?.sessionToken)
+
+        // The session ended while suspended: signing in again is the way back, so say that.
+        meRefusal = 401 to """{"code":"session_expired","error":"Session expired"}"""
+        until("drops the suspension") { persisted?.pauseReason == "session_expired" }
+        until("says to sign in") { controller.error.value == SignInController.PAUSED_REAUTH_REASON }
+        Thread.sleep(100)
+        val settled = meCalls.get()
+        Thread.sleep(200)
+        assertEquals("an ended session is not asked about again", settled, meCalls.get())
+
+        meRefusal = 403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+        controller.validateRestoredSession()
+        until("suspended again") { persisted?.pauseReason == "org_not_active" }
+        meRefusal = null
+        until("opens by itself") { persisted?.reauthRequired == false }
+        assertNull(persisted?.pauseReason)
+        assertEquals(0, clears.get())
+    }
+
+    @Test
+    fun aBackgroundCheckErasesAPausedAccountOnceItsEndIsConfirmed() {
+        var persisted: StoredAccount? = account("tok-live", hosted = false).copy(
+            sessionId = "sid-bg-1",
+            keyringClassified = true,
+            reauthRequired = true,
+            pauseReason = "session_expired",
+        )
+        val expired = 401 to """{"code":"session_expired","error":"Session expired"}"""
+        meRefusal = expired
+        val controller = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+        )
+        fun check() = runBlocking { withTimeout(10_000) { controller.checkAccess() } }
+        check()
+        val asked = meCalls.get()
+        check()
+        assertEquals("asks once each time", asked + 1, meCalls.get())
+        assertEquals("tok-live", persisted?.sessionToken)
+
+        val revoked = 401 to """{"code":"device_revoked","error":"Revoked"}"""
+        meRefusal = revoked
+        check()
+        assertEquals("one endpoint is no confirmation", "tok-live", persisted?.sessionToken)
+        suiteAppsStatus = revoked.first
+        suiteAppsBody = revoked.second
+        check()
+        assertNull("nothing left when the check returns", persisted)
         assertNull(controller.account.value)
-        assertNull(persisted)
+    }
+
+    /** The check may be the older of the two answers, so it doesn't end the pause. */
+    @Test
+    fun aRefusalDuringACheckOutlivesItsValidAnswer() {
+        fun until(what: String, met: () -> Boolean) {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!met()) {
+                assertTrue(what, System.nanoTime() < end)
+                Thread.sleep(5)
+            }
+        }
+        for (pending in listOf("/api/v1/rooms", null)) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            // With a pending revocation the check asks /suite/apps and then /me, otherwise only /me.
+            if (pending != null) {
+                suiteAppsEntered = entered
+                suiteAppsRelease = release
+            } else {
+                meGate = {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+            }
+            var persisted: StoredAccount? = account("tok-live", hosted = false).copy(
+                sessionId = "sid-1",
+                keyringClassified = true,
+                reauthRequired = true,
+                sessionState = org.kysecurity.messages.core.keyring.SavedSessionState.PAUSED,
+                pendingRevocationEndpoint = pending,
+            )
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { persisted },
+                saveSession = { persisted = it },
+                clearSession = { persisted = null },
+                ioDispatcher = Dispatchers.IO,
+                scope = scope,
+                jitterFactor = { 1.0 },
+                confirmationBackoffMs = listOf(3_600_000L),
+            )
+            assertTrue("the check is asking", entered.await(5, TimeUnit.SECONDS))
+            val refused = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"code":"session_expired","error":"Session expired"}""",
+            )!!
+            api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-live", refused, "/api/v1/rooms/r1"))
+            val asked = meCalls.get()
+            release.countDown()
+            if (pending != null) until("goes on to ask who this is") { meCalls.get() > asked }
+            runBlocking { controller.awaitChecks() }
+            Thread.sleep(300)
+            assertEquals("pending: $pending", true, persisted?.reauthRequired)
+            meGate = null
+
+            controller.validateRestoredSession()
+            until("a check sent after the refusal ends the pause") { persisted?.reauthRequired == false }
+        }
+    }
+
+    /** A plain 401 on another route pauses and probes; each later answer must leave a way back in. */
+    @Test
+    fun aRefusalThatFollowsAProbeIsNeverLeftWithoutAnotherCheck() {
+        fun until(what: String, met: () -> Boolean) {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!met()) {
+                assertTrue(what, System.nanoTime() < end)
+                Thread.sleep(5)
+            }
+        }
+        val suspended = 403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+        val revoked = 401 to """{"code":"session_revoked","error":"Session revoked"}"""
+        // What /suite/apps and then /me answer.
+        for ((apps, me) in listOf(null to suspended, suspended to suspended, null to revoked)) {
+            val case = "$apps, $me"
+            suiteAppsStatus = 200
+            suiteAppsBody = """{"apps":[]}"""
+            meRefusal = null
+            var persisted: StoredAccount? = account("tok-live", hosted = false).copy(sessionId = "sid-1", keyringClassified = true)
+            val clears = AtomicInteger(0)
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val controller = SignInController(
+                authApi = api,
+                loadSession = { persisted },
+                saveSession = { persisted = it },
+                clearSession = {
+                    clears.incrementAndGet()
+                    persisted = null
+                },
+                ioDispatcher = Dispatchers.IO,
+                scope = scope,
+                jitterFactor = { 1.0 },
+                confirmationBackoffMs = listOf(20L),
+                orgRecheckBackoffMs = listOf(20L),
+            )
+            runBlocking { controller.awaitChecks() }
+            meRefusal = me
+            if (apps != null) {
+                suiteAppsStatus = apps.first
+                suiteAppsBody = apps.second
+            }
+            val plain = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+                401,
+                "application/json",
+                """{"error":"Authentication required"}""",
+            )!!
+            api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-live", plain, "/api/v1/rooms/r1"))
+            if (me == suspended) {
+                until("$case: the reason is kept") { persisted?.pauseReason == "org_not_active" }
+            } else {
+                until("$case: the revocation waits for its second answer") { persisted?.pendingRevocationEndpoint == "/api/auth/me" }
+            }
+            assertEquals(case, true, persisted?.reauthRequired)
+            suiteAppsStatus = 200
+            suiteAppsBody = """{"apps":[]}"""
+            meRefusal = null
+            until("$case: opens by itself") { persisted?.reauthRequired == false }
+            assertEquals(case, 0, clears.get())
+        }
+    }
+
+    @Test
+    fun aLateRefusalOfTheFirstAccountLeavesTheSecondOnesCheckValid() {
+        fun until(what: String, met: () -> Boolean) {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!met()) {
+                assertTrue(what, System.nanoTime() < end)
+                Thread.sleep(5)
+            }
+        }
+        val firstAsks = CountDownLatch(1)
+        val firstRefused = CountDownLatch(1)
+        val secondAsks = CountDownLatch(1)
+        val secondAnswered = CountDownLatch(1)
+        fun refusal(code: String) = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"code":"$code","error":"Refused"}""",
+        )!!
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        meFor = { token ->
+            if (token.endsWith("tok-live")) {
+                firstAsks.countDown()
+                firstRefused.await(5, TimeUnit.SECONDS)
+                401 to """{"code":"session_expired","error":"Session expired"}"""
+            } else {
+                if (holdSecond) {
+                    secondAsks.countDown()
+                    secondAnswered.await(5, TimeUnit.SECONDS)
+                }
+                null
+            }
+        }
+        val controller = SignInController(
+            authApi = api,
+            loadSession = {
+                account("tok-live", hosted = false).copy(
+                    sessionId = "sid-1",
+                    keyringClassified = true,
+                    reauthRequired = true,
+                    sessionState = org.kysecurity.messages.core.keyring.SavedSessionState.PAUSED,
+                    pendingRevocationEndpoint = "/api/v1/rooms",
+                )
+            },
+            saveSession = {},
+            clearSession = {},
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+            confirmationBackoffMs = listOf(3_600_000L),
+        )
+        assertTrue("the first account's /me is asking", firstAsks.await(5, TimeUnit.SECONDS))
+        controller.signOut()
+        until("signed out") { controller.account.value == null }
+        controller.pairDevice(PairPayload(origin, "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        until("the second account is in") { controller.account.value?.sessionToken == "tok-pair-1" }
+        runBlocking { controller.awaitChecks() }
+
+        api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-pair-1", refusal("session_expired"), "/api/v1/rooms/r1"))
+        until("the second account is paused") { controller.account.value?.reauthRequired == true }
+        holdSecond = true
+        controller.validateRestoredSession()
+        assertTrue("its check is asking", secondAsks.await(5, TimeUnit.SECONDS))
+        firstRefused.countDown()
+        Thread.sleep(300)
+        secondAnswered.countDown()
+        until("its good answer counts") { controller.account.value?.reauthRequired == false }
+    }
+
+    @Test
+    fun aRefusalFromBeforeTheSessionOpenedAgainDoesNotPauseItAnew() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var persisted: StoredAccount? = account("tok-live", hosted = false).copy(sessionId = "sid-1", keyringClassified = true)
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted },
+            saveSession = { persisted = it },
+            clearSession = { persisted = null },
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+        )
+        runBlocking { controller.awaitChecks() }
+        val first = AtomicInteger(0)
+        meFor = {
+            if (first.getAndIncrement() == 0) {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""
+            } else {
+                null
+            }
+        }
+        val plain = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"error":"Authentication required"}""",
+        )!!
+        api.onAuthenticatedRejection!!(org.kysecurity.messages.core.AuthenticatedRejection(origin, "tok-live", plain, "/api/v1/rooms/r1"))
+        assertTrue("the check after the pause is asking", entered.await(5, TimeUnit.SECONDS))
+        assertEquals(true, persisted?.reauthRequired)
+
+        controller.validateRestoredSession() // a later question, answered first
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (persisted?.reauthRequired != false && System.nanoTime() < end) Thread.sleep(5)
+        assertEquals("open again", false, persisted?.reauthRequired)
+        release.countDown()
+        runBlocking { withTimeout(10_000) { controller.awaitChecks() } }
+        assertEquals(false, persisted?.reauthRequired)
+        assertEquals(false, controller.account.value?.reauthRequired)
+    }
+
+    @Test
+    fun tapsDuringACheckSendNoOtherRequestInAnOutage() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        failMeCallsRemaining.set(100) // a good answer would end the waiting checks by itself
+        meGate = {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+        }
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { account("tok-live", hosted = false).copy(sessionId = "sid-1") },
+            saveSession = {},
+            clearSession = {},
+            hosted = RecordingOwner(),
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+        )
+        assertTrue("the startup check is asking", entered.await(5, TimeUnit.SECONDS))
+        repeat(10) { controller.validateRestoredSession() }
+        release.countDown()
+        runBlocking { withTimeout(10_000) { controller.awaitChecks() } }
+        assertEquals(1, meCalls.get())
+    }
+
+    @Test
+    fun tapsOnTryAgainShareOneCheckAndNeverReachTheNextAccount() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        settingsGate = { n ->
+            if (n == 1) {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { account("tok-live", hosted = false).copy(sessionId = "sid-1") },
+            saveSession = {},
+            clearSession = {},
+            hosted = RecordingOwner(),
+            advertisesKeyring = classifier(api),
+            ioDispatcher = Dispatchers.IO,
+            scope = scope,
+            jitterFactor = { 1.0 },
+        )
+        assertTrue("the startup check is asking", entered.await(5, TimeUnit.SECONDS))
+        repeat(10) { controller.validateRestoredSession() }
+        controller.signOut()
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (controller.account.value != null && System.nanoTime() < end) Thread.sleep(5)
+        assertNull(controller.account.value)
+        controller.pairDevice(PairPayload(origin, "0123456789abcdef0123456789abcdef0123456789abcdef"), deviceName = "TestPhone")
+        while (controller.account.value == null && System.nanoTime() < end) Thread.sleep(5)
+        assertEquals("tok-pair-1", controller.account.value?.sessionToken)
+        val (settingsBefore, meBefore) = settingsCalls.get() to meTokens.toList()
+
+        release.countDown()
+        runBlocking { controller.awaitChecks() }
+        Thread.sleep(300)
+        assertEquals("the first account's checks go on with the second", meBefore, meTokens.toList())
+        assertEquals(settingsBefore, settingsCalls.get())
+
+        // The new account's own check works, and ten taps at once are one request or two.
+        repeat(10) { controller.validateRestoredSession() }
+        runBlocking { controller.awaitChecks() }
+        assertTrue("${settingsCalls.get() - settingsBefore}", settingsCalls.get() - settingsBefore in 1..2)
+        assertTrue(meTokens.last().endsWith("tok-pair-1"))
     }
 
     @Test
@@ -342,6 +772,7 @@ class SignInControllerTest {
             sessionToken = "valid-tok",
             deviceName = "TestPhone",
             keyringClassified = true,
+            sessionId = "sid-stable-1",
         )
         var persisted: StoredAccount? = stored
         val controller = SignInController(
@@ -406,7 +837,7 @@ class SignInControllerTest {
         roomsBody = """{"code":"session_revoked","error":"revoked"}"""
         runCatching { HttpChatServerClient(api, origin, "tok-live").listRooms() }
         masterStatus = 401
-        masterBody = """{"error":"unauthorized"}"""
+        masterBody = """{"error":"Authentication required"}"""
         runCatching { HttpKeyServerClient(api, origin, "tok-live").getMaster() }
         callStateStatus = 401
         callStateBody = """{"code":"session_expired","error":"expired"}"""
@@ -414,7 +845,12 @@ class SignInControllerTest {
         masterStatus = 403
         masterBody = """{"code":"reauthentication_required","error":"step up"}"""
         runCatching { HttpKeyServerClient(api, origin, "tok-live").getMaster() }
-        api.notifyAuthenticatedRejection(origin, "tok-live", 401, "session_revoked", "/api/v1/ws")
+        val wsRevoked = org.kysecurity.messages.core.keyring.AuthResponseClassifier.verifyHttpError(
+            401,
+            "application/json",
+            """{"code":"session_revoked","error":"revoked"}""",
+        )!!
+        api.notifyAuthenticatedRejection(origin, "tok-live", wsRevoked, "/api/v1/ws")
 
         val seen = owner.rejections.map { Triple(it.statusCode, it.errorCode, it.path) }
         assertEquals(
@@ -428,7 +864,8 @@ class SignInControllerTest {
         )
         assertTrue(owner.rejections.all { it.bearerToken == "tok-live" })
         assertEquals("the controller never writes a hosted session", 0, writes.get())
-        assertEquals("only the lifecycle clears a hosted session", hosted, controller.account.value)
+        assertEquals("only the lifecycle clears a hosted session", hosted.sessionToken, controller.account.value?.sessionToken)
+        assertEquals(hosted.hostedKeyring, controller.account.value?.hostedKeyring)
     }
 
     @Test
@@ -506,7 +943,8 @@ class SignInControllerTest {
         settingsKeyring = true
         assertEquals(1, start(api, account("tok-a", hosted = false)).second.adopted.size)
 
-        // The server now says "not keyring", even for a session already marked classified.
+        // The server now says "not keyring": the remembered origin wins even for a previously
+        // classified ordinary session (once keyring, always keyring).
         settingsKeyring = false
         val (_, owner) = start(api, account("tok-b", hosted = false).copy(keyringClassified = true))
         assertEquals("a downgrade is ignored: still keyring", 1, owner.adopted.size)
@@ -545,12 +983,14 @@ class SignInControllerTest {
                 scope = ioScope,
             )
             assertFalse("the stored flag is not trusted before this start's check", controller.account.value!!.keyringClassified)
+            assertFalse("sessionOwner stays closed in CLASSIFYING until checked", controller.sessionOwner.snapshot.value.isActive)
             assertTrue(settingsEntered!!.await(5, TimeUnit.SECONDS))
             assertFalse("still closed while the check is slow", controller.account.value!!.keyringClassified)
             settingsRelease!!.countDown()
             val deadline = System.currentTimeMillis() + 5_000
             while (controller.account.value?.keyringClassified != true && System.currentTimeMillis() < deadline) Thread.sleep(20)
             assertTrue("open once the check succeeds", controller.account.value!!.keyringClassified)
+            assertTrue(controller.sessionOwner.snapshot.value.isActive)
         } finally {
             ioScope.cancel()
         }
@@ -562,6 +1002,7 @@ class SignInControllerTest {
         settingsDown = true
         val (controller, owner) = start(api, account("tok-a", hosted = false).copy(keyringClassified = true))
         assertFalse(controller.account.value!!.keyringClassified)
+        assertFalse(controller.sessionOwner.snapshot.value.isActive)
         assertTrue(owner.adopted.isEmpty())
     }
 
@@ -852,7 +1293,7 @@ class SignInControllerTest {
                 scope = ioScope,
             )
             assertTrue("the startup check is asking", entered[0].await(5, TimeUnit.SECONDS))
-            controller.validateRestoredSession() // the UI asks too, while the startup check is open
+            controller.validateRestoredSession() // the UI asks too, and shares the startup check
 
             release[0].countDown() // startup check: "ordinary", so an engine may open
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -860,7 +1301,10 @@ class SignInControllerTest {
             assertTrue(controller.account.value!!.keyringClassified)
 
             release[1].countDown() // the next answer: "keyring"
-            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) Thread.sleep(10)
+            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) {
+                controller.validateRestoredSession()
+                Thread.sleep(10)
+            }
             assertEquals("the keyring answer takes the session to the lifecycle", 1, owner.adopted.size)
             assertTrue(owner.adopted.single().hostedKeyring)
         } finally {
