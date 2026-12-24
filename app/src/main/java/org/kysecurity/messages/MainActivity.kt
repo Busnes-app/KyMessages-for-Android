@@ -1325,10 +1325,23 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun CallAddressNotice(account: org.kysecurity.messages.storage.StoredAccount) {
         val cancel = { closeCallAddressNotice()?.ringId?.let(::declineAnsweredRing); Unit }
+        // "Hide IP" exists only where the server has a call server.
+        val canHide by produceState(false, account.origin, account.userId) {
+            val app = application as KyMessagesApp
+            var manager = app.peekCallManager(account)
+            while (manager == null) {
+                delay(200)
+                manager = app.peekCallManager(account)
+            }
+            manager.sfuAvailable.collect { value = it }
+        }
         AlertDialog(
             onDismissRequest = cancel,
             title = { Text(stringResource(R.string.call_first_title)) },
-            text = { Text(stringResource(R.string.call_first_address)) },
+            text = {
+                val told = stringResource(R.string.call_first_address)
+                Text(if (canHide) told + " " + stringResource(R.string.call_first_address_hide) else told)
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
