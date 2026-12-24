@@ -58,6 +58,37 @@ class AttachmentCipherTest {
     }
 
     @Test
+    fun refusesADescriptorThatTheWebRefuses() {
+        fun blob(kind: AttachmentBlobKind, id: String) = AttachmentCipher.encryptBlob("hi".toByteArray(), kind).second.copy(attachmentId = id)
+        fun preview() = blob(AttachmentBlobKind.THUMB, "att_2").toJson().put("mime_type", "image/webp").put("width", 400).put("height", 1)
+        fun file() = FileAttachmentDescriptor(blob(AttachmentBlobKind.FILE, "att_1"), "a.png", "image/png", 10, 65535).toJson().put("thumb", preview())
+        // As it arrives: parsed from text.
+        fun parse(o: org.json.JSONObject) = AttachmentCipher.parseFileDescriptor(org.json.JSONObject(o.toString()))
+        assertEquals("att_2", parse(file())!!.thumbAttachmentId)
+        assertNotNull("a whole number written with a fraction is a whole number", parse(file().put("width", 10.0)))
+
+        val bad = listOf<Pair<String, Any>>(
+            "v" to "1", "v" to true, "alg" to 1, "attachment_id" to 7, "key" to 1, "nonce_prefix" to "", "sha256" to 1,
+            "chunk_size" to "65536", "ciphertext_size" to "18", "size" to "2", "size" to 2.5, "size" to 4294967298L,
+            "name" to 5, "name" to org.json.JSONObject.NULL, "mime_type" to 5, "width" to "10", "width" to 0, "width" to 65536,
+            "height" to org.json.JSONObject.NULL, "thumb" to org.json.JSONObject.NULL, "thumb" to "att_2",
+            "thumb" to org.json.JSONObject().put("attachment_id", "att_2"),
+        )
+        for ((field, value) in bad) assertNull("$field: $value", parse(file().put(field, value)))
+        for (field in listOf("v", "alg", "attachment_id", "key", "nonce_prefix", "sha256", "chunk_size", "ciphertext_size", "size", "name", "mime_type")) {
+            assertNull("no $field", parse(file().apply { remove(field) }))
+        }
+        val badPreview = listOf<Pair<String, Any?>>(
+            "mime_type" to "image/svg+xml", "mime_type" to null, "width" to 401, "height" to "1", "width" to null,
+            "ciphertext_size" to AttachmentCipher.MAX_THUMB_CIPHERTEXT_BYTES + 1, "key" to null,
+        )
+        for ((field, value) in badPreview) {
+            val o = file().put("thumb", preview().apply { if (value == null) remove(field) else put(field, value) })
+            assertNull("preview $field: $value", parse(o))
+        }
+    }
+
+    @Test
     fun enforcesExactPlaintextBoundSoCiphertextNeverExceedsLimit() {
         for (kind in listOf(AttachmentBlobKind.FILE, AttachmentBlobKind.THUMB)) {
             val maxCt = if (kind == AttachmentBlobKind.THUMB) {

@@ -765,15 +765,20 @@ class ChatEngineTest {
         val chatApi = FakeChatServer()
         val room = chatApi.createChannel("web-edit")
         val storage = InMemoryChatStorage()
-        val engine = ChatEngine("usr_alice", chatApi, crypto, storage)
-        val sent = engine.sendEncryptedAttachment(room.id, "spec.pdf", "application/pdf", "pdf-bytes".toByteArray(), "caption")
+        private val sender = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val sent = sender.sendEncryptedAttachment(room.id, "spec.pdf", "application/pdf", "pdf-bytes".toByteArray(), "caption")
         val first = chatApi.getMessage(room.id, sent.id).body
+
+        /** Reads the message for the first time after the edit, so it knows only what the server gives it. */
+        val engine = ChatEngine("usr_alice", chatApi, crypto, storage)
 
         init {
             edit("edited on the web", """{"kind":"e5","ref":"${ref()}","files":1}""".takeIf { withOriginal })
         }
 
         fun ref() = chatApi.sentIdempotencyKeys.last()!!
+
+        fun original() = """{"kind":"e5","ref":"${ref()}","files":1}"""
 
         fun edit(body: String, original: String?) {
             chatApi.editMessage(room.id, sent.id, seal(body, original))
@@ -906,6 +911,172 @@ class ChatEngineTest {
         assertEquals(MessageFiles.WAITING, after.filesNote)
     }
 
+    /** This envelope, naming a session whose key isn't here. */
+    private fun JSONObject.waiting() = JSONObject(toString()).put("session_id", "not-here-yet").toString()
+
+    @Test
+    fun aDamagedFirstEnvelopeNeverReplacesTheOneThatWaitsForItsKey() {
+        for (worse in listOf<String?>("not an envelope", """{"alg":"megolm.v1"}""", null)) {
+            val w = WebEdit()
+            val good = JSONObject(w.first).waiting()
+            w.tamper { it.copy(originalBody = good) }
+            assertEquals(good, w.synced().rawOriginal)
+            // Asked again without an edit.
+            w.tamper { it.copy(originalBody = worse) }
+            val asked = w.reopened().syncRoom(w.room.id).single()
+            assertEquals("$worse", good, asked.rawOriginal)
+            assertEquals("$worse", MessageFiles.WAITING, asked.filesNote)
+            // Edited again.
+            w.edit("edited twice", w.original())
+            w.tamper { it.copy(originalBody = worse, editedAtMs = 1_800_000_000_000L) }
+            val edited = w.reopened().syncRoom(w.room.id).single()
+            assertEquals("edited twice", edited.body)
+            assertEquals("$worse", good, edited.rawOriginal)
+            // The key arrives: here the kept envelope names it by its real ID again.
+            val m = w.reopened { it.copy(rawOriginal = w.first) }.syncRoom(w.room.id).single()
+            assertEquals("$worse", "spec.pdf", m.attachments().single().name)
+        }
+    }
+
+    @Test
+    fun aKeptFirstEnvelopeGivesWayToOneThatOpens() {
+        val w = WebEdit()
+        w.tamper { it.copy(originalBody = JSONObject(w.first).waiting()) }
+        w.synced()
+        w.tamper { it.copy(originalBody = w.first) }
+        assertEquals("spec.pdf", w.reopened().syncRoom(w.room.id).single().attachments().single().name)
+        // Once its key is there and it turns out to be something else, it isn't kept for ever.
+        val other = WebEdit()
+        other.tamper { it.copy(originalBody = JSONObject(other.first).waiting()) }
+        other.synced()
+        val edit = other.chatApi.getMessage(other.room.id, other.sent.id).body
+        other.tamper { it.copy(originalBody = null) }
+        val m = other.reopened { it.copy(rawOriginal = edit) }.syncRoom(other.room.id).single()
+        assertNull(m.rawOriginal)
+        assertEquals(MessageFiles.GONE, m.filesNote)
+    }
+
+    @Test
+    fun filesAlreadyOpenedStayWithALaterEditThatNamesTheSameOnes() {
+        for (worse in listOf<String?>("not an envelope", null)) {
+            val w = WebEdit()
+            assertEquals("spec.pdf", w.synced().attachments().single().name)
+            w.edit("edited twice", w.original())
+            w.tamper { it.copy(originalBody = worse, editedAtMs = 1_800_000_000_000L) }
+            val m = w.synced()
+            assertEquals("edited twice", m.body)
+            assertEquals("$worse", "spec.pdf", m.attachments().single().name)
+            assertNull(m.filesNote)
+            // Also in what the app's own edit returns.
+            val own = w.engine.editMessage(w.room.id, w.sent.id, "edited here")
+            assertEquals("spec.pdf", own.attachments().single().name)
+        }
+        // An edit that names other files gets none of these.
+        val w = WebEdit()
+        w.synced()
+        w.edit("another origin", """{"kind":"e5","ref":"another_ref","files":1}""")
+        w.tamper { it.copy(originalBody = null, editedAtMs = 1_800_000_000_000L) }
+        val m = w.synced()
+        assertEquals(MessageFiles.GONE, m.filesNote)
+        assertTrue(m.attachments().isEmpty())
+    }
+
+    @Test
+    fun aMessageNeverChangesItsSender() {
+        val keys = CryptoEngineInteropTest.FakeKeyServer()
+        fun person(id: String) = CryptoEngine.open(id, keys.clientFor(id), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        val alice = person("usr_alice")
+        val bob = person("usr_bob")
+        val chatApi = FakeChatServer()
+        val storage = InMemoryChatStorage()
+        val engine = ChatEngine("usr_alice", chatApi, alice, storage)
+        val room = chatApi.createChannel("both", memberIds = listOf("usr_bob"))
+        val sent = engine.sendEncryptedAttachment(room.id, "spec.pdf", "application/pdf", "pdf".toByteArray(), "from alice")
+        engine.syncRoom(room.id)
+        val before = engine.cachedMessages(room.id).single()
+        val list = chatApi.messagesByRoom.getValue(room.id)
+        val genuine = list.single()
+
+        // Bob's own edit, naming the same origin, served in the place of Alice's message.
+        val marker = """{"kind":"e5","ref":"${chatApi.sentIdempotencyKeys.last()}","files":1}"""
+        val foreign = genuine.copy(
+            senderId = "usr_bob",
+            senderName = "Bob",
+            body = bob.encryptRoomMessage(
+                room.id,
+                listOf("usr_alice", "usr_bob"),
+                RoomMessageInner(room.id, "edit", "from bob", messageId = sent.id, originalJson = marker),
+            ),
+            editedAtMs = 1_800_000_000_000L,
+        )
+        list[0] = foreign
+        // It is genuine: someone who doesn't know the message yet can open it.
+        val reader = ChatEngine("usr_alice", chatApi, alice, InMemoryChatStorage())
+        assertEquals("from bob", reader.syncRoom(room.id).single().body)
+
+        engine.syncRoom(room.id)
+        assertEquals(before, engine.cachedMessages(room.id).single())
+        engine.loadOlderMessages(room.id, limit = 50, beforeSeq = 100)
+        assertEquals(before, engine.cachedMessages(room.id).single())
+        assertTrue(engine.searchOnDevice("alice", 10).isEmpty())
+        assertEquals(before, engine.cachedMessages(room.id).single())
+
+        // The app's own edit refuses such an answer, before it is sealed and after it was sent.
+        val answering = object : ChatServerClient by chatApi {
+            var edits = 0
+            override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String) = foreign.also { edits++ }
+        }
+        val editor = ChatEngine("usr_alice", answering, alice, storage)
+        assertThrows(IllegalStateException::class.java) { editor.editMessage(room.id, sent.id, "mine") }
+        assertEquals(1, answering.edits)
+        assertEquals(before, editor.cachedMessages(room.id).single())
+        val snap = storage.load()
+        snap.messagesByRoom.getValue(room.id)[sent.id] = before.copy(provenanceJson = null)
+        storage.save(snap)
+        val older = ChatEngine("usr_alice", answering, alice, storage)
+        assertThrows(IllegalStateException::class.java) { older.editMessage(room.id, sent.id, "mine") }
+        assertEquals(1, answering.edits)
+
+        // The sender's own later edit and a deletion still arrive.
+        list[0] = genuine
+        engine.editMessage(room.id, sent.id, "alice again")
+        assertEquals("alice again", engine.syncRoom(room.id).single().body)
+        list[0] = foreign.copy(deleted = true, body = "")
+        assertEquals(DecryptState.DELETED, engine.syncRoom(room.id).single().state)
+    }
+
+    @Test
+    fun filesAlreadyOpenedOutlastAnEditThatWaitsOrIsDamaged() {
+        for (unreadable in listOf<(String) -> String>({ JSONObject(it).waiting() }, { "damaged" })) {
+            val w = WebEdit()
+            w.synced()
+            w.edit("edited twice", w.original())
+            val sealed = w.chatApi.getMessage(w.room.id, w.sent.id).body
+            w.tamper { it.copy(body = unreadable(sealed), originalBody = null, editedAtMs = 1_800_000_000_000L) }
+            val hidden = w.synced()
+            assertTrue(hidden.state != DecryptState.DECRYPTED)
+            assertEquals(FilesView(), hidden.files())
+            // Not editable while it can't be read.
+            assertThrows(IllegalStateException::class.java) { w.engine.editMessage(w.room.id, w.sent.id, "lost") }
+            w.tamper { it.copy(body = sealed, editedAtMs = 1_800_000_000_500L) }
+            val m = w.synced()
+            assertEquals("edited twice", m.body)
+            assertEquals("spec.pdf", m.attachments().single().name)
+        }
+    }
+
+    @Test
+    fun theSameVersionOfAMessageNeverReplacesAReadableOneWithAnUnreadableOne() {
+        val w = WebEdit()
+        w.synced()
+        w.tamper { it.copy(body = "damaged") }
+        val later = w.engine.sendTextMessage(w.room.id, "later")
+        w.engine.loadOlderMessages(w.room.id, limit = 50, beforeSeq = later.seq)
+        val m = w.engine.cachedMessages(w.room.id).single { it.id == w.sent.id }
+        assertEquals("edited on the web", m.body)
+        assertEquals("spec.pdf", m.attachments().single().name)
+    }
+
     @Test
     fun aMessageCachedByAnEarlierVersionIsFetchedAgainToBeEdited() {
         val w = WebEdit()
@@ -950,6 +1121,47 @@ class ChatEngineTest {
         // A room with only you in it is not affected.
         val own = chatApi.createChannel("own")
         assertEquals("note", engine.sendTextMessage(own.id, "note").body)
+    }
+
+    @Test
+    fun aRefusedMessageNamesWhoseKeyChanged() {
+        val keys = CryptoEngineInteropTest.FakeKeyServer()
+        fun person(id: String) = CryptoEngine.open(id, keys.clientFor(id), InMemoryCryptoStorage())
+        val crypto = person("usr_alice").also { it.setupIdentity() }
+        val chatApi = object : FakeChatServer() {
+            var users = listOf(DirectoryUser("usr_bob", "bob", "Bob", "member"), DirectoryUser("usr_dora", "dora", "", "member"))
+            var asked = 0
+            override fun listUsers() = users.also { asked++ }
+        }
+        val engine = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage())
+        val both = chatApi.createChannel("both", memberIds = listOf("usr_bob", "usr_dora"))
+        val mixed = chatApi.createChannel("mixed", memberIds = listOf("usr_bob", "usr_carol"))
+        engine.syncBootstrap()
+        for (id in listOf("usr_bob", "usr_dora")) person(id).setupIdentity()
+        engine.sendTextMessage(both.id, "hello")
+        for (id in listOf("usr_bob", "usr_dora")) person(id).setupIdentity(reset = true)
+
+        fun refusal(room: RoomSummary) = assertThrows(IllegalStateException::class.java) { engine.sendTextMessage(room.id, "lost") }.message
+        // Before the app has their names, it doesn't wait for the directory to say them.
+        val unnamed = "The encryption keys of people in this room changed. Check them in Settings before you send."
+        assertEquals(unnamed, refusal(both))
+        assertEquals(0, chatApi.asked)
+        engine.listDirectoryUsers()
+        assertEquals("The encryption keys of Bob, dora changed. Check them in Settings before you send.", refusal(both))
+        // Carol has no device at all.
+        val later = "Nobody else in this room can receive encrypted messages right now. Try again later."
+        assertEquals("Bob's encryption key changed. Check it in Settings before you send. $later", refusal(mixed))
+        assertEquals(1, chatApi.asked)
+        // One missing name is enough to name nobody.
+        chatApi.users = chatApi.users.take(1)
+        engine.listDirectoryUsers()
+        assertEquals(unnamed, refusal(both))
+        // A name known from a message the app has is used too.
+        chatApi.messagesByRoom.getValue(both.id).let {
+            it += it.first().copy(id = "from_dora", seq = 50, senderId = "usr_dora", senderName = "Dora")
+        }
+        engine.syncRoom(both.id)
+        assertEquals("The encryption keys of Bob, Dora changed. Check them in Settings before you send.", refusal(both))
     }
 
     @Test

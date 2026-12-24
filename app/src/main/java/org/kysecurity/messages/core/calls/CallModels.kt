@@ -21,6 +21,12 @@ enum class CallSignalKind(val wireValue: String) {
     ANSWER("answer"),
     ICE("ice"),
     E2EE_KEY("e2ee_key"),
+
+    /** The sender's side of the direct link to us failed. */
+    LINK_FAILED("link_failed"),
+
+    /** To a guest: a member's user is being asked about them, so the missing answer is no failure. */
+    ASKING("asking"),
     ;
 
     companion object {
@@ -106,7 +112,13 @@ data class CallJoinResponse(
     val livekitToken: String?,
     val livekitRoom: String?,
     val peers: List<CallPeer>,
+    val sfuAvailable: Boolean = false,
+    /** Hosted: how many people a direct call takes with video; 0 means no limit. */
+    val directMaxVideo: Int = 0,
 )
+
+/** The [CallMigratePayload.reason] that is no move: this session's camera and screen stay off. */
+const val CALL_VIDEO_REFUSED = "video_refused"
 
 data class CallMigratePayload(
     val callId: String,
@@ -155,6 +167,8 @@ data class CallParticipantTile(
     val audio: Boolean,
     val video: Boolean,
     val screenShare: Boolean,
+    /** Their direct link to us is still connecting, or gave up; null while it works. */
+    val link: DirectLinkState? = null,
 )
 
 data class CallSnapshot(
@@ -184,6 +198,10 @@ data class CallSnapshot(
 ) {
     val guestNames: List<String>
         get() = tiles.filter { it.isGuest && !it.isLocal }.map { it.displayName.ifBlank { it.userId } }
+
+    /** The people we have no working direct link to. */
+    val unlinkedNames: List<String>
+        get() = tiles.filter { it.link == DirectLinkState.FAILED }.map { it.displayName.ifBlank { it.userId } }
 }
 
 internal object CallJsonParser {
@@ -270,6 +288,8 @@ internal object CallJsonParser {
             livekitToken = obj.optString("livekit_token", "").takeIf { it.isNotBlank() && !obj.isNull("livekit_token") },
             livekitRoom = obj.optString("livekit_room", "").takeIf { it.isNotBlank() && !obj.isNull("livekit_room") },
             peers = parsePeers(obj.optJSONArray("peers")),
+            sfuAvailable = obj.optBoolean("sfu_available", false),
+            directMaxVideo = obj.optInt("direct_max_video", 0).coerceAtLeast(0),
         )
     }
 

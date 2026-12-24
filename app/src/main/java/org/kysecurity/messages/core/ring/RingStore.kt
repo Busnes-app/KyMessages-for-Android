@@ -103,6 +103,9 @@ interface RingStore {
         nowMs: Long,
     ): TakeWakeResult
 
+    /** Wakes, in any state, whose window ends after [afterMs] and no later than [untilMs]. */
+    fun countWakesWithWindowEnd(afterMs: Long, untilMs: Long): Int
+
     fun renewWakeLease(
         wakeHash: String,
         owner: String,

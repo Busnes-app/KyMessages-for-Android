@@ -76,10 +76,12 @@ import org.kysecurity.messages.core.calls.CallMediaBackend
 import org.kysecurity.messages.core.calls.CallPeer
 import org.kysecurity.messages.core.calls.CallSignalKind
 import org.kysecurity.messages.core.calls.CallSocket
+import org.kysecurity.messages.core.calls.DirectLinkEvent
 import org.kysecurity.messages.core.calls.KeyFanout
 import org.kysecurity.messages.core.calls.ReceiveTrackStates
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -189,6 +191,11 @@ class AndroidCallMediaBackend(
     private var p2pIceServers: List<CallIceServer> = emptyList()
     @Volatile
     private var p2pOnIceFailed: (() -> Unit)? = null
+    private val nextLinkId = AtomicLong(0L)
+    @Volatile
+    private var linkListener: ((peerId: String, linkId: Long, event: DirectLinkEvent) -> Unit)? = null
+    @Volatile
+    private var mayAddVideo: () -> Boolean = { true }
     private var usingFrontCamera: Boolean = true
     private var speakerphoneEnabled: Boolean = false
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
@@ -197,6 +204,7 @@ class AndroidCallMediaBackend(
 
     private class P2PLink(
         val peerId: String,
+        val id: Long,
         val pc: PeerConnection,
         val framed: Boolean,
         var configuredIceServers: List<CallIceServer> = emptyList(),
@@ -213,6 +221,18 @@ class AndroidCallMediaBackend(
         val remoteAudioTracks: MutableList<AudioTrack> = CopyOnWriteArrayList(),
         val remoteVideoTracks: MutableList<VideoTrack> = CopyOnWriteArrayList(),
     )
+
+    override fun setP2PLinkListener(listener: ((peerId: String, linkId: Long, event: DirectLinkEvent) -> Unit)?) {
+        linkListener = listener
+    }
+
+    override fun setP2PVideoCheck(mayAdd: () -> Boolean) {
+        mayAddVideo = mayAdd
+    }
+
+    private fun tell(link: P2PLink, event: DirectLinkEvent) {
+        linkListener?.invoke(link.peerId, link.id, event)
+    }
 
     private fun mapIceState(state: PeerConnection.IceConnectionState?): P2PIceStatus = when (state) {
         PeerConnection.IceConnectionState.CONNECTED,
@@ -454,7 +474,7 @@ class AndroidCallMediaBackend(
                     }
                     // Propagate microphone publication failure so the call does not appear unmuted
                     // while sending no audio.
-                    activeRoom.localParticipant.setMicrophoneEnabled(true)
+                    publishMicrophone(activeRoom)
                 }
                 if (stopped.get() || sfuRoom !== activeRoom) {
                     if (sfuRoom === activeRoom) disconnectSfuLocked()
@@ -473,7 +493,7 @@ class AndroidCallMediaBackend(
                         if (sfuRoom === activeRoom) disconnectSfuLocked()
                         return@withLock
                     }
-                    activeRoom.localParticipant.setCameraEnabled(true)
+                    publishCamera(activeRoom)
                 }
                 if (stopped.get() || sfuRoom !== activeRoom) {
                     if (sfuRoom === activeRoom) disconnectSfuLocked()
@@ -508,6 +528,15 @@ class AndroidCallMediaBackend(
             }
             throw e
         }
+    }
+
+    // LiveKit answers false, and does not throw, when it could not publish the track.
+    private suspend fun publishCamera(room: Room) {
+        check(room.localParticipant.setCameraEnabled(true)) { NOT_TAKEN }
+    }
+
+    private suspend fun publishMicrophone(room: Room) {
+        check(room.localParticipant.setMicrophoneEnabled(true)) { NOT_TAKEN }
     }
 
     override suspend fun disconnectSfu() = mediaMutex.withLock {
@@ -680,6 +709,8 @@ class AndroidCallMediaBackend(
                 renegotiateP2PLink(link, resendUnanswered = false, sendSignal = sendSignal)
             }
         }
+        // Links made while there was no room for video get it now.
+        if (p2pVideoEnabled) p2pVideoTrack?.let { attachP2PTrackToMissingLinksLocked(it) }
         updateP2PRenderState()
     }
 
@@ -740,6 +771,7 @@ class AndroidCallMediaBackend(
                             CallSignalKind.ANSWER,
                             JSONObject().put("type", "answer").put("sdp", answer.description),
                         )
+                        tell(link, DirectLinkEvent.ANSWERED)
                     }
                     CallSignalKind.ANSWER -> {
                         if (link.pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
@@ -747,6 +779,7 @@ class AndroidCallMediaBackend(
                             val sdp = obj.optString("sdp", "")
                             if (sdp.isEmpty()) return@withLock
                             setRemoteDescriptionSuspend(link.pc, SessionDescription(SessionDescription.Type.ANSWER, sdp))
+                            tell(link, DirectLinkEvent.ANSWERED)
                             flushP2PCandidates(link)
                         }
                     }
@@ -763,7 +796,7 @@ class AndroidCallMediaBackend(
                             link.pendingCandidates += cand
                         }
                     }
-                    CallSignalKind.E2EE_KEY -> Unit
+                    CallSignalKind.E2EE_KEY, CallSignalKind.LINK_FAILED, CallSignalKind.ASKING -> Unit
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1015,10 +1048,9 @@ class AndroidCallMediaBackend(
                         -> {
                             link.disconnectTimer?.cancel()
                             link.disconnectTimer = null
+                            tell(link, DirectLinkEvent.CONNECTED)
                         }
-                        PeerConnection.IceConnectionState.FAILED -> {
-                            (p2pOnIceFailed ?: onIceFailed).invoke()
-                        }
+                        PeerConnection.IceConnectionState.FAILED -> tell(link, DirectLinkEvent.FAILED)
                         PeerConnection.IceConnectionState.DISCONNECTED -> {
                             if (link.disconnectTimer == null) {
                                 link.disconnectTimer = scope.launch {
@@ -1078,11 +1110,12 @@ class AndroidCallMediaBackend(
             },
         ) ?: error("Could not create PeerConnection for $peerId")
 
-        link = P2PLink(peerId = peerId, pc = pc, framed = framed, configuredIceServers = iceServers)
+        link = P2PLink(peerId = peerId, id = nextLinkId.incrementAndGet(), pc = pc, framed = framed, configuredIceServers = iceServers)
         p2pLinks[peerId] = link
+        tell(link, DirectLinkEvent.OPENED)
 
         p2pAudioTrack?.let { pc.addTrack(it, listOf("kymessages-stream")) }
-        p2pVideoTrack?.takeIf { p2pVideoEnabled }?.let { pc.addTrack(it, listOf("kymessages-stream")) }
+        p2pVideoTrack?.takeIf { p2pVideoEnabled && mayAddVideo() }?.let { pc.addTrack(it, listOf("kymessages-stream")) }
         if (framed) {
             runCatching { guardP2PLink(link) }
         }
@@ -1228,6 +1261,7 @@ class AndroidCallMediaBackend(
 
     private fun closeP2PLinkLocked(peerId: String) {
         val link = p2pLinks.remove(peerId) ?: return
+        tell(link, DirectLinkEvent.CLOSED)
         disposeP2PLinkLocked(link)
     }
 
@@ -1390,6 +1424,7 @@ class AndroidCallMediaBackend(
         var changed = false
         for (pid in peerIds) {
             val link = p2pLinks.remove(pid) ?: continue
+            tell(link, DirectLinkEvent.CLOSED)
             changed = true
             link.disconnectTimer?.cancel()
             link.disconnectTimer = null
@@ -1463,7 +1498,7 @@ class AndroidCallMediaBackend(
                 if (enabled) {
                     // Propagate enable/publish failures so toggleAudio() does not advertise an
                     // unmuted microphone when LiveKit failed to publish audio.
-                    room.localParticipant.setMicrophoneEnabled(true)
+                    publishMicrophone(room)
                 } else {
                     runCatching { room.localParticipant.setMicrophoneEnabled(false) }
                 }
@@ -1500,6 +1535,7 @@ class AndroidCallMediaBackend(
         if (stopped.get()) return
         val sendSig = p2pSendSignal
         for (link in p2pLinks.values) {
+            if (track is VideoTrack && !mayAddVideo()) return // somebody joined meanwhile
             val hasSender = link.pc.senders.any { it.track()?.id() == track.id() }
             if (!hasSender) {
                 link.pc.addTrack(track, listOf("kymessages-stream"))
@@ -1528,7 +1564,7 @@ class AndroidCallMediaBackend(
                 try {
                     // Propagate enable/publish failures so toggleVideo() does not advertise an active
                     // camera when LiveKit failed to publish video.
-                    room.localParticipant.setCameraEnabled(true)
+                    publishCamera(room)
                 } catch (t: Throwable) {
                     if (releasedP2PCamera && !stopped.get() && !p2pStaged && p2pVideoEnabled && p2pVideoSource != null && hasPermission(Manifest.permission.CAMERA)) {
                         runCatching { restartP2PCameraCapturerLocked() }
@@ -1562,6 +1598,13 @@ class AndroidCallMediaBackend(
                 }
                 if (factory != null && (p2pVideoTrack == null || p2pCapturer == null)) {
                     throw IllegalStateException("Could not start camera capture.")
+                }
+                // Opening the camera takes a while: somebody may have joined meanwhile. The caller
+                // asks the same question right after this and says why the camera stays off.
+                if (!mayAddVideo()) {
+                    p2pVideoTrack?.setEnabled(false)
+                    releaseP2PCameraCapturerLocked()
+                    return@withLock
                 }
                 sfuVideoDesired = true
                 if (mediaVersion >= sfuVideoVersion) {
@@ -1740,6 +1783,8 @@ class AndroidCallMediaBackend(
          * after an audio-only call) has `HAVE_LOCAL_OFFER` alongside the previous remote description
          * and MUST be resent.
          */
+        private const val NOT_TAKEN = "the call server did not take it"
+
         internal fun shouldSkipResendOffer(
             signalingState: PeerConnection.SignalingState,
             hasRemoteDescription: Boolean,

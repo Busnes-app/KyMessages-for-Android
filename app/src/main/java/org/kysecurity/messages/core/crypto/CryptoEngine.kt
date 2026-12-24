@@ -17,9 +17,10 @@ class NotVerifiedException(
 
 /**
  * No device of anyone else in the room can be given the message's key, so nothing was sent.
- * [identityChanged]: it is because every one of them has a changed identity that isn't accepted yet.
+ * [changedUserIds]: those of them with a changed identity that isn't accepted yet;
+ * [identityChanged]: that is all of them, so waiting won't help.
  */
-class NoReachableDeviceException(val identityChanged: Boolean) :
+class NoReachableDeviceException(val changedUserIds: List<String>, val identityChanged: Boolean) :
     Exception("No other device in this room can receive encrypted messages right now.")
 
 class IdentityMismatchException(message: String) : Exception(message)
@@ -1714,7 +1715,8 @@ class CryptoEngine private constructor(
             if (others.isNotEmpty() && !reachesSomeone) {
                 // Kept, so that Settings shows an identity change found just now.
                 saveSnapshotLocked(snap)
-                throw NoReachableDeviceException(others.all { it in snap.trustState.pendingChanges })
+                val changed = others.filter { it in snap.trustState.pendingChanges }
+                throw NoReachableDeviceException(changed, identityChanged = changed.size == others.size)
             }
             if (need.isNotEmpty()) {
                 val sent = shareRoomKey(snap, roomId, session, need)

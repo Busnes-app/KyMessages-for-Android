@@ -66,7 +66,10 @@ class MessageFilesTest {
     private fun descriptor(id: String, thumb: String? = null) =
         AttachmentCipher.encryptBlob("x".toByteArray(), AttachmentBlobKind.FILE).second.let {
             FileAttachmentDescriptor(it.copy(attachmentId = id), "$id.txt", "text/plain").toJson()
-        }.apply { thumb?.let { put("thumb", JSONObject().put("attachment_id", it)) } }
+        }.apply { thumb?.let { put("thumb", preview(it)) } }
+
+    private fun preview(id: String) = AttachmentCipher.encryptBlob("p".toByteArray(), AttachmentBlobKind.THUMB).second
+        .copy(attachmentId = id).toJson().put("mime_type", "image/webp").put("width", 400).put("height", 1)
 
     private fun message(vararg files: JSONObject, listed: List<String>) = CachedMessage(
         "m1", "rm_1", 1, "usr_a", "A", "x", filesJson = JSONArray(files.toList()).toString(), serverAttachmentIds = listed,
@@ -126,6 +129,9 @@ class MessageFilesTest {
         val snap = ChatSnapshot().apply {
             messagesByRoom["rm_1"] = linkedMapOf("m1" to gone.copy(serverAttachmentIds = listOf("att_1")), "m2" to m.copy(id = "m2"))
         }
+        // And one it stored with everything a deleted message must not keep.
+        snap.messagesByRoom.getValue("rm_1")["m3"] = m.copy(id = "m3", state = DecryptState.DELETED, provenanceJson = "{}", rawOriginal = "x", rawEnvelope = "y")
+        assertEquals(gone.copy(id = "m3"), ChatSnapshot.fromJsonString(snap.toJsonString()).messagesByRoom.getValue("rm_1")["m3"])
         val read = ChatSnapshot.fromJsonString(snap.toJsonString()).messagesByRoom.getValue("rm_1")
         assertEquals(gone, read["m1"])
         assertEquals(m.copy(id = "m2"), read["m2"])

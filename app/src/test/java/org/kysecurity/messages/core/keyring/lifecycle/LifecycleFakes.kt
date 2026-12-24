@@ -35,7 +35,13 @@ internal object Fx {
         deviceName = "Android",
         account = account,
         keyringState = "ready",
+        verified = at(START_MS),
     )
+
+    const val START_MS = 1_700_000_000_000L
+
+    /** The phone's clocks at [wallMs] when nobody has set or restarted it. */
+    fun at(wallMs: Long) = PhoneTime(wallMs, wallMs - START_MS + 3_600_000L, boot = 7)
 }
 
 internal open class FakeServer : KeyringServer {
@@ -114,9 +120,11 @@ internal open class FakeServer : KeyringServer {
     }
 
     var logoutResult: Boolean = true
+    var logoutGate: CompletableDeferred<Unit>? = null
 
     override suspend fun logout(origin: String, token: String, pin: String?): Boolean {
         logouts += token
+        logoutGate?.await()
         return logoutResult
     }
 
@@ -150,6 +158,7 @@ internal class FakeVault : SubkeyVault {
     val discarded = mutableListOf<String>()
     var wipes = 0
     var wipeFails: Boolean = false
+    var commitError: Exception? = null
     var sealGates = ArrayDeque<CompletableDeferred<Unit>>()
     var sealError: Exception? = null
     var openGate: CompletableDeferred<Unit>? = null
@@ -202,6 +211,7 @@ internal class FakeVault : SubkeyVault {
     }
 
     override fun commit(sealed: SealedSubkey) {
+        commitError?.let { throw it }
         active?.let { if (it.ownerId != sealed.ownerId) plain.remove(it.ownerId) }
         active = sealed
         commits += sealed.ownerId
@@ -286,6 +296,13 @@ internal open class FakeApp : HostedAppPort {
     override fun clearPausePersistPending(sessionId: String): Boolean {
         pauseMarkers?.remove(sessionId)
         return true
+    }
+
+    val confirmations = mutableListOf<HostedSession>()
+
+    override fun persistConfirmation(session: HostedSession) {
+        confirmations += session
+        persistSession(session)
     }
 
     override fun persistSession(session: HostedSession) {

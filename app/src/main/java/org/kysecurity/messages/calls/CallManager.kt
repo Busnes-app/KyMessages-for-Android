@@ -24,6 +24,7 @@ import org.kysecurity.messages.core.DeniedOriginException
 import org.kysecurity.messages.core.PairPayload
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
+import org.kysecurity.messages.core.calls.CallApiException
 import org.kysecurity.messages.core.calls.CallCrypto
 import org.kysecurity.messages.core.calls.CallMediaBackend
 import org.kysecurity.messages.core.calls.CallServerClient
@@ -40,6 +41,7 @@ import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.storage.StoredAccount
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -117,6 +119,16 @@ class CallManager internal constructor(
 
     private val _callError = MutableStateFlow<String?>(null)
     val callError: StateFlow<String?> = _callError.asStateFlow()
+
+    /** A call that ended because its connection was lost: [why] to show, and what joining again needs. */
+    data class LostCall(val roomId: String, val video: Boolean, val why: String)
+
+    private val _lostCall = MutableStateFlow<LostCall?>(null)
+    val lostCall: StateFlow<LostCall?> = _lostCall.asStateFlow()
+
+    fun clearLostCall() {
+        _lostCall.value = null
+    }
 
     @Volatile
     private var coordinator: CallSessionCoordinator? = null
@@ -272,6 +284,7 @@ class CallManager internal constructor(
                 return@withLock
             }
             _callError.value = null
+            _lostCall.value = null
             ensureSocketConnected()
 
             // End any previous active call cleanly before starting a new one.
@@ -302,6 +315,9 @@ class CallManager internal constructor(
 
             var joinAttemptedOnServer = false
             var localCoord: CallSessionCoordinator? = null
+
+            // [handleLost] then gives the seat back, as lost: a second, plain leave could take the new one.
+            val lostHere = AtomicBoolean(false)
             var localMedia: CallMediaBackend? = null
             try {
                 val stateResp = runCatching { withContext(Dispatchers.IO) { callApi.getCallState(roomId) } }.getOrNull()
@@ -421,6 +437,10 @@ class CallManager internal constructor(
                             }
                         }
                     },
+                    onLost = { hadVideo, why ->
+                        lostHere.set(true)
+                        handleLost(expectedEpoch = myEpoch, lost = createdCoord, roomId = roomId, video = hadVideo, why = why)
+                    },
                     onKeyFailure = { restart, message ->
                         handleKeyFailure(
                             expectedEpoch = myEpoch,
@@ -493,7 +513,7 @@ class CallManager internal constructor(
                         runCatching { coord.dispose() }
                         if (callEpoch.get() == myEpoch) {
                             leaveCallLocked(fallbackRoomId = roomId)
-                        } else {
+                        } else if (!lostHere.get()) {
                             runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                         }
                     }
@@ -514,7 +534,9 @@ class CallManager internal constructor(
                             runCatching { localMedia.close() }
                         }
                     }
-                    if (joinAttemptedOnServer) {
+                    // A refused join (the call is full, this app is too old) took no place, and
+                    // leaving could end the call this person is in on another device.
+                    if (joinAttemptedOnServer && (e as? CallApiException)?.statusCode != 409) {
                         runCatching { withContext(Dispatchers.IO) { callApi.leaveCall(roomId) } }
                     }
                 }
@@ -556,9 +578,12 @@ class CallManager internal constructor(
         leaveCallInternal(expectedEpoch = null, expectedCoordinator = null)
     }
 
+    /** [lost]: this device lost the call and may join again, so a full call keeps the person's place for a while. */
     private suspend fun leaveCallInternal(
         expectedEpoch: Long?,
         expectedCoordinator: CallSessionCoordinator?,
+        lost: Boolean = false,
+        thenShow: LostCall? = null,
     ): Long? {
         // Atomically bump callEpoch, detach any active or in-flight call, and register the
         // room's pending server-leave job BEFORE waiting on opMutex so:
@@ -593,7 +618,7 @@ class CallManager internal constructor(
                     if (coord == null && media != null) {
                         runCatching { media.close() }
                     }
-                    runCatching { callApi.leaveCall(room) }
+                    runCatching { if (lost) callApi.leaveLostCall(room) else callApi.leaveCall(room) }
                     refreshRoomCallState(room)
                 }
                 pendingLeaveByRoom[room] = job
@@ -602,6 +627,7 @@ class CallManager internal constructor(
             }
             _activeCall.value = null
             _renderState.value = null
+            if (thenShow != null) _lostCall.value = thenShow
             stopForegroundService()
             CallTeardownTarget(epochNow, room, coord, media)
         }
@@ -709,6 +735,23 @@ class CallManager internal constructor(
         coordinator?.toggleProtectIp()
     }
 
+    /**
+     * The connection is gone for good and media is already stopped: say why, and leave. Joining
+     * again waits for that leave, because a late one would take the new seat.
+     */
+    private fun handleLost(expectedEpoch: Long, lost: CallSessionCoordinator?, roomId: String, video: Boolean, why: String) {
+        if (lost == null) return
+        // Undispatched: the call is claimed before a start() that is still running looks at it.
+        teardownScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            leaveCallInternal(
+                expectedEpoch = expectedEpoch,
+                expectedCoordinator = lost,
+                lost = true,
+                thenShow = LostCall(roomId, video, why),
+            )
+        }
+    }
+
     private fun handleKeyFailure(
         expectedEpoch: Long,
         failed: CallSessionCoordinator?,
@@ -740,6 +783,7 @@ class CallManager internal constructor(
             val leaveEpoch = leaveCallInternal(
                 expectedEpoch = expectedEpoch,
                 expectedCoordinator = failed,
+                lost = restart,
             ) ?: return@launch
             if (restart) {
                 startOrJoinCallInternal(

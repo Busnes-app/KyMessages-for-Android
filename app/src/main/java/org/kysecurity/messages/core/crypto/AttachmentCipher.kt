@@ -71,6 +71,8 @@ object AttachmentCipher {
     private val LABEL = "kymessages.attachment.v1".toByteArray(Charsets.UTF_8)
     private val MIME_REGEX = Regex("^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$")
     private val ID_REGEX = Regex("^[A-Za-z0-9_-]{1,128}$")
+    private val THUMB_MIMES = setOf("image/jpeg", "image/png", "image/webp")
+    private const val THUMB_MAX_PX = 400
     private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
     private val random = SecureRandom()
 
@@ -179,34 +181,53 @@ object AttachmentCipher {
         return plainOut
     }
 
-    fun parseFileDescriptor(obj: JSONObject): FileAttachmentDescriptor? {
-        if (obj.optInt("v", 0) != 1 || obj.optString("alg", "") != ALG) return null
-        val id = obj.optString("attachment_id", "")
-        val keyB64 = obj.optString("key", "")
-        val prefixB64 = obj.optString("nonce_prefix", "")
-        val chunkSize = obj.optInt("chunk_size", -1)
-        val sha256 = obj.optString("sha256", "")
-        val ctSize = obj.optInt("ciphertext_size", -1)
-        val ptSize = obj.optInt("size", -1)
-        val name = obj.optString("name", "")
-        val mime = obj.optString("mime_type", "").lowercase()
-        if (!ID_REGEX.matches(id) || !SHA256_REGEX.matches(sha256) || name.length > 1024) return null
-        if (!MIME_REGEX.matches(mime)) return null
-        val keyBytes = try { E2eeId.decodeBase64(keyB64) } catch (_: Exception) { return null }
-        val prefixBytes = try { E2eeId.decodeBase64(prefixB64) } catch (_: Exception) { return null }
-        if (keyBytes.size != 32 || prefixBytes.size != 7) return null
-        if (E2eeId.encodeBase64(keyBytes) != keyB64 || E2eeId.encodeBase64(prefixBytes) != prefixB64) return null
-        if (validateLayout(ctSize, chunkSize, ptSize, MAX_CIPHERTEXT_BYTES) == null) return null
+    /** A JSON number without a fraction in [range]; null for text, `true` or anything else, as on the web. */
+    internal fun intIn(value: Any?, range: IntRange): Int? {
+        val n = (value as? Number)?.toDouble() ?: return null
+        return n.toInt().takeIf { it.toDouble() == n && it in range }
+    }
 
-        val width = if (obj.has("width")) obj.optInt("width", -1).takeIf { it in 1..65535 } ?: return null else null
-        val height = if (obj.has("height")) obj.optInt("height", -1).takeIf { it in 1..65535 } ?: return null else null
-        val thumbId = if (obj.has("thumb")) {
-            obj.optJSONObject("thumb")?.optString("attachment_id", "")?.takeIf(ID_REGEX::matches) ?: return null
-        } else {
-            null
-        }
+    private fun mime(value: Any?): String? = (value as? String)?.lowercase()?.takeIf(MIME_REGEX::matches)
+
+    /** `parseBlob` in the web's `attachments.ts`: every field present, of the right type and canonical. */
+    private fun parseBlob(obj: JSONObject, maxCt: Int): SealedBlobDescriptor? {
+        if (intIn(obj.opt("v"), 1..1) == null || obj.opt("alg") != ALG) return null
+        val id = (obj.opt("attachment_id") as? String)?.takeIf(ID_REGEX::matches) ?: return null
+        val sha256 = (obj.opt("sha256") as? String)?.takeIf(SHA256_REGEX::matches) ?: return null
+        val key = canonicalBase64(obj.opt("key"), 32) ?: return null
+        val prefix = canonicalBase64(obj.opt("nonce_prefix"), 7) ?: return null
+        val chunkSize = intIn(obj.opt("chunk_size"), MIN_CHUNK_SIZE..MAX_CHUNK_SIZE) ?: return null
+        val ctSize = intIn(obj.opt("ciphertext_size"), TAG_BYTES..maxCt) ?: return null
+        val ptSize = intIn(obj.opt("size"), 0..maxCt) ?: return null
+        if (validateLayout(ctSize, chunkSize, ptSize, maxCt) == null) return null
+        return SealedBlobDescriptor(id, key, prefix, chunkSize, sha256, ctSize, ptSize)
+    }
+
+    private fun canonicalBase64(value: Any?, bytes: Int): String? {
+        val text = value as? String ?: return null
+        val raw = runCatching { E2eeId.decodeBase64(text) }.getOrNull() ?: return null
+        return text.takeIf { raw.size == bytes && E2eeId.encodeBase64(raw) == text }
+    }
+
+    /** The upload ID of a preview, or null when the preview is malformed. */
+    private fun parseThumb(obj: JSONObject): String? {
+        val blob = parseBlob(obj, MAX_THUMB_CIPHERTEXT_BYTES) ?: return null
+        if (mime(obj.opt("mime_type")) !in THUMB_MIMES) return null
+        intIn(obj.opt("width"), 1..THUMB_MAX_PX) ?: return null
+        intIn(obj.opt("height"), 1..THUMB_MAX_PX) ?: return null
+        return blob.attachmentId
+    }
+
+    /** `parseFileDescriptor` in the web's `attachments.ts`; what the web refuses is refused here too. */
+    fun parseFileDescriptor(obj: JSONObject): FileAttachmentDescriptor? {
+        val blob = parseBlob(obj, MAX_CIPHERTEXT_BYTES) ?: return null
+        val name = (obj.opt("name") as? String)?.takeIf { it.length <= 1024 } ?: return null
+        val mime = mime(obj.opt("mime_type")) ?: return null
+        val width = if (obj.has("width")) intIn(obj.opt("width"), 1..65535) ?: return null else null
+        val height = if (obj.has("height")) intIn(obj.opt("height"), 1..65535) ?: return null else null
+        val thumbId = if (obj.has("thumb")) obj.optJSONObject("thumb")?.let(::parseThumb) ?: return null else null
         return FileAttachmentDescriptor(
-            blob = SealedBlobDescriptor(id, keyB64, prefixB64, chunkSize, sha256, ctSize, ptSize),
+            blob = blob,
             name = cleanName(name),
             mimeType = mime,
             width = width,

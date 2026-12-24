@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.SavedSessionState
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.storage.StoredAccount
 
 /** High-level session access state owned exclusively by [AccountSessionOwner]. */
@@ -191,19 +192,101 @@ class AccountSessionOwner {
      * Limit: it lasts as long as the process. If that ends before any of the three succeeds, nothing
      * on the device knows about the sign-out, and the saved session opens again.
      */
-    private val pendingSignOuts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val pendingSignOuts = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<StoredAccount>>()
 
-    fun recordPendingSignOut(sessionId: String) {
-        if (sessionId.isNotBlank()) pendingSignOuts += sessionId
+    /** [account]: the ordinary session to end; the keyring lifecycle keeps a hosted one itself. */
+    fun recordPendingSignOut(sessionId: String, account: StoredAccount? = null) {
+        if (sessionId.isBlank()) return
+        pendingSignOuts[sessionId] = java.util.Optional.ofNullable(account)
+        forgetUnsavedPause(sessionId) // a sign-out counts more, and nothing may be saved over it
     }
 
-    fun isSignOutPending(sessionId: String): Boolean = sessionId in pendingSignOuts
+    fun isSignOutPending(sessionId: String): Boolean = pendingSignOuts.containsKey(sessionId)
+
+    /** The ordinary session whose sign-out is not on disk yet. Its server logout is still owed. */
+    fun pendingSignOutAccount(): StoredAccount? = pendingSignOuts.values.firstNotNullOfOrNull { it.orElse(null) }
 
     fun hasPendingSignOut(): Boolean = pendingSignOuts.isNotEmpty()
 
+    /** A sign-out has begun and is not finished yet: no new session may be saved over it. */
+    fun hasUnfinishedSignOut(): Boolean =
+        hasPendingSignOut() || snapshot.value.access == AccessState.SIGNING_OUT
+
+    /**
+     * This start could not open the saved session, or the list of removals that says whether it may be
+     * opened. Kept from that one read, whatever a later one says: only [StartupSessionLoader] clears it,
+     * once the session was opened, is gone, or was set aside because the person asked to sign in again.
+     */
+    @Volatile
+    var savedSessionUnread: Boolean = false
+        internal set
+
+    /** Why no new session may be saved now, or null: it would replace one that is not dealt with yet. */
+    fun newSessionRefusal(): String? = when {
+        hasUnfinishedSignOut() -> KeyringLifecycle.SIGN_OUT_PENDING_REASON
+        savedSessionUnread -> StartupSessionLoader.SESSION_UNREADABLE_REASON
+        else -> null
+    }
+
     /** The sign-out of [sessionId] is on disk now, or done. Null: no session is saved any more. */
     fun clearPendingSignOut(sessionId: String?) {
-        if (sessionId == null) pendingSignOuts.clear() else pendingSignOuts -= sessionId
+        if (sessionId == null) {
+            pendingSignOuts.clear()
+            unsavedPauses.clear()
+            unsavedDenials.clear()
+        } else {
+            pendingSignOuts.remove(sessionId)
+            forgetUnsavedPause(sessionId)
+        }
+    }
+
+    /**
+     * Pauses that are not in the session file yet, by session ID, with the revocation still to be confirmed.
+     * Recovery restores such a session only as paused. Lasts as long as the process, like [pendingSignOuts].
+     */
+    private val unsavedPauses = java.util.concurrent.ConcurrentHashMap<String, StoredAccount>()
+
+    fun keepUnsavedPause(account: StoredAccount) {
+        if (account.sessionId.isNotBlank() && !isSignOutPending(account.sessionId)) unsavedPauses[account.sessionId] = account
+    }
+
+    fun unsavedPause(sessionId: String): StoredAccount? = unsavedPauses[sessionId]
+
+    fun unsavedPauses(): List<StoredAccount> = unsavedPauses.values.toList()
+
+    /** The pause is saved, the server confirmed the same person, or the session is gone. */
+    fun forgetUnsavedPause(sessionId: String) {
+        unsavedPauses.remove(sessionId)
+    }
+
+    /** Sessions of a server this app may not use that could be neither deleted nor marked. */
+    private val unsavedDenials = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun keepUnsavedDenial(sessionId: String) {
+        if (sessionId.isNotBlank()) unsavedDenials += sessionId
+    }
+
+    fun isDenialUnsaved(sessionId: String): Boolean = sessionId in unsavedDenials
+
+    fun forgetUnsavedDenial(sessionId: String) {
+        unsavedDenials -= sessionId
+    }
+
+    /**
+     * Confirmed removals of which nothing could be written and that are not finished yet, by session ID.
+     * The next recovery, unlock or sign-in to the same account works them off.
+     */
+    private val unrecordedWipes = java.util.concurrent.ConcurrentHashMap<String, WipeJournalEntry>()
+
+    fun keepUnrecordedWipe(entry: WipeJournalEntry) {
+        if (entry.sessionId.isNotBlank()) unrecordedWipes[entry.sessionId] = entry.copy(confirmed = true)
+    }
+
+    fun unrecordedWipes(): List<WipeJournalEntry> = unrecordedWipes.values.toList()
+
+    /** That removal is on disk now, or done. */
+    fun forgetUnrecordedWipe(sessionId: String) {
+        unrecordedWipes.remove(sessionId)
     }
 
     private val _snapshot = MutableStateFlow(SessionSnapshot())
@@ -211,9 +294,26 @@ class AccountSessionOwner {
     /** Immutable, lock-free stream of the current session state and access epoch. */
     val snapshot: StateFlow<SessionSnapshot> = _snapshot.asStateFlow()
 
+    /**
+     * Whether the server's confirmation of the hosted session still counts, read from the phone's
+     * clock on each call. Must take no lock.
+     */
+    @Volatile
+    var hostedConfirmed: () -> Boolean = { true }
+
+    /**
+     * The state right now, for every check that opens something. [snapshot] can lag behind the
+     * 24-hour limit, because no timer runs while the phone sleeps.
+     */
+    fun current(): SessionSnapshot {
+        val snap = _snapshot.value
+        val expired = snap.isActive && snap.account?.hostedKeyring == true && !hostedConfirmed()
+        return if (expired) snap.copy(access = AccessState.CLASSIFYING) else snap
+    }
+
     /** Returns `true` iff the session is [AccessState.ACTIVE] in the exact [expectedEpoch]. */
     fun isActive(expectedEpoch: Long): Boolean {
-        val current = _snapshot.value
+        val current = current()
         return current.access == AccessState.ACTIVE &&
             current.accessEpoch == expectedEpoch &&
             current.account != null
@@ -221,7 +321,7 @@ class AccountSessionOwner {
 
     /** Returns `true` iff the active session belongs to `(origin, userId)`. */
     fun isActiveFor(origin: String, userId: String): Boolean {
-        val current = _snapshot.value
+        val current = current()
         val acct = current.account ?: return false
         return current.access == AccessState.ACTIVE &&
             KeyringOriginPolicy.normalizeOrigin(acct.origin) == KeyringOriginPolicy.normalizeOrigin(origin) &&

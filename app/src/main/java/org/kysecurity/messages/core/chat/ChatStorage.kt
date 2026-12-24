@@ -299,7 +299,7 @@ class ChatSnapshot(
                 }
                 val state = DecryptState.entries.firstOrNull { it.name == m.optString("state") }
                     ?: DecryptState.DECRYPTED
-                map[id] = CachedMessage(
+                val stored = CachedMessage(
                     id = id,
                     roomId = m.optString("room_id", roomId),
                     seq = m.optLong("seq", 0L),
@@ -314,8 +314,7 @@ class ChatSnapshot(
                     authenticated = m.optBoolean("authenticated", false),
                     restoredFromBackup = m.optBoolean("restored", false),
                     filesJson = if (m.isNull("files_json")) null else m.optString("files_json"),
-                    // An earlier version kept them for deleted messages too.
-                    serverAttachmentIds = if (state == DecryptState.DELETED) emptyList() else attIds,
+                    serverAttachmentIds = attIds,
                     rawEnvelope = if (m.isNull("raw_envelope")) null else m.optString("raw_envelope"),
                     filesNote = if (m.isNull("files_note")) null else m.optString("files_note"),
                     provenanceJson = if (m.isNull("provenance")) null else m.optString("provenance"),
@@ -324,6 +323,8 @@ class ChatSnapshot(
                     serverAttachmentNames = m.optJSONObject("server_att_names")
                         ?.let { o -> o.keys().asSequence().associateWith(o::getString) }.orEmpty(),
                 )
+                // An earlier version kept file names and IDs of deleted messages.
+                map[id] = if (state == DecryptState.DELETED) stored.tombstone() else stored
             }
             return map
         }

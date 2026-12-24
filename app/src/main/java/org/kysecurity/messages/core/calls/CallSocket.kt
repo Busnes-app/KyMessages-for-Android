@@ -11,6 +11,7 @@ import org.json.JSONObject
 import org.kysecurity.messages.core.keyring.AuthResponseClassifier
 import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import org.kysecurity.messages.core.PairPayload
+import org.kysecurity.messages.core.RetryDelay
 import java.net.URI
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -32,6 +33,9 @@ interface CallSignalTransport {
     fun sendCallMedia(roomId: String, callId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean): Boolean
     fun sendCallMigrated(roomId: String, callId: String, epoch: Int?): Boolean
     fun sendCallIceFailed(roomId: String, callId: String): Boolean
+
+    /** The direct link to that peer was answered, never worked and will not: the server only counts it. */
+    fun sendCallLinkFailed(roomId: String, callId: String, peerId: String): Boolean = false
     fun close()
 }
 
@@ -53,6 +57,7 @@ class CallSocket(
     private val onReconnect: () -> Unit = {},
     private val onAuthRejected: (VerifiedAuthRejection) -> Unit = {},
     private val onSessionCheckRequested: () -> Unit = {},
+    private val reconnectDelay: RetryDelay = RetryDelay(firstMs = 1_000L, capMs = 15_000L),
 ) : CallSignalTransport {
 
     private val lock = ReentrantLock()
@@ -213,6 +218,14 @@ class CallSocket(
             .put("call_id", callId),
     )
 
+    override fun sendCallLinkFailed(roomId: String, callId: String, peerId: String): Boolean = sendJson(
+        JSONObject()
+            .put("t", "call.link_failed")
+            .put("room", roomId)
+            .put("call_id", callId)
+            .put("to_peer_id", peerId),
+    )
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         val active = lock.withLock {
@@ -278,8 +291,7 @@ class CallSocket(
         lock.withLock {
             if (closed.get() || revoked.get()) return
             reconnectFuture?.cancel(false)
-            val delayMs = minOf(1_000L shl minOf(attempt, 4), 15_000L)
-            attempt++
+            val delayMs = reconnectDelay.forAttempt(attempt++)
             reconnectFuture = scheduler.schedule(
                 { if (!closed.get() && !revoked.get()) connect() },
                 delayMs,

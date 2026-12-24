@@ -37,8 +37,8 @@ sealed interface Provenance {
                 }
                 "e5" -> {
                     val ref = v.opt("ref") as? String ?: return null
-                    val files = v.opt("files") as? Int ?: return null
-                    E5(ref, files).takeIf { MessageFiles.REF.matches(ref) && files in 0..MessageFiles.MAX_FILES }
+                    val files = AttachmentCipher.intIn(v.opt("files"), 0..MessageFiles.MAX_FILES) ?: return null
+                    E5(ref, files).takeIf { MessageFiles.REF.matches(ref) }
                 }
                 else -> null
             }

@@ -20,7 +20,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.PendingLogoutQueue
@@ -81,6 +83,7 @@ import org.kysecurity.messages.keyring.FencedCryptoStorage
 import org.kysecurity.messages.keyring.GatedEngineCache
 import org.kysecurity.messages.keyring.KeyringClassifier
 import org.kysecurity.messages.keyring.ServerMode
+import org.kysecurity.messages.keyring.phoneTime
 import org.kysecurity.messages.keyring.restorableFor
 import org.kysecurity.messages.keyring.toHostedSession
 import org.kysecurity.messages.keyring.toStoredAccount
@@ -602,12 +605,15 @@ class KyMessagesApp : Application() {
         messageNotifier = MessageNotifier(
             context = this,
             isEpochActive = sessionOwner::isActive,
-            isSessionActive = { sessionOwner.snapshot.value.isActive },
+            isSessionActive = { sessionOwner.current().isActive },
         )
         ringStore = SqliteRingStore(this)
         ringNotificationManager = RingNotificationManager(
             context = this,
-            isSessionActive = { sessionOwner.snapshot.value.isActive },
+            isSessionActive = { sessionOwner.current().isActive },
+            confirmedForMs = {
+                if (sessionOwner.current().account?.hostedKeyring == true) keyring.confirmedForMs() else null
+            },
         )
         ringTelecomAdapter = RingTelecomAdapter(
             context = this,
@@ -765,7 +771,9 @@ class KyMessagesApp : Application() {
             }
         }
         reinstallWithVault = { account ->
+            // Reached only from retryUnverifiedWipes, on appScope (never the main thread).
             keyring.retire()
+            signInController.retire()
             install(vault, account)
         }
         val startupLoad = loadStartupAccountAfterJournalDrain()
@@ -775,11 +783,9 @@ class KyMessagesApp : Application() {
         registerNetworkRecoveryCallback()
         ringController.onStart()
         val restored = signInController.account.value
-        if (restored != null && restored.authMode != AuthMode.DEMO && !restored.hostedKeyring &&
-            sessionOwner.snapshot.value.isActive
-        ) {
+        if (restored != null && restored.authMode != AuthMode.DEMO) {
             UnreadPollScheduler.schedule(this)
-            if (restored.keyringClassified) {
+            if (!restored.hostedKeyring && sessionOwner.snapshot.value.isActive && restored.keyringClassified) {
                 nativePushRegistrar.ensureRegistered(restored, isHostedReady = false)
             }
         }
@@ -787,7 +793,7 @@ class KyMessagesApp : Application() {
 
     private fun wipeJournalEntryStoresVerified(entry: WipeJournalEntry): Boolean {
         val vaultOk = if (entry.hostedKeyring) {
-            runCatching { wipeHostedVaultIfOwned(entry, inspectStoredSessionForJournal()) }.getOrDefault(false)
+            runCatching { wipeHostedVaultIfOwned(entry, inspectStoredSessionForJournal().forRemovalOf(entry.sessionId)) }.getOrDefault(false)
         } else {
             true
         }
@@ -796,6 +802,7 @@ class KyMessagesApp : Application() {
             userId = entry.userId,
             storageNamespace = entry.storageNamespace,
             hostedKeyring = entry.hostedKeyring,
+            keepOrdinaryStores = entry.keepOrdinaryStores,
         )
         return vaultOk && storesOk
     }
@@ -816,16 +823,19 @@ class KyMessagesApp : Application() {
         userId: String,
         storageNamespace: String,
         hostedKeyring: Boolean = false,
+        keepOrdinaryStores: Boolean = false,
     ): Boolean {
         var allOk = true
-        for (ns in WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring)) {
-            val locks = storeLocksFor(origin, userId, ns)
-            val nsOk = locks.withCryptoThenCache {
-                val cryptoOk = AndroidCryptoStorage.wipeVerified(this, origin, userId, ns)
-                val chatOk = AndroidChatStorage.wipeVerified(this, origin, userId, ns)
-                cryptoOk && chatOk
+        for (ns in WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring, keepOrdinaryStores)) {
+            for (named in WipeJournalExecutor.originsToWipeFor(origin)) {
+                val locks = storeLocksFor(named, userId, ns)
+                val nsOk = locks.withCryptoThenCache {
+                    val cryptoOk = AndroidCryptoStorage.wipeVerified(this, named, userId, ns)
+                    val chatOk = AndroidChatStorage.wipeVerified(this, named, userId, ns)
+                    cryptoOk && chatOk
+                }
+                if (!nsOk) allOk = false
             }
-            if (!nsOk) allOk = false
         }
         return allOk
     }
@@ -833,21 +843,34 @@ class KyMessagesApp : Application() {
     private fun inspectStoredSessionForJournal(): StoredSessionCheck =
         when (val peeked = sessionStore.peekResult()) {
             SessionLoadResult.Empty -> StoredSessionCheck.Absent
-            is SessionLoadResult.Unreadable -> StoredSessionCheck.Unreadable
-            is SessionLoadResult.Loaded -> StoredSessionCheck.Present(
-                sessionId = peeked.account.sessionId,
-                namespaceKey = AccountNamespaceKey.of(peeked.account),
-                hostedKeyring = peeked.account.hostedKeyring,
-                keyringSubject = peeked.account.keyringSubject.ifBlank { null },
-                keyringOrgId = peeked.account.keyringOrgId.ifBlank { null },
-            )
+            is SessionLoadResult.Unreadable ->
+                if (sessionStore.savedSessionKeyIsGone()) {
+                    StoredSessionCheck.KeyGone(open = sessionOwner.snapshot.value.account?.let(::storedSessionOf))
+                } else {
+                    StoredSessionCheck.Unreadable
+                }
+            is SessionLoadResult.Loaded -> storedSessionOf(peeked.account)
         }
+
+    private fun storedSessionOf(account: StoredAccount) = StoredSessionCheck.Present(
+        sessionId = account.sessionId,
+        namespaceKey = AccountNamespaceKey.of(account),
+        hostedKeyring = account.hostedKeyring,
+        keyringSubject = account.keyringSubject.ifBlank { null },
+        keyringOrgId = account.keyringOrgId.ifBlank { null },
+    )
+
+    private fun clearWipeMarkerOf(sessionId: String): Boolean =
+        preferencesStore.clearWipePersistPending(sessionId).also { if (it) sessionOwner.forgetUnrecordedWipe(sessionId) }
+
+    private fun clearSavedSessionOf(sessionId: String): Boolean =
+        sessionStore.clearIfOwnedBy(sessionId, openSessionId = sessionOwner.snapshot.value.sessionId)
 
     private fun loadStartupAccountAfterJournalDrain(): org.kysecurity.messages.core.session.StartupAccountLoadResult =
         org.kysecurity.messages.core.session.StartupSessionLoader.loadAfterJournalDrain(
             sessionOwner = sessionOwner,
             wipeJournal = wipeJournal,
-            clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
+            clearSessionIfMatches = ::clearSavedSessionOf,
             wipeStoresVerified = ::wipeJournalEntryStoresVerified,
             inspectStoredSession = ::inspectStoredSessionForJournal,
             loadSessionResult = {
@@ -937,48 +960,51 @@ class KyMessagesApp : Application() {
     /** Retries draining any remaining `COMMITTED` wipe journal entries (e.g., after device unlock or Retry). */
     fun retryUnverifiedWipes() {
         appScope.launch {
-            sessionOwner.transitionMutex.withLock {
-                org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
-                    sessionOwner = sessionOwner,
-                    wipeJournal = wipeJournal,
-                    clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
-                    wipeStoresVerified = ::wipeJournalEntryStoresVerified,
-                    inspectStoredSession = ::inspectStoredSessionForJournal,
-                    loadSessionResult = {
-                        sessionStore.loadResult(
-                            deriveLegacyOrdinaryConfirmed = { acct ->
-                                AndroidCryptoStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
-                                    AndroidChatStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
-                                    !preferencesStore.keyringOrigins.isKeyring(acct.origin)
-                            },
-                        )
-                    },
-                    restorableForBuild = { acct -> acct.restorableFor(BuildConfig.IS_STAGING) },
-                    isPausePersistPending = { sid -> preferencesStore.isPausePersistPending(sid) },
-                    isSigningOutPersistPending = { sid -> preferencesStore.isSigningOutPersistPending(sid) },
-                    clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
-                    clearSigningOutPersistPending = { sid -> preferencesStore.clearSigningOutPersistPending(sid) },
-                    isDeniedPersistPending = { sid -> preferencesStore.isDeniedPersistPending(sid) },
-                    clearDeniedPersistPending = { sid -> preferencesStore.clearDeniedPersistPending(sid) },
-                    loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
-                    clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
-                    isVaultWipePending = { vaultWipePendingInMemory.get() || preferencesStore.isVaultWipePending() },
-                    wipeHostedVaultVerified = { wipeHostedVaultDirectly() },
-                    clearVaultWipePending = {
-                        val cleared = preferencesStore.clearVaultWipePending()
-                        if (cleared) vaultWipePendingInMemory.set(false)
-                        cleared
-                    },
-                    onRestored = { account -> reinstallWithVault?.invoke(account) },
-                )
-            }
+            sessionOwner.transitionMutex.withLock { retryRecoveryLocked() }
         }
     }
 
+    /** Under `transitionMutex`. [paused]: a session that opens comes back paused. */
+    private fun retryRecoveryLocked(paused: Boolean = false) =
+        org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
+            sessionOwner = sessionOwner,
+            wipeJournal = wipeJournal,
+            clearSessionIfMatches = ::clearSavedSessionOf,
+            wipeStoresVerified = ::wipeJournalEntryStoresVerified,
+            inspectStoredSession = ::inspectStoredSessionForJournal,
+            loadSessionResult = {
+                sessionStore.loadResult(
+                    deriveLegacyOrdinaryConfirmed = { acct ->
+                        AndroidCryptoStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
+                            AndroidChatStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
+                            !preferencesStore.keyringOrigins.isKeyring(acct.origin)
+                    },
+                )
+            },
+            restorableForBuild = { acct -> acct.restorableFor(BuildConfig.IS_STAGING) },
+            isPausePersistPending = { sid -> paused || preferencesStore.isPausePersistPending(sid) },
+            isSigningOutPersistPending = { sid -> preferencesStore.isSigningOutPersistPending(sid) },
+            clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
+            clearSigningOutPersistPending = { sid -> preferencesStore.clearSigningOutPersistPending(sid) },
+            isDeniedPersistPending = { sid -> preferencesStore.isDeniedPersistPending(sid) },
+            clearDeniedPersistPending = { sid -> preferencesStore.clearDeniedPersistPending(sid) },
+            loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
+            clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
+            isVaultWipePending = { vaultWipePendingInMemory.get() || preferencesStore.isVaultWipePending() },
+            wipeHostedVaultVerified = { wipeHostedVaultDirectly() },
+            clearVaultWipePending = {
+                val cleared = preferencesStore.clearVaultWipePending()
+                if (cleared) vaultWipePendingInMemory.set(false)
+                cleared
+            },
+            onSignedOut = { reinstallWithVault?.invoke(null) },
+            onRestored = { account -> reinstallWithVault?.invoke(account) },
+        )
+
     /**
-     * Recovery action from [AccessState.STORAGE_ERROR] ("Sign in again"): renames any unreadable
-     * session or journal file aside BEFORE clearing the error state so a new sign-in starts cleanly
-     * with a fresh `sessionId` and zero local stores are deleted.
+     * Recovery action from [AccessState.STORAGE_ERROR] ("Sign in again"): a session that opens by now
+     * comes back. Otherwise the file is renamed aside BEFORE the error state is cleared, so a new sign-in
+     * starts cleanly with a fresh `sessionId` and zero local stores are deleted.
      */
     fun recoverUnreadableFilesForSignIn() {
         if (sessionOwner.hasPendingSignOut()) {
@@ -988,25 +1014,21 @@ class KyMessagesApp : Application() {
             return
         }
         appScope.launch {
-            val journalCleared = if (wipeJournal.loadResult() is org.kysecurity.messages.core.session.WipeJournalLoadResult.Unreadable) {
-                wipeJournal.setAsideCorrupt() != null
-            } else {
-                true
-            }
-            val sessionCleared = if (sessionStore.loadResult() is SessionLoadResult.Unreadable) {
-                sessionStore.setAsideCorrupt() != null
-            } else {
-                true
-            }
-            if (journalCleared && sessionCleared) {
-                sessionOwner.finishToNone(null)
+            sessionOwner.transitionMutex.withLock {
+                org.kysecurity.messages.core.session.StartupSessionLoader.recoverForSignIn(
+                    sessionOwner = sessionOwner,
+                    wipeJournal = wipeJournal,
+                    setSessionAside = { sessionStore.setAsideCorrupt() != null },
+                    onSignedOut = { reinstallWithVault?.invoke(null) },
+                    retry = ::retryRecoveryLocked,
+                )
             }
         }
     }
 
     /** Lock-free read of the current active session identity & access epoch; safe under `RingController.lock`. */
     private fun currentRingSessionAndEpoch(): Pair<SessionIdentity, Long>? {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return null
         val acct = snap.account ?: return null
         if (acct.authMode == AuthMode.DEMO || acct.sessionToken.isBlank()) return null
@@ -1015,7 +1037,7 @@ class KyMessagesApp : Application() {
 
     /** Lock-free authorization lookup for call wakes and declines, backed solely by [sessionOwner]. */
     private fun resolveRingAuthContext(ringApi: RingApiClient): RingAuthContext {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (snap.access == AccessState.CLASSIFYING) {
             return RingAuthContext.TransientUnavailable
         }
@@ -1040,13 +1062,6 @@ class KyMessagesApp : Application() {
             pin = acct.pin,
             isHostedKeyring = acct.hostedKeyring,
             port = port,
-            onUnauthorized = { rejection, path ->
-                if (acct.hostedKeyring) {
-                    keyring.onRejection(acct.origin, acct.sessionToken, rejection, path)
-                } else {
-                    authApi.notifyAuthenticatedRejection(acct.origin, acct.sessionToken, rejection, path)
-                }
-            },
         )
     }
 
@@ -1073,6 +1088,7 @@ class KyMessagesApp : Application() {
                 }
             },
             stagingEnabled = BuildConfig.IS_STAGING,
+            clock = { phoneTime(this) },
             autoStart = false,
         )
         signInController = SignInController(
@@ -1080,10 +1096,8 @@ class KyMessagesApp : Application() {
             loadSession = { restored },
             saveSession = {
                 sessionStore.save(it)
-                if (it.reauthRequired) {
-                    UnreadPollScheduler.cancel(this)
-                } else {
-                    UnreadPollScheduler.schedule(this)
+                UnreadPollScheduler.schedule(this)
+                if (!it.reauthRequired) {
                     if (::nativePushRegistrar.isInitialized && !it.hostedKeyring && it.keyringClassified) {
                         nativePushRegistrar.ensureRegistered(it, isHostedReady = false)
                     }
@@ -1112,7 +1126,6 @@ class KyMessagesApp : Application() {
                 pendingLogoutQueue.enqueue(origin, pin, token)
             },
             onOrdinaryPaused = { paused ->
-                UnreadPollScheduler.cancel(this)
                 PendingDeclineJobService.cancel(this)
                 if (::messageNotifier.isInitialized) {
                     messageNotifier.showUnreadSummary(0)
@@ -1165,10 +1178,8 @@ class KyMessagesApp : Application() {
             saveSessionChecked = { acct ->
                 val saved = sessionStore.saveChecked(acct)
                 if (saved) {
-                    if (acct.reauthRequired) {
-                        UnreadPollScheduler.cancel(this)
-                    } else {
-                        UnreadPollScheduler.schedule(this)
+                    UnreadPollScheduler.schedule(this)
+                    if (!acct.reauthRequired) {
                         if (::nativePushRegistrar.isInitialized && !acct.hostedKeyring && acct.keyringClassified) {
                             nativePushRegistrar.ensureRegistered(acct, isHostedReady = false)
                         }
@@ -1181,7 +1192,7 @@ class KyMessagesApp : Application() {
                     sessionId = sid,
                     peekStoredSession = { sessionStore.peekResult() },
                     liveSessionId = { signInController.account.value?.sessionId },
-                    clearFileIfMatches = { sessionStore.clearIfSessionMatches(it) },
+                    clearFileIfMatches = ::clearSavedSessionOf,
                     onMatchedCleared = { fileAccount ->
                         val prev = signInController.account.value?.takeIf { it.sessionId == sid } ?: fileAccount
                         if (::ringController.isInitialized) {
@@ -1201,6 +1212,7 @@ class KyMessagesApp : Application() {
             wipeOrdinaryLocalStoresVerified = { revoked ->
                 wipeAccountStoresVerified(revoked.origin, revoked.userId, revoked.storageNamespace)
             },
+            wipeJournalEntryStoresVerified = ::wipeJournalEntryStoresVerified,
             markPausePersistPending = { sid -> preferencesStore.markPausePersistPending(sid) },
             clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
             markSigningOutPersistPending = { sid -> preferencesStore.markSigningOutPersistPending(sid) },
@@ -1208,15 +1220,24 @@ class KyMessagesApp : Application() {
             markDeniedPersistPending = { sid -> preferencesStore.markDeniedPersistPending(sid) },
             clearDeniedPersistPending = { sid -> preferencesStore.clearDeniedPersistPending(sid) },
             markWipePersistPending = { entry -> preferencesStore.markWipePersistPending(entry) },
-            clearWipePersistPending = { sid -> preferencesStore.clearWipePersistPending(sid) },
+            clearWipePersistPending = ::clearWipeMarkerOf,
             loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
             destroySessionKey = { sessionStore.destroySessionKey() },
+            discardSessionWithoutKey = { sessionStore.clearChecked() },
             inspectStoredSession = ::inspectStoredSessionForJournal,
         )
         // Start the keyring actor only after both `keyring` and `signInController` are assigned so
         // `Event.Init` (e.g., resuming a restored SIGNING_OUT session) never hits uninitialized fields.
+        sessionOwner.hostedConfirmed = keyring::isConfirmed
         keyring.start()
         if (restored?.hostedKeyring == true) keyring.refreshProfile()
+        val lifecycle = keyring
+        appScope.launch {
+            while (true) {
+                delay(lifecycle.nextCheckMs())
+                lifecycle.checkWhenDue()
+            }
+        }
     }
 
     /** The sign-in controller's view of the lifecycle; hosted sessions are owned there. */
@@ -1232,20 +1253,22 @@ class KyMessagesApp : Application() {
 
         override fun triggerSessionCheck() = keyring.triggerSessionCheck()
 
-        override fun adopt(account: StoredAccount) = adopt(account) { true }
+        override fun canTakeOver(): Boolean = keyring.state.value.let { it is KeyringUiState.Idle || it is KeyringUiState.Locked }
 
-        override fun adopt(account: StoredAccount, canCommit: () -> Boolean) {
-            if (!canCommit()) return
+        override fun adopt(account: StoredAccount) = adopt(account, canCommit = { true }, onRefused = {})
+
+        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+            if (!canCommit()) return onRefused(null)
             // Leaving ordinary mode without deleting ordinary stores: remember the origin as
             // keyring, close the ordinary engine cleanly, and adopt the hosted session in its own
             // isolated hosted namespace so ordinary stores stay sealed on disk until deleted.
             ordinary.closeForKeyring { preferencesStore.keyringOrigins.remember(account.origin) }
-            if (!canCommit()) return
+            if (!canCommit()) return onRefused(null)
             val hostedAccount = account.copy(
                 hostedKeyring = true,
                 storageNamespace = account.storageNamespace.ifBlank { SessionStore.HOSTED_STORAGE_NAMESPACE },
             )
-            keyring.adoptSession(hostedAccount.toHostedSession(), canCommit = canCommit)
+            keyring.adoptSession(hostedAccount.toHostedSession(), canCommit = canCommit, onRefused = onRefused)
         }
     }
 
@@ -1262,9 +1285,24 @@ class KyMessagesApp : Application() {
 
         override fun <T> withPersistenceLock(block: () -> T): T = synchronized(sessionOwner.persistenceLock) { block() }
 
+        override fun newSessionRefusal(): String? = sessionOwner.newSessionRefusal()
+
         override fun recordPendingSignOut(sessionId: String) = sessionOwner.recordPendingSignOut(sessionId)
 
         override fun clearPendingSignOut(sessionId: String) = sessionOwner.clearPendingSignOut(sessionId)
+
+        // Not published: open screens must not reload for it.
+        override fun persistConfirmation(session: HostedSession) =
+            synchronized(sessionOwner.persistenceLock) { sessionStore.save(session.toStoredAccount()) }
+
+        override fun keepUnsavedPause(session: HostedSession) {
+            sessionOwner.keepUnsavedPause(session.toStoredAccount())
+            signInController.schedulePausePersistRetry()
+        }
+
+        override fun forgetUnsavedPause(sessionId: String) = sessionOwner.forgetUnsavedPause(sessionId)
+
+        override fun isPauseUnsaved(sessionId: String): Boolean = sessionOwner.unsavedPause(sessionId) != null
 
         override fun persistSessionChecked(session: HostedSession): Boolean =
             synchronized(sessionOwner.persistenceLock) {
@@ -1275,9 +1313,17 @@ class KyMessagesApp : Application() {
                 saved
             }
 
+        /**
+         * The saved session is not the lifecycle's to delete: an ordinary one, also while its sign-out could
+         * not be saved, which hides the account, or one that this start could not open.
+         */
+        private fun savedSessionIsNotHosted(): Boolean =
+            signInController.account.value?.hostedKeyring == false ||
+                sessionOwner.pendingSignOutAccount() != null || sessionOwner.savedSessionUnread
+
         override fun clearSession() {
             synchronized(sessionOwner.persistenceLock) {
-                if (signInController.account.value?.hostedKeyring == false) return
+                if (savedSessionIsNotHosted()) return
                 cancelInFlightAttachmentExports()
                 clearInFlightUiState(clearDrafts = true)
                 sessionStore.clear()
@@ -1294,7 +1340,7 @@ class KyMessagesApp : Application() {
                     sessionId = sessionId,
                     peekStoredSession = { sessionStore.peekResult() },
                     liveSessionId = { signInController.account.value?.sessionId },
-                    clearFileIfMatches = { sessionStore.clearIfSessionMatches(it) },
+                    clearFileIfMatches = ::clearSavedSessionOf,
                     onMatchedCleared = {
                         cancelInFlightAttachmentExports()
                         clearInFlightUiState(clearDrafts = true)
@@ -1307,7 +1353,7 @@ class KyMessagesApp : Application() {
 
         override fun clearSessionChecked(): Boolean =
             synchronized(sessionOwner.persistenceLock) {
-                if (signInController.account.value?.hostedKeyring == false) return@synchronized false
+                if (savedSessionIsNotHosted()) return@synchronized false
                 cancelInFlightAttachmentExports()
                 clearInFlightUiState(clearDrafts = true)
                 val cleared = runCatching { sessionStore.clearChecked() }.getOrDefault(false)
@@ -1329,25 +1375,28 @@ class KyMessagesApp : Application() {
         override fun clearSigningOutPersistPending(sessionId: String): Boolean =
             preferencesStore.clearSigningOutPersistPending(sessionId)
 
+        private fun wipeEntryOf(session: HostedSession, stage: WipeStage) = WipeJournalEntry(
+            sessionId = session.sessionId,
+            origin = session.origin,
+            userId = session.profile.id,
+            storageNamespace = session.storageNamespace,
+            hostedKeyring = true,
+            stage = stage,
+            reason = "hosted_wipe",
+            createdAtMs = System.currentTimeMillis(),
+            confirmed = true,
+            keyringSubject = session.account?.subject?.ifBlank { null },
+            keyringOrgId = session.account?.orgId?.ifBlank { null },
+        )
+
         override fun markWipePersistPending(session: HostedSession): Boolean =
-            preferencesStore.markWipePersistPending(
-                WipeJournalEntry(
-                    sessionId = session.sessionId,
-                    origin = session.origin,
-                    userId = session.profile.id,
-                    storageNamespace = session.storageNamespace,
-                    hostedKeyring = true,
-                    stage = WipeStage.COMMITTED,
-                    reason = "hosted_wipe",
-                    createdAtMs = System.currentTimeMillis(),
-                    confirmed = true,
-                    keyringSubject = session.account?.subject?.ifBlank { null },
-                    keyringOrgId = session.account?.orgId?.ifBlank { null },
-                ),
-            )
+            preferencesStore.markWipePersistPending(wipeEntryOf(session, WipeStage.COMMITTED))
+
+        override fun keepUnrecordedWipe(session: HostedSession) =
+            sessionOwner.keepUnrecordedWipe(wipeEntryOf(session, WipeStage.COMMITTED))
 
         override fun clearWipePersistPending(sessionId: String): Boolean =
-            preferencesStore.clearWipePersistPending(sessionId)
+            clearWipeMarkerOf(sessionId)
 
         override fun destroySessionKey(): Boolean = sessionStore.destroySessionKey()
 
@@ -1392,9 +1441,11 @@ class KyMessagesApp : Application() {
                 key = nsKey,
                 wipeStoresVerified = ::wipeJournalEntryStoresVerified,
                 inspectStoredSession = ::inspectStoredSessionForJournal,
-                clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
-                loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
-                clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
+                clearSessionIfMatches = ::clearSavedSessionOf,
+                loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() + sessionOwner.unrecordedWipes() },
+                clearFallbackPendingWipe = { sid ->
+                    preferencesStore.clearWipePersistPending(sid).also { if (it) sessionOwner.forgetUnrecordedWipe(sid) }
+                },
                 persistenceLock = sessionOwner.persistenceLock,
             )
             if (!clean) {
@@ -1408,20 +1459,13 @@ class KyMessagesApp : Application() {
 
         override fun recordWipeCommitted(session: HostedSession): Boolean {
             if (!::wipeJournal.isInitialized || session.sessionId.isBlank()) return true
-            val entry = WipeJournalEntry(
-                sessionId = session.sessionId,
-                origin = session.origin,
-                userId = session.profile.id,
-                storageNamespace = session.storageNamespace,
-                hostedKeyring = true,
-                stage = WipeStage.INTENDED,
-                reason = "hosted_wipe",
-                createdAtMs = System.currentTimeMillis(),
-                confirmed = true,
-                keyringSubject = session.account?.subject?.ifBlank { null },
-                keyringOrgId = session.account?.orgId?.ifBlank { null },
-            )
+            val entry = wipeEntryOf(session, WipeStage.INTENDED)
             return wipeJournal.recordIntended(entry) && wipeJournal.promoteToCommitted(session.sessionId)
+        }
+
+        override fun isWipeRecorded(session: HostedSession): Boolean {
+            if (!::wipeJournal.isInitialized || session.sessionId.isBlank()) return false
+            return (wipeJournal.committedEntries() + preferencesStore.loadPendingWipes()).any { it.sessionId == session.sessionId }
         }
 
         override suspend fun verify(
@@ -1467,7 +1511,6 @@ class KyMessagesApp : Application() {
         }
 
         override fun unpublish() {
-            UnreadPollScheduler.cancel(this@KyMessagesApp)
             PendingDeclineJobService.cancel(this@KyMessagesApp)
             hosted.unpublish()
             cancelInFlightAttachmentExports()
@@ -1491,7 +1534,7 @@ class KyMessagesApp : Application() {
                 nativePushRegistrar.unregisterAndClear(session.toStoredAccount(), unregisterProvider = true)
             }
             val nsKey = AccountNamespaceKey.of(session.origin, session.profile.id, session.storageNamespace)
-            val storedCheck = inspectStoredSessionForJournal()
+            val storedCheck = inspectStoredSessionForJournal().forRemovalOf(session.sessionId)
             if (storedCheck is StoredSessionCheck.Unreadable) {
                 sessionOwner.publishStorageError(
                     reason = "Could not verify local data cleanup while saved session is unreadable. Unlock your device and tap Retry.",
@@ -1512,6 +1555,7 @@ class KyMessagesApp : Application() {
                 userId = session.profile.id,
                 storageNamespace = session.storageNamespace,
                 hostedKeyring = true,
+                keepOrdinaryStores = WipeJournalExecutor.ordinaryStoresInUse(nsKey, session.sessionId, storedCheck),
             )
             if (!verified) {
                 sessionOwner.publishStorageError(
@@ -1598,26 +1642,33 @@ class KyMessagesApp : Application() {
     /**
      * Launches a background zero-plaintext unread count pull on [appScope] (IO dispatcher) for
      * [org.kysecurity.messages.notifications.UnreadPollJobService], fenced on [sessionOwner] epoch.
+     * While the account is paused or locked it only asks whether the account still has access, so a
+     * disabled account is erased without anybody opening the app. The job lasts until the answers
+     * are in: after it, Android may stop the process.
      */
     fun launchBackgroundUnreadPoll(onFinished: () -> Unit): Job = appScope.launch {
         try {
-            val snap = sessionOwner.snapshot.value
+            val snap = sessionOwner.current()
             val active = snap.account
             if (active == null || active.authMode == AuthMode.DEMO) {
                 if (active == null) UnreadPollScheduler.cancel(this@KyMessagesApp)
                 return@launch
             }
             if (!snap.isActive) {
-                if (snap.access == AccessState.PAUSED) {
-                    UnreadPollScheduler.cancel(this@KyMessagesApp)
-                    messageNotifier.showUnreadSummary(0)
+                if (snap.access == AccessState.PAUSED) messageNotifier.showUnreadSummary(0)
+                withTimeoutOrNull(ACCESS_CHECK_LIMIT_MS) {
+                    if (active.hostedKeyring) keyring.checkAccess() else signInController.checkAccess()
                 }
                 return@launch
             }
             val startEpoch = snap.accessEpoch
             val unread = runCatching {
                 chatEngineFor(active, expectedEpoch = startEpoch).pollUnreadNotificationCount()
-            }.getOrNull() ?: return@launch
+            }.getOrNull()
+            withTimeoutOrNull(ACCESS_CHECK_LIMIT_MS) {
+                if (active.hostedKeyring) keyring.awaitChecks() else signInController.awaitChecks()
+            }
+            if (unread == null) return@launch
             // Centralized epoch check inside MessageNotifier drops the notification if paused/switched.
             messageNotifier.showUnreadSummary(unread, expectedEpoch = startEpoch)
         } finally {
@@ -1646,7 +1697,7 @@ class KyMessagesApp : Application() {
      * stale pre-pause [StoredAccount] copy from rebuilding an engine after pause or sign-out.
      */
     private fun ordinaryEngineAllowed(account: StoredAccount, expectedEpoch: Long? = null): Boolean {
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return false
         if (expectedEpoch != null && snap.accessEpoch != expectedEpoch) return false
         val live = snap.account ?: return false
@@ -1668,7 +1719,7 @@ class KyMessagesApp : Application() {
      */
     fun isSessionAccessAllowed(account: StoredAccount, expectedEpoch: Long? = null): Boolean {
         if (account.authMode == AuthMode.DEMO) return true
-        val snap = sessionOwner.snapshot.value
+        val snap = sessionOwner.current()
         if (!snap.isActive) return false
         if (expectedEpoch != null && snap.accessEpoch != expectedEpoch) return false
         val live = snap.account ?: return false
@@ -1808,6 +1859,9 @@ class KyMessagesApp : Application() {
     }
 
     companion object {
+        /** A background job waits this long for the server's word on the account; the next one asks again. */
+        private const val ACCESS_CHECK_LIMIT_MS = 60_000L
+
         /** Routes whose 403 means the session itself was refused (spec §4). */
         val SESSION_PATHS = setOf("/api/auth/me", "/api/v1/suite/apps", "/api/v1/bootstrap", "/api/v1/ws")
     }

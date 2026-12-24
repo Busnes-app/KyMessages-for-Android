@@ -12,7 +12,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
-import org.kysecurity.messages.core.keyring.VerifiedAuthRejection
 import org.kysecurity.messages.core.keyring.lifecycle.SessionIdentity
 import java.security.SecureRandom
 import java.util.Base64
@@ -55,7 +54,6 @@ sealed class RingAuthContext {
         val pin: String?,
         val isHostedKeyring: Boolean,
         val port: RingWakePort,
-        val onUnauthorized: (rejection: VerifiedAuthRejection, path: String) -> Unit,
     ) : RingAuthContext()
 
     /** DENIED origin, guest, demo, or no active account: never claim, never ring. */
@@ -121,6 +119,11 @@ class RingController(
     private val lock = Any()
     /** Serializes missed-call notification posting against session teardown (`onEpochBump`). */
     private val notifFence = Any()
+    /** Makes counting and storing one step, so concurrent pushes can't pass [MAX_WAKES_PER_WINDOW]. */
+    private val wakeIntakeLock = Any()
+
+    /** Guarded by [wakeIntakeLock]. */
+    private var lastIntakePurgeMs: Long? = null
     private val taskGenSeq = AtomicLong(0L)
     private val activeTaskGens = ConcurrentHashMap.newKeySet<Long>()
 
@@ -142,7 +145,7 @@ class RingController(
     /** Monotonic counter incremented whenever a new [PendingAnswer] is queued for `MainActivity`. */
     val pendingAnswerSeq: StateFlow<Long> = _pendingAnswerSeq.asStateFlow()
     private val _endedRingEvents = MutableSharedFlow<String>(extraBufferCapacity = 32)
-    /** Emits a `ringId` (or `""` on epoch bump/wipe) whenever a ring ends, is declined, or is invalidated. */
+    /** Emits a `ringId` (or `""` on epoch bump/wipe, covering every ring of that session) whenever a ring ends, is declined, or is invalidated. */
     val endedRingEvents: SharedFlow<String> = _endedRingEvents.asSharedFlow()
     private var retryTimerJob: Job? = null
 
@@ -188,18 +191,38 @@ class RingController(
      */
     fun onStart() {
         scope.launch(workDispatcher) {
-            val report = store.purge(ownerId, activeTaskGens, nowMs())
-            for (slot in report.abandonedSlots) {
-                platform.stopRinging(slot.ringId, slot.notificationId)
-            }
+            purge()
             scanAndSchedule()
         }
     }
 
+    private fun purge() {
+        val report = store.purge(ownerId, activeTaskGens, nowMs())
+        for (slot in report.abandonedSlots) {
+            platform.stopRinging(slot.ringId, slot.notificationId)
+        }
+    }
+
+    /**
+     * Wakes arrive for as long as the process lives, so [onStart] alone would let them pile up. Not
+     * while a call rings: were the phone's clock set forward, the wake that is ringing would look a
+     * day old, and the same wake could ring again.
+     */
+    private fun purgeDuringIntake(now: Long) {
+        val last = lastIntakePurgeMs
+        if (last != null && now - last in 0 until PURGE_EVERY_MS) return
+        lastIntakePurgeMs = now
+        scope.launch(workDispatcher) { if (!hasActiveRings()) runCatching { purge() } }
+    }
+
     /** Entry point for FCM (`KyFirebaseMessagingService`) and UnifiedPush (`KyMessagesUnifiedPushService`). */
-    fun onWakeReceived(rawWakeId: String) {
+    fun onWakeReceived(rawWakeId: String): Unit = synchronized(wakeIntakeLock) {
         val wakeHash = RingProtocol.sha256Hex(rawWakeId)
         val now = nowMs()
+        purgeDuringIntake(now)
+        // Every wake taken in the last window counts, whatever became of it. The upper bound skips
+        // rows from before the clock was set back. Refused before anything is sealed or stored.
+        if (store.countWakesWithWindowEnd(now, now + WAKE_WINDOW_MS) >= MAX_WAKES_PER_WINDOW) return
         val sealed = try {
             sealer.seal(rawWakeId, wakeHash)
         } catch (_: Exception) {
@@ -584,7 +607,6 @@ class RingController(
             }
             is RingClaimResult.Unauthorized -> {
                 store.markWakeTerminal(row.wakeHash, ownerId, taskGen, WakeState.DONE_IGNORED, nowMs())
-                auth.onUnauthorized(claimResult.rejection, "/api/v1/wakes/claim")
             }
             is RingClaimResult.TransientError -> {
                 scheduleWakeRetryOrIgnore(row, taskGen)
@@ -657,6 +679,7 @@ class RingController(
         val started = platform.startRinging(record, handle)
         if (!started) {
             synchronized(lock) { removeActiveLocked(live.ringId) }
+            _endedRingEvents.tryEmit(live.ringId)
             store.releaseReservedSlot(live.ringId, ownerId, taskGen)
             scheduleWakeRetryOrIgnore(row, taskGen)
             return
@@ -867,7 +890,6 @@ class RingController(
                     }
                     is RingDeclineResult.Unauthorized -> {
                         store.deletePendingDecline(leased.ringId)
-                        auth.onUnauthorized(res.rejection, "/api/v1/rings/decline")
                     }
                     is RingDeclineResult.TransientError -> {
                         val tNow = nowMs()
@@ -898,8 +920,9 @@ class RingController(
     }
 
     private fun rearmRetryTimer() {
-        val nextAt = store.earliestPendingDeadlineMs(ownerId, activeTaskGens, nowMs())
         synchronized(lock) {
+            // Read under the lock: an older time must never replace the timer of a newer one.
+            val nextAt = store.earliestPendingDeadlineMs(ownerId, activeTaskGens, nowMs())
             retryTimerJob?.cancel()
             retryTimerJob = if (nextAt != null) {
                 val waitMs = (nextAt - nowMs()).coerceAtLeast(1L)
@@ -930,6 +953,17 @@ class RingController(
         const val LEASE_MS = 15_000L
         const val LEASE_RENEW_MS = 10_000L
         const val WAKE_WINDOW_MS = 60_000L
+        /**
+         * Bounds what a flood on the UnifiedPush endpoint can store and send to the server. It must
+         * never bite on real calls: the end wake it refused would leave an ended call ringing. The
+         * server sends an account at most 20 rings an hour, each with at most one end wake
+         * (design §4.5), so 40 wakes, and this takes ten accounts' whole hour at once: 10 * 40.
+         * Setting the phone's clock back reopens the window; only the phone's own user can do that.
+         */
+        const val MAX_WAKES_PER_WINDOW = 400
+
+        /** How often wakes a day old are deleted while new ones arrive. */
+        const val PURGE_EVERY_MS = 60_000L
         const val DECLINE_WINDOW_MS = 60_000L
         const val MAX_WAKE_ATTEMPTS = 3
     }

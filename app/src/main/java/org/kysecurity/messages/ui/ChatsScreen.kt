@@ -526,14 +526,14 @@ private fun RoomConversationScreen(
     LaunchedEffect(chatEngine, roomId, displayedSyncedSeq, lifecycleOwner, syncPaused) {
         if (syncPaused || displayedSyncedSeq <= 0L) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var retryDelayMs = 2_000L
+            val retryDelay = org.kysecurity.messages.core.RetryDelay(firstMs = 2_000L, capMs = 30_000L)
+            var attempt = 0
             while (isActive) {
                 val outcome = withContext(Dispatchers.IO) {
                     chatEngine.acknowledgeRoomReadUpToSynced(roomId, maxSeq = displayedSyncedSeq)
                 }
                 if (outcome != ReadAckResult.FAILED) break
-                delay(retryDelayMs)
-                retryDelayMs = (retryDelayMs * 2L).coerceAtMost(30_000L)
+                delay(retryDelay.forAttempt(attempt++))
             }
         }
     }
