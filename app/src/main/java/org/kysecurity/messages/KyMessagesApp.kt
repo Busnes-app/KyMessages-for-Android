@@ -1238,13 +1238,13 @@ class KyMessagesApp : Application() {
 
         override fun adopt(account: StoredAccount) = adopt(account, canCommit = { true }, onRefused = {})
 
-        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: () -> Unit) {
-            if (!canCommit()) return onRefused()
+        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+            if (!canCommit()) return onRefused(null)
             // Leaving ordinary mode without deleting ordinary stores: remember the origin as
             // keyring, close the ordinary engine cleanly, and adopt the hosted session in its own
             // isolated hosted namespace so ordinary stores stay sealed on disk until deleted.
             ordinary.closeForKeyring { preferencesStore.keyringOrigins.remember(account.origin) }
-            if (!canCommit()) return onRefused()
+            if (!canCommit()) return onRefused(null)
             val hostedAccount = account.copy(
                 hostedKeyring = true,
                 storageNamespace = account.storageNamespace.ifBlank { SessionStore.HOSTED_STORAGE_NAMESPACE },

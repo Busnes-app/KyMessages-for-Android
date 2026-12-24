@@ -1453,8 +1453,8 @@ class SealFailureMatrixAndLockOrderTest {
                 override fun onRejection(rejection: AuthenticatedRejection) = Unit
                 override fun signOut() = lc.signOut()
                 override fun adopt(account: StoredAccount) = adopt(account, { true }, {})
-                override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: () -> Unit) {
-                    if (!canCommit()) return onRefused()
+                override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+                    if (!canCommit()) return onRefused(null)
                     lc.adoptSession(account.toHostedSession(), onRefused, canCommit)
                 }
             }

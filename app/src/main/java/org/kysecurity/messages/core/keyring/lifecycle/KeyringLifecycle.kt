@@ -254,11 +254,11 @@ class KeyringLifecycle(
 
     /**
      * A hosted session that arrived some other way (QR pairing or mode flip): locked until re-auth.
-     * [onRefused] is called if a sign-out or another session came first and nothing was saved.
+     * [onRefused] is called if nothing was saved: a sign-out or another session came first (null), or for the reason given.
      */
     fun adoptSession(
         session: HostedSession,
-        onRefused: () -> Unit = {},
+        onRefused: (reason: String?) -> Unit = {},
         canCommit: () -> Boolean = { true },
     ) = post(Event.Adopt(session, canCommit, onRefused))
 
@@ -380,10 +380,10 @@ class KeyringLifecycle(
             is Event.Adopt -> {
                 if (applied == Severity.SIGNING_OUT) {
                     signOutNow()
-                    event.onRefused()
+                    event.onRefused(null)
                 } else if (!event.canCommit()) {
                     // Stale adoption that started before a sign-out or replacement.
-                    event.onRefused()
+                    event.onRefused(null)
                 } else if (!app.ensureNamespaceCleanBeforeSignIn(event.session)) {
                     app.publishStorageError(event.session, STORAGE_ERROR_REASON)
                     setState(storageErrorLocked(event.session.origin))
@@ -397,7 +397,14 @@ class KeyringLifecycle(
                     } else {
                         bump(settle = null)
                         setState(KeyringUiState.Idle)
-                        if (!commitSession(event.session, event.canCommit)) event.onRefused()
+                        when (commitSession(event.session, event.canCommit)) {
+                            Commit.SAVED -> Unit
+                            Commit.REFUSED -> event.onRefused(null)
+                            Commit.NOT_SAVED -> {
+                                setState(locked(SESSION_NOT_SAVED_REASON, event.session.origin))
+                                event.onRefused(SESSION_NOT_SAVED_REASON)
+                            }
+                        }
                     }
                 }
             }
@@ -812,13 +819,15 @@ class KeyringLifecycle(
                 }
                 vault.commit(sealed)
                 refreshCached()
-                if (!commitSession(e.session, canCommit = { app.newSessionRefusal() == null })) {
+                val commit = commitSession(e.session, canCommit = { app.newSessionRefusal() == null })
+                if (commit != Commit.SAVED) {
                     // The new key belongs to a session that is not saved.
                     val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                     refreshCached()
                     logout(e.session)
                     if (vaultWiped) {
-                        setState(locked(app.newSessionRefusal() ?: SIGN_OUT_PENDING_REASON, origin))
+                        val reason = if (commit == Commit.NOT_SAVED) SESSION_NOT_SAVED_REASON else app.newSessionRefusal()
+                        setState(locked(reason ?: SIGN_OUT_PENDING_REASON, origin))
                     } else {
                         handleVaultOnlyWipeFailure(null, origin)
                     }
@@ -1686,8 +1695,18 @@ class KeyringLifecycle(
         return false
     }
 
-    /** Returns `false`, with nothing changed, if [canCommit] fails: a sign-out or another session came first. */
-    private fun commitSession(next: HostedSession, canCommit: () -> Boolean = { true }): Boolean {
+    private enum class Commit {
+        SAVED,
+
+        /** A sign-out or another session came first. */
+        REFUSED,
+
+        /** The device could not write it. */
+        NOT_SAVED,
+    }
+
+    /** Changes nothing unless it returns [Commit.SAVED]. */
+    private fun commitSession(next: HostedSession, canCommit: () -> Boolean = { true }): Commit {
         val cleanNext = next.copy(
             reauthRequired = false,
             pendingRevocationEndpoint = null,
@@ -1695,9 +1714,15 @@ class KeyringLifecycle(
             pauseReason = null,
         )
         val saved = app.withPersistenceLock {
-            canCommit().also { if (it) app.persistSession(cleanNext) }
+            if (!canCommit()) return@withPersistenceLock Commit.REFUSED
+            try {
+                app.persistSession(cleanNext)
+                Commit.SAVED
+            } catch (_: Exception) {
+                Commit.NOT_SAVED
+            }
         }
-        if (!saved) return false
+        if (saved != Commit.SAVED) return saved
         cancelBackgroundChecks()
         pendingRevocationEndpoint = null
         lastConfirmedRefresh = 0L
@@ -1706,7 +1731,7 @@ class KeyringLifecycle(
         lastSession = cleanNext
         ringSnapshot = cleanNext to epoch
         applied = Severity.NONE
-        return true
+        return Commit.SAVED
     }
 
     private fun goReady(restored: Int) {
@@ -2018,7 +2043,7 @@ class KeyringLifecycle(
         class Adopt(
             val session: HostedSession,
             val canCommit: () -> Boolean = { true },
-            val onRefused: () -> Unit = {},
+            val onRefused: (reason: String?) -> Unit = {},
         ) : Event()
         class Policy(val apply: () -> Unit) : Event()
         data object Reset : Event()
@@ -2039,6 +2064,7 @@ class KeyringLifecycle(
         const val STORAGE_ERROR_CODE = "storage_error"
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
         const val SIGN_OUT_PENDING_REASON = "Could not finish signing out with the server yet. Please try again when connected."
+        const val SESSION_NOT_SAVED_REASON = "Could not save the new sign-in on this device. Free up some space, then sign in again."
         const val STORAGE_ERROR_REASON = "Could not verify local session or data cleanup. Unlock your device and tap Retry."
         const val UNSUPPORTED_SERVER = "This build can't use keyring sign-in with this server."
         const val LEGACY_KEY_LOCKED_REASON =

@@ -1376,7 +1376,7 @@ class KeyringLifecycleTest {
         app.persistError = IllegalStateException("SessionStore write failed")
         signIn(lc)
         val locked = lc.state.value as KeyringUiState.Locked
-        assertTrue(locked.reason.contains("SessionStore write failed"))
+        assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, locked.reason)
         assertEquals(0, app.publishCount)
     }
 
@@ -1671,6 +1671,44 @@ class KeyringLifecycleTest {
             assertEquals(refusedAt, refusedAt == "never", app.persisted != null)
             lc.retire()
         }
+    }
+
+    @Test
+    fun aSessionThatCannotBeSavedIsNotAdoptedAndTheCallerHearsWhy() = runTest {
+        app.persistError = java.io.IOException("storage full")
+        val lc = lifecycleWith(app)
+        val reasons = mutableListOf<String?>()
+        lc.adoptSession(Fx.session("tok-1"), onRefused = { reasons += it }) { true }
+        advanceUntilIdle()
+        assertEquals(listOf<String?>(KeyringLifecycle.SESSION_NOT_SAVED_REASON), reasons)
+        assertNull(app.persisted)
+        assertNull(lc.currentRingSession().first)
+        assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, (lc.state.value as KeyringUiState.Locked).reason)
+    }
+
+    @Test
+    fun aBrowserSignInThatCannotBeSavedLeavesNoKeyAndEndsItsSession() = runTest {
+        app.persistError = java.io.IOException("storage full")
+        val lc = lifecycleWith(app)
+        val before = server.logouts.size
+        signIn(lc)
+        assertNull(app.persisted)
+        assertNull("no key of a session that is not saved", vault.active)
+        assertEquals("the new session is ended", before + 1, server.logouts.size)
+        assertEquals(KeyringLifecycle.SESSION_NOT_SAVED_REASON, (lc.state.value as KeyringUiState.Locked).reason)
+        // With space again, the next sign-in works.
+        app.persistError = null
+        signIn(lc)
+        assertTrue(app.persisted != null)
+    }
+
+    private fun TestScope.lifecycleWith(port: HostedAppPort): KeyringLifecycle {
+        val d = StandardTestDispatcher(testScheduler)
+        return KeyringLifecycle(
+            server = server, vault = vault, app = port, restored = null,
+            scope = CoroutineScope(d + SupervisorJob()).also { scopes += it },
+            actorDispatcher = d, workDispatcher = d, callbackHosts = setOf("chat.example.test"),
+        )
     }
 
     @Test

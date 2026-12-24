@@ -36,6 +36,7 @@ import org.kysecurity.messages.core.keyring.SavedSessionState
 import org.kysecurity.messages.core.keyring.SealIntent
 import org.kysecurity.messages.core.keyring.SealOutcome
 import org.kysecurity.messages.core.keyring.SessionSeal
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.core.session.AccountNamespaceKey
 import org.kysecurity.messages.core.session.AccountSessionOwner
@@ -71,10 +72,10 @@ interface HostedSessionOwner {
 
     /**
      * Adopts [account] only if [canCommit] still holds when the hosted lifecycle saves it, and
-     * calls [onRefused] otherwise.
+     * calls [onRefused] otherwise, or if it can't be saved. That gets the reason, null if [canCommit] failed.
      */
-    fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: () -> Unit = {}) {
-        if (canCommit()) adopt(account) else onRefused()
+    fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit = {}) {
+        if (canCommit()) adopt(account) else onRefused(null)
     }
 }
 
@@ -1790,7 +1791,6 @@ class SignInController(
         val pinned = session.paired && isHostedKeyringOrigin(session.origin)
         val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(session.origin, session.pin)
         if (mode == ServerMode.DENIED) {
-            pendingPairing = null
             endUnusedSession(session)
             throw DeniedOriginException()
         }
@@ -1798,6 +1798,7 @@ class SignInController(
         val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val namespace = if (hostedKeyring) SessionStore.HOSTED_STORAGE_NAMESPACE else ""
         val namespaceKey = AccountNamespaceKey.of(session.origin, session.user.id, namespace)
+        var notSaved: String? = null
         val committed = sessionOwner.transitionMutex.withLock {
             // [retire] runs under this lock, so this holds until the end of the block.
             failIfRetired()
@@ -1848,56 +1849,63 @@ class SignInController(
             )
             _pendingMfa.value = null
             _awaitingSsoPair.value = false
-            val previous = synchronized(stateLock) {
-                cancelOrdinaryBackgroundLocked()
-                _account.value
-            }
+            // Nothing of the account still held is touched before the new session is saved.
             if (hostedKeyring && hosted != null) {
-                onBeforeAccountChange(previous, stored)
                 hosted.adopt(
                     account = stored,
                     canCommit = { sessionOwner.newSessionRefusal() == null },
-                    onRefused = {
-                        onBeforeAccountChange(stored, null)
-                        retryPendingSignOut()
+                    onRefused = { reason ->
+                        if (reason != null) reopenHeldAccount() else retryPendingSignOut()
                         scope.launch(ioDispatcher) {
-                            runCatching { refuseNewSession(session) }
+                            runCatching { refuseNewSession(session, reason) }
                                 .onFailure { _error.value = it.message }
                         }
                     },
                 )
                 return@withLock true
             }
-            onBeforeAccountChange(previous, stored)
             // Persist BEFORE publishing to the owner/UI so observers never read stale disk state.
-            val saved = synchronized(sessionPersistenceLock) {
+            synchronized(sessionPersistenceLock) {
                 failIfRetired()
                 // A sign-out takes this lock too: it comes wholly before or wholly after.
                 if (sessionOwner.newSessionRefusal() != null) return@synchronized false
-                saveSession(stored)
+                if (!saveSessionChecked(stored)) {
+                    notSaved = KeyringLifecycle.SESSION_NOT_SAVED_REASON
+                    return@synchronized false
+                }
+                synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
+                onBeforeAccountChange(_account.value, stored)
                 val nextAccess = if (stored.keyringClassified) AccessState.ACTIVE else AccessState.CLASSIFYING
                 sessionOwner.publishSession(stored, nextAccess)
                 _account.value = stored
                 true
             }
-            if (!saved) onBeforeAccountChange(stored, null)
-            saved
         }
         if (!committed) {
-            retryPendingSignOut()
-            refuseNewSession(session)
+            if (notSaved == null) retryPendingSignOut()
+            refuseNewSession(session, notSaved)
         }
     }
 
     /** Ends the new [session], so that it never replaces the saved one, and says why. */
-    private fun refuseNewSession(session: SignedInSession): Nothing {
-        val why = sessionOwner.newSessionRefusal() ?: SIGN_OUT_PENDING_REASON
+    private fun refuseNewSession(session: SignedInSession, reason: String? = null): Nothing {
+        val why = reason ?: sessionOwner.newSessionRefusal() ?: SIGN_OUT_PENDING_REASON
         endUnusedSession(session)
         throw IllegalStateException(why)
     }
 
+    /** The hosted lifecycle closed the engine of the account still held: a new access epoch opens it again. */
+    private fun reopenHeldAccount() = persistUnlessRetired(Unit) {
+        val held = sessionOwner.snapshot.value
+        val account = held.account
+        if (account != null && !account.hostedKeyring && held.access == AccessState.ACTIVE) {
+            sessionOwner.publishSession(account, AccessState.ACTIVE)
+        }
+    }
+
     /** Tells the server, now or later, that nobody will use [session]. */
     private fun endUnusedSession(session: SignedInSession) {
+        pendingPairing = null // a retry must not use its token
         val ended = runCatching { authApi.logout(session.origin, session.sessionToken, session.pin) }.getOrDefault(false)
         if (!ended) {
             val queued = enqueueServerLogout?.invoke(session.origin, session.pin, session.sessionToken) ?: false

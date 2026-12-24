@@ -1700,9 +1700,12 @@ class SessionLifecycleEndToEndTest {
                         }
                     },
                     onBeforeAccountChange = { _, next ->
-                        if (isSigningIn && next != null && case.at == "save") controller.signOut()
                         if (isSigningIn) shown = next?.sessionId
                         wasShown = wasShown || shown != null
+                    },
+                    mintSessionId = {
+                        if (isSigningIn && case.at == "save") controller.signOut()
+                        "sid-new"
                     },
                     advertisesKeyring = { _, _ ->
                         if (isSigningIn && case.at == "discovery") controller.signOut()
@@ -1736,7 +1739,7 @@ class SessionLifecycleEndToEndTest {
                 )
                 assertTrue("${case.name}: nothing adopted", adopted.isEmpty())
                 assertNull("${case.name}: the refused account is not left on screen", shown)
-                assertEquals("${case.name}: shown at all", case.at != "discovery", wasShown)
+                assertFalse("${case.name}: shown at all", wasShown)
                 assertTrue("${case.name}: the new session is ended: $loggedOut", "tok-new" in loggedOut)
                 assertEquals(case.name, SignInController.SIGN_OUT_PENDING_REASON, controller.error.value)
 
@@ -1747,6 +1750,100 @@ class SessionLifecycleEndToEndTest {
                 assertEquals(case.name, AccessState.NONE, owner.snapshot.value.access)
                 assertEquals(case.name, org.kysecurity.messages.storage.SessionLoadResult.Empty, store.peekResult())
             } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun aSignInThatCannotBeSavedChangesNothingForTheAccountStillHeld() = runTest {
+        for (mode in listOf(ServerMode.ORDINARY, ServerMode.KEYRING)) for (access in listOf(AccessState.ACTIVE, AccessState.PAUSED, AccessState.NONE)) {
+            val name = "$mode, $access"
+            val isHeld = access != AccessState.NONE
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(dispatcher + SupervisorJob())
+            try {
+                val loggedOut = CopyOnWriteArrayList<String>()
+                logoutHandler = { ex ->
+                    loggedOut += ex.requestHeaders.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+                    respondJson(ex, 200, "{}")
+                }
+                val old = ordinaryAccount(sessionId = "sid-old").takeIf { isHeld }
+                var isFull = false
+                val file = File(tempDir, "full-$mode-$access")
+                val store = org.kysecurity.messages.storage.SessionStore(
+                    file,
+                    { p, _ -> if (isFull) throw java.io.IOException("No space left") else p },
+                    { s, _ -> s },
+                )
+                if (old != null) assertTrue(store.saveChecked(old))
+                val owner = AccountSessionOwner()
+                val changes = CopyOnWriteArrayList<String?>()
+                val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+                val controller = SignInController(
+                    authApi = api,
+                    loadSession = { old },
+                    saveSession = { store.save(it) },
+                    saveSessionChecked = { store.saveChecked(it) },
+                    clearSession = { store.clear() },
+                    clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                    enqueueServerLogout = { _, _, _ -> false },
+                    hosted = object : HostedSessionOwner {
+                        override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                        override fun signOut() = Unit
+                        override fun adopt(account: StoredAccount) = Unit
+                        override fun adopt(account: StoredAccount, canCommit: () -> Boolean, onRefused: (reason: String?) -> Unit) {
+                            assertTrue(canCommit())
+                            assertFalse(store.saveChecked(account))
+                            onRefused(org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle.SESSION_NOT_SAVED_REASON)
+                        }
+                    },
+                    onBeforeAccountChange = { _, next -> if (isFull) changes += next?.sessionId },
+                    advertisesKeyring = { _, _ -> if (isFull) mode else ServerMode.ORDINARY },
+                    ioDispatcher = dispatcher,
+                    scope = scope,
+                    sessionOwner = owner,
+                    confirmationBackoffMs = listOf(60_000L),
+                    jitterFactor = { 1.0 },
+                )
+                runCurrent()
+                var checks = 0
+                if (access == AccessState.PAUSED) {
+                    // Its second check got no answer and is waiting for the next try.
+                    suiteAppsHandler = { ex -> checks++; respondJson(ex, 503, """{"code":"unavailable"}""") }
+                    roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+                    assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+                    runCurrent()
+                    assertEquals(name, 1, checks)
+                }
+                val before = if (isHeld) file.readBytes() else null
+                val epoch = owner.snapshot.value.accessEpoch
+
+                isFull = true
+                controller.pairDevice(
+                    PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"),
+                    deviceName = "Phone",
+                )
+                runCurrent()
+
+                assertEquals(name, org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle.SESSION_NOT_SAVED_REASON, controller.error.value)
+                assertEquals("$name: the new session is ended", listOf("tok-new"), loggedOut.toList())
+                assertTrue("$name: its drafts stay: $changes", changes.isEmpty())
+                assertEquals(name, old?.sessionId, controller.account.value?.sessionId)
+                assertEquals(name, old?.sessionId, owner.snapshot.value.sessionId)
+                assertEquals(name, access, owner.snapshot.value.access)
+                if (before != null) assertTrue(name, before.contentEquals(file.readBytes())) else assertFalse(name, file.exists())
+                val reopened = access == AccessState.ACTIVE && mode == ServerMode.KEYRING
+                assertEquals("$name: its engine opens again", epoch + if (reopened) 1 else 0, owner.snapshot.value.accessEpoch)
+                if (access == AccessState.PAUSED) {
+                    testScheduler.advanceTimeBy(60_001)
+                    runCurrent()
+                    assertEquals("$name: its check goes on", 2, checks)
+                }
+            } finally {
+                logoutHandler = null
+                suiteAppsHandler = null
+                roomsHandler = null
                 scope.cancel()
             }
         }

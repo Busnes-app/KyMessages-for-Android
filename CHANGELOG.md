@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Sign-out and local storage recovery: a sign-out that could not be saved yet is retried and finished before the account opens again, chats are deleted only after everything that writes to them has ended, a reset of saved contact keys stays visible after a restart, and a new sign-in never replaces an account whose sign-out is unfinished.
+- Sign-out and local storage recovery: a sign-out that could not be saved yet is retried and finished before the account opens again, chats are deleted only after everything that writes to them has ended, a reset of saved contact keys stays visible after a restart, and a new sign-in never replaces an account whose sign-out is unfinished. If a new sign-in cannot be saved on the device, the account in use stays as it was.
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
 
 - Fix read marks: rooms you have read no longer stay unread on the server and your other devices.
