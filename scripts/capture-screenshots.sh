@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Captures every screen in light and dark, on a phone and a tablet, into build/screenshots/<brand>/.
+# After a failure the last picture, the visible texts, the device log and the window state are in build/screenshots/failed/.
 # Uses offline Try demo data so no server is needed. Pass KrotriPlay, KrotriGithub, KrotriFdroid, or KyFdroid as $1.
 set -euo pipefail
 
 sdk=${ANDROID_HOME:?set ANDROID_HOME}
 adb=$sdk/platform-tools/adb
+export PATH="$sdk/platform-tools:$PATH" # emulator-ready.sh calls plain adb
 export ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-$HOME/.android/avd}
 mkdir -p "$ANDROID_AVD_HOME"
 image="system-images;android-36;google_apis;x86_64"
@@ -21,11 +23,48 @@ flavor=${variant,}
 
 out="build/screenshots/$brand_profile"
 brand=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["products"]["kymessage"]["native"]["name"])' "$brand_file")
-rm -rf "$out"
+rm -rf "$out" build/screenshots/failed
 mkdir -p "$out"
 
 ./gradlew -q ":app:assemble${variant}Debug" -PallowScreenshots=true
 apk="app/build/outputs/apk/${flavor}/debug/app-${brand_profile}-${channel}-debug.apk"
+
+# Saves what the device shows now, and prints the texts on the screen and the window in front.
+save_evidence() {
+  local dir="build/screenshots/failed"
+  mkdir -p "$dir"
+  timeout 20 "$adb" -s "$serial" exec-out screencap -p > "$dir/$form-last-screen.png" 2>/dev/null || true
+  # The file of the last look stays if this one fails: then it is the newest there is.
+  timeout 30 "$adb" -s "$serial" shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || true
+  timeout 20 "$adb" -s "$serial" exec-out cat /sdcard/ui.xml > "$dir/$form-last-ui.xml" 2>/dev/null || true
+  timeout 20 "$adb" -s "$serial" shell dumpsys window > "$dir/$form-windows.txt" 2>&1 || true
+  timeout 30 "$adb" -s "$serial" logcat -d > "$dir/$form-logcat.txt" 2>&1 || true
+  python3 -I - "$dir/$form-last-ui.xml" > "$dir/$form-visible-texts.txt" 2>&1 <<'PY' || true
+import sys, xml.etree.ElementTree as ET
+for node in ET.parse(sys.argv[1]).iter("node"):
+    text = node.get("text") or node.get("content-desc")
+    if text:
+        print(f'{node.get("package")}: {text}')
+PY
+  echo "what was there ($form):" >&2
+  cat "$dir/$form-visible-texts.txt" >&2
+  grep -m 1 mCurrentFocus "$dir/$form-windows.txt" >&2 || true
+}
+
+# Saves what the device shows, then stops the emulator. Never changes the exit status.
+on_exit() {
+  local status=$?
+  trap - EXIT
+  if [ "$status" -ne 0 ]; then
+    if timeout 20 "$adb" -s "$serial" shell true < /dev/null > /dev/null 2>&1; then
+      save_evidence || true
+    else
+      echo "the emulator doesn't answer, so there is no picture of it" >&2
+    fi
+  fi
+  kill "$emu" 2>/dev/null || true
+  exit "$status"
+}
 
 tap() {
   local needle="$1"
@@ -61,10 +100,13 @@ shot() {
   local expected="$2"
   local live="${3:-}"
   local file="$out/$form-$mode-$name.png"
-  local found=
+  local found="" ui=""
   for _ in $(seq 30); do
     "$adb" -s "$serial" shell uiautomator dump /sdcard/ui.xml > /dev/null
-    if "$adb" -s "$serial" exec-out cat /sdcard/ui.xml | grep -qF "$expected"; then
+    # Read it whole first: in a pipe, grep -q stops at the first hit, adb then fails to write the
+    # rest, and pipefail would count the text as missing.
+    ui=$("$adb" -s "$serial" exec-out cat /sdcard/ui.xml)
+    if [[ "$ui" == *"$expected"* ]]; then
       found=1
       break
     fi
@@ -119,18 +161,18 @@ for form in phone tablet; do
   esac
   port=
   for p in $(seq 5584 -2 5554); do
-    if ! ss -Hltn "sport = :$p or sport = :$((p + 1))" | grep -q .; then port=$p; break; fi
+    if [ -z "$(ss -Hltn "sport = :$p or sport = :$((p + 1))")" ]; then port=$p; break; fi
   done
   [ -n "$port" ] || { echo "no free emulator port" >&2; exit 1; }
   avd="kymessages-$form"
   serial="emulator-$port"
-  if ! "$sdk/emulator/emulator" -list-avds | grep -qx "$avd"; then
+  if ! "$sdk/emulator/emulator" -list-avds | grep -x "$avd" > /dev/null; then
     echo no | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd -n "$avd" -k "$image" -d "$device"
   fi
   "$sdk/emulator/emulator" -avd "$avd" -port "$port" -no-window -no-audio -no-boot-anim \
     -no-snapshot -gpu swiftshader_indirect > "/tmp/$avd.log" 2>&1 &
   emu=$!
-  trap 'kill $emu 2>/dev/null || true' EXIT
+  trap on_exit EXIT
   booted() { [ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
   fail() { echo "$1; last emulator output:" >&2; tail -40 "/tmp/$avd.log" >&2; exit 1; }
   timeout 300 "$adb" -s "$serial" wait-for-device || fail "adb never saw $serial"
@@ -140,6 +182,8 @@ for form in phone tablet; do
     sleep 2
   done
   booted || fail "boot timed out"
+  "$adb" -s "$serial" logcat -G 8M || true
+  ANDROID_SERIAL=$serial sh scripts/emulator-ready.sh settle || fail "the first start never ended"
   "$adb" -s "$serial" shell settings put global window_animation_scale 0
   "$adb" -s "$serial" shell settings put global transition_animation_scale 0
   "$adb" -s "$serial" shell settings put global animator_duration_scale 0
@@ -154,6 +198,7 @@ for form in phone tablet; do
   for mode in light dark; do
     if [ "$mode" = dark ]; then night=yes; else night=no; fi
     "$adb" -s "$serial" shell cmd uimode night "$night"
+    ANDROID_SERIAL=$serial sh scripts/emulator-ready.sh windows
     "$adb" -s "$serial" shell pm clear org.kysecurity.messages > /dev/null
     "$adb" -s "$serial" shell am start -W -n org.kysecurity.messages/.MainActivity > /dev/null
     shot 01-signin "$brand"

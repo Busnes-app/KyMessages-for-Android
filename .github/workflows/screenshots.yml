@@ -9,6 +9,7 @@ on:
       - 'app/build.gradle.kts'
       - 'app/brand-build*.json'
       - 'scripts/capture-screenshots.sh'
+      - 'scripts/emulator-ready.sh'
       - '.github/workflows/screenshots.yml'
   workflow_dispatch:
 
