@@ -463,16 +463,6 @@ class SignInController(
             }
             ServerMode.ORDINARY -> {
                 sessionOwner.setServerModeNotice(sessionId, noticed = false)
-                if (!current.keyringClassified) {
-                    commitOrdinarySessionUpdateIfCurrent(
-                        sessionId = sessionId,
-                        startAccessEpoch = startEpoch,
-                        allowResumeFromPaused = false,
-                        clearPendingRevocation = false,
-                        promoteToActiveIfClassifying = true,
-                        requireSaveSuccess = false,
-                    ) { it.copy(keyringClassified = true) }
-                }
             }
             ServerMode.UNKNOWN -> Unit
         }
@@ -497,9 +487,24 @@ class SignInController(
             return
         }
 
+        // The answer below decides whether the session opens. An outage is no refusal, so it opens
+        // then too; a refusal pauses it without ever having been active.
+        fun openIfOrdinary() {
+            if (detectedMode != ServerMode.ORDINARY || current.keyringClassified) return
+            commitOrdinarySessionUpdateIfCurrent(
+                sessionId = sessionId,
+                startAccessEpoch = meStartEpoch,
+                allowResumeFromPaused = false,
+                clearPendingRevocation = false,
+                promoteToActiveIfClassifying = true,
+                requireSaveSuccess = false,
+            ) { it.copy(keyringClassified = true) }
+        }
+
         try {
             val profile = authApi.fetchMe(current.origin, current.sessionToken, current.pin, notifyRejection = false)
             if (profile.id.isBlank() || (current.userId.isNotBlank() && profile.id != current.userId)) {
+                openIfOrdinary()
                 return
             }
             // Request-epoch fence (Security P2): an answer started before a pause can NEVER end it
@@ -512,7 +517,7 @@ class SignInController(
                 startAccessEpoch = meStartEpoch,
                 allowResumeFromPaused = detectedMode == ServerMode.ORDINARY || current.keyringClassified,
                 clearPendingRevocation = false,
-                promoteToActiveIfClassifying = false,
+                promoteToActiveIfClassifying = detectedMode == ServerMode.ORDINARY,
                 requireSaveSuccess = true,
             ) { latest ->
                 latest.copy(
@@ -528,7 +533,10 @@ class SignInController(
                     pauseReason = null,
                 )
             }
-            if (committed != null && committed.access == AccessState.ACTIVE) {
+            if (committed == null) {
+                // The profile could not be saved (a full disk); that doesn't keep the session closed.
+                openIfOrdinary()
+            } else if (committed.access == AccessState.ACTIVE) {
                 synchronized(stateLock) { cancelOrdinaryBackgroundLocked() }
             }
         } catch (e: AuthApiException) {
@@ -551,10 +559,11 @@ class SignInController(
                 }
                 ClassifiedAuthResponse.NonSessionForbidden,
                 ClassifiedAuthResponse.Outage,
-                -> Unit
+                -> openIfOrdinary()
             }
         } catch (_: Exception) {
             // Preserve restored session on offline or transient server errors.
+            openIfOrdinary()
         }
     }
 

@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -183,7 +184,7 @@ class SessionLifecycleEndToEndTest {
             // Wait deterministically for startup /api/auth/me to be in flight.
             assertTrue("startup /api/auth/me entered", meEntered.await(5, TimeUnit.SECONDS))
             val prePauseEpoch = owner.snapshot.value.accessEpoch
-            assertTrue(owner.isActive(prePauseEpoch))
+            assertEquals(AccessState.CLASSIFYING, owner.snapshot.value.access)
 
             // While /api/auth/me is suspended, /api/v1/rooms returns session_revoked -> pauses & bumps epoch!
             assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
@@ -209,6 +210,91 @@ class SessionLifecycleEndToEndTest {
         } finally {
             meRelease.countDown()
             ioScope.cancel()
+        }
+    }
+
+    /** Starts the app with a saved self-hosted session on a server that says "ordinary". */
+    private fun startSelfHosted(
+        owner: AccountSessionOwner,
+        scope: CoroutineScope,
+        canSave: Boolean = true,
+    ) = SignInController(
+        authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+        loadSession = { ordinaryAccount() },
+        saveSession = {},
+        clearSession = {},
+        advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+        ioDispatcher = Dispatchers.IO,
+        scope = scope,
+        sessionOwner = owner,
+        saveSessionChecked = { canSave },
+        confirmationBackoffMs = listOf(60_000L),
+        jitterFactor = { 1.0 },
+    )
+
+    @Test
+    fun aSavedSessionStaysClosedUntilTheServerAnswersAndNeverOpensWhenItIsRefused() {
+        for ((body, pendingFrom) in listOf(
+            """{"code":"session_revoked","error":"revoked"}""" to "/api/auth/me",
+            """{"code":"session_expired","error":"expired"}""" to null,
+        )) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            meHandler = { ex ->
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                respondJson(ex, 401, body)
+            }
+            suiteAppsHandler = { ex -> respondJson(ex, 503, """{"code":"unavailable","error":"unavailable"}""") }
+            val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val owner = AccountSessionOwner()
+                val seen = CopyOnWriteArrayList<AccessState>()
+                ioScope.launch(Dispatchers.Unconfined) { owner.snapshot.collect { seen += it.access } }
+                val controller = startSelfHosted(owner, ioScope)
+
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                assertEquals(AccessState.CLASSIFYING, owner.snapshot.value.access)
+                assertFalse("no store opens before the answer", controller.account.value!!.keyringClassified)
+
+                release.countDown()
+                runBlocking { controller.joinActiveValidationsForTest() }
+                assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+                assertEquals(pendingFrom, owner.snapshot.value.pendingRevocationEndpoint)
+                assertFalse("never active: $seen", AccessState.ACTIVE in seen)
+            } finally {
+                release.countDown()
+                ioScope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun aSavedSessionOpensOnAGoodAnswerAndWhenTheServerIsDown() {
+        val ok: (com.sun.net.httpserver.HttpExchange) -> Unit = { ex ->
+            respondJson(ex, 200, """{"authenticated":true,"user":{"id":"u-1","username":"alice","role":"user"}}""")
+        }
+        val down: (com.sun.net.httpserver.HttpExchange) -> Unit = { ex ->
+            respondJson(ex, 503, """{"code":"unavailable","error":"unavailable"}""")
+        }
+        val silent: (com.sun.net.httpserver.HttpExchange) -> Unit = { ex -> ex.close() }
+        for ((name, handler, canSave) in listOf(
+            Triple("good answer", ok, true),
+            Triple("good answer, full disk", ok, false),
+            Triple("503", down, true),
+            Triple("no answer", silent, true),
+        )) {
+            meHandler = handler
+            val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val owner = AccountSessionOwner()
+                val controller = startSelfHosted(owner, ioScope, canSave)
+                runBlocking { controller.joinActiveValidationsForTest() }
+                assertEquals(name, AccessState.ACTIVE, owner.snapshot.value.access)
+                assertTrue(name, controller.account.value!!.keyringClassified)
+            } finally {
+                ioScope.cancel()
+            }
         }
     }
 
