@@ -784,11 +784,11 @@ class KeyringLifecycle(
                     )
                     return
                 }
-                if (app.hasUnfinishedSignOut()) {
+                app.newSessionRefusal()?.let { refusal ->
                     sealed.record.fill(0)
                     vault.discard(e.ownerId)
                     logout(e.session)
-                    setState(locked(SIGN_OUT_PENDING_REASON, origin))
+                    setState(locked(refusal, origin))
                     return
                 }
                 val previous = lastSession
@@ -812,13 +812,13 @@ class KeyringLifecycle(
                 }
                 vault.commit(sealed)
                 refreshCached()
-                if (!commitSession(e.session, canCommit = { !app.hasUnfinishedSignOut() })) {
+                if (!commitSession(e.session, canCommit = { app.newSessionRefusal() == null })) {
                     // The new key belongs to a session that is not saved.
                     val vaultWiped = runCatching { vault.wipe() }.getOrDefault(false)
                     refreshCached()
                     logout(e.session)
                     if (vaultWiped) {
-                        setState(locked(SIGN_OUT_PENDING_REASON, origin))
+                        setState(locked(app.newSessionRefusal() ?: SIGN_OUT_PENDING_REASON, origin))
                     } else {
                         handleVaultOnlyWipeFailure(null, origin)
                     }

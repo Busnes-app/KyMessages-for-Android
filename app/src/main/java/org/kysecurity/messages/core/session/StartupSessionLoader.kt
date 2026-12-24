@@ -124,6 +124,7 @@ object StartupSessionLoader {
             persistenceLock = sessionOwner.persistenceLock,
         )
         if (drain is WipeDrainResult.JournalUnreadable) {
+            sessionOwner.savedSessionUnread = true
             sessionOwner.publishStorageError(
                 reason = JOURNAL_UNREADABLE_REASON,
                 sealedAccount = null,
@@ -146,6 +147,7 @@ object StartupSessionLoader {
         return when (val loaded = loadSessionResult()) {
             SessionLoadResult.Empty -> StartupAccountLoadResult.Empty
             is SessionLoadResult.Unreadable -> {
+                sessionOwner.savedSessionUnread = true
                 sessionOwner.publishStorageError(
                     reason = SESSION_UNREADABLE_REASON,
                     sealedAccount = null,
@@ -275,8 +277,17 @@ object StartupSessionLoader {
             clearVaultWipePending = clearVaultWipePending,
         )
         if (!recovering) return result
+        if (result !is StartupAccountLoadResult.JournalUnreadable && result !is StartupAccountLoadResult.SessionUnreadable) {
+            sessionOwner.savedSessionUnread = false
+        }
         when (result) {
             StartupAccountLoadResult.Empty -> {
+                val signingOut = sessionOwner.pendingSignOutAccount()
+                if (signingOut != null) {
+                    // Its file is gone, but the server still has to hear of the sign-out.
+                    if (sessionOwner.snapshot.value.access == AccessState.STORAGE_ERROR) onRestored(signingOut)
+                    return result
+                }
                 sessionOwner.clearPendingSignOut(null)
                 if (sessionOwner.snapshot.value.unverifiedWipeSealedAccount == null) {
                     sessionOwner.finishToNone(null)
@@ -298,5 +309,32 @@ object StartupSessionLoader {
             -> Unit // Already published STORAGE_ERROR inside loadAfterJournalDrain; NEVER call finishToNone!
         }
         return result
+    }
+
+    /**
+     * The person chose "Sign in again" on the recovery screen. What still can't be read is set aside, never
+     * deleted. [retry] is [retryRecovery]: a session that opens by now is used, never replaced. Its
+     * argument is true if the list of removals had to be set aside: it may have named that session, so the
+     * session then only comes back paused, until the server confirms it.
+     */
+    fun recoverForSignIn(
+        sessionOwner: AccountSessionOwner,
+        wipeJournal: WipeJournal,
+        setSessionAside: () -> Boolean,
+        retry: (paused: Boolean) -> StartupAccountLoadResult,
+    ) {
+        if (sessionOwner.snapshot.value.access != AccessState.STORAGE_ERROR) return
+        val journalLost = wipeJournal.loadResult() is WipeJournalLoadResult.Unreadable
+        if (journalLost && wipeJournal.setAsideCorrupt() == null) return
+        val signIn = when (retry(journalLost)) {
+            is StartupAccountLoadResult.SessionUnreadable -> setSessionAside()
+            is StartupAccountLoadResult.RejectedForBuild -> true
+            else -> false
+        }
+        if (!signIn) return
+        synchronized(sessionOwner.persistenceLock) {
+            sessionOwner.savedSessionUnread = false
+            if (!sessionOwner.hasUnfinishedSignOut()) sessionOwner.finishToNone(null)
+        }
     }
 }

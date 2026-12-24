@@ -1560,16 +1560,22 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun aSignInNeverReplacesASessionThatIsStillSigningOut() = runTest {
-        for (atTheLock in listOf(false, true)) {
+    fun aSignInNeverReplacesASessionThatIsSigningOutOrWasNotOpened() = runTest {
+        val unopened = org.kysecurity.messages.core.session.StartupSessionLoader.SESSION_UNREADABLE_REASON
+        for ((atTheLock, reason) in listOf(
+            false to KeyringLifecycle.SIGN_OUT_PENDING_REASON,
+            true to KeyringLifecycle.SIGN_OUT_PENDING_REASON,
+            false to unopened,
+            true to unopened,
+        )) {
             val vault = FakeVault().apply { seed(subkey = ByteArray(32) { 0x11 }) }
             val cached = vault.active
             val app = FakeApp()
-            var isSigningOut = !atTheLock
+            var isBlocked = !atTheLock
             val port = object : HostedAppPort by app {
-                override fun hasUnfinishedSignOut() = isSigningOut
+                override fun newSessionRefusal() = if (isBlocked) reason else null
                 override fun <T> withPersistenceLock(block: () -> T): T {
-                    isSigningOut = true // it got the lock first
+                    isBlocked = true // it got the lock first
                     return block()
                 }
             }
@@ -1581,13 +1587,13 @@ class KeyringLifecycleTest {
             )
             val before = server.logouts.size
             signIn(lc)
-            assertTrue("$atTheLock", isSigningOut)
+            assertTrue("$atTheLock", isBlocked)
             assertNull("$atTheLock", app.persisted)
             // Refused before anything is replaced: the cached key stays. At the lock the new one is there already.
             assertEquals("$atTheLock: no key of a session that is not saved", if (atTheLock) null else cached, vault.active)
             assertEquals("$atTheLock: the new session is ended", before + 1, server.logouts.size)
             val state = lc.state.value as KeyringUiState.Locked
-            assertEquals("$atTheLock", KeyringLifecycle.SIGN_OUT_PENDING_REASON, state.reason)
+            assertEquals("$atTheLock", reason, state.reason)
             lc.retire()
         }
     }

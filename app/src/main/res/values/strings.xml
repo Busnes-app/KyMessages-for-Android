@@ -205,6 +205,7 @@
     <string name="storage_recovery_title">Local storage needs attention</string>
     <string name="storage_recovery_retry">Retry</string>
     <string name="storage_recovery_sign_in_again">Sign in again</string>
+    <string name="storage_recovery_earlier_sign_in">If you sign in again, the account that was open here stays signed in on the server until that sign-in expires, and its encrypted messages stay on this phone. To end the sign-in sooner, open its account settings in a browser and sign out other sessions, or change its password.</string>
     <string name="chat_cache_unreadable_title">Messages unavailable right now</string>
     <string name="chat_cache_unreadable_body">Could not open local messages right now. Unlock your device and try again.</string>
     <string name="chat_room_unreadable_title">Conversation unavailable</string>

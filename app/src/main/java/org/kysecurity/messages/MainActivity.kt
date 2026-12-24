@@ -366,6 +366,13 @@ class MainActivity : ComponentActivity() {
                                 TextButton(onClick = { app.recoverUnreadableFilesForSignIn() }) {
                                     Text(stringResource(R.string.storage_recovery_sign_in_again))
                                 }
+                                if (app.sessionOwner.savedSessionUnread) {
+                                    Text(
+                                        text = stringResource(R.string.storage_recovery_earlier_sign_in),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }

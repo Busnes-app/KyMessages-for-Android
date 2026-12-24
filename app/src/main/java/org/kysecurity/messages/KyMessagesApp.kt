@@ -941,48 +941,50 @@ class KyMessagesApp : Application() {
     /** Retries draining any remaining `COMMITTED` wipe journal entries (e.g., after device unlock or Retry). */
     fun retryUnverifiedWipes() {
         appScope.launch {
-            sessionOwner.transitionMutex.withLock {
-                org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
-                    sessionOwner = sessionOwner,
-                    wipeJournal = wipeJournal,
-                    clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
-                    wipeStoresVerified = ::wipeJournalEntryStoresVerified,
-                    inspectStoredSession = ::inspectStoredSessionForJournal,
-                    loadSessionResult = {
-                        sessionStore.loadResult(
-                            deriveLegacyOrdinaryConfirmed = { acct ->
-                                AndroidCryptoStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
-                                    AndroidChatStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
-                                    !preferencesStore.keyringOrigins.isKeyring(acct.origin)
-                            },
-                        )
-                    },
-                    restorableForBuild = { acct -> acct.restorableFor(BuildConfig.IS_STAGING) },
-                    isPausePersistPending = { sid -> preferencesStore.isPausePersistPending(sid) },
-                    isSigningOutPersistPending = { sid -> preferencesStore.isSigningOutPersistPending(sid) },
-                    clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
-                    clearSigningOutPersistPending = { sid -> preferencesStore.clearSigningOutPersistPending(sid) },
-                    isDeniedPersistPending = { sid -> preferencesStore.isDeniedPersistPending(sid) },
-                    clearDeniedPersistPending = { sid -> preferencesStore.clearDeniedPersistPending(sid) },
-                    loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
-                    clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
-                    isVaultWipePending = { vaultWipePendingInMemory.get() || preferencesStore.isVaultWipePending() },
-                    wipeHostedVaultVerified = { wipeHostedVaultDirectly() },
-                    clearVaultWipePending = {
-                        val cleared = preferencesStore.clearVaultWipePending()
-                        if (cleared) vaultWipePendingInMemory.set(false)
-                        cleared
-                    },
-                    onRestored = { account -> reinstallWithVault?.invoke(account) },
-                )
-            }
+            sessionOwner.transitionMutex.withLock { retryRecoveryLocked() }
         }
     }
 
+    /** Under `transitionMutex`. [paused]: a session that opens comes back paused. */
+    private fun retryRecoveryLocked(paused: Boolean = false) =
+        org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
+            sessionOwner = sessionOwner,
+            wipeJournal = wipeJournal,
+            clearSessionIfMatches = { sid -> sessionStore.clearIfSessionMatches(sid) },
+            wipeStoresVerified = ::wipeJournalEntryStoresVerified,
+            inspectStoredSession = ::inspectStoredSessionForJournal,
+            loadSessionResult = {
+                sessionStore.loadResult(
+                    deriveLegacyOrdinaryConfirmed = { acct ->
+                        AndroidCryptoStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
+                            AndroidChatStorage.hasStoredData(filesDir, acct.origin, acct.userId, acct.storageNamespace) ||
+                            !preferencesStore.keyringOrigins.isKeyring(acct.origin)
+                    },
+                )
+            },
+            restorableForBuild = { acct -> acct.restorableFor(BuildConfig.IS_STAGING) },
+            isPausePersistPending = { sid -> paused || preferencesStore.isPausePersistPending(sid) },
+            isSigningOutPersistPending = { sid -> preferencesStore.isSigningOutPersistPending(sid) },
+            clearPausePersistPending = { sid -> preferencesStore.clearPausePersistPending(sid) },
+            clearSigningOutPersistPending = { sid -> preferencesStore.clearSigningOutPersistPending(sid) },
+            isDeniedPersistPending = { sid -> preferencesStore.isDeniedPersistPending(sid) },
+            clearDeniedPersistPending = { sid -> preferencesStore.clearDeniedPersistPending(sid) },
+            loadFallbackPendingWipes = { preferencesStore.loadPendingWipes() },
+            clearFallbackPendingWipe = { sid -> preferencesStore.clearWipePersistPending(sid) },
+            isVaultWipePending = { vaultWipePendingInMemory.get() || preferencesStore.isVaultWipePending() },
+            wipeHostedVaultVerified = { wipeHostedVaultDirectly() },
+            clearVaultWipePending = {
+                val cleared = preferencesStore.clearVaultWipePending()
+                if (cleared) vaultWipePendingInMemory.set(false)
+                cleared
+            },
+            onRestored = { account -> reinstallWithVault?.invoke(account) },
+        )
+
     /**
-     * Recovery action from [AccessState.STORAGE_ERROR] ("Sign in again"): renames any unreadable
-     * session or journal file aside BEFORE clearing the error state so a new sign-in starts cleanly
-     * with a fresh `sessionId` and zero local stores are deleted.
+     * Recovery action from [AccessState.STORAGE_ERROR] ("Sign in again"): a session that opens by now
+     * comes back. Otherwise the file is renamed aside BEFORE the error state is cleared, so a new sign-in
+     * starts cleanly with a fresh `sessionId` and zero local stores are deleted.
      */
     fun recoverUnreadableFilesForSignIn() {
         if (sessionOwner.hasPendingSignOut()) {
@@ -992,18 +994,13 @@ class KyMessagesApp : Application() {
             return
         }
         appScope.launch {
-            val journalCleared = if (wipeJournal.loadResult() is org.kysecurity.messages.core.session.WipeJournalLoadResult.Unreadable) {
-                wipeJournal.setAsideCorrupt() != null
-            } else {
-                true
-            }
-            val sessionCleared = if (sessionStore.loadResult() is SessionLoadResult.Unreadable) {
-                sessionStore.setAsideCorrupt() != null
-            } else {
-                true
-            }
-            if (journalCleared && sessionCleared) {
-                sessionOwner.finishToNone(null)
+            sessionOwner.transitionMutex.withLock {
+                org.kysecurity.messages.core.session.StartupSessionLoader.recoverForSignIn(
+                    sessionOwner = sessionOwner,
+                    wipeJournal = wipeJournal,
+                    setSessionAside = { sessionStore.setAsideCorrupt() != null },
+                    retry = ::retryRecoveryLocked,
+                )
             }
         }
     }
@@ -1267,7 +1264,7 @@ class KyMessagesApp : Application() {
 
         override fun <T> withPersistenceLock(block: () -> T): T = synchronized(sessionOwner.persistenceLock) { block() }
 
-        override fun hasUnfinishedSignOut(): Boolean = sessionOwner.hasUnfinishedSignOut()
+        override fun newSessionRefusal(): String? = sessionOwner.newSessionRefusal()
 
         override fun recordPendingSignOut(sessionId: String) = sessionOwner.recordPendingSignOut(sessionId)
 
@@ -1282,9 +1279,17 @@ class KyMessagesApp : Application() {
                 saved
             }
 
+        /**
+         * The saved session is not the lifecycle's to delete: an ordinary one, also while its sign-out could
+         * not be saved, which hides the account, or one that this start could not open.
+         */
+        private fun savedSessionIsNotHosted(): Boolean =
+            signInController.account.value?.hostedKeyring == false ||
+                sessionOwner.pendingSignOutAccount() != null || sessionOwner.savedSessionUnread
+
         override fun clearSession() {
             synchronized(sessionOwner.persistenceLock) {
-                if (signInController.account.value?.hostedKeyring == false) return
+                if (savedSessionIsNotHosted()) return
                 cancelInFlightAttachmentExports()
                 clearInFlightUiState(clearDrafts = true)
                 sessionStore.clear()
@@ -1314,7 +1319,7 @@ class KyMessagesApp : Application() {
 
         override fun clearSessionChecked(): Boolean =
             synchronized(sessionOwner.persistenceLock) {
-                if (signInController.account.value?.hostedKeyring == false) return@synchronized false
+                if (savedSessionIsNotHosted()) return@synchronized false
                 cancelInFlightAttachmentExports()
                 clearInFlightUiState(clearDrafts = true)
                 val cleared = runCatching { sessionStore.clearChecked() }.getOrDefault(false)

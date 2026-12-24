@@ -184,8 +184,11 @@ interface HostedAppPort {
     /** Removes a `COMMITTED` wipe journal entry ONLY after both session deletion and store wipe are verified. */
     fun removeWipeJournalEntry(sessionId: String): Boolean = true
 
-    /** Any session's sign-out has begun and is not finished: a new session must not replace it. */
-    fun hasUnfinishedSignOut(): Boolean = false
+    /**
+     * Why no new session may be saved now, or null: any session's sign-out has begun and is not finished,
+     * or the saved session could not be opened.
+     */
+    fun newSessionRefusal(): String? = null
 
     /**
      * Resolves and verifies any pending wipe entries for [session]'s account namespace before

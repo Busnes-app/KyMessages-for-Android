@@ -3013,6 +3013,209 @@ class SealFailureMatrixAndLockOrderTest {
     }
 
     @Test
+    fun aSecondSignOutGoesOnWithTheOneThatCouldNotBeSaved() = runTest {
+        // How the person or the app leaves the screen that still owes a sign-out.
+        val ways = mapOf<String, (SignInController) -> Unit>(
+            "sign out again" to { it.signOut() },
+            "demo" to {
+                it.enterDemo()
+                it.signOut()
+            },
+            "keyring lifecycle without a session" to { it.publishHostedAccount(null) },
+        )
+        for ((idx, way) in ways.entries.withIndex()) {
+            val env = FaultablePersistence(File(tempDir, "ord-twice-$idx").apply { mkdirs() })
+            val owner = AccountSessionOwner()
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+            val queued = mutableListOf<String>()
+            var hostedSignOuts = 0
+            try {
+                val acct = ordinaryAccount("sid-twice")
+                assertTrue(env.sessionStore.saveChecked(acct))
+                val controller = SignInController(
+                    authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                    loadSession = { acct },
+                    saveSession = { if (!env.saveSessionChecked(it)) throw java.io.IOException("disk full") },
+                    saveSessionChecked = env::saveSessionChecked,
+                    clearSession = { env.sessionStore.clear() },
+                    clearSessionIfMatches = env::clearSessionIfMatches,
+                    enqueueServerLogout = { _, _, token -> queued += token; true },
+                    markSigningOutPersistPending = env::markSignOut,
+                    clearSigningOutPersistPending = env::clearSignOut,
+                    destroySessionKey = env::destroySessionKey,
+                    advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                    hosted = object : org.kysecurity.messages.HostedSessionOwner {
+                        override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                        override fun signOut() { hostedSignOuts++ }
+                        override fun adopt(account: StoredAccount) = Unit
+                    },
+                    ioDispatcher = dispatcher,
+                    scope = testScope,
+                    sessionOwner = owner,
+                    confirmationBackoffMs = listOf(60_000L),
+                    jitterFactor = { 1.0 },
+                )
+                owner.publishSession(acct, AccessState.ACTIVE)
+                env.failEverySeal(true)
+                controller.signOut()
+
+                repeat(2) {
+                    way.value(controller)
+                    testScheduler.runCurrent()
+                    assertEquals(way.key, AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+                    assertTrue(way.key, owner.isSignOutPending("sid-twice"))
+                    assertEquals(way.key, SignInController.SIGN_OUT_PENDING_REASON, controller.error.value)
+                    assertNull(way.key, controller.account.value)
+                    assertTrue("${way.key}: the saved session stays", env.sessionStore.peekResult() is SessionLoadResult.Loaded)
+                }
+                assertEquals(way.key, emptyList<String>(), queued)
+                assertEquals("${way.key}: not the keyring's sign-out", 0, hostedSignOuts)
+
+                env.failEverySeal(false)
+                controller.signOut()
+                testScheduler.runCurrent()
+                assertEquals(way.key, listOf("tok-ord-1"), queued)
+                assertEquals(way.key, AccessState.NONE, owner.snapshot.value.access)
+                assertEquals(way.key, SessionLoadResult.Empty, env.sessionStore.peekResult())
+                assertFalse(way.key, owner.hasPendingSignOut())
+            } finally {
+                testScope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun recoveryWithoutASavedSessionStillFinishesTheSignOut() {
+        val env = FaultablePersistence(File(tempDir, "ord-pending-empty").apply { mkdirs() })
+        val owner = AccountSessionOwner()
+        val signingOut = ordinaryAccount("sid-pending").copy(sessionState = SavedSessionState.SIGNING_OUT, reauthRequired = true)
+        owner.recordPendingSignOut(signingOut.sessionId, signingOut)
+        owner.publishStorageError("not saved")
+
+        var restored: StoredAccount? = null
+        env.recover(owner) { restored = it }
+
+        assertEquals(signingOut, restored)
+        assertTrue(owner.isSignOutPending("sid-pending"))
+        assertEquals(AccessState.STORAGE_ERROR, owner.snapshot.value.access)
+    }
+
+    /** An ordinary sign-out keeps the stores; a confirmed removal must delete them whichever ends first. */
+    @Test
+    fun aSignOutThatEndsFirstNeverCancelsAConfirmedWipe() = runBlocking {
+        for (moment in listOf("before the entry", "after the entry")) {
+            for (storesFail in listOf(false, true)) {
+                val case = "$moment, stores fail: $storesFail"
+                val env = FaultablePersistence(File(tempDir, "ord-race-${case.hashCode()}").apply { mkdirs() })
+                val acct = ordinaryAccount("sid-race")
+                assertTrue(env.sessionStore.saveChecked(acct))
+                val owner = AccountSessionOwner()
+                owner.publishSession(acct, AccessState.PAUSED)
+                fun signOutEnds() {
+                    owner.publishSigningOut(acct.sessionId, acct)
+                    assertTrue(env.clearSessionIfMatches(acct.sessionId))
+                    owner.finishToNone(acct.sessionId)
+                }
+                if (moment == "before the entry") signOutEnds()
+                env.failStoreWipe = storesFail
+                val done = env.confirmedWipe(owner, acct) { if (moment == "after the entry") signOutEnds() }
+
+                assertEquals(case, !storesFail, done)
+                assertEquals(case, AccessState.NONE, owner.snapshot.value.access)
+                assertEquals(case, storesFail, env.journal.hasCommittedEntryFor(AccountNamespaceKey.of(acct)))
+                if (storesFail) {
+                    assertFalse("$case: no sign-in before the stores are gone", env.cleanBeforeSignIn(acct))
+                    env.failStoreWipe = false
+                    assertTrue(case, env.cleanBeforeSignIn(acct))
+                }
+                assertEquals(case, listOf("${acct.origin}|${acct.userId}|"), env.wipedNamespaces.toList())
+                assertFalse(case, env.journal.hasCommittedEntryFor(AccountNamespaceKey.of(acct)))
+            }
+        }
+    }
+
+    @Test
+    fun aLateConfirmedWipeLeavesAnotherSessionAlone() = runBlocking {
+        val other = ordinaryAccount("sid-new")
+        for (now in listOf(other, other.copy(userId = "u-2"))) {
+            for (journalFails in listOf(false, true)) {
+                val case = "${now.userId}, journal fails: $journalFails"
+                val env = FaultablePersistence(File(tempDir, "ord-late-${case.hashCode()}").apply { mkdirs() })
+                assertTrue(env.sessionStore.saveChecked(now))
+                val owner = AccountSessionOwner()
+                owner.publishSession(now, AccessState.ACTIVE)
+                env.failJournalWrite = journalFails
+                env.failWipeMarker = journalFails
+                val before = owner.snapshot.value
+
+                val done = env.confirmedWipe(owner, ordinaryAccount("sid-old"), teardown = { fail("$case: it is open") })
+
+                assertEquals(case, !journalFails, done)
+                assertEquals(case, before, owner.snapshot.value)
+                assertEquals(case, now.sessionId, (env.sessionStore.peekResult() as SessionLoadResult.Loaded).account.sessionId)
+                // The same account signed in again owns the stores; another one doesn't use them.
+                val wiped = if (journalFails || now.userId == "u-1") emptyList() else listOf("$origin|u-1|")
+                assertEquals(case, wiped, env.wipedNamespaces.toList())
+            }
+        }
+    }
+
+    @Test
+    fun aConfirmedWipeAlsoEndsAnUnsavedSignOutOfItsSession() = runBlocking {
+        val env = FaultablePersistence(File(tempDir, "ord-wipe-pending").apply { mkdirs() })
+        val acct = ordinaryAccount("sid-both")
+        assertTrue(env.sessionStore.saveChecked(acct))
+        val owner = AccountSessionOwner()
+        owner.publishSession(acct, AccessState.PAUSED)
+        val done = env.confirmedWipe(owner, acct) {
+            owner.recordPendingSignOut(acct.sessionId)
+            owner.publishSigningOut(acct.sessionId, acct)
+        }
+        assertTrue(done)
+        assertEquals(AccessState.NONE, owner.snapshot.value.access)
+        assertFalse("or no sign-in would ever be allowed again", owner.hasUnfinishedSignOut())
+    }
+
+    private suspend fun FaultablePersistence.confirmedWipe(
+        owner: AccountSessionOwner,
+        acct: StoredAccount,
+        teardown: () -> Unit = {},
+        afterIntended: () -> Unit = {},
+    ): Boolean = WipeJournalExecutor.executeJournaledWipe(
+        owner = owner,
+        journal = journal,
+        entry = WipeJournalEntry(
+            sessionId = acct.sessionId,
+            origin = acct.origin,
+            userId = acct.userId,
+            storageNamespace = acct.storageNamespace,
+            hostedKeyring = false,
+            stage = WipeStage.INTENDED,
+            reason = "confirmed_revocation",
+            createdAtMs = 1_000L,
+            confirmed = true,
+        ),
+        teardownOutsideGate = { teardown() },
+        clearSessionIfMatches = ::clearSessionIfMatches,
+        wipeStoresVerified = { e -> wipeStoresVerified(e.origin, e.userId, e.storageNamespace) },
+        inspectStoredSession = ::inspectStored,
+        markWipePersistPending = ::markWipe,
+        clearWipePersistPending = ::clearWipe,
+        destroySessionKey = ::destroySessionKey,
+        afterStageForTest = { if (it == WipeStage.INTENDED) afterIntended() },
+    )
+
+    private fun FaultablePersistence.cleanBeforeSignIn(acct: StoredAccount) =
+        WipeJournalExecutor.ensureNamespaceCleanBeforeSignIn(
+            journal = journal,
+            key = AccountNamespaceKey.of(acct),
+            wipeStoresVerified = { e -> wipeStoresVerified(e.origin, e.userId, e.storageNamespace) },
+            inspectStoredSession = ::inspectStored,
+            clearSessionIfMatches = ::clearSessionIfMatches,
+        )
+
+    @Test
     fun aRetiredControllerLeavesItsUnsavedSignOutToTheNextOne() = runTest {
         val env = FaultablePersistence(File(tempDir, "ord-retired").apply { mkdirs() })
         val owner = AccountSessionOwner()

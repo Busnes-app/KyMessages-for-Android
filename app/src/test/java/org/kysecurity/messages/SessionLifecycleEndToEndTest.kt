@@ -1588,4 +1588,203 @@ class SessionLifecycleEndToEndTest {
             }
         }
     }
+
+    /** The key storage failed at the start, for a moment or for good. */
+    private inner class UnopenedSession(name: String, val scope: CoroutineScope, val dispatcher: kotlinx.coroutines.CoroutineDispatcher) {
+        val dir = File(tempDir, name).apply { mkdirs() }
+        val file = File(dir, "session")
+        var keyFails = false
+        val store = org.kysecurity.messages.storage.SessionStore(
+            file,
+            { p, _ -> p },
+            { s, _ -> if (keyFails) throw java.security.ProviderException("Keystore is busy") else s },
+        )
+        val journal = WipeJournal(File(dir, "wipes"))
+        val owner = AccountSessionOwner()
+        val old = ordinaryAccount(sessionId = "sid-old")
+        val queued = CopyOnWriteArrayList<String>()
+        val adopted = CopyOnWriteArrayList<StoredAccount>()
+        var restored: StoredAccount? = null
+        var mode = ServerMode.ORDINARY
+        var usable: (StoredAccount) -> StoredAccount? = { it }
+        var beforeChange: () -> Unit = {}
+
+        init {
+            assertTrue(store.saveChecked(old))
+        }
+
+        val before: ByteArray = file.readBytes()
+
+        fun start() = org.kysecurity.messages.core.session.StartupSessionLoader.loadAfterJournalDrain(
+            sessionOwner = owner,
+            wipeJournal = journal,
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            wipeStoresVerified = { true },
+            inspectStoredSession = { org.kysecurity.messages.core.session.StoredSessionCheck.Unreadable },
+            loadSessionResult = { store.loadResult() },
+            restorableForBuild = usable,
+            isPausePersistPending = { false },
+            isSigningOutPersistPending = { false },
+        )
+
+        fun signInAgain() = org.kysecurity.messages.core.session.StartupSessionLoader.recoverForSignIn(
+            sessionOwner = owner,
+            wipeJournal = journal,
+            setSessionAside = { store.setAsideCorrupt() != null },
+        ) { paused ->
+            org.kysecurity.messages.core.session.StartupSessionLoader.retryRecovery(
+                sessionOwner = owner,
+                wipeJournal = journal,
+                clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+                wipeStoresVerified = { true },
+                inspectStoredSession = { org.kysecurity.messages.core.session.StoredSessionCheck.Unreadable },
+                loadSessionResult = { store.loadResult() },
+                restorableForBuild = usable,
+                isPausePersistPending = { paused },
+                isSigningOutPersistPending = { false },
+                onRestored = { restored = it },
+            )
+        }
+
+        fun controller() = SignInController(
+            authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+            loadSession = { null },
+            saveSession = { store.save(it) },
+            saveSessionChecked = { store.saveChecked(it) },
+            clearSession = { store.clear() },
+            clearSessionIfMatches = { store.clearIfSessionMatches(it) },
+            enqueueServerLogout = { _, _, token -> queued += token; true },
+            wipeJournal = journal,
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: org.kysecurity.messages.core.AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adopted += account
+                }
+            },
+            onBeforeAccountChange = { _, _ -> beforeChange() },
+            advertisesKeyring = { _, _ -> mode },
+            ioDispatcher = dispatcher,
+            scope = scope,
+            sessionOwner = owner,
+        )
+
+        fun signIn(controller: SignInController) = controller.pairDevice(
+            PairPayload(origin = origin, secret = "0123456789abcdef0123456789abcdef0123456789abcdef"),
+            deviceName = "Phone",
+        )
+
+        fun savedSessionId() =
+            (store.peekResult() as? org.kysecurity.messages.storage.SessionLoadResult.Loaded)?.account?.sessionId
+    }
+
+    @Test
+    fun noSignInReplacesASessionThatThisStartCouldNotOpen() = runTest {
+        for (mode in listOf(ServerMode.ORDINARY, ServerMode.KEYRING)) {
+            for (logoutWorks in listOf(true, false)) {
+                val case = "$mode, logout works: $logoutWorks"
+                val dispatcher = StandardTestDispatcher(testScheduler)
+                val scope = CoroutineScope(dispatcher + SupervisorJob())
+                try {
+                    val loggedOut = CopyOnWriteArrayList<String>()
+                    logoutHandler = { ex ->
+                        loggedOut += ex.requestHeaders.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+                        respondJson(ex, if (logoutWorks) 200 else 503, """{"ok":true}""")
+                    }
+                    val env = UnopenedSession("unopened-$mode-$logoutWorks", scope, dispatcher)
+                    env.mode = mode
+                    env.keyFails = true
+                    env.start()
+                    val controller = env.controller()
+
+                    env.keyFails = false // it works again, but nobody opened the session yet
+                    env.signIn(controller)
+                    runCurrent()
+                    val reason = org.kysecurity.messages.core.session.StartupSessionLoader.SESSION_UNREADABLE_REASON
+                    assertEquals(case, reason, controller.error.value)
+                    assertTrue("$case: the new session is ended: $loggedOut", "tok-new" in loggedOut)
+                    assertEquals("$case: now or later", !logoutWorks, "tok-new" in env.queued)
+                    assertTrue(case, env.adopted.isEmpty())
+                    controller.signOut()
+                    controller.enterDemo()
+                    controller.publishHostedAccount(null)
+                    runCurrent()
+                    assertNull(case, controller.account.value)
+                    assertEquals(case, AccessState.STORAGE_ERROR, env.owner.snapshot.value.access)
+                    assertTrue(case, env.before.contentEquals(env.file.readBytes()))
+
+                    env.signInAgain()
+                    assertEquals("$case: the first account is back", "sid-old", env.restored?.sessionId)
+                    assertTrue(case, env.before.contentEquals(env.file.readBytes()))
+                    assertNull("$case: and nothing blocks any more", env.owner.newSessionRefusal())
+                } finally {
+                    logoutHandler = null
+                    scope.cancel()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aSignOutThatBeginsMeanwhileIsNotTakenForNoAccount() = runTest {
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val env = UnopenedSession("begins-meanwhile", scope, StandardTestDispatcher(testScheduler))
+        env.beforeChange = { env.owner.recordPendingSignOut(env.old.sessionId, env.old) }
+        env.controller().signOut()
+        assertTrue(env.before.contentEquals(env.file.readBytes()))
+        assertTrue(env.owner.isSignOutPending("sid-old"))
+        scope.cancel()
+    }
+
+    @Test
+    fun signingInAgainSetsASessionAsideThatStillDoesNotOpen() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val env = UnopenedSession("still-unopened", scope, dispatcher)
+            env.keyFails = true
+            env.start()
+            val controller = env.controller()
+            env.signInAgain()
+            assertEquals(AccessState.NONE, env.owner.snapshot.value.access)
+            assertNull(env.restored)
+            val aside = env.dir.listFiles().orEmpty().filter { it.name.startsWith("session.") }
+            assertEquals("kept, not deleted", 1, aside.count { env.before.contentEquals(it.readBytes()) })
+
+            env.signIn(controller)
+            runCurrent()
+            env.keyFails = false
+            assertEquals("tok-new", controller.account.value?.sessionToken)
+            assertEquals(controller.account.value?.sessionId, env.savedSessionId())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun aSessionComesBackOnlyPausedIfTheListOfRemovalsIsDamaged() = runTest {
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val env = UnopenedSession("damaged-list", scope, StandardTestDispatcher(testScheduler))
+        File(env.dir, "wipes").writeText("damaged")
+        env.start()
+        assertTrue("the session was not even looked at", env.owner.newSessionRefusal() != null)
+        env.signInAgain()
+        assertEquals("sid-old", env.restored?.sessionId)
+        assertEquals(org.kysecurity.messages.core.keyring.SavedSessionState.PAUSED, env.restored?.sessionState)
+        assertNull(env.owner.newSessionRefusal())
+        scope.cancel()
+    }
+
+    @Test
+    fun aSessionForAnotherBuildLeavesTheChoiceToThePerson() = runTest {
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val env = UnopenedSession("other-build", scope, StandardTestDispatcher(testScheduler))
+        env.usable = { null }
+        env.start()
+        env.owner.publishStorageError("another environment")
+        env.signInAgain()
+        assertNull(env.restored)
+        assertEquals(AccessState.NONE, env.owner.snapshot.value.access)
+        scope.cancel()
+    }
 }

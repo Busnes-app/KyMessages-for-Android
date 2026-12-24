@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.SavedSessionState
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.storage.StoredAccount
 
 /** High-level session access state owned exclusively by [AccountSessionOwner]. */
@@ -191,13 +192,17 @@ class AccountSessionOwner {
      * Limit: it lasts as long as the process. If that ends before any of the three succeeds, nothing
      * on the device knows about the sign-out, and the saved session opens again.
      */
-    private val pendingSignOuts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val pendingSignOuts = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<StoredAccount>>()
 
-    fun recordPendingSignOut(sessionId: String) {
-        if (sessionId.isNotBlank()) pendingSignOuts += sessionId
+    /** [account]: the ordinary session to end; the keyring lifecycle keeps a hosted one itself. */
+    fun recordPendingSignOut(sessionId: String, account: StoredAccount? = null) {
+        if (sessionId.isNotBlank()) pendingSignOuts[sessionId] = java.util.Optional.ofNullable(account)
     }
 
-    fun isSignOutPending(sessionId: String): Boolean = sessionId in pendingSignOuts
+    fun isSignOutPending(sessionId: String): Boolean = pendingSignOuts.containsKey(sessionId)
+
+    /** The ordinary session whose sign-out is not on disk yet. Its server logout is still owed. */
+    fun pendingSignOutAccount(): StoredAccount? = pendingSignOuts.values.firstNotNullOfOrNull { it.orElse(null) }
 
     fun hasPendingSignOut(): Boolean = pendingSignOuts.isNotEmpty()
 
@@ -205,9 +210,25 @@ class AccountSessionOwner {
     fun hasUnfinishedSignOut(): Boolean =
         hasPendingSignOut() || snapshot.value.access == AccessState.SIGNING_OUT
 
+    /**
+     * This start could not open the saved session, or the list of removals that says whether it may be
+     * opened. Kept from that one read, whatever a later one says: only [StartupSessionLoader] clears it,
+     * once the session was opened, is gone, or was set aside because the person asked to sign in again.
+     */
+    @Volatile
+    var savedSessionUnread: Boolean = false
+        internal set
+
+    /** Why no new session may be saved now, or null: it would replace one that is not dealt with yet. */
+    fun newSessionRefusal(): String? = when {
+        hasUnfinishedSignOut() -> KeyringLifecycle.SIGN_OUT_PENDING_REASON
+        savedSessionUnread -> StartupSessionLoader.SESSION_UNREADABLE_REASON
+        else -> null
+    }
+
     /** The sign-out of [sessionId] is on disk now, or done. Null: no session is saved any more. */
     fun clearPendingSignOut(sessionId: String?) {
-        if (sessionId == null) pendingSignOuts.clear() else pendingSignOuts -= sessionId
+        if (sessionId == null) pendingSignOuts.clear() else pendingSignOuts.remove(sessionId)
     }
 
     private val _snapshot = MutableStateFlow(SessionSnapshot())

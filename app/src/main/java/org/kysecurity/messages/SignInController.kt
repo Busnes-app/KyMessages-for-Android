@@ -213,7 +213,6 @@ class SignInController(
     private var ordinaryConfirmAttempt = 0
     private var ordinarySignOutAttempt = 0
     private val settledServerLogoutSessions = HashSet<String>()
-    private var pendingFailedSignOutSeal: StoredAccount? = null
 
     internal var beforeOrdinarySessionSaveLockForTest: (() -> Unit)? = null
 
@@ -317,6 +316,9 @@ class SignInController(
             _error.value = null
             _account.value = effective
         } else {
+            // Nothing hosted was open: this neither ends an ordinary sign-out that is still owed nor
+            // decides about a saved session that could not be opened.
+            if (previous == null && (sessionOwner.pendingSignOutAccount() != null || sessionOwner.savedSessionUnread)) return
             onBeforeAccountChange(previous, null)
             sessionOwner.finishToNone(previous?.sessionId)
             _account.value = null
@@ -368,7 +370,7 @@ class SignInController(
     fun retryPendingSignOut() {
         if (retired) return
         val snap = sessionOwner.snapshot.value
-        val failedSeal = synchronized(stateLock) { pendingFailedSignOutSeal }
+        val failedSeal = sessionOwner.pendingSignOutAccount()
         if (snap.access == AccessState.STORAGE_ERROR && failedSeal != null) {
             launchOrdinarySignOutSealRetry(failedSeal, delayMs = 0L, resetAttempt = true)
             return
@@ -1253,6 +1255,8 @@ class SignInController(
 
     fun enterDemo() {
         if (retired || _busy.value) return
+        // The demo would replace the only sign of it, and leaving the demo would show "signed out".
+        if (retryUnfinishedSignOut()) return
         _error.value = null
         _pendingMfa.value = null
         _awaitingSsoPair.value = false
@@ -1382,8 +1386,10 @@ class SignInController(
             return
         }
         if (previous == null) {
+            // A sign-out that could not be saved hides its account but is still owed to the server.
+            if (retryUnfinishedSignOut()) return
             hosted?.signOut()
-            completeOrdinarySignOutWithoutAccount()
+            if (!completeOrdinarySignOutWithoutAccount()) retryUnfinishedSignOut()
             return
         }
         if (previous.authMode == AuthMode.DEMO) {
@@ -1395,6 +1401,21 @@ class SignInController(
         }
         val signingOutAcct = enterOrdinarySigningOut(previous) ?: return
         proceedOrdinarySignOutAfterSeal(signingOutAcct)
+    }
+
+    /**
+     * Goes on with a sign-out that is not finished yet; false if there is none. Also true, doing nothing,
+     * while the saved session could not be opened: the recovery screen decides about it.
+     */
+    private fun retryUnfinishedSignOut(): Boolean {
+        _error.value = sessionOwner.newSessionRefusal() ?: return false
+        if (!sessionOwner.hasUnfinishedSignOut()) return true // a saved session waits to be opened, not to be ended
+        if (sessionOwner.pendingSignOutAccount() == null && sessionOwner.snapshot.value.account == null) {
+            hosted?.signOut()
+        } else {
+            retryPendingSignOut()
+        }
+        return true
     }
 
     private fun proceedOrdinarySignOutAfterSeal(signingOutAcct: StoredAccount) {
@@ -1465,8 +1486,7 @@ class SignInController(
             )
             if (sealOutcome is SealOutcome.Failed) {
                 sealFailed = true
-                synchronized(stateLock) { pendingFailedSignOutSeal = updated }
-                sessionOwner.recordPendingSignOut(updated.sessionId)
+                sessionOwner.recordPendingSignOut(updated.sessionId, updated)
                 sessionOwner.publishStorageError(
                     reason = SIGN_OUT_PENDING_REASON,
                     sealedAccount = AccountNamespaceKey.of(updated),
@@ -1477,11 +1497,6 @@ class SignInController(
                 updated
             } else {
                 sessionOwner.clearPendingSignOut(updated.sessionId)
-                synchronized(stateLock) {
-                    if (pendingFailedSignOutSeal?.sessionId == updated.sessionId) {
-                        pendingFailedSignOutSeal = null
-                    }
-                }
                 val saved = sealOutcome is SealOutcome.SealedPrimary && !sealOutcome.fallbackMarkerLeft
                 val published = sessionOwner.publishSigningOut(
                     sessionId = updated.sessionId,
@@ -1513,12 +1528,9 @@ class SignInController(
             ordinarySignOutJob = scope.launch(ioDispatcher) {
                 if (delayMs > 0L) delay(delayMs)
                 val sealedNow = persistUnlessRetired(null) {
-                    val pending = synchronized(stateLock) { pendingFailedSignOutSeal }
+                    val pending = sessionOwner.pendingSignOutAccount()
                     val snap = sessionOwner.snapshot.value
-                    if (pending?.sessionId != account.sessionId ||
-                        snap.access != AccessState.STORAGE_ERROR ||
-                        !sessionOwner.isSignOutPending(account.sessionId)
-                    ) {
+                    if (pending?.sessionId != account.sessionId || snap.access != AccessState.STORAGE_ERROR) {
                         return@persistUnlessRetired null
                     }
                     val sealOutcome = SessionSeal.sealBeforeChange(
@@ -1533,11 +1545,6 @@ class SignInController(
                         return@persistUnlessRetired false
                     }
                     sessionOwner.clearPendingSignOut(pending.sessionId)
-                    synchronized(stateLock) {
-                        if (pendingFailedSignOutSeal?.sessionId == pending.sessionId) {
-                            pendingFailedSignOutSeal = null
-                        }
-                    }
                     val saved = sealOutcome is SealOutcome.SealedPrimary && !sealOutcome.fallbackMarkerLeft
                     val published = sessionOwner.publishSession(
                         account = pending,
@@ -1587,13 +1594,16 @@ class SignInController(
             true
         }
 
-    private fun completeOrdinarySignOutWithoutAccount() {
+    /** False, with nothing cleared, if a sign-out has begun meanwhile and is not finished. */
+    private fun completeOrdinarySignOutWithoutAccount(): Boolean {
         onBeforeAccountChange(null, null)
-        persistUnlessRetired(Unit) {
+        return persistUnlessRetired(true) {
+            if (sessionOwner.newSessionRefusal() != null) return@persistUnlessRetired false
             runCatching { clearSession() }
             sessionOwner.finishToNone(null)
             _account.value = null
             _error.value = null
+            true
         }
     }
 
@@ -1728,7 +1738,7 @@ class SignInController(
                 sessionOwner.snapshot.value.access == AccessState.NONE
             }
             if (!finished || sessionOwner.snapshot.value.access == AccessState.SIGNING_OUT) {
-                refuseForUnfinishedSignOut(session)
+                refuseNewSession(session)
             }
         }
         val pinned = session.paired && isHostedKeyringOrigin(session.origin)
@@ -1746,7 +1756,7 @@ class SignInController(
             // [retire] runs under this lock, so this holds until the end of the block.
             failIfRetired()
             // A sign-out may have begun while the server was asked for its mode.
-            if (sessionOwner.hasUnfinishedSignOut()) return@withLock false
+            if (sessionOwner.newSessionRefusal() != null) return@withLock false
             // If an earlier confirmed wipe for this exact namespace failed verification, finish & verify it
             // before opening stores for the same user; other accounts are never blocked.
             val journal = wipeJournal
@@ -1800,12 +1810,12 @@ class SignInController(
                 onBeforeAccountChange(previous, stored)
                 hosted.adopt(
                     account = stored,
-                    canCommit = { !sessionOwner.hasUnfinishedSignOut() },
+                    canCommit = { sessionOwner.newSessionRefusal() == null },
                     onRefused = {
                         onBeforeAccountChange(stored, null)
                         retryPendingSignOut()
                         scope.launch(ioDispatcher) {
-                            runCatching { refuseForUnfinishedSignOut(session) }
+                            runCatching { refuseNewSession(session) }
                                 .onFailure { _error.value = it.message }
                         }
                     },
@@ -1817,7 +1827,7 @@ class SignInController(
             val saved = synchronized(sessionPersistenceLock) {
                 failIfRetired()
                 // A sign-out takes this lock too: it comes wholly before or wholly after.
-                if (sessionOwner.hasUnfinishedSignOut()) return@synchronized false
+                if (sessionOwner.newSessionRefusal() != null) return@synchronized false
                 saveSession(stored)
                 val nextAccess = if (stored.keyringClassified) AccessState.ACTIVE else AccessState.CLASSIFYING
                 sessionOwner.publishSession(stored, nextAccess)
@@ -1829,14 +1839,15 @@ class SignInController(
         }
         if (!committed) {
             retryPendingSignOut()
-            refuseForUnfinishedSignOut(session)
+            refuseNewSession(session)
         }
     }
 
-    /** Ends the new [session], so that it never replaces the one still signing out, and says why. */
-    private fun refuseForUnfinishedSignOut(session: SignedInSession): Nothing {
+    /** Ends the new [session], so that it never replaces the saved one, and says why. */
+    private fun refuseNewSession(session: SignedInSession): Nothing {
+        val why = sessionOwner.newSessionRefusal() ?: SIGN_OUT_PENDING_REASON
         endUnusedSession(session)
-        throw IllegalStateException(SIGN_OUT_PENDING_REASON)
+        throw IllegalStateException(why)
     }
 
     /** Tells the server, now or later, that nobody will use [session]. */

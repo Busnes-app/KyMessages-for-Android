@@ -528,8 +528,12 @@ object WipeJournalExecutor {
      * restart can never reopen the old active session.
      *
      * Returns `true` ONLY when session deletion, store verification, AND durable `removeEntry`
-     * all succeed (or when skipped because another session already replaced [entry.sessionId]).
+     * all succeed (or when the caller was replaced before anything was recorded).
      * Returns `false` and seals [entry.namespaceKey] with [AccessState.STORAGE_ERROR] otherwise.
+     *
+     * The session may have ended just before, for example by a sign-out, which keeps the stores.
+     * The removal is confirmed all the same: the entry is recorded and worked off against the saved
+     * session, and stays until the stores are verified gone. The live state is left alone then.
      */
     suspend fun executeJournaledWipe(
         owner: AccountSessionOwner,
@@ -547,10 +551,9 @@ object WipeJournalExecutor {
         afterStageForTest: ((WipeStage) -> Unit)? = null,
         afterInspectForTest: ((WipeJournalEntry) -> Unit)? = null,
     ): Boolean = owner.transitionMutex.withLock {
-        val live = owner.snapshot.value
-        if (live.sessionId != entry.sessionId || !stillWanted()) {
-            return@withLock true
-        }
+        if (!stillWanted()) return@withLock true
+        // No sign-in is saved while this lock is held, so an ended session stays ended.
+        val isLive = owner.snapshot.value.sessionId == entry.sessionId
         // Seal the confirmed wipe durably BEFORE teardown so process death at INTENDED still
         // resolves the wipe on startup instead of restoring the revoked session.
         val confirmedIntended = entry.copy(stage = WipeStage.INTENDED, confirmed = true)
@@ -559,9 +562,11 @@ object WipeJournalExecutor {
             persistPrimary = { journal.recordIntended(confirmedIntended) },
             clearFallbackMarker = { clearWipePersistPending(confirmedIntended.sessionId) },
             persistFallbackMarker = { markWipePersistPending(confirmedIntended.copy(stage = WipeStage.COMMITTED)) },
-            destroySessionKey = destroySessionKey,
+            // The key may already protect another saved session.
+            destroySessionKey = { isLive && destroySessionKey() },
         )
         if (intendedSeal !is SealOutcome.SealedPrimary) {
+            if (!isLive) return@withLock false
             teardownOutsideGate()
             val sealSuffix = if (intendedSeal is SealOutcome.Failed) {
                 " Storage and key cleanup both failed."
@@ -578,11 +583,18 @@ object WipeJournalExecutor {
         afterStageForTest?.invoke(WipeStage.INTENDED)
 
         if (owner.beginWiping(entry.sessionId) == null) {
-            val cleanedUp = journal.removeEntry(entry.sessionId)
-            if (!cleanedUp) {
-                // INTENDED entries never delete stores on startup and will be dropped next drain.
+            // Kept if this fails: worked off at the next unlock or start, or before the next sign-in.
+            return@withLock synchronized(owner.persistenceLock) {
+                processEntryLocked(
+                    entry = confirmedIntended,
+                    journal = journal,
+                    clearSessionIfMatches = clearSessionIfMatches,
+                    wipeStoresVerified = wipeStoresVerified,
+                    inspectStoredSession = inspectStoredSession,
+                    clearFallbackPendingWipe = clearWipePersistPending,
+                    afterInspectForTest = afterInspectForTest,
+                )
             }
-            return@withLock true
         }
 
         // All teardown runs strictly outside gateLock.
@@ -621,6 +633,8 @@ object WipeJournalExecutor {
             if (!remainingForSame && owner.snapshot.value.unverifiedWipeSealedAccount == entry.namespaceKey) {
                 owner.setUnverifiedWipeSealedAccount(null)
             }
+            // The server ended this session itself, so a sign-out that began meanwhile owes nothing.
+            owner.clearPendingSignOut(entry.sessionId)
             owner.finishToNone(entry.sessionId)
             true
         } else {
