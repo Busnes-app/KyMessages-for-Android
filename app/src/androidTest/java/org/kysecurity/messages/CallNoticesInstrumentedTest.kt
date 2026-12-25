@@ -248,19 +248,20 @@ class CallNoticesInstrumentedTest {
     @Test
     fun callScreenNamesWhoIsNotConnected() = inApp {
         val manager = manager()
+        // The first two share the first row; a small screen shows no second one without scrolling.
         val tiles = listOf(
-            tile("me", "Me", isLocal = true),
             tile("p1", "Alice Example", link = DirectLinkState.FAILED),
             tile("p2", "Bob Example", link = DirectLinkState.CONNECTING),
+            tile("me", "Me", isLocal = true),
         )
         try {
             manager.show("_activeCall", snapshot(tiles))
             waitUntil("who is not connected") { shows(app.getString(R.string.call_unlinked, "Alice Example")) }
-            assertTrue(shows(app.getString(R.string.call_link_failed)))
-            assertTrue(shows(app.getString(R.string.call_link_connecting)))
+            waitUntil("the tile not connected") { shows(app.getString(R.string.call_link_failed)) }
+            waitUntil("the tile connecting") { shows(app.getString(R.string.call_link_connecting)) }
             assertFalse(shows(app.getString(R.string.call_alone)))
 
-            manager.show("_activeCall", snapshot(tiles.take(1)))
+            manager.show("_activeCall", snapshot(tiles.takeLast(1)))
             waitUntil("alone in the call") { shows(app.getString(R.string.call_alone)) }
         } finally {
             manager.show("_activeCall", null)
