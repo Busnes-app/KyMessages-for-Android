@@ -372,10 +372,22 @@ class CallNoticesInstrumentedTest {
         assertTrue("button $text", node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
     }
 
+    /** Whose window has the focus and its texts, for the message of a failed test. */
+    private fun onScreen(): String {
+        val root = instrumentation.uiAutomation.rootInActiveWindow ?: return "no window to read"
+        val texts = mutableListOf<CharSequence>()
+        fun walk(node: AccessibilityNodeInfo) {
+            node.text?.let(texts::add)
+            for (i in 0 until node.childCount) node.getChild(i)?.let(::walk)
+        }
+        walk(root)
+        return "${root.packageName} $texts"
+    }
+
     private fun waitUntil(what: String, condition: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + 15_000L
         while (!condition()) {
-            assertTrue("timed out: $what", SystemClock.uptimeMillis() < deadline)
+            check(SystemClock.uptimeMillis() < deadline) { "timed out: $what. On the screen: ${onScreen()}" }
             SystemClock.sleep(100L)
         }
     }
