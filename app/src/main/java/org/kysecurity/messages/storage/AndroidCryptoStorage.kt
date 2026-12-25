@@ -70,7 +70,10 @@ class AndroidCryptoStorage(
         }
         val raw = cipher.open(sealed, stateAad)
         return try {
-            CryptoSnapshot.fromJsonString(String(raw, StandardCharsets.UTF_8))
+            CryptoSnapshot.fromJsonString(String(raw, StandardCharsets.UTF_8)).also {
+                // A store saved by a version without the mark.
+                if (it.hasKeysOnlyHere) runCatching { onlyHereFile.createNewFile() }
+            }
         } finally {
             raw.fill(0)
         }
