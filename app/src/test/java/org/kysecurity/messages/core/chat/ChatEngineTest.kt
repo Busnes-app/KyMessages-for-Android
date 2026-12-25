@@ -1764,6 +1764,10 @@ class ChatEngineTest {
             val newChat = ChatEngine("usr_alice", chatApi, newCrypto, InMemoryChatStorage())
             val msg1 = newChat.sendTextMessage(room.id, "ratchet-step-1")
             val msg2 = newChat.sendTextMessage(room.id, "ratchet-step-2")
+            // The background key backup saves too: let it finish before the store is changed by hand.
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (sharedStorage.load().backupQueue.isNotEmpty() && System.nanoTime() < end) Thread.sleep(5)
+            assertTrue(sharedStorage.load().backupQueue.isEmpty())
             val snapBeforeDelayed = sharedStorage.load()
             val outboundBefore = snapBeforeDelayed.outboundSessions[room.id]
             assertNotNull(outboundBefore)

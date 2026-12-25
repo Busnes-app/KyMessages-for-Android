@@ -491,6 +491,10 @@ object TrustEvaluator {
         return out
     }
 
+    /** The fingerprint of [rec] if it is validly self-signed for [userId]; null otherwise. */
+    internal fun masterFingerprint(tenantId: String, userId: String, rec: MasterKeyRecord): String? =
+        parseAndVerifyMaster(tenantId, userId, rec)?.let(E2eeId::fingerprintHex)
+
     private fun parseAndVerifyMaster(tenantId: String, userId: String, rec: MasterKeyRecord): HybridSig.PublicKey? =
         try {
             val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(rec.masterKey))

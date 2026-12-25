@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,16 +55,20 @@ fun VerifyKeysDialog(chat: ChatSession, roomId: String, onDismiss: () -> Unit) {
     var error by remember(roomId) { mutableStateOf<String?>(null) }
     var busy by remember(roomId) { mutableStateOf(false) }
     var tick by remember(roomId) { mutableIntStateOf(0) }
-    // A failed load shows only the error and Retry, never "nobody else is in this chat".
-    var loadError by remember(roomId) { mutableStateOf<String?>(null) }
+    // A check that could not be finished shows only that and Retry, never "nobody else is in this chat".
+    var notChecked by remember(roomId) { mutableStateOf(false) }
 
     LaunchedEffect(chat, roomId, tick) {
+        // Nothing of an earlier answer stays on screen while a check runs.
+        members = null
+        notChecked = false
         try {
             members = withContext(Dispatchers.IO) { chat.roomContactKeys(roomId) }
-            loadError = null
-        } catch (e: Exception) {
-            members = null
-            loadError = e.message ?: "Could not load keys."
+        } catch (e: CancellationException) {
+            // Another check has taken over; this one says nothing.
+            throw e
+        } catch (_: Exception) {
+            notChecked = true
         }
     }
 
@@ -76,11 +81,10 @@ fun VerifyKeysDialog(chat: ChatSession, roomId: String, onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val list = members
-                val failed = loadError
                 when {
-                    failed != null -> {
-                        Text(failed, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { contentDescription = failed })
-                        OutlinedButton(onClick = { loadError = null; tick++ }) { Text(stringResource(R.string.chat_engine_retry)) }
+                    notChecked -> {
+                        Text(stringResource(R.string.verify_keys_not_checked))
+                        OutlinedButton(onClick = { notChecked = false; tick++ }) { Text(stringResource(R.string.chat_engine_retry)) }
                     }
                     list == null -> Text(stringResource(R.string.verify_keys_loading))
                     list.isEmpty() -> Text(stringResource(R.string.verify_keys_nobody))
@@ -115,7 +119,7 @@ private fun ContactKeyPanel(m: RoomContactKey, enabled: Boolean, onMark: (Boolea
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val key = m.key
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (key != null) {
+                if (key?.checked == true) {
                     Icon(
                         imageVector = if (key.verified) Icons.Rounded.VerifiedUser else Icons.Rounded.GppMaybe,
                         contentDescription = null,
@@ -127,6 +131,15 @@ private fun ContactKeyPanel(m: RoomContactKey, enabled: Boolean, onMark: (Boolea
             }
             if (key == null) {
                 Text(stringResource(R.string.verify_keys_none_yet, m.name), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                return@Column
+            }
+            if (!key.checked) {
+                Text(
+                    stringResource(R.string.verify_keys_contact_not_checked, m.name),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("verify-state-${m.userId}"),
+                )
                 return@Column
             }
             Text(

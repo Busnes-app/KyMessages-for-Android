@@ -239,7 +239,7 @@ class ChatEngine(
     override fun roomContactKeys(roomId: String): List<RoomContactKey> {
         val members = resolveVerifiedMembers(roomId).filter { it != userId }
         val names = if (runCatching { listDirectoryUsers() }.isSuccess) directoryNames else emptyMap()
-        val keys = crypto.contactKeys().associateBy { it.userId }
+        val keys = crypto.contactKeys(members).associateBy { it.userId }
         return members.map { RoomContactKey(it, names[it] ?: it, keys[it]) }
     }
 

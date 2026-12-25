@@ -84,6 +84,7 @@ import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
+import org.kysecurity.messages.ui.FirstUseDialog
 import org.kysecurity.messages.ui.KeyringLockScreen
 import org.kysecurity.messages.ui.hasWayBack
 import org.kysecurity.messages.ui.KyMessagesTheme
@@ -397,6 +398,8 @@ class MainActivity : ComponentActivity() {
                 BackHandler(enabled = active != null && showSettings) {
                     showSettings = false
                 }
+                val firstUse by app.firstUseQuestion.pending.collectAsState()
+                firstUse?.let { question -> FirstUseDialog(onAnswer = question::answer, account = question.account) }
                 when {
                     sessionSnap.access == AccessState.STORAGE_ERROR -> Surface(modifier = Modifier.fillMaxSize()) {
                         Column(

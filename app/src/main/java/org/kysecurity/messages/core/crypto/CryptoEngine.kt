@@ -16,6 +16,10 @@ class NotVerifiedException(
     message: String = "Set up encryption or verify this device before sending encrypted messages.",
 ) : Exception(message)
 
+/** Whether this device is verified could not be found out right before something that needs it. */
+class VerificationCheckFailedException(cause: Exception) :
+    Exception("Could not check whether this device is still verified, so nothing was changed. Try again.", cause)
+
 /**
  * No device of anyone else in the room can be given the message's key, so nothing was sent.
  * [changedUserIds]: those of them with a changed identity that isn't accepted yet;
@@ -24,7 +28,23 @@ class NotVerifiedException(
 class NoReachableDeviceException(val changedUserIds: List<String>, val identityChanged: Boolean) :
     Exception("No other device in this room can receive encrypted messages right now.")
 
-class IdentityMismatchException(message: String) : Exception(message)
+open class IdentityMismatchException(message: String) : Exception(message)
+
+/** The server shows an older identity than this device holds; taking that one on would lose the newer. */
+class NewerIdentityException :
+    IdentityMismatchException("This device has newer encryption keys for your account than the server shows. Nothing was changed. Try again later, or ask your administrator.")
+
+/** The keys to compare could not be checked to the end: none may show as verified. */
+class ContactKeysNotCheckedException(cause: Exception? = null) :
+    Exception("The keys could not be checked just now, so none is shown as verified. Try again.", cause)
+
+/** The server lists no identity for an account this device knows one for. Making a new one is never the answer. */
+class IdentityMissingException :
+    Exception("The server no longer lists this account's encryption key. Nothing was changed on this device. Try again later, or ask your administrator.")
+
+/** The server lists no identity, this device remembers none, and the person says that there was one. */
+class IdentityNotFoundException :
+    Exception("Nothing was changed. Chat couldn't find the key for your earlier messages. Open Chat in a browser or on a device where it still works, then try again here. If it doesn't work anywhere, ask your administrator or support.")
 
 /**
  * Spec #422 D2: thrown when a hosted keyring-mode server holds a pre-keyring legacy
@@ -56,6 +76,8 @@ data class CallKey(
 )
 
 enum class IdentityState {
+    /** The server lists none although this device knows one. */
+    IDENTITY_MISSING,
     NO_IDENTITY,
     UNVERIFIED,
     VERIFIED,
@@ -69,6 +91,8 @@ data class IdentityStatusSnapshot(
     val formattedFingerprint: String? = null,
     val masterVersion: Long = 0L,
     val pendingChanges: List<PendingIdentityChange> = emptyList(),
+    /** This device holds the secrets of exactly the identity the server lists. */
+    val holdsIdentity: Boolean = false,
 )
 
 /** KM-2 H3: a pinned contact's key and this user's own, to compare by safety number. */
@@ -77,6 +101,8 @@ data class ContactKey(
     val ownFingerprint: String,
     val theirFingerprint: String,
     val verified: Boolean,
+    /** False when the key the server lists now could not be checked: then nothing is known about it. */
+    val checked: Boolean = true,
 ) {
     val safetyNumber: String get() = SafetyNumber.digits(ownFingerprint, theirFingerprint)
 }
@@ -397,14 +423,15 @@ class CryptoEngine private constructor(
     }
 
     fun identityStatus(): IdentityStatusSnapshot = lock.withLock {
-        val snap = readSnapshotLocked()
         val remote = server.getMaster()
+        // Read after the answer: an engine closed meanwhile says nothing any more.
+        val snap = readSnapshotLocked()
         val m = remote.master
         val local = snap.localIdentity
         val pending = snap.trustState.pendingChanges.values.toList()
         if (m == null) {
             return IdentityStatusSnapshot(
-                state = IdentityState.NO_IDENTITY,
+                state = if (knowsOwnIdentity(snap)) IdentityState.IDENTITY_MISSING else IdentityState.NO_IDENTITY,
                 deviceId = deviceId,
                 pendingChanges = pending,
             )
@@ -431,16 +458,149 @@ class CryptoEngine private constructor(
                 pendingChanges = pending,
             )
         }
-        val listed = m.deviceList?.deviceIds?.contains(deviceId) == true
         return IdentityStatusSnapshot(
-            state = if (listed) IdentityState.VERIFIED else IdentityState.UNVERIFIED,
+            state = if (trustsItself(local, m)) IdentityState.VERIFIED else IdentityState.UNVERIFIED,
             deviceId = deviceId,
             fingerprintHex = remoteFp,
             formattedFingerprint = formatFingerprint(remoteFp),
             masterVersion = m.version,
             pendingChanges = pending,
+            holdsIdentity = true,
         )
     }
+
+    /**
+     * The checks every send makes for this device: a pin set no older than seen that opens, and a valid,
+     * newest device list that names it with its own signed keys. What they find is stored like a send stores it.
+     */
+    private fun trustsItself(local: LocalMasterIdentity, master: ServerMasterIdentity): Boolean {
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        try {
+            val masterPub = E2eeId.masterFromSeed(masterSeed).publicKey
+            if (!isPublished(local, masterPub, master)) return false
+            val stored = readSnapshotLocked()
+            val list = master.deviceList
+            if (list == null || verifyOwnDeviceList(local, masterPub, list)) {
+                val (mark, refusal) = judgeOwnDeviceList(stored.trustState.listMarks[listMarkKey(local)], list)
+                if (mark != null) raiseMarks(listMarks = mapOf(listMarkKey(local) to mark))
+                if (refusal != null) return false
+            }
+            val seen = stored.pinsMarks[pinsMarkKey(local)] ?: 0L
+            try {
+                openPinSet(local, masterSeed, master, seen)
+            } catch (_: IdentityMismatchException) {
+                return false
+            }
+            raiseMarks(pinsMarks = mapOf(pinsMarkKey(local) to master.pinsCounter))
+        } finally {
+            masterSeed.fill(0)
+        }
+        val batches = queryWithOwnKeysSigned(readSnapshotLocked(), local, listOf(userId))
+        val evaluation = TrustEvaluator.evaluate(batches.first().tenantId, listOf(userId), batches, readSnapshotLocked().trustState)
+        raiseMarks(listMarks = evaluation.newListMarks)
+        return isTrustedSelf(evaluation)
+    }
+
+    /** Stores marks a check found, if they say anything new. */
+    private fun raiseMarks(listMarks: Map<String, ListHighWaterMark> = emptyMap(), pinsMarks: Map<String, Long> = emptyMap()) {
+        val now = readSnapshotLocked()
+        if (listMarks.all { (k, v) -> now.trustState.listMarks[k] == v } && pinsMarks.all { (k, v) -> now.pinsMarks[k] == v }) return
+        val snap = loadMutableSnapshotLocked()
+        snap.trustState.listMarks.putAll(listMarks)
+        snap.pinsMarks.putAll(pinsMarks)
+        saveSnapshotLocked(snap)
+    }
+
+    /**
+     * [identityStatus] once more, right before this device signs a mark or shares its keys: the screen
+     * that offers it may have been open for long. [hint] ends the text where it is shown outside Settings.
+     */
+    private fun requireStillVerified(hint: String = "") {
+        val status = try {
+            identityStatus()
+        } catch (e: Exception) {
+            throw VerificationCheckFailedException(e)
+        }
+        if (status.state != IdentityState.VERIFIED) {
+            throw NotVerifiedException((if (status.holdsIdentity) NO_LONGER_VERIFIED else NOT_VERIFIED) + hint)
+        }
+    }
+
+    /** For a pairing, a plain 403 is the server's word for "this device isn't verified". */
+    private fun <T> unlessNotVerified(call: () -> T): T = try {
+        call()
+    } catch (e: AuthApiException) {
+        if (e.statusCode == 403 && e.errorCode == null) throw NotVerifiedException(NO_LONGER_VERIFIED)
+        throw e
+    }
+
+    /** All three keys must be this device's own; a record without the X-Wing key is not enough. */
+    private fun isTrustedSelf(evaluation: TrustEvaluation): Boolean = signedAs(evaluation, xwingPublicBase64)
+
+    private fun signedAs(evaluation: TrustEvaluation, xwingKey: String?): Boolean = evaluation.trustedTargets.any {
+        it.userId == userId &&
+            it.deviceId == deviceId &&
+            it.curve25519 == curve25519 &&
+            it.ed25519 == ed25519 &&
+            it.xwingKey == xwingKey
+    }
+
+    /**
+     * [queryInBatches] for a check of this device. A device signed before it had an X-Wing key is first signed
+     * again with it, because [isTrustedSelf] refuses the old record.
+     */
+    private fun queryWithOwnKeysSigned(snap: CryptoSnapshot, local: LocalMasterIdentity, ids: List<String>): List<KeyQueryBatch> {
+        val batches = queryInBatches(ids)
+        val evaluation = TrustEvaluator.evaluate(batches.first().tenantId, ids, batches, snap.trustState)
+        if (!signedAs(evaluation, null)) return batches
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        try {
+            signSelf(local, E2eeId.masterFromSeed(masterSeed))
+        } finally {
+            masterSeed.fill(0)
+        }
+        return queryInBatches(ids)
+    }
+
+    /** The identity is signed for exactly [expected]; another number is never stored. */
+    private fun requireVersion(answered: Long, expected: Long) {
+        if (answered != expected) throw IdentityMismatchException("The server answered with a wrong identity version ($answered, not $expected).")
+    }
+
+    /**
+     * The version a reset replaces. Only the server names it, and the next one is signed for good, so it may
+     * lie at most [MAX_COUNT_STEP] above the newest one this device can check.
+     */
+    private fun replacedVersion(snap: CryptoSnapshot, tenantId: String, current: ServerMasterIdentity?): Long {
+        val version = current?.version ?: return 0L
+        val known = snap.localIdentity?.takeIf { it.tenantId == tenantId && it.version <= version }?.version ?: 1L
+        if (version < 0L || version > MAX_COUNT || version - known > MAX_COUNT_STEP) {
+            throw IdentityMismatchException("The server named an unusable identity version ($version). Nothing was changed.")
+        }
+        return version
+    }
+
+    /**
+     * What this device believed about others before it had an identity rested on the server's word alone. It
+     * vouches for nothing once there is one: it doesn't enter the shared pin set and is learned again.
+     */
+    private fun forgetTrustWithoutIdentity(snap: CryptoSnapshot) {
+        if (snap.localIdentity != null) return
+        val trust = snap.trustState
+        trust.pinnedMasters.keys.retainAll { it == userId || it in snap.pinRecords }
+        trust.pendingChanges.keys.retainAll { it in snap.pinRecords }
+        trust.botOwners.clear()
+        trust.pqKeys.clear()
+        for ((k, pin) in snap.devicePins.toList()) snap.devicePins[k] = pin.copy(vouched = false)
+        for (keys in listOf(snap.inboundSessions, snap.backupCovers)) {
+            for ((k, rec) in keys.toList()) if (rec.verified && !rec.fromBackup) keys[k] = rec.copy(verified = false)
+        }
+        snap.backupQueue.clear()
+    }
+
+    /** Whether this account had an identity here before, under whatever organization the server names now. */
+    private fun knowsOwnIdentity(snap: CryptoSnapshot): Boolean =
+        snap.localIdentity != null || userId in snap.trustState.pinnedMasters
 
     fun setupIdentity(reset: Boolean = false): SetupIdentityResult = lock.withLock {
         val snap = loadMutableSnapshotLocked()
@@ -461,11 +621,12 @@ class CryptoEngine private constructor(
             existingPending to remoteMaster.version
         } else {
             val expectedVersion = if (reset) {
-                remoteMaster?.version ?: 0L
+                replacedVersion(snap, tenantId, remoteMaster)
             } else {
                 if (remoteMaster != null) {
                     throw KeyServerConflictException("An encryption identity already exists; verify this device or pass reset=true.")
                 }
+                if (knowsOwnIdentity(snap)) throw IdentityMissingException()
                 0L
             }
             val reused = existingPending?.takeIf { it.expectedVersion == expectedVersion }
@@ -510,7 +671,7 @@ class CryptoEngine private constructor(
                 backupSignature = E2eeId.encodeBase64(backupSig),
                 wrappedMasterKey = E2eeId.encodeBase64(wrappedMaster),
                 wrappedBackupKey = E2eeId.encodeBase64(wrappedBackup),
-            )
+            ).also { requireVersion(it, nextVersion) }
         }
 
         val fp = E2eeId.fingerprintHex(masterPub)
@@ -527,6 +688,7 @@ class CryptoEngine private constructor(
         )
         // Persist local identity immediately after putMaster so seeds survive any enlistment failure.
         val previousLocal = snap.localIdentity
+        forgetTrustWithoutIdentity(snap)
         snap.localIdentity = local
         snap.trustState.pinnedMasters[userId] = fp
         if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
@@ -566,11 +728,12 @@ class CryptoEngine private constructor(
         val remoteMaster = remote.master
 
         val expectedVersion = if (reset) {
-            remoteMaster?.version ?: 0L
+            replacedVersion(snap, tenantId, remoteMaster)
         } else {
             if (remoteMaster != null) {
                 throw KeyServerConflictException("An encryption identity already exists; restore with keyring instead.")
             }
+            if (knowsOwnIdentity(snap)) throw IdentityMissingException()
             0L
         }
         val nextVersion = expectedVersion + 1L
@@ -612,7 +775,7 @@ class CryptoEngine private constructor(
                 backupSignature = E2eeId.encodeBase64(backupSig),
                 wrappedMasterKey = E2eeId.encodeBase64(wrappedMaster),
                 wrappedBackupKey = E2eeId.encodeBase64(wrappedBackup),
-            )
+            ).also { requireVersion(it, nextVersion) }
 
             val fp = E2eeId.fingerprintHex(masterPub)
             val local = LocalMasterIdentity(
@@ -627,6 +790,7 @@ class CryptoEngine private constructor(
                 pinsCounter = 0L,
             )
             val previousLocal = snap.localIdentity
+            forgetTrustWithoutIdentity(snap)
             snap.localIdentity = local
             snap.trustState.pinnedMasters[userId] = fp
             if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
@@ -789,9 +953,10 @@ class CryptoEngine private constructor(
     }
 
     fun offerQrVerification(): QrVerificationOffer = lock.withLock {
+        requireStillVerified()
         val snap = readSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
-        val started = server.startPairing(deviceId)
+        val started = unlessNotVerified { server.startPairing(deviceId) }
         val secret = E2eeId.newSecret()
         val qr = E2eeId.QrCode(
             pairingId = E2eeId.decodeBase64Url(started.pairingId),
@@ -830,6 +995,7 @@ class CryptoEngine private constructor(
      * enforced locally once observed.
      */
     fun approveQrVerification(offer: QrVerificationOffer, peer: QrVerificationPeer) = lock.withLock {
+        requireStillVerified()
         val snap = readSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val epPub = XWing.parsePublicKey(E2eeId.decodeBase64(peer.ephemeralKeyBase64))
@@ -843,7 +1009,7 @@ class CryptoEngine private constructor(
             newDevice = peer.newDeviceId,
             keys = E2eeId.encodeTransferKeys(masterSeed, backupSeed),
         )
-        server.sealPairing(offer.pairingId, deviceId, E2eeId.encodeBase64(sealed))
+        unlessNotVerified { server.sealPairing(offer.pairingId, deviceId, E2eeId.encodeBase64(sealed)) }
     }
 
     fun cancelQrVerification(pairingId: String, unsealedOnly: Boolean = true) {
@@ -953,6 +1119,9 @@ class CryptoEngine private constructor(
         }
 
         val snap = loadMutableSnapshotLocked()
+        val held = snap.localIdentity
+        if (held != null && held.tenantId == tenantId && remoteMaster.version < held.version) throw NewerIdentityException()
+        forgetTrustWithoutIdentity(snap)
         val local = LocalMasterIdentity(
             tenantId = tenantId,
             version = remoteMaster.version,
@@ -1052,6 +1221,7 @@ class CryptoEngine private constructor(
         previousFingerprint: String,
         newFingerprint: String,
     ) = lock.withLock {
+        requireStillVerified()
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
@@ -1068,19 +1238,39 @@ class CryptoEngine private constructor(
     }
 
     /**
-     * KM-2 H3: the pinned contacts to compare by safety number, after a pin sync so a mark made on
-     * another of the user's devices shows (a failed sync shows this device's view). A contact
-     * with a pending key change is left out: the change prompt shows instead. Empty until this
-     * device is verified.
+     * KM-2 H3: the pinned contacts among [userIds] (all when null) to compare by safety number. First
+     * come the checks every send makes: this device, the pin set, and the key the server lists for each
+     * now. If one of them can't be finished, [ContactKeysNotCheckedException]; a contact whose own key
+     * can't be checked is [ContactKey.checked] = false. A contact with a pending key change is left
+     * out: the change prompt shows instead. Empty until this device has an identity.
      */
-    fun contactKeys(): List<ContactKey> = lock.withLock {
-        runCatching { syncPins() }
-        val snap = loadMutableSnapshotLocked()
-        val local = snap.localIdentity ?: return@withLock emptyList()
-        snap.pinRecords.entries
-            .filter { (uid, r) -> uid != userId && uid !in snap.trustState.pendingChanges && isValidFingerprintHex(r.fingerprint) }
-            .sortedBy { it.key }
-            .map { (uid, r) -> ContactKey(uid, local.fingerprintHex, r.fingerprint, r.verified) }
+    fun contactKeys(userIds: Collection<String>? = null): List<ContactKey> = lock.withLock {
+        if (readSnapshotLocked().localIdentity == null) return@withLock emptyList()
+        try {
+            if (identityStatus().state != IdentityState.VERIFIED) throw ContactKeysNotCheckedException()
+            syncPins()
+            val snap = loadMutableSnapshotLocked()
+            val local = snap.localIdentity ?: throw ContactKeysNotCheckedException()
+            val ids = snap.pinRecords.keys.filter { it != userId && (userIds == null || it in userIds) }.sorted()
+            if (ids.isEmpty()) return@withLock emptyList()
+            val batches = queryInBatches(ids)
+            if (batches.first().tenantId != local.tenantId) throw ContactKeysNotCheckedException()
+            val evaluation = TrustEvaluator.evaluate(local.tenantId, ids, batches, snap.trustState)
+            snap.trustState.listMarks.putAll(evaluation.newListMarks)
+            snap.trustState.pendingChanges.putAll(evaluation.newPendingChanges)
+            saveSnapshotLocked(snap)
+            ids.filter { it !in snap.trustState.pendingChanges }.mapNotNull { uid ->
+                val pin = snap.pinRecords.getValue(uid)
+                if (!isValidFingerprintHex(pin.fingerprint)) return@mapNotNull null
+                val listed = batches.mapNotNull { it.masterKeys[uid] }
+                val checked = listed.isNotEmpty() && listed.all { TrustEvaluator.masterFingerprint(local.tenantId, uid, it) == pin.fingerprint }
+                ContactKey(uid, local.fingerprintHex, pin.fingerprint, verified = checked && pin.verified, checked = checked)
+            }
+        } catch (e: ContactKeysNotCheckedException) {
+            throw e
+        } catch (e: Exception) {
+            throw ContactKeysNotCheckedException(e)
+        }
     }
 
     /**
@@ -1089,6 +1279,7 @@ class CryptoEngine private constructor(
      * too) see it; it is stored here only once the signed shared write took it.
      */
     fun markContactVerified(contactUserId: String, fingerprint: String, verified: Boolean) = lock.withLock {
+        requireStillVerified(" Verify it in Settings.")
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
@@ -1136,43 +1327,81 @@ class CryptoEngine private constructor(
         }
     }
 
+    /** Whether [master], as the server lists it, is exactly the identity this device holds. */
+    private fun isPublished(local: LocalMasterIdentity, masterPub: HybridSig.PublicKey, master: ServerMasterIdentity): Boolean =
+        master.version == local.version &&
+            master.masterKey == local.masterKeyBase64 &&
+            masterPub.verify(
+                E2eeId.DOMAIN_MASTER,
+                E2eeId.masterSelfMessage(local.tenantId, userId, masterPub),
+                E2eeId.decodeBase64(master.selfSignature),
+            )
+
+    private fun listMarkKey(local: LocalMasterIdentity) = "${local.tenantId}\n$userId\n${local.fingerprintHex}\n${local.version}"
+
+    private fun pinsMarkKey(local: LocalMasterIdentity) = "${local.tenantId}\n${local.fingerprintHex}\n${local.version}"
+
+    /**
+     * The mark to keep after seeing [list], and why the list can't be used, if so. Two lists at one
+     * epoch stay a fork, whichever comes next, until a signed list at a higher epoch: the rule of
+     * [TrustEvaluator] and of Chat web.
+     */
+    private fun judgeOwnDeviceList(existing: ListHighWaterMark?, list: SignedDeviceList?): Pair<ListHighWaterMark?, String?> {
+        if (list == null) {
+            return existing to if (existing == null) null else "The server omitted a previously observed signed device list."
+        }
+        val digest = E2eeId.deviceListDigest(list.deviceIds)
+        return when {
+            existing == null || list.epoch > existing.epoch -> ListHighWaterMark(list.epoch, digest) to null
+            list.epoch < existing.epoch ->
+                existing to "The server returned an older device list epoch (${list.epoch} < ${existing.epoch})."
+            existing.forked -> existing to "A device list fork was previously detected for this identity."
+            digest != existing.digest ->
+                existing.copy(forked = true) to "The server returned a conflicting device list at epoch ${list.epoch}."
+            else -> existing to null
+        }
+    }
+
     private fun observeOwnDeviceList(
         snap: CryptoSnapshot,
         local: LocalMasterIdentity,
         list: SignedDeviceList?,
     ) {
-        val markKey = "${local.tenantId}\n$userId\n${local.fingerprintHex}\n${local.version}"
-        val existing = snap.trustState.listMarks[markKey]
-        if (existing?.forked == true) {
-            throw IdentityMismatchException("A device list fork was previously detected for this identity.")
+        val existing = snap.trustState.listMarks[listMarkKey(local)]
+        val (mark, refusal) = judgeOwnDeviceList(existing, list)
+        if (mark != null) snap.trustState.listMarks[listMarkKey(local)] = mark
+        if (refusal != null) {
+            if (mark != existing) saveSnapshotLocked(snap)
+            throw IdentityMismatchException(refusal)
         }
-        if (list == null) {
-            if (existing != null) {
-                throw IdentityMismatchException("The server omitted a previously observed signed device list.")
-            }
-            return
+    }
+
+    /** The pins the server holds for [local]; refused when older than [seen] or when the sealed set does not open. */
+    private fun openPinSet(
+        local: LocalMasterIdentity,
+        masterSeed: ByteArray,
+        master: ServerMasterIdentity,
+        seen: Long,
+    ): Map<String, ContactPinRecord> {
+        if (master.pinsCounter < seen) {
+            throw IdentityMismatchException("The server returned an older pin set counter (${master.pinsCounter} < $seen).")
         }
-        val digest = E2eeId.deviceListDigest(list.deviceIds)
-        if (existing != null) {
-            if (list.epoch < existing.epoch) {
-                throw IdentityMismatchException(
-                    "The server returned an older device list epoch (${list.epoch} < ${existing.epoch}).",
-                )
-            }
-            if (list.epoch == existing.epoch) {
-                if (digest != existing.digest) {
-                    snap.trustState.listMarks[markKey] = existing.copy(forked = true)
-                    saveSnapshotLocked(snap)
-                    throw IdentityMismatchException("The server returned a conflicting device list at epoch ${list.epoch}.")
-                }
-                return
-            }
+        if (master.pinsCounter == 0L) return emptyMap()
+        if (master.pinsSealed.isBlank()) {
+            throw IdentityMismatchException("Sealed contact pin set is missing for counter ${master.pinsCounter}.")
         }
-        snap.trustState.listMarks[markKey] = ListHighWaterMark(
-            epoch = list.epoch,
-            digest = digest,
-            forked = false,
-        )
+        val plainBytes = try {
+            E2eeId.openPins(
+                masterSeed = masterSeed,
+                tenantId = local.tenantId,
+                userId = userId,
+                counter = master.pinsCounter,
+                sealed = E2eeId.decodeBase64(master.pinsSealed),
+            )
+        } catch (e: Exception) {
+            throw IdentityMismatchException("Could not open sealed contact pin set: ${e.message}")
+        }
+        return parsePinSetJson(plainBytes)
     }
 
     /**
@@ -1189,7 +1418,7 @@ class CryptoEngine private constructor(
         initialRemote: ServerMasterIdentity? = null,
         verify: PinVerify? = null,
     ): Long {
-        val pinsMarkKey = "${local.tenantId}\n${local.fingerprintHex}\n${local.version}"
+        val pinsMarkKey = pinsMarkKey(local)
         for (attempt in 0 until 3) {
             val remoteMaster = if (attempt == 0 && initialRemote != null) {
                 initialRemote
@@ -1200,48 +1429,17 @@ class CryptoEngine private constructor(
                 }
                 resp.master ?: throw IdentityMismatchException("Server master identity vanished while syncing pins.")
             }
-            if (remoteMaster.version != local.version ||
-                remoteMaster.masterKey != local.masterKeyBase64 ||
-                !masterPriv.publicKey.verify(
-                    E2eeId.DOMAIN_MASTER,
-                    E2eeId.masterSelfMessage(local.tenantId, userId, masterPriv.publicKey),
-                    E2eeId.decodeBase64(remoteMaster.selfSignature),
-                )
-            ) {
+            if (!isPublished(local, masterPriv.publicKey, remoteMaster)) {
                 throw IdentityMismatchException("Master identity changed while syncing contact pins.")
             }
 
-            val prevPinsMark = snap.pinsMarks[pinsMarkKey] ?: 0L
-            if (remoteMaster.pinsCounter < prevPinsMark) {
-                throw IdentityMismatchException(
-                    "The server returned an older pin set counter (${remoteMaster.pinsCounter} < $prevPinsMark).",
-                )
-            }
             val dl = remoteMaster.deviceList
             if (dl == null || verifyOwnDeviceList(local, masterPriv.publicKey, dl)) {
                 observeOwnDeviceList(snap, local, dl)
             }
 
-            val remotePins = LinkedHashMap<String, ContactPinRecord>()
-            if (remoteMaster.pinsCounter > 0L) {
-                if (remoteMaster.pinsSealed.isBlank()) {
-                    throw IdentityMismatchException("Sealed contact pin set is missing for counter ${remoteMaster.pinsCounter}.")
-                }
-                val plainBytes = try {
-                    E2eeId.openPins(
-                        masterSeed = masterSeed,
-                        tenantId = local.tenantId,
-                        userId = userId,
-                        counter = remoteMaster.pinsCounter,
-                        sealed = E2eeId.decodeBase64(remoteMaster.pinsSealed),
-                    )
-                } catch (e: Exception) {
-                    throw IdentityMismatchException("Could not open sealed contact pin set: ${e.message}")
-                }
-                remotePins.putAll(parsePinSetJson(plainBytes))
-            }
-
-            snap.pinsMarks[pinsMarkKey] = maxOf(prevPinsMark, remoteMaster.pinsCounter)
+            val remotePins = openPinSet(local, masterSeed, remoteMaster, snap.pinsMarks[pinsMarkKey] ?: 0L)
+            snap.pinsMarks[pinsMarkKey] = remoteMaster.pinsCounter
 
             // Seed pinRecords from any legacy pinnedMasters entries (excluding self).
             for ((uid, fp) in snap.trustState.pinnedMasters) {
@@ -1403,10 +1601,11 @@ class CryptoEngine private constructor(
                 } catch (_: KeyServerConflictException) {
                     continue
                 }
-                if (finalCounter < nextCounter) {
-                    throw IdentityMismatchException("Server returned non-monotonic pins counter ($finalCounter < $nextCounter).")
+                // The set is sealed for exactly this count. Nothing vouches for another one, so it is never kept.
+                if (finalCounter != nextCounter) {
+                    throw IdentityMismatchException("The server answered with a wrong pin set counter ($finalCounter, not $nextCounter).")
                 }
-                snap.pinsMarks[pinsMarkKey] = maxOf(snap.pinsMarks[pinsMarkKey] ?: 0L, finalCounter)
+                snap.pinsMarks[pinsMarkKey] = nextCounter
             }
 
             for ((uid, pin) in tentative) {
@@ -1436,33 +1635,29 @@ class CryptoEngine private constructor(
         throw KeyServerConflictException("Could not sync contact pin set after retries.")
     }
 
-    private fun crossSignAndEnlistSelf(
-        snap: CryptoSnapshot,
-        local: LocalMasterIdentity,
-        masterPriv: HybridSig.PrivateKey,
-    ) {
+    private fun signSelf(local: LocalMasterIdentity, masterPriv: HybridSig.PrivateKey) {
         val xwBytes = E2eeId.decodeBase64(xwingPublicBase64)
         val devSig = masterPriv.sign(
             E2eeId.DOMAIN_DEVICE_V3,
             E2eeId.deviceMessageV3(local.tenantId, userId, deviceId, curve25519, ed25519, xwBytes),
         )
         server.signDevice(deviceId, local.version, E2eeId.encodeBase64(devSig), xwingPublicBase64)
+    }
 
-        val markKey = "${local.tenantId}\n$userId\n${local.fingerprintHex}\n${local.version}"
+    private fun crossSignAndEnlistSelf(
+        snap: CryptoSnapshot,
+        local: LocalMasterIdentity,
+        masterPriv: HybridSig.PrivateKey,
+    ) {
+        signSelf(local, masterPriv)
+
+        val markKey = listMarkKey(local)
         // Reserve & publish signed device list with retry on 409 conflict.
         repeat(5) {
             val latestResp = server.getMaster()
             val latest = latestResp.master
                 ?: throw IdentityMismatchException("Server master identity vanished while updating device list.")
-            if (latestResp.tenantId != local.tenantId ||
-                latest.version != local.version ||
-                latest.masterKey != local.masterKeyBase64 ||
-                !masterPriv.publicKey.verify(
-                    E2eeId.DOMAIN_MASTER,
-                    E2eeId.masterSelfMessage(local.tenantId, userId, masterPriv.publicKey),
-                    E2eeId.decodeBase64(latest.selfSignature),
-                )
-            ) {
+            if (latestResp.tenantId != local.tenantId || !isPublished(local, masterPriv.publicKey, latest)) {
                 throw IdentityMismatchException("Master identity changed while updating device list.")
             }
             val currentList = latest.deviceList
@@ -1495,9 +1690,10 @@ class CryptoEngine private constructor(
                     digest = digest,
                     signature = E2eeId.encodeBase64(reserveSig),
                 )
-                if (grant.epoch <= expectedEpoch || (markBeforeReserve != null && grant.epoch <= markBeforeReserve.epoch)) {
+                // Signed epochs only ever go up, so an absurd one would leave no room for the next list.
+                if (grant.epoch !in expectedEpoch + 1..minOf(expectedEpoch + MAX_COUNT_STEP, MAX_COUNT) || (markBeforeReserve != null && grant.epoch <= markBeforeReserve.epoch)) {
                     throw IdentityMismatchException(
-                        "Server granted a non-monotonic device list epoch (${grant.epoch}).",
+                        "The server granted an unusable device list epoch (${grant.epoch}).",
                     )
                 }
                 if (grant.expiresInMs <= 0L || clockMs() >= askedAt + grant.expiresInMs) {
@@ -1689,6 +1885,41 @@ class CryptoEngine private constructor(
     }
 
     /**
+     * Whom this device may send to, in this order: the shared pins as they are, then this very device in
+     * the same query, and only then the contacts seen for the first time go into the shared pin set. A
+     * device that may not send pins nobody; the warnings it found are kept.
+     */
+    private fun evaluateAsSender(
+        snap: CryptoSnapshot,
+        local: LocalMasterIdentity,
+        ids: List<String>,
+        batches: List<KeyQueryBatch>,
+    ): TrustEvaluation {
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        val masterPriv = E2eeId.masterFromSeed(masterSeed)
+        fun evaluate(sights: Map<String, String>): TrustEvaluation {
+            snap.localIdentity = local.copy(pinsCounter = syncPinsLocked(snap, local, masterSeed, masterPriv, sights))
+            val evaluation = TrustEvaluator.evaluate(batches.first().tenantId, ids, batches, snap.trustState)
+            if (!isTrustedSelf(evaluation)) {
+                snap.trustState.listMarks.putAll(evaluation.newListMarks)
+                snap.trustState.pendingChanges.putAll(evaluation.newPendingChanges)
+                saveSnapshotLocked(snap)
+                throw NotVerifiedException()
+            }
+            return evaluation
+        }
+        try {
+            var evaluation = evaluate(emptyMap())
+            val sights = evaluation.newMasterPins.filterKeys { it != userId }
+            if (sights.isNotEmpty()) evaluation = evaluate(sights)
+            evaluation.commitTo(snap.trustState)
+            return evaluation
+        } finally {
+            masterSeed.fill(0)
+        }
+    }
+
+    /**
      * Encrypts [inner] for [roomId] to all verified devices of [memberUserIds], rotating
      * the Megolm outbound session when required (100 messages, 7 days, or membership/device change)
      * and sharing the room key via Olm (`kymessages.room_key.v2` for PQ devices, `v1` for legacy).
@@ -1702,37 +1933,8 @@ class CryptoEngine private constructor(
         val local = snap.localIdentity ?: throw NotVerifiedException()
 
         val allIds = (memberUserIds + userId).distinct()
-        val batches = queryInBatches(allIds)
-        val tenantId = batches.first().tenantId
-
-        // Stage first-sight contacts, reconcile with the authenticated synced pin set, and then
-        // re-evaluate all member trust against the reconciled pins before choosing recipients.
-        val stagedEval = TrustEvaluator.evaluate(tenantId, allIds, batches, snap.trustState)
-        val contactSights = stagedEval.newMasterPins.filterKeys { it != userId }
-        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
-        val masterPriv = E2eeId.masterFromSeed(masterSeed)
-        val syncedCounter = syncPinsLocked(
-            snap = snap,
-            local = local,
-            masterSeed = masterSeed,
-            masterPriv = masterPriv,
-            sights = contactSights,
-        )
-        snap.localIdentity = local.copy(pinsCounter = syncedCounter)
-
-        val evaluation = TrustEvaluator.evaluate(tenantId, allIds, batches, snap.trustState)
-
-        // Confirm this exact device is trusted in the same query before committing or sending.
-        val selfTrusted = evaluation.trustedTargets.any {
-            it.userId == userId &&
-                it.deviceId == deviceId &&
-                it.curve25519 == curve25519 &&
-                it.ed25519 == ed25519 &&
-                (it.xwingKey == null || it.xwingKey == xwingPublicBase64)
-        }
-        if (!selfTrusted) throw NotVerifiedException()
-
-        evaluation.commitTo(snap.trustState)
+        val batches = queryWithOwnKeysSigned(snap, local, allIds)
+        val evaluation = evaluateAsSender(snap, local, allIds, batches)
 
         // Always include own other verified devices even if the caller omitted userId from memberUserIds.
         val memberSet = allIds.toSet()
@@ -1740,7 +1942,7 @@ class CryptoEngine private constructor(
             t.userId in memberSet &&
                 !(t.userId == userId && t.deviceId == deviceId) &&
                 t.userId !in snap.trustState.pendingChanges &&
-                checkAndPinDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
+                pinVouchedDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
         }
 
         var out = snap.outboundSessions[roomId]
@@ -1838,24 +2040,23 @@ class CryptoEngine private constructor(
                 val mail = server.fetchToDevice(deviceId)
                 if (mail.isEmpty()) break
                 val senderUsers = mail.map { it.senderUserId }.filter { it.isNotBlank() }.distinct()
-                val batches = if (senderUsers.isNotEmpty()) queryInBatches(senderUsers) else emptyList()
-                val tenantId = batches.firstOrNull()?.tenantId ?: snap.localIdentity?.tenantId.orEmpty()
-                val eval = if (batches.isNotEmpty()) {
-                    val local = snap.localIdentity
-                    if (local != null) {
-                        val staged = TrustEvaluator.evaluate(tenantId, senderUsers, batches, snap.trustState)
-                        val contactSights = staged.newMasterPins.filterKeys { it != userId }
-                        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
-                        val masterPriv = E2eeId.masterFromSeed(masterSeed)
-                        val syncedCounter = syncPinsLocked(
-                            snap = snap,
-                            local = local,
-                            masterSeed = masterSeed,
-                            masterPriv = masterPriv,
-                            sights = contactSights,
-                        )
-                        snap.localIdentity = local.copy(pinsCounter = syncedCounter)
-                    }
+                // Without an identity this device can check nobody: it keeps the keys unverified and pins nothing.
+                val local = snap.localIdentity
+                val batches = if (local != null && senderUsers.isNotEmpty()) queryInBatches(senderUsers) else emptyList()
+                val tenantId = batches.firstOrNull()?.tenantId ?: local?.tenantId.orEmpty()
+                val eval = if (local != null && batches.isNotEmpty()) {
+                    val staged = TrustEvaluator.evaluate(tenantId, senderUsers, batches, snap.trustState)
+                    val contactSights = staged.newMasterPins.filterKeys { it != userId }
+                    val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+                    val masterPriv = E2eeId.masterFromSeed(masterSeed)
+                    val syncedCounter = syncPinsLocked(
+                        snap = snap,
+                        local = local,
+                        masterSeed = masterSeed,
+                        masterPriv = masterPriv,
+                        sights = contactSights,
+                    )
+                    snap.localIdentity = local.copy(pinsCounter = syncedCounter)
                     TrustEvaluator.evaluate(tenantId, senderUsers, batches, snap.trustState).also {
                         it.commitTo(snap.trustState)
                     }
@@ -1864,7 +2065,7 @@ class CryptoEngine private constructor(
                 }
                 val activeTrusted = eval?.trustedTargets
                     ?.filter { it.userId !in snap.trustState.pendingChanges }
-                    ?.map { "${it.userId}\n${it.deviceId}\n${it.curve25519}" }
+                    ?.map { "${it.userId}\n${it.deviceId}\n${it.curve25519}\n${it.ed25519}" }
                     .orEmpty()
                     .toSet()
                 val masterPubByUser = LinkedHashMap<String, HybridSig.PublicKey>()
@@ -2045,38 +2246,13 @@ class CryptoEngine private constructor(
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
         val ids = if (targetUserId == userId) listOf(userId) else listOf(targetUserId, userId)
-        val batches = queryInBatches(ids)
-        val tenantId = batches.first().tenantId
-
-        val stagedEval = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
-        val contactSights = stagedEval.newMasterPins.filterKeys { it != userId }
-        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
-        val masterPriv = E2eeId.masterFromSeed(masterSeed)
-        val syncedCounter = syncPinsLocked(
-            snap = snap,
-            local = local,
-            masterSeed = masterSeed,
-            masterPriv = masterPriv,
-            sights = contactSights,
-        )
-        snap.localIdentity = local.copy(pinsCounter = syncedCounter)
-
-        val evaluation = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
-        val selfTrusted = evaluation.trustedTargets.any {
-            it.userId == userId &&
-                it.deviceId == deviceId &&
-                it.curve25519 == curve25519 &&
-                it.ed25519 == ed25519 &&
-                (it.xwingKey == null || it.xwingKey == xwingPublicBase64)
-        }
-        if (!selfTrusted) throw NotVerifiedException()
-
-        evaluation.commitTo(snap.trustState)
+        val batches = queryWithOwnKeysSigned(snap, local, ids)
+        val evaluation = evaluateAsSender(snap, local, ids, batches)
         val target = evaluation.trustedTargets.firstOrNull { t ->
             t.userId == targetUserId &&
                 t.deviceId == targetDeviceId &&
                 t.userId !in snap.trustState.pendingChanges &&
-                checkAndPinDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
+                pinVouchedDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
         }
         saveSnapshotLocked(snap)
 
@@ -2162,24 +2338,22 @@ class CryptoEngine private constructor(
             }
 
             val snap = loadMutableSnapshotLocked()
+            val local = snap.localIdentity ?: throw CallKeyException("This device can't check who sent a call key")
             val ids = listOf(fromUserId)
             val batches = queryInBatches(ids)
             val tenantId = batches.first().tenantId
-            val local = snap.localIdentity
-            if (local != null) {
-                val staged = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
-                val contactSights = staged.newMasterPins.filterKeys { it != userId }
-                val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
-                val masterPriv = E2eeId.masterFromSeed(masterSeed)
-                val syncedCounter = syncPinsLocked(
-                    snap = snap,
-                    local = local,
-                    masterSeed = masterSeed,
-                    masterPriv = masterPriv,
-                    sights = contactSights,
-                )
-                snap.localIdentity = local.copy(pinsCounter = syncedCounter)
-            }
+            val staged = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
+            val contactSights = staged.newMasterPins.filterKeys { it != userId }
+            val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+            val masterPriv = E2eeId.masterFromSeed(masterSeed)
+            val syncedCounter = syncPinsLocked(
+                snap = snap,
+                local = local,
+                masterSeed = masterSeed,
+                masterPriv = masterPriv,
+                sights = contactSights,
+            )
+            snap.localIdentity = local.copy(pinsCounter = syncedCounter)
             val evaluation = TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState)
             evaluation.commitTo(snap.trustState)
             val sender = evaluation.trustedTargets.firstOrNull { t ->
@@ -2187,7 +2361,7 @@ class CryptoEngine private constructor(
                     t.deviceId == senderDeviceId &&
                     t.curve25519 == senderKey &&
                     t.userId !in snap.trustState.pendingChanges &&
-                    checkAndPinDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
+                    pinVouchedDevice(snap, t.userId, t.deviceId, t.curve25519, t.ed25519)
             }
             if (sender == null) {
                 saveSnapshotLocked(snap)
@@ -2510,7 +2684,12 @@ class CryptoEngine private constructor(
         ) {
             return null
         }
-        if (!checkAndPinDevice(snap, m.senderUserId, sk.deviceId, sk.curve25519, sk.ed25519)) return null
+        // Whether the sender's identity signed exactly these keys.
+        val verified = "${m.senderUserId}\n${sk.deviceId}\n${sk.curve25519}\n${sk.ed25519}" in activeTrusted ||
+            (tenantId.isNotEmpty() && masterPubByUser[m.senderUserId]?.let { pub ->
+                TrustEvaluator.verifySendTimeCrossSignature(tenantId, m.senderUserId, sk, pub, snap.trustState)
+            } == true)
+        if (!fitsDevicePin(snap, m.senderUserId, sk.deviceId, sk.curve25519, sk.ed25519, verified)) return null
 
         val (plaintext, preKey) = olmDecrypt(snap, sk.curve25519, msgType, body)
         val p = JSONObject(plaintext)
@@ -2552,14 +2731,11 @@ class CryptoEngine private constructor(
             raw
         }
 
-        val verified = "${m.senderUserId}\n${sk.deviceId}\n${sk.curve25519}" in activeTrusted ||
-            (tenantId.isNotEmpty() && masterPubByUser[m.senderUserId]?.let { pub ->
-                TrustEvaluator.verifySendTimeCrossSignature(tenantId, m.senderUserId, sk, pub, snap.trustState)
-            } == true)
-
         val inbound = VodozemacInboundGroupSession.fromSessionKey(sessionKey)
         try {
             if (inbound.sessionId != sessionId) return null
+            // Only now that everything opened, and only for keys the identity signed.
+            if (verified) pinVouchedDevice(snap, m.senderUserId, sk.deviceId, sk.curve25519, sk.ed25519)
             val key = inboundKey(sk.curve25519, sessionId)
             val candidate = InboundRoomSession(
                 pickle = inbound.pickle(pickleKey),
@@ -2670,19 +2846,19 @@ class CryptoEngine private constructor(
         }
     }
 
-    private fun checkAndPinDevice(
-        snap: CryptoSnapshot,
-        uid: String,
-        did: String,
-        curve: String,
-        ed: String,
-    ): Boolean {
-        val key = devKey(uid, did)
-        val existing = snap.devicePins[key]
-        if (existing != null) {
-            return existing.curve25519 == curve && existing.ed25519 == ed
-        }
-        snap.devicePins[key] = DevicePin(curve, ed)
+    /**
+     * Whether these keys may be the device's. Keys its user's identity signed ([vouched]) also fit
+     * where an earlier version stored others that nothing vouched for.
+     */
+    private fun fitsDevicePin(snap: CryptoSnapshot, uid: String, did: String, curve: String, ed: String, vouched: Boolean): Boolean {
+        val pin = snap.devicePins[devKey(uid, did)] ?: return true
+        return (pin.curve25519 == curve && pin.ed25519 == ed) || (vouched && !pin.vouched)
+    }
+
+    /** Stores the keys of a device its user's identity signed; false if it is known with others. */
+    private fun pinVouchedDevice(snap: CryptoSnapshot, uid: String, did: String, curve: String, ed: String): Boolean {
+        if (!fitsDevicePin(snap, uid, did, curve, ed, vouched = true)) return false
+        snap.devicePins[devKey(uid, did)] = DevicePin(curve, ed, vouched = true)
         return true
     }
 
@@ -2693,6 +2869,9 @@ class CryptoEngine private constructor(
         const val CALL_KEY_TYPE_V2 = "kymessages.call_key.v2"
         const val OLD_CALL_CLIENT =
             "Someone in this call has an older version of the app, so you cannot hear or see each other. They need to update or reload it."
+        internal const val NO_LONGER_VERIFIED =
+            "This device is not on your list of verified devices any more, so nothing was changed."
+        internal const val NOT_VERIFIED = "This device is not verified, so nothing was changed."
         private const val MAX_CALL_GONE = 64
         private val CALL_KEY_REGEX = Regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$")
         const val ROTATE_AFTER_MESSAGES = 100L
@@ -2701,8 +2880,15 @@ class CryptoEngine private constructor(
         private const val BATCH_SIZE = 100
         private const val MAILBOX_PAGE = 100
         private const val BACKUP_BATCH = 100
-                /** How often one upload starts over because the backup was deleted meanwhile. */
+
+        /** How often one upload starts over because the backup was deleted meanwhile. */
         private const val MAX_BACKUP_GENERATIONS = 3
+
+        /** Numbers only the server names, and that were never used, leave gaps, but never one this wide. */
+        private const val MAX_COUNT_STEP = 1_000_000L
+
+        /** The largest number Chat web can count one up from. */
+        private const val MAX_COUNT = (1L shl 53) - 2
         private val ALLOWED_INNER_TYPES = setOf("text", "reply", "attachment", "edit")
         private val random = SecureRandom()
 

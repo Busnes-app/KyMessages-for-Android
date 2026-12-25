@@ -3,6 +3,7 @@ package org.kysecurity.messages.keyring
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -41,6 +42,7 @@ class ChatKeyringCryptoTest {
             },
             scope = scope,
             subkey = subkey,
+            usedBefore = { false },
         )
         assertTrue("first device provisions an identity: $outcome", outcome is VerifyOutcome.Verified)
         assertNotNull(server.masterFor("chat-u1"))
@@ -73,6 +75,7 @@ class ChatKeyringCryptoTest {
                 },
                 scope = scope,
                 subkey = subkey,
+                usedBefore = { false },
             )
         }
         assertTrue(entered.await(5, TimeUnit.SECONDS))
@@ -87,6 +90,101 @@ class ChatKeyringCryptoTest {
         assertTrue("verification fails once fenced: $outcome", outcome is VerifyOutcome.Failed)
         assertEquals("no local write lands after the fence closed", savesBeforeWipe, storage.saveCount)
         assertThrows(FencedException::class.java) { FencedCryptoStorage(storage, fence).save(CryptoSnapshot()) }
+    }
+
+    private fun verifyAsking(storage: InMemoryCryptoStorage, fence: WriteFence, usedBefore: () -> Boolean) = ChatKeyringCrypto.verify(
+        fence = fence,
+        open = { CryptoEngine.open("chat-u1", server.clientFor("chat-u1"), FencedCryptoStorage(storage, fence), publish = false) },
+        scope = scope,
+        subkey = subkey,
+        usedBefore = usedBefore,
+    )
+
+    @Test
+    fun aFirstIdentityIsMadeOnlyAfterThePersonSaysTheyAreNew() {
+        val storage = InMemoryCryptoStorage()
+        var asked = 0
+        val refused = verifyAsking(storage, WriteFence()) { asked++; true } as VerifyOutcome.Failed
+        assertTrue(refused.message, refused.message!!.startsWith("Nothing was changed."))
+        assertNull(server.masterFor("chat-u1"))
+        assertEquals("no device is announced either", emptyList<Any>(), server.clientFor("chat-u1").queryKeys(listOf("chat-u1")).devices.values.flatten())
+
+        assertTrue(verifyAsking(storage, WriteFence()) { asked++; false } is VerifyOutcome.Verified)
+        assertNotNull(server.masterFor("chat-u1"))
+        assertEquals(2, asked)
+        // An account with an identity is never asked, on this device or on a new one.
+        for (known in listOf(storage, InMemoryCryptoStorage())) {
+            assertTrue(verifyAsking(known, WriteFence()) { error("asked") } is VerifyOutcome.Verified)
+        }
+    }
+
+    @Test
+    fun aSignOutEndsTheQuestionAndNothingIsMade() {
+        val question = FirstUseQuestion()
+        val fence = WriteFence()
+        var outcome: VerifyOutcome? = null
+        val worker = thread { outcome = verifyAsking(InMemoryCryptoStorage(), fence) { question.ask(fence, "alice") } }
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (question.pending.value == null && System.nanoTime() < end) Thread.sleep(5)
+        val open = question.pending.value!!
+        fence.close()
+        worker.join(5_000)
+        assertFalse(worker.isAlive)
+        assertTrue("$outcome", outcome is VerifyOutcome.Failed)
+        assertNull(question.pending.value)
+        open.answer(false) // too late
+        assertNull(server.masterFor("chat-u1"))
+    }
+
+    private fun waitForQuestion(question: FirstUseQuestion, account: String): FirstUseQuestion.Pending {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (question.pending.value?.account != account && System.nanoTime() < end) Thread.sleep(5)
+        return question.pending.value!!.also { assertEquals(account, it.account) }
+    }
+
+    @Test
+    fun aLateCallOfAnEndedSignInLeavesThePresentQuestionAlone() {
+        val question = FirstUseQuestion()
+        var answer: Boolean? = null
+        val worker = thread { answer = question.ask(WriteFence(), "present") }
+        val present = waitForQuestion(question, "present")
+        val ended = WriteFence().apply { close() }
+        assertThrows(FencedException::class.java) { question.ask(ended, "late") }
+        assertTrue(question.pending.value === present)
+        present.answer(false)
+        worker.join(5_000)
+        assertEquals(false, answer)
+    }
+
+    @Test
+    fun aQuestionThatIsReplacedEndsWithoutAnAnswer() {
+        val question = FirstUseQuestion()
+        var first: Result<Boolean>? = null
+        val worker = thread { first = runCatching { question.ask(WriteFence(), "first") } }
+        waitForQuestion(question, "first")
+        var second: Boolean? = null
+        val other = thread { second = question.ask(WriteFence(), "second") }
+        worker.join(5_000)
+        assertTrue("$first", first!!.exceptionOrNull() is QuestionReplacedException)
+        waitForQuestion(question, "second").answer(true)
+        other.join(5_000)
+        assertEquals(true, second)
+        assertNull(question.pending.value)
+    }
+
+    @Test
+    fun theFirstAnswerCountsAndClosesTheQuestion() {
+        for (usedBefore in listOf(true, false)) {
+            val question = FirstUseQuestion()
+            var answer: Boolean? = null
+            val worker = thread { answer = question.ask(WriteFence(), "alice") }
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (question.pending.value == null && System.nanoTime() < end) Thread.sleep(5)
+            question.pending.value!!.run { answer(usedBefore); answer(!usedBefore) }
+            worker.join(5_000)
+            assertEquals(usedBefore, answer)
+            assertNull(question.pending.value)
+        }
     }
 
     @Test

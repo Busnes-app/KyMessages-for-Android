@@ -4,9 +4,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
 
+/**
+ * A device's keys as first seen. [vouched]: its user's identity signed them. A pin without it is from
+ * an earlier version.
+ */
 data class DevicePin(
     val curve25519: String,
     val ed25519: String,
+    val vouched: Boolean = false,
 )
 
 data class OlmSessionEntry(
@@ -195,7 +200,7 @@ class CryptoSnapshot(
             "device_pins",
             JSONObject().apply {
                 for ((k, p) in devicePins) {
-                    put(k, JSONObject().put("c", p.curve25519).put("e", p.ed25519))
+                    put(k, JSONObject().put("c", p.curve25519).put("e", p.ed25519).put("v", p.vouched))
                 }
             },
         )
@@ -219,6 +224,7 @@ class CryptoSnapshot(
                 for ((k, v) in pinsMarks) put(k, v)
             },
         )
+        root.put("pins_marks_checked", true)
         root.put(
             "trust",
             JSONObject()
@@ -361,7 +367,7 @@ class CryptoSnapshot(
                 while (keys.hasNext()) {
                     val k = keys.next()
                     val p = obj.optJSONObject(k) ?: continue
-                    snap.devicePins[k] = DevicePin(p.optString("c", ""), p.optString("e", ""))
+                    snap.devicePins[k] = DevicePin(p.optString("c", ""), p.optString("e", ""), p.optBoolean("v", false))
                 }
             }
             root.optJSONObject("pin_records")?.let { obj ->
@@ -383,7 +389,9 @@ class CryptoSnapshot(
                     }
                 }
             }
-            root.optJSONObject("pins_marks")?.let { obj ->
+            // Marks without the checked flag are dropped once; the next set that opens under this account's key
+            // sets them again.
+            root.optJSONObject("pins_marks")?.takeIf { root.optBoolean("pins_marks_checked", false) }?.let { obj ->
                 val keys = obj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
