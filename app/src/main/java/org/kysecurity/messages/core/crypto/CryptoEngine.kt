@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import org.kysecurity.messages.core.AuthApiException
+import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -186,8 +187,16 @@ class CryptoEngine private constructor(
     /** True while the full key backup holds back room keys that only this device has. */
     val backupFull: StateFlow<Boolean> = _backupFull.asStateFlow()
 
-    /** Refused keys are offered again once per engine, and when [flushBackup] is asked to. */
+    /** One upload at a time. Taken before [lock], which is never held while the server is asked. */
+    private val backupRun = ReentrantLock()
+
+    /** Refused keys are offered again once per engine, and when [flushBackup] is asked to. Set once the server has
+     *  answered. */
     private var refusedOffered = false
+
+    /** The rooms this person is in. Received keys of other rooms wait; null backs up all. */
+    @Volatile
+    var backupRooms: (() -> Set<String>)? = null
 
     private inline fun <T> withStorageLock(block: () -> T): T {
         beforeAcquireStorageLock?.invoke()
@@ -1526,100 +1535,157 @@ class CryptoEngine private constructor(
         throw KeyServerConflictException("Could not update signed device list after retries.")
     }
 
+    /** A key as it goes up. */
+    private class BackupItem(val key: String, val rec: InboundRoomSession, val entry: E2eeId.BackupEntry, val payload: ByteArray)
+
+    private class BackupBatch(val local: LocalMasterIdentity, val items: List<BackupItem>)
+
     /**
-     * Uploads the queued room keys. Keys that a full backup refuses wait in
-     * [CryptoSnapshot.backupRefused] and are offered again on the first call of this engine, or
-     * with [retryRefused], until a whole batch of them is refused once more.
+     * Uploads the queued room keys, batch by batch, and saves what each batch did. A full backup
+     * ends it: what it refused and what was still queued waits in [CryptoSnapshot.backupRefused],
+     * and is offered again once per engine, or with [retryRefused]. Messages go on meanwhile.
      */
-    fun flushBackup(retryRefused: Boolean = false): Int = lock.withLock {
-        val snap = loadMutableSnapshotLocked()
-        val local = snap.localIdentity ?: return 0
-        val offerRefused = retryRefused || !refusedOffered
-        refusedOffered = true
-        val refusedBefore = if (offerRefused) snap.backupRefused.filter { it !in snap.backupQueue } else emptyList()
-        if (snap.backupQueue.isEmpty() && refusedBefore.isEmpty()) return 0
-
-        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
-        val masterPriv = E2eeId.masterFromSeed(masterSeed)
-        val backupPub = XWing.parsePublicKey(E2eeId.decodeBase64(local.backupPublicKeyBase64))
-        var generation = local.backupGeneration
+    fun flushBackup(retryRefused: Boolean = false): Int = backupRun.withLock {
+        val rooms = backupRooms?.invoke()
+        val withRefused = retryRefused || !refusedOffered
         var uploaded = 0
+        var generations = 0
+        while (true) {
+            val batch = takeBackupBatch(rooms, withRefused) ?: break
+            val answer = try {
+                putBackup(batch)
+            } catch (e: KeyServerConflictException) {
+                if (++generations > MAX_BACKUP_GENERATIONS) throw e
+                queueForNewGeneration(batch.local)
+                continue
+            }
+            if (!answer.covers(batch.items.size)) throw IOException("The server's answer to the key backup is incomplete.")
+            storeBackupAnswer(batch, answer.refused.toSet(), rooms)
+            uploaded += answer.stored
+            if (answer.refused.isNotEmpty()) break
+        }
+        if (withRefused && lock.withLock { readSnapshotLocked().localIdentity } != null) refusedOffered = true
+        uploaded
+    }
 
-        val queued = snap.backupQueue.toList().chunked(BACKUP_BATCH)
-        val batches = queued + refusedBefore.chunked(BACKUP_BATCH)
-        for ((batch, chunk) in batches.withIndex()) {
-            val entries = ArrayList<BackupEntryPayload>()
-            val backupEntries = ArrayList<E2eeId.BackupEntry>()
-            val sealedBlobs = ArrayList<ByteArray>()
-            val keysInChunk = ArrayList<String>()
-            for (k in chunk) {
-                val primary = snap.inboundSessions[k]?.takeIf { it.verified }
-                val cover = snap.backupCovers[k]?.takeIf { it.verified }
-                val rec = when {
-                    primary != null && cover != null -> if (cover.firstIndex < primary.firstIndex) cover else primary
-                    primary != null -> primary
-                    cover != null -> cover
-                    else -> null
-                }
-                if (rec == null) {
-                    snap.backupQueue.remove(k)
-                    snap.backupRefused.remove(k)
-                    continue
-                }
-                val session = VodozemacInboundGroupSession.fromPickle(rec.pickle, pickleKey)
-                try {
-                    val sessionId = session.sessionId
-                    val firstIndex = session.firstKnownIndex
-                    val exported = session.exportAtFirstKnownIndex()
-                    val payloadJson = JSONObject()
-                        .put("v", 1)
-                        .put("room_id", rec.roomId)
-                        .put("sender_key", rec.senderKey)
-                        .put("session_id", sessionId)
-                        .put("first_index", firstIndex)
-                        .put("sender_user", rec.senderUser)
-                        .put("sender_device", rec.senderDevice)
-                        .put("session_key", exported)
-                        .toString()
-                        .toByteArray(Charsets.UTF_8)
-                    val entry = E2eeId.BackupEntry(rec.roomId, rec.senderKey, sessionId, firstIndex)
-                    val sealedBytes = E2eeId.sealBackup(backupPub, masterSeed, entry, payloadJson)
-                    val sealed = E2eeId.encodeBase64(sealedBytes)
-                    entries += BackupEntryPayload(rec.roomId, rec.senderKey, sessionId, firstIndex, sealed)
-                    backupEntries += entry
-                    sealedBlobs += sealedBytes
-                    keysInChunk += k
-                } finally {
-                    session.close()
+    private fun backupRecord(snap: CryptoSnapshot, key: String): InboundRoomSession? =
+        listOfNotNull(snap.inboundSessions[key], snap.backupCovers[key]).filter { it.verified }.minByOrNull { it.firstIndex }
+
+    private fun belongsInBackup(rec: InboundRoomSession, rooms: Set<String>?): Boolean =
+        rooms == null || rec.roomId in rooms || rec.senderUser == userId
+
+    /** The next keys to upload, or null. Drops what can't be uploaded at all. */
+    private fun takeBackupBatch(rooms: Set<String>?, withRefused: Boolean): BackupBatch? = lock.withLock {
+        val snap = readSnapshotLocked()
+        val local = snap.localIdentity ?: return null
+        val items = ArrayList<BackupItem>()
+        val gone = ArrayList<String>()
+        val otherRooms = ArrayList<String>()
+        for (key in if (withRefused) snap.backupQueue + snap.backupRefused else snap.backupQueue) {
+            if (items.size == BACKUP_BATCH) break
+            val rec = backupRecord(snap, key)
+            when {
+                rec == null -> gone += key
+                !belongsInBackup(rec, rooms) -> if (key in snap.backupRefused) otherRooms += key
+                else -> try {
+                    items += backupItem(key, rec)
+                } catch (e: Exception) {
+                    // One that can't be read stays, and doesn't hold up the others.
+                    if (closed.get()) throw e
                 }
             }
-            if (entries.isEmpty()) continue
-            val putOnce = { gen: Long ->
-                val sig = masterPriv.sign(
-                    E2eeId.DOMAIN_BACKUP_WRITE,
-                    E2eeId.backupWriteMessage(local.tenantId, userId, local.version, gen, backupEntries, sealedBlobs),
-                )
-                server.putBackup(local.version, gen, entries, E2eeId.encodeBase64(sig))
-            }
-            val res = try {
-                putOnce(generation)
-            } catch (_: KeyServerConflictException) {
-                val refreshed = server.getMaster().master ?: throw IdentityMismatchException("Master identity missing")
-                generation = refreshed.backupGeneration
-                snap.localIdentity = local.copy(backupGeneration = generation)
-                putOnce(generation)
-            }
-            val refusedSet = res.refused.toSet()
-            for ((idx, key) in keysInChunk.withIndex()) {
-                snap.backupQueue.remove(key)
-                if (idx in refusedSet) snap.backupRefused += key else snap.backupRefused.remove(key)
-            }
-            uploaded += res.stored
-            // Still full: the other refused keys would only be refused again.
-            if (batch >= queued.size && refusedSet.size >= keysInChunk.size) break
+        }
+        if (gone.isNotEmpty() || otherRooms.isNotEmpty()) {
+            val changed = loadMutableSnapshotLocked()
+            changed.backupQueue -= gone.toSet()
+            changed.backupRefused -= gone.toSet()
+            // A room that was left doesn't keep the backup looking full.
+            changed.backupRefused -= otherRooms.toSet()
+            changed.backupQueue += otherRooms
+            saveSnapshotLocked(changed)
+        }
+        if (items.isEmpty()) null else BackupBatch(local, items)
+    }
+
+    private fun backupItem(key: String, rec: InboundRoomSession): BackupItem {
+        val session = withStorageLock {
+            if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
+            VodozemacInboundGroupSession.fromPickle(rec.pickle, pickleKey)
+        }
+        try {
+            val entry = E2eeId.BackupEntry(rec.roomId, rec.senderKey, session.sessionId, session.firstKnownIndex)
+            val payload = JSONObject()
+                .put("v", 1)
+                .put("room_id", rec.roomId)
+                .put("sender_key", rec.senderKey)
+                .put("session_id", entry.sessionId)
+                .put("first_index", entry.firstIndex)
+                .put("sender_user", rec.senderUser)
+                .put("sender_device", rec.senderDevice)
+                .put("session_key", session.exportAtFirstKnownIndex())
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            return BackupItem(key, rec, entry, payload)
+        } finally {
+            session.close()
+        }
+    }
+
+    private fun putBackup(batch: BackupBatch): BackupPutResponse {
+        val local = batch.local
+        val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+        val backupPub = XWing.parsePublicKey(E2eeId.decodeBase64(local.backupPublicKeyBase64))
+        val sealed = batch.items.map { E2eeId.sealBackup(backupPub, masterSeed, it.entry, it.payload) }
+        val signature = E2eeId.masterFromSeed(masterSeed).sign(
+            E2eeId.DOMAIN_BACKUP_WRITE,
+            E2eeId.backupWriteMessage(
+                local.tenantId, userId, local.version, local.backupGeneration, batch.items.map { it.entry }, sealed,
+            ),
+        )
+        val payloads = batch.items.zip(sealed) { item, blob ->
+            item.entry.run { BackupEntryPayload(roomId, senderKey, sessionId, firstIndex, E2eeId.encodeBase64(blob)) }
+        }
+        return server.putBackup(local.version, local.backupGeneration, payloads, E2eeId.encodeBase64(signature))
+    }
+
+    private fun isStill(local: LocalMasterIdentity, now: LocalMasterIdentity?): Boolean =
+        now?.copy(pinsCounter = local.pinsCounter) == local
+
+    private fun storeBackupAnswer(batch: BackupBatch, refused: Set<Int>, rooms: Set<String>?): Unit = lock.withLock {
+        val snap = loadMutableSnapshotLocked()
+        if (!isStill(batch.local, snap.localIdentity)) throw IdentityMismatchException("The identity changed during the key backup.")
+        batch.items.forEachIndexed { i, item ->
+            // A better copy that came meanwhile still has to go up.
+            if (backupRecord(snap, item.key)?.firstIndex != item.rec.firstIndex) return@forEachIndexed
+            snap.backupQueue -= item.key
+            if (i in refused) snap.backupRefused += item.key else snap.backupRefused -= item.key
+        }
+        if (refused.isNotEmpty()) {
+            // Full: the rest would only be refused too.
+            val rest = snap.backupQueue.filter { key -> backupRecord(snap, key)?.let { belongsInBackup(it, rooms) } == true }
+            snap.backupQueue -= rest.toSet()
+            snap.backupRefused += rest
         }
         saveSnapshotLocked(snap)
-        uploaded
+    }
+
+    /** After a conflict: a deletion of the backup starts a new generation, and then everything has to go up again. */
+    private fun queueForNewGeneration(local: LocalMasterIdentity) {
+        val remote = server.getMaster()
+        val master = remote.master
+        if (master == null || remote.tenantId != local.tenantId || master.version != local.version ||
+            master.masterKey != local.masterKeyBase64 || master.backupPublicKey != local.backupPublicKeyBase64
+        ) {
+            throw IdentityMismatchException("The identity on the server is another one.")
+        }
+        if (master.backupGeneration <= local.backupGeneration) throw KeyServerConflictException("The key backup did not change.")
+        lock.withLock {
+            val snap = loadMutableSnapshotLocked()
+            if (!isStill(local, snap.localIdentity)) throw IdentityMismatchException("The identity changed during the key backup.")
+            snap.localIdentity = snap.localIdentity?.copy(backupGeneration = master.backupGeneration)
+            requeueVerifiedHistoryForBackup(snap)
+            saveSnapshotLocked(snap)
+        }
     }
 
     /**
@@ -2635,6 +2701,8 @@ class CryptoEngine private constructor(
         private const val BATCH_SIZE = 100
         private const val MAILBOX_PAGE = 100
         private const val BACKUP_BATCH = 100
+                /** How often one upload starts over because the backup was deleted meanwhile. */
+        private const val MAX_BACKUP_GENERATIONS = 3
         private val ALLOWED_INNER_TYPES = setOf("text", "reply", "attachment", "edit")
         private val random = SecureRandom()
 

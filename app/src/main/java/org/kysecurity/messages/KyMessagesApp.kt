@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.AuthApi
@@ -824,16 +825,14 @@ class KyMessagesApp : Application() {
         keepOrdinaryStores: Boolean = false,
     ): Boolean {
         var allOk = true
-        for (ns in WipeJournalExecutor.namespacesToWipeFor(storageNamespace, hostedKeyring, keepOrdinaryStores)) {
-            for (named in WipeJournalExecutor.originsToWipeFor(origin)) {
-                val locks = storeLocksFor(named, userId, ns)
-                val nsOk = locks.withCryptoThenCache {
-                    val cryptoOk = AndroidCryptoStorage.wipeVerified(this, named, userId, ns)
-                    val chatOk = AndroidChatStorage.wipeVerified(this, named, userId, ns)
-                    cryptoOk && chatOk
-                }
-                if (!nsOk) allOk = false
+        for ((named, ns) in WipeJournalExecutor.storesToWipeFor(origin, storageNamespace, hostedKeyring, keepOrdinaryStores)) {
+            val locks = storeLocksFor(named, userId, ns)
+            val nsOk = locks.withCryptoThenCache {
+                val cryptoOk = AndroidCryptoStorage.wipeVerified(this, named, userId, ns)
+                val chatOk = AndroidChatStorage.wipeVerified(this, named, userId, ns)
+                cryptoOk && chatOk
             }
+            if (!nsOk) allOk = false
         }
         return allOk
     }
@@ -1817,9 +1816,20 @@ class KyMessagesApp : Application() {
         }.engine
     }
 
-    /** Whether the user's own sign-out, which erases a hosted account's stores, would delete keys no backup has. */
-    fun signOutLosesKeys(account: StoredAccount): Boolean = account.hostedKeyring &&
-        AndroidCryptoStorage.hasKeysOnlyHere(filesDir, account.origin, account.userId, account.storageNamespace)
+    /**
+     * Whether the user's own sign-out, which erases a hosted account's stores, may delete keys no
+     * backup has. Asks about the same stores as `wipeLocalStoresVerified`; true if it can't tell.
+     */
+    suspend fun signOutLosesKeys(account: StoredAccount): Boolean = account.hostedKeyring && withContext(Dispatchers.IO) {
+        runCatching {
+            val keepOrdinary = WipeJournalExecutor.ordinaryStoresInUse(
+                AccountNamespaceKey.of(account), account.sessionId, inspectStoredSessionForJournal(),
+            )
+            WipeJournalExecutor.storesToWipeFor(account.origin, account.storageNamespace, true, keepOrdinary).any { (origin, ns) ->
+                AndroidCryptoStorage.hasKeysOnlyHere(filesDir, origin, account.userId, ns)
+            }
+        }.getOrDefault(true)
+    }
 
     private fun buildEngine(account: StoredAccount): ChatEngine {
         val locks = storeLocksFor(account.origin, account.userId, account.storageNamespace)

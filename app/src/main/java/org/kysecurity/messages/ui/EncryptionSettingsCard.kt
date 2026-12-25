@@ -100,11 +100,7 @@ fun EncryptionSettingsCard(
         error = null
         scope.launch {
             try {
-                status = withContext(Dispatchers.IO) {
-                    crypto.identityStatus().also {
-                        if (crypto.backupFull.value) runCatching { crypto.flushBackup(retryRefused = true) }
-                    }
-                }
+                status = withContext(Dispatchers.IO) { crypto.identityStatus() }
             } catch (e: Exception) {
                 error = e.message ?: "Could not load encryption status."
             } finally {
@@ -114,6 +110,12 @@ fun EncryptionSettingsCard(
     }
 
     LaunchedEffect(crypto, pendingRecoveryKey) { refresh() }
+    // Beside the status, which doesn't wait for it.
+    LaunchedEffect(crypto) {
+        withContext(Dispatchers.IO) {
+            if (crypto.backupFull.value) runCatching { crypto.flushBackup(retryRefused = true) }
+        }
+    }
 
     LaunchedEffect(scannedQrText) {
         if (!scannedQrText.isNullOrBlank()) {
