@@ -1124,8 +1124,9 @@ class ChatEngine(
 
     /** The server's current copy of [cached], or null when it can't be read. Nothing already kept is given up. */
     private fun refetchFiles(cached: CachedMessage): CachedMessage? {
-        val wire = runCatching { chatApi.getMessage(cached.roomId, cached.id) }.getOrNull() ?: return null
+        // Before the answer: a message that can't be read must not take a turn from the others at every sync.
         filesRefetchedAt[deletedKey(cached.roomId, cached.id)] = clockMs()
+        val wire = runCatching { chatApi.getMessage(cached.roomId, cached.id) }.getOrNull() ?: return null
         if (wire.roomId != cached.roomId || wire.id != cached.id || wire.senderId != cached.senderId) return null
         val fresh = openWireMessage(cached.roomId, wire)
         return if (fresh.state == DecryptState.DECRYPTED) fresh.keepingFilesOf(cached) else null
