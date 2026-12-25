@@ -909,7 +909,7 @@ class CallSessionCoordinatorTest {
     }
 
     @Test
-    fun initialProtectIpJoinInP2PStartsTimeoutAndClearsPending() = runBlocking {
+    fun protectIpRequestInP2PStartsTimeoutAndClearsPending() = runBlocking {
         val media = RecordingMediaBackend()
         val transport = FakeTransport()
         var latest: CallSnapshot? = null
@@ -938,7 +938,9 @@ class CallSessionCoordinatorTest {
             livekitRoom = null,
             peers = listOf(peer("alice", "Alice"), peer("bob", "Bob")),
         )
-        coord.start(join, InitialCallMedia(audio = true, video = false, protectIp = true))
+        coord.start(join, InitialCallMedia(audio = true, video = false))
+        coord.toggleProtectIp()
+        assertTrue(latest?.protectIpPending == true)
         val deadline = System.currentTimeMillis() + 5_000L
         while (latest?.protectIpPending == true && System.currentTimeMillis() < deadline) {
             delay(15)

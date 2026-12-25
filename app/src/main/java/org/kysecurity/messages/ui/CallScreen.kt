@@ -64,6 +64,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,6 +82,7 @@ import org.kysecurity.messages.core.calls.CallEncryption
 import org.kysecurity.messages.core.calls.CallMode
 import org.kysecurity.messages.core.calls.CallParticipantTile
 import org.kysecurity.messages.core.calls.CallSnapshot
+import org.kysecurity.messages.core.calls.DirectLinkState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -182,19 +185,13 @@ fun CallScreen(
         ) {
             CallEncryptionBanner(encryption = snapshot.encryption)
 
-            if (snapshot.notice.isNotBlank()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = snapshot.notice,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(12.dp),
-                    )
-                }
+            if (snapshot.notice.isNotBlank()) CallNotice(snapshot.notice)
+            if (snapshot.tiles.all { it.isLocal }) {
+                CallNotice(stringResource(R.string.call_alone), isProblem = false)
+            }
+            val unlinked = snapshot.unlinkedNames
+            if (unlinked.isNotEmpty()) {
+                CallNotice(stringResource(R.string.call_unlinked, unlinked.joinToString(", ")))
             }
 
             if (snapshot.unrostered.isNotEmpty()) {
@@ -340,6 +337,23 @@ private fun PipCallContent(
 }
 
 @Composable
+private fun CallNotice(text: String, isProblem: Boolean = true) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        color = if (isProblem) colors.errorContainer else colors.surfaceVariant,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = text,
+            color = if (isProblem) colors.onErrorContainer else colors.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(12.dp),
+        )
+    }
+}
+
+@Composable
 private fun CallEncryptionBanner(encryption: CallEncryption) {
     val isE2ee = encryption == CallEncryption.E2EE
     Surface(
@@ -418,6 +432,11 @@ private fun GuestConsentCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
+            Text(
+                text = stringResource(R.string.call_address_guests),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -492,36 +511,52 @@ private fun ParticipantTileCard(
                 }
             }
 
-            Row(
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(8.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.78f))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = tile.displayName,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (tile.isGuest) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Text(
-                        text = stringResource(R.string.call_guest_badge),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        text = tile.displayName,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        // A long name gives way to what stands beside it.
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (tile.isGuest) {
+                        Text(
+                            text = stringResource(R.string.call_guest_badge),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (!tile.audio) {
+                        Icon(
+                            imageVector = Icons.Rounded.MicOff,
+                            contentDescription = stringResource(R.string.call_mute),
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
                 }
-                if (!tile.audio) {
-                    Icon(
-                        imageVector = Icons.Rounded.MicOff,
-                        contentDescription = stringResource(R.string.call_mute),
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(14.dp),
+                // On its own line, so that no name can push it out of the tile.
+                tile.link?.let { link ->
+                    Text(
+                        text = stringResource(
+                            if (link == DirectLinkState.FAILED) R.string.call_link_failed else R.string.call_link_connecting,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
                     )
                 }
             }
@@ -595,7 +630,7 @@ private fun CallControlsBar(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 14.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
         ) {
             FilledTonalIconButton(
                 onClick = onToggleAudio,
@@ -669,23 +704,28 @@ private fun CallControlsBar(
             }
 
             if (snapshot.sfuAvailable) {
-                FilledTonalIconButton(
-                    onClick = onToggleProtectIp,
-                    enabled = !snapshot.protectIpPending,
-                    colors = if (snapshot.protectIp) {
-                        IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                    } else {
-                        IconButtonDefaults.filledTonalIconButtonColors()
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shield,
-                        contentDescription = stringResource(
-                            if (snapshot.protectIpPending) R.string.call_hide_ip_pending else R.string.call_hide_ip,
-                        ),
+                val label = stringResource(if (snapshot.protectIpPending) R.string.call_hide_ip_pending else R.string.call_hide_ip)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    FilledTonalIconButton(
+                        onClick = onToggleProtectIp,
+                        enabled = !snapshot.protectIpPending,
+                        colors = if (snapshot.protectIp) {
+                            IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        } else {
+                            IconButtonDefaults.filledTonalIconButtonColors()
+                        },
+                    ) {
+                        Icon(imageVector = Icons.Rounded.Shield, contentDescription = label)
+                    }
+                    // The button already says it to a screen reader.
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        modifier = Modifier.semantics { hideFromAccessibility() },
                     )
                 }
             }

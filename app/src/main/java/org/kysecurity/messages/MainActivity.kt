@@ -32,10 +32,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -92,7 +94,7 @@ class MainActivity : ComponentActivity() {
 
     private sealed interface EngineLoadState {
         data object Loading : EngineLoadState
-        data class Ready(val engine: ChatEngine) : EngineLoadState
+        data class Ready(val engine: ChatEngine, val callManager: CallManager) : EngineLoadState
         data class Failed(val message: String?) : EngineLoadState
     }
 
@@ -114,6 +116,13 @@ class MainActivity : ComponentActivity() {
     private var permissionPromptClosedSeq by mutableIntStateOf(0)
     private var pendingEnableVideo = false
 
+    /** The account, and its stretch of access, whose first call waits in [callPermissionSlot] for its address notice. */
+    private var callAddressNoticeFor by mutableStateOf<String?>(null)
+
+    /** After a pause this is another one, so nobody is asked about an old call. */
+    private fun noticeKey(account: org.kysecurity.messages.storage.StoredAccount, accessEpoch: Long) =
+        account.origin + "\n" + account.userId + "\n" + accessEpoch
+
     private fun isRingAnswerCurrent(ringId: String): Boolean =
         (application as? KyMessagesApp)?.ringController?.isRingAnswerStillCurrent(ringId) == true
 
@@ -130,17 +139,15 @@ class MainActivity : ComponentActivity() {
 
         if (pending != null) {
             val pendingRingId = pending.ringId
+            val now = (application as KyMessagesApp).sessionOwner.current()
+            if (pending.account != null && pending.account != now.account?.let { noticeKey(it, now.accessEpoch) }) {
+                pendingRingId?.let(::declineAnsweredRing)
+                return
+            }
             val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (!micGranted) {
-                pendingRingId?.let { rid ->
-                    val controller = (application as? KyMessagesApp)?.ringController
-                    // Send a durable decline so the caller and other devices do not keep ringing
-                    // until expiry; fall back to local teardown if the ring is no longer active.
-                    if (controller != null && !controller.onDeclineByRingId(rid)) {
-                        controller.finishAnsweredOrEndedRing(rid)
-                    }
-                }
+                pendingRingId?.let(::declineAnsweredRing)
                 Toast.makeText(this, getString(R.string.call_permission_mic_required), Toast.LENGTH_LONG).show()
                 return
             }
@@ -150,7 +157,7 @@ class MainActivity : ComponentActivity() {
             if (pending.video && !camGranted) {
                 Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
             }
-            startCallWithPermissions(pending.roomId, wantVideo, pendingRingId)
+            startCallWithPermissions(pending.roomId, wantVideo, pendingRingId, pending.protectIp)
             return
         }
         if (enableVideoAfterGrant) {
@@ -171,12 +178,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    internal fun setPendingCallLaunchForTest(roomId: String, video: Boolean, ringId: String?) {
+    internal fun setPendingCallLaunchForTest(roomId: String, video: Boolean, ringId: String?, account: String? = null, protectIp: Boolean = false) {
         callPermissionSlot.setForTest(
             org.kysecurity.messages.core.ring.PendingCallPermission(
                 roomId = roomId,
                 video = video,
                 ringId = ringId,
+                account = account,
+                protectIp = protectIp,
             ),
         )
     }
@@ -261,8 +270,11 @@ class MainActivity : ComponentActivity() {
             outState.putBoolean(STATE_PENDING_CALL_VIDEO, launch.video)
             launch.ringId?.let { outState.putString(STATE_PENDING_CALL_RING_ID, it) }
             outState.putBoolean(STATE_PENDING_CALL_CANCELLED, launch.cancelled)
+            outState.putString(STATE_PENDING_CALL_ACCOUNT, launch.account)
+            outState.putBoolean(STATE_PENDING_CALL_PROTECT_IP, launch.protectIp)
         }
         outState.putBoolean(STATE_PENDING_ENABLE_VIDEO, pendingEnableVideo)
+        outState.putString(STATE_CALL_ADDRESS_NOTICE, callAddressNoticeFor)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -292,11 +304,14 @@ class MainActivity : ComponentActivity() {
                         video = state.getBoolean(STATE_PENDING_CALL_VIDEO, false),
                         ringId = state.getString(STATE_PENDING_CALL_RING_ID),
                         cancelled = state.getBoolean(STATE_PENDING_CALL_CANCELLED, false),
+                        account = state.getString(STATE_PENDING_CALL_ACCOUNT),
+                        protectIp = state.getBoolean(STATE_PENDING_CALL_PROTECT_IP, false),
                     ),
                     ::isRingAnswerCurrent,
                 )
             }
             pendingEnableVideo = state.getBoolean(STATE_PENDING_ENABLE_VIDEO, false)
+            callAddressNoticeFor = state.getString(STATE_CALL_ADDRESS_NOTICE)
         }
 
         val app = application as KyMessagesApp
@@ -304,6 +319,22 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             app.ringController.endedRingEvents.collect { endedRingId ->
                 callPermissionSlot.markRingEnded(endedRingId)
+                closeEndedCallAddressNotice()
+            }
+        }
+        closeEndedCallAddressNotice() // its ring may have ended while the app was not running
+        lifecycleScope.launch {
+            var opened = false
+            app.sessionOwner.snapshot.collect { snap ->
+                opened = opened || snap.isActive
+                // Android restarted the app and the keys aren't open yet: that is no pause.
+                if (callAddressNoticeFor == null || (!opened && snap.access == AccessState.CLASSIFYING)) return@collect
+                if (!snap.isActive || callAddressNoticeFor != snap.account?.let { noticeKey(it, snap.accessEpoch) }) {
+                    // Also a ring of the session before, which no longer counts as current.
+                    val ringId = callPermissionSlot.current?.ringId
+                    closeCallAddressNotice()
+                    ringId?.let(::declineAnsweredRing)
+                }
             }
         }
         if (BuildConfig.ALLOW_SCREENSHOTS &&
@@ -745,28 +776,32 @@ class MainActivity : ComponentActivity() {
                         var engineInitAttempt by remember(active.origin, active.userId, active.sessionToken) {
                             mutableIntStateOf(0)
                         }
-                        val engineState by produceState<EngineLoadState>(
-                            initialValue = app.peekChatEngine(active)
-                                ?.let { EngineLoadState.Ready(it) }
-                                ?: EngineLoadState.Loading,
-                            key1 = Triple(active.origin, active.userId, active.sessionToken),
-                            key2 = engineInitAttempt,
-                            // Reload by itself once the server is classified as non-keyring.
-                            key3 = active.keyringClassified,
-                        ) {
-                            val cached = app.peekChatEngine(active)
-                            if (cached != null) {
-                                value = EngineLoadState.Ready(cached)
-                            } else {
-                                value = EngineLoadState.Loading
-                                value = try {
-                                    EngineLoadState.Ready(
-                                        withContext(Dispatchers.IO) { app.chatEngineFor(active) },
-                                    )
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (err: Exception) {
-                                    EngineLoadState.Failed(err.message)
+                        fun opened(): EngineLoadState.Ready? {
+                            val engine = app.peekChatEngine(active) ?: return null
+                            return app.peekCallManager(active)?.let { EngineLoadState.Ready(engine, it) }
+                        }
+                        // key: another session starts from nothing. Kept, the value would still be the last one's for a moment.
+                        val engineState by key(active.origin, active.userId, active.sessionToken) {
+                            produceState<EngineLoadState>(
+                                initialValue = opened() ?: EngineLoadState.Loading,
+                                key1 = engineInitAttempt,
+                                // Reload by itself once the server is classified as non-keyring.
+                                key2 = active.keyringClassified,
+                            ) {
+                                val cached = opened()
+                                if (cached != null) {
+                                    value = cached
+                                } else {
+                                    value = EngineLoadState.Loading
+                                    value = try {
+                                        val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+                                        // Here and not while the screen is drawn: a pause in between is a message, not a crash.
+                                        EngineLoadState.Ready(engine, app.callManagerFor(active, engine))
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (err: Exception) {
+                                        EngineLoadState.Failed(err.message)
+                                    }
                                 }
                             }
                         }
@@ -802,9 +837,7 @@ class MainActivity : ComponentActivity() {
 
                             is EngineLoadState.Ready -> {
                         val chatEngine = state.engine
-                        val callManager = remember(active.origin, active.userId, active.sessionToken, chatEngine) {
-                            app.callManagerFor(active, chatEngine)
-                        }
+                        val callManager = state.callManager
                         val activeEpoch = sessionSnap.accessEpoch
                         val activeCall by callManager.activeCall.collectAsState()
                         val activeCallsByRoom by callManager.activeCallsByRoom.collectAsState()
@@ -924,6 +957,37 @@ class MainActivity : ComponentActivity() {
                                     delay(FOREGROUND_REFRESH_INTERVAL_MS)
                                 }
                             }
+                        }
+                        if (callAddressNoticeFor == noticeKey(active, activeEpoch)) CallAddressNotice(active)
+                        val lostCall by callManager.lostCall.collectAsState()
+                        val rooms = remember(lostCall, chatEngine) {
+                            if (lostCall == null) emptyList() else runCatching { chatEngine.cachedRooms() }.getOrDefault(emptyList())
+                        }
+                        val lostRoom = rooms.firstOrNull { it.id == lostCall?.roomId }
+                        // A room that is closed, or that they are no longer in, has no call to go back to.
+                        val roomIsOver = lostRoom?.closed ?: rooms.isNotEmpty()
+                        lostCall?.takeIf { activeCall == null && !roomIsOver }?.let { lost ->
+                            AlertDialog(
+                                onDismissRequest = { callManager.clearLostCall() },
+                                title = { Text(stringResource(R.string.call_lost_title)) },
+                                text = {
+                                    val name = lostRoom?.name.orEmpty()
+                                    Text(if (lost.roomId == visibleRoomId || name.isBlank()) lost.why else "${lost.why} ($name)")
+                                },
+                                confirmButton = {
+                                    TextButton(
+                                        onClick = {
+                                            callManager.clearLostCall()
+                                            requestStartCall(lost.roomId, lost.video, protectIp = lost.protectIp)
+                                        },
+                                    ) { Text(stringResource(R.string.call_lost_join_again)) }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { callManager.clearLostCall() }) {
+                                        Text(stringResource(R.string.call_lost_dismiss))
+                                    }
+                                },
+                            )
                         }
                         val callSnapshot = activeCall
                         if (callSnapshot != null && (showCallScreen || inPictureInPicture)) {
@@ -1258,7 +1322,83 @@ class MainActivity : ComponentActivity() {
         pendingOpenRoomId = roomId
     }
 
-    private fun requestStartCall(roomId: String, video: Boolean, ringId: String? = null) {
+    /**
+     * Sends a durable decline so the caller and other devices do not keep ringing until expiry;
+     * falls back to local teardown if the ring is no longer active.
+     */
+    private fun declineAnsweredRing(ringId: String) {
+        val controller = (application as? KyMessagesApp)?.ringController ?: return
+        if (!controller.onDeclineByRingId(ringId)) controller.finishAnsweredOrEndedRing(ringId)
+    }
+
+    private fun closeEndedCallAddressNotice() {
+        if (callAddressNoticeFor == null) return
+        val call = callPermissionSlot.current
+        if (call == null || call.cancelled || call.ringId?.let { !isRingAnswerCurrent(it) } == true) closeCallAddressNotice()
+    }
+
+    /** Frees the slot and returns the call that waited for the notice, unless its ring has ended. */
+    private fun closeCallAddressNotice(): org.kysecurity.messages.core.ring.PendingCallPermission? {
+        callAddressNoticeFor = null
+        val pending = callPermissionSlot.consumeForResult(::isRingAnswerCurrent)
+        permissionPromptClosedSeq++
+        return pending
+    }
+
+    /** Asked once per account on this device, before its first call. */
+    @Composable
+    private fun CallAddressNotice(account: org.kysecurity.messages.storage.StoredAccount) {
+        val cancel = { closeCallAddressNotice()?.ringId?.let(::declineAnsweredRing); Unit }
+        // "Hide IP" exists only where the server has a call server.
+        val canHide by produceState(false, account.origin, account.userId) {
+            val app = application as KyMessagesApp
+            var manager = app.peekCallManager(account)
+            while (manager == null) {
+                delay(200)
+                manager = app.peekCallManager(account)
+            }
+            manager.sfuAvailable.collect { value = it }
+        }
+        AlertDialog(
+            onDismissRequest = cancel,
+            title = { Text(stringResource(R.string.call_first_title)) },
+            text = {
+                val told = stringResource(R.string.call_first_address)
+                Text(if (canHide) told + " " + stringResource(R.string.call_first_address_hide) else told)
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        (application as KyMessagesApp).preferencesStore.rememberCallAddressTold(account.origin, account.userId)
+                        closeCallAddressNotice()?.let { requestStartCall(it.roomId, it.video, it.ringId, it.protectIp) }
+                    },
+                ) { Text(stringResource(R.string.call_join_active)) }
+            },
+            dismissButton = {
+                TextButton(onClick = cancel) { Text(stringResource(R.string.action_cancel)) }
+            },
+        )
+    }
+
+    private fun requestStartCall(roomId: String, video: Boolean, ringId: String? = null, protectIp: Boolean = false) {
+        val app = application as KyMessagesApp
+        if (ringId != null && !isRingAnswerCurrent(ringId)) return
+        val snap = app.sessionOwner.current()
+        val account = snap.account
+        if (account == null) {
+            ringId?.let(::declineAnsweredRing)
+            return
+        }
+        val key = noticeKey(account, snap.accessEpoch)
+        if (!app.preferencesStore.callAddressTold(account.origin, account.userId)) {
+            // The slot keeps the call, so a competing ring cannot take this notice's answer.
+            val call = org.kysecurity.messages.core.ring.PendingCallPermission(
+                roomId, video, ringId, account = key, protectIp = protectIp,
+            )
+            if (callPermissionSlot.tryAcquire(call)) callAddressNoticeFor = key
+            closeEndedCallAddressNotice() // it may have ended just now
+            return
+        }
         val needed = ArrayList<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -1279,6 +1419,8 @@ class MainActivity : ComponentActivity() {
                         roomId = roomId,
                         video = video,
                         ringId = ringId,
+                        account = key,
+                        protectIp = protectIp,
                     ),
                 )
             ) {
@@ -1292,16 +1434,7 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        startCallWithPermissions(roomId, video, ringId)
-    }
-
-    /**
-     * Sends a durable decline so the caller and other devices do not keep ringing until expiry;
-     * falls back to local teardown if the ring is no longer active.
-     */
-    private fun declineAnsweredRing(ringId: String) {
-        val controller = (application as? KyMessagesApp)?.ringController ?: return
-        if (!controller.onDeclineByRingId(ringId)) controller.finishAnsweredOrEndedRing(ringId)
+        startCallWithPermissions(roomId, video, ringId, protectIp)
     }
 
     /** Null, with the reason on screen, when the session was paused or ended meanwhile. */
@@ -1320,14 +1453,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startCallWithPermissions(roomId: String, video: Boolean, ringId: String? = null) {
+    private fun startCallWithPermissions(roomId: String, video: Boolean, ringId: String?, protectIp: Boolean) {
         val app = application as KyMessagesApp
         if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
             return
         }
         val snap = app.sessionOwner.current()
-        val active = snap.account ?: return
-        if (!snap.isActive) return
+        val active = snap.account
+        if (active == null || !snap.isActive) {
+            ringId?.let(::declineAnsweredRing)
+            return
+        }
         val startEpoch = snap.accessEpoch
         showCallScreen = true
         lifecycleScope.launch {
@@ -1342,6 +1478,7 @@ class MainActivity : ComponentActivity() {
             mgr.startOrJoinCall(
                 roomId = roomId,
                 video = video,
+                protectIp = protectIp,
                 ringId = ringId,
                 isRingStillCurrent = ringId?.let { rid -> { app.ringController.isRingAnswerStillCurrent(rid) } },
                 onRingJoinSettled = { settledRingId, joined ->
@@ -1515,6 +1652,9 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_CALL_VIDEO = "pending_call_video"
         const val STATE_PENDING_CALL_RING_ID = "pending_call_ring_id"
         const val STATE_PENDING_CALL_CANCELLED = "pending_call_cancelled"
+        const val STATE_PENDING_CALL_ACCOUNT = "pending_call_account"
+        const val STATE_PENDING_CALL_PROTECT_IP = "pending_call_protect_ip"
+        const val STATE_CALL_ADDRESS_NOTICE = "call_address_notice"
         const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }

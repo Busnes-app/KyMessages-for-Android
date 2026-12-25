@@ -2,8 +2,10 @@ package org.kysecurity.messages.calls
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -14,6 +16,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.kysecurity.messages.core.calls.CallApiException
 import org.kysecurity.messages.core.calls.CallCrypto
 import org.kysecurity.messages.core.calls.CallIceServer
 import org.kysecurity.messages.core.calls.CallJoinResponse
@@ -27,11 +30,15 @@ import org.kysecurity.messages.core.calls.CallSignalTransport
 import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.calls.CallStateResponse
 import org.kysecurity.messages.core.calls.CallWireEvent
+import org.kysecurity.messages.core.calls.DirectCallTexts
+import org.kysecurity.messages.core.calls.DirectLinkEvent
 import org.kysecurity.messages.core.calls.KeyFanout
 import org.kysecurity.messages.core.crypto.CallKey
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.StoredAccount
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -1286,6 +1293,288 @@ class CallManagerTest {
                 listOf("ring-gap-1" to false, "ring-gap-2" to false),
                 settled.toList(),
             )
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun aCallThatWasLostGivesItsSeatBackAsLostAndSaysWhy() = runBlocking {
+        val left = CopyOnWriteArrayList<String>()
+        val leaving = java.util.concurrent.CountDownLatch(1)
+        lateinit var links: (String, Long, DirectLinkEvent) -> Unit
+        val fake = FakeBackend()
+        val backend = object : CallMediaBackend by fake {
+            override fun setP2PLinkListener(listener: ((peerId: String, linkId: Long, event: DirectLinkEvent) -> Unit)?) {
+                links = listener!!
+            }
+        }
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String) = CallStateResponse(call = null, sfuAvailable = false, iceServers = emptyList())
+            override fun joinCall(roomId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) =
+                CallJoinResponse(
+                    callWsPath = null, callId = "c1", roomId = roomId, peerId = "alice", mode = CallMode.P2P_MESH, epoch = 1,
+                    sfuSticky = false, iceServers = emptyList(), livekitUrl = null, livekitToken = null, livekitRoom = null,
+                    peers = listOf(alicePeer(), alicePeer().copy(peerId = "bob", userId = "bob", displayName = "Bob")),
+                )
+            override fun leaveCall(roomId: String) { left += "left $roomId" }
+            override fun leaveLostCall(roomId: String) {
+                leaving.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                left += "lost $roomId"
+            }
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+        val manager = CallManager(
+            appContext = null, account = testAccount(), callApi = fakeApi, callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { backend }, onForegroundService = { _, _ -> }, sharedSocketOverride = NoopTransport(),
+        )
+        try {
+            manager.startOrJoinCall(roomId = "room_1", video = false)
+            links("bob", 1, DirectLinkEvent.OPENED)
+            links("bob", 1, DirectLinkEvent.CONNECTED)
+            links("bob", 1, DirectLinkEvent.FAILED)
+            val lost = withTimeout(15_000) { manager.lostCall.first { it != null } }!! // after the 5 s for a move
+            assertEquals(CallManager.LostCall("room_1", false, false, DirectCallTexts.CALL_LOST), lost)
+            assertEquals("the reason is there before the server heard of it", emptyList<String>(), left.toList())
+            assertNull(manager.activeCall.value)
+            val again = launch(Dispatchers.Default) { manager.startOrJoinCall(roomId = "room_1", video = false) }
+            delay(300)
+            assertNull("joining again waits for the old seat", manager.activeCall.value)
+            leaving.countDown()
+            again.join()
+            assertEquals(listOf("lost room_1"), left.toList())
+            assertEquals("room_1", manager.activeCall.value?.roomId)
+            assertNull("a new call takes the old notice away", manager.lostCall.value)
+        } finally {
+            manager.close()
+        }
+    }
+
+    /** Each way back into a call that runs in the manager; the screen's are in CallNoticesInstrumentedTest. */
+    @Test
+    fun everyWayBackIntoACallKeepsHideIpAsItWas() = runBlocking {
+        for (way in listOf("join again", "key restart")) for (state in listOf("on", "pending", "off")) {
+            val joins = CopyOnWriteArrayList<Boolean>()
+            val refused = AtomicBoolean(false)
+            val fakeApi = object : CallServerClient {
+                override fun getCallState(roomId: String) = CallStateResponse(call = null, sfuAvailable = true, iceServers = emptyList())
+                override fun joinCall(roomId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean): CallJoinResponse {
+                    if (refused.get()) throw CallApiException(409, null, "gone")
+                    joins += protectIp
+                    val relayed = state == "on"
+                    return seat(roomId).copy(
+                        callId = "c${joins.size}", mode = if (relayed) CallMode.SFU_LIVEKIT else CallMode.P2P_MESH, sfuAvailable = true,
+                        livekitUrl = "wss://rtc.example.com".takeIf { relayed }, livekitToken = "t".takeIf { relayed },
+                        peers = listOf(alicePeer(), alicePeer().copy(peerId = "bob", userId = "bob", displayName = "Bob")),
+                    )
+                }
+                override fun leaveCall(roomId: String) = Unit
+                override fun escalateCall(roomId: String, reason: String) = null
+            }
+            val manager = manager(fakeApi)
+            try {
+                manager.startOrJoinCall(roomId = "room_1", video = false, protectIp = state == "on")
+                if (state == "pending") {
+                    manager.toggleProtectIp()
+                    assertTrue(manager.activeCall.value!!.protectIpPending)
+                }
+                if (way == "key restart") {
+                    manager.triggerKeyFailureRestartForTest("room_1")
+                } else {
+                    refused.set(true)
+                    val coordinator = CallManager::class.java.getDeclaredField("coordinator").apply { isAccessible = true }.get(manager)
+                    (coordinator as org.kysecurity.messages.core.calls.CallSessionCoordinator).handleSharedSocketReconnect()
+                    val lost = withTimeout(5_000) { manager.lostCall.first { it != null } }!!
+                    refused.set(false)
+                    manager.startOrJoinCall(roomId = lost.roomId, video = lost.video, protectIp = lost.protectIp)
+                }
+                withTimeout(5_000) { while (joins.size < 2) delay(10) }
+                assertEquals("$way, $state", listOf(state == "on", state != "off"), joins.toList())
+            } finally {
+                manager.close()
+            }
+        }
+    }
+
+    @Test
+    fun aCallServerThatCannotBeReachedAtTheStartIsALostCallAndLeavesOnce() = runBlocking {
+        val left = CopyOnWriteArrayList<String>()
+        val fake = FakeBackend()
+        // Every IO thread is busy, so what is only launched there comes after the start has returned.
+        val returned = CountDownLatch(1)
+        val busy = CoroutineScope(Dispatchers.IO)
+        val ioThreads = maxOf(64, Runtime.getRuntime().availableProcessors())
+        val backend = object : CallMediaBackend by fake {
+            override suspend fun connectSfu(
+                url: String, token: String, myPeerId: String, iceServers: List<CallIceServer>, e2ee: Boolean,
+                keyFanout: KeyFanout?, audioEnabled: Boolean, videoEnabled: Boolean, mediaVersion: Long,
+                onDisconnected: (reason: String) -> Unit,
+            ) {
+                val taken = CountDownLatch(ioThreads)
+                repeat(ioThreads) { busy.launch { taken.countDown(); returned.await(3, TimeUnit.SECONDS) } }
+                taken.await(1, TimeUnit.SECONDS)
+                throw IllegalStateException("no route")
+            }
+        }
+        val fakeApi = object : CallServerClient {
+            override fun getCallState(roomId: String) = CallStateResponse(call = null, sfuAvailable = false, iceServers = emptyList())
+            override fun joinCall(roomId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) =
+                CallJoinResponse(
+                    callWsPath = null, callId = "c1", roomId = roomId, peerId = "alice", mode = CallMode.SFU_LIVEKIT, epoch = 1,
+                    sfuSticky = false, iceServers = emptyList(), livekitUrl = "wss://rtc.example.com", livekitToken = "t",
+                    livekitRoom = null, peers = listOf(alicePeer()),
+                )
+            override fun leaveCall(roomId: String) { left += "left $roomId" }
+            override fun leaveLostCall(roomId: String) { left += "lost $roomId" }
+            override fun escalateCall(roomId: String, reason: String) = null
+        }
+        val manager = CallManager(
+            appContext = null, account = testAccount(), callApi = fakeApi, callCrypto = FakeCallCrypto(),
+            mediaBackendFactory = { backend }, onForegroundService = { _, _ -> }, sharedSocketOverride = NoopTransport(),
+        )
+        try {
+            manager.startOrJoinCall(roomId = "room_1", video = false, protectIp = true)
+            assertEquals(CallManager.LostCall("room_1", false, true, DirectCallTexts.CALL_LOST), manager.lostCall.value)
+            returned.countDown()
+            withTimeout(5_000) { while (left.isEmpty()) delay(10) }
+            delay(200)
+            assertEquals(listOf("lost room_1"), left.toList())
+            assertNull(manager.callError.value)
+        } finally {
+            returned.countDown()
+            manager.close()
+        }
+    }
+
+    /** A server whose joins end as [join] says; [left] gets every leave. */
+    private class Server(val left: MutableList<String>, val join: (roomId: String) -> CallJoinResponse) : CallServerClient {
+        override fun getCallState(roomId: String) = CallStateResponse(call = null, sfuAvailable = false, iceServers = emptyList())
+        override fun joinCall(roomId: String, audio: Boolean, video: Boolean, screenShare: Boolean, protectIp: Boolean) = join(roomId)
+        override fun leaveCall(roomId: String) { left += roomId }
+        override fun leaveLostCall(roomId: String) { left += "lost $roomId" }
+        override fun escalateCall(roomId: String, reason: String) = null
+    }
+
+    private fun seat(roomId: String) = CallJoinResponse(
+        callWsPath = null, callId = "c1", roomId = roomId, peerId = "alice", mode = CallMode.P2P_MESH, epoch = 1,
+        sfuSticky = false, iceServers = emptyList(), livekitUrl = null, livekitToken = null, livekitRoom = null,
+        peers = listOf(alicePeer()),
+    )
+
+    private fun manager(
+        server: CallServerClient,
+        backend: FakeBackend = FakeBackend(),
+        onForegroundService: (Boolean, Boolean) -> Unit = { _, _ -> },
+    ) = CallManager(
+        appContext = null, account = testAccount(), callApi = server, callCrypto = FakeCallCrypto(),
+        mediaBackendFactory = { backend }, onForegroundService = onForegroundService, sharedSocketOverride = NoopTransport(),
+    )
+
+    @Test
+    fun aRefusedJoinIsShownAndLeavesNothing() = runBlocking {
+        for (status in listOf(400, 401, 403, 404, 409, 410, 426, 429, 500, 503)) {
+            val left = CopyOnWriteArrayList<String>()
+            val manager = manager(Server(left) { throw CallApiException(status, null, "refused $status") })
+            try {
+                manager.startOrJoinCall(roomId = "room_1", video = false)
+                assertEquals("refused $status", manager.callError.value)
+                assertTrue("$status: it may be this person's call on another device", left.isEmpty())
+            } finally {
+                manager.close()
+            }
+        }
+    }
+
+    @Test
+    fun aJoinWithoutTheServersAnswerIsLeft() = runBlocking {
+        val unknown = listOf(CallApiException(502, null, "no payload"), CallApiException(504, null, "late"), java.io.IOException("cut off"))
+        for (error in unknown) {
+            val left = CopyOnWriteArrayList<String>()
+            val manager = manager(Server(left) { throw error })
+            try {
+                manager.startOrJoinCall(roomId = "room_1", video = false)
+                assertEquals("$error", listOf("room_1"), left.toList())
+            } finally {
+                manager.close()
+            }
+        }
+    }
+
+    @Test
+    fun aRefusedReturnEndsTheCallWithoutLeavingAnotherDevicesCall() = runBlocking {
+        val left = CopyOnWriteArrayList<String>()
+        val joins = AtomicInteger()
+        val manager = manager(Server(left) { room -> if (joins.incrementAndGet() == 1) seat(room) else throw CallApiException(409, null, "gone") })
+        try {
+            manager.startOrJoinCall(roomId = "room_1", video = false)
+            assertNotNull(manager.activeCall.value)
+            val coordinator = CallManager::class.java.getDeclaredField("coordinator").apply { isAccessible = true }.get(manager)
+            (coordinator as org.kysecurity.messages.core.calls.CallSessionCoordinator).handleSharedSocketReconnect()
+            withTimeout(5_000) { manager.lostCall.first { it != null } }
+            assertEquals(DirectCallTexts.CALL_LOST, manager.lostCall.value!!.why)
+            assertNull(manager.activeCall.value)
+            delay(200)
+            assertTrue("$left", left.isEmpty())
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun aServerThatCannotServeTheSessionEndsTheCallAtOnceAndSaysSo() = runBlocking {
+        val backend = FakeBackend()
+        val manager = manager(Server(CopyOnWriteArrayList(), ::seat), backend)
+        try {
+            manager.dispatchSharedEventForTest(CallWireEvent.Unavailable)
+            assertNull("nothing to say without a call", manager.callError.value)
+            manager.startOrJoinCall(roomId = "room_1", video = true)
+            manager.dispatchSharedEventForTest(CallWireEvent.Unavailable)
+            assertTrue("microphone and camera stop at once", backend.stopped.get())
+            assertNull(manager.activeCall.value)
+            withTimeout(5_000) { manager.callError.first { it != null } }
+            assertEquals("The call ended because the service is temporarily unavailable.", manager.callError.value)
+            manager.startOrJoinCall(roomId = "room_1", video = false)
+            assertNotNull("a new call may start", manager.activeCall.value)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun theReasonDoesNotWaitForAServerThatDoesNotAnswer() = runBlocking {
+        val answer = CountDownLatch(1)
+        val server = object : CallServerClient by Server(CopyOnWriteArrayList(), ::seat) {
+            override fun leaveCall(roomId: String) { answer.await(10, TimeUnit.SECONDS) }
+        }
+        val manager = manager(server)
+        try {
+            manager.startOrJoinCall(roomId = "room_1", video = false)
+            manager.dispatchSharedEventForTest(CallWireEvent.Unavailable)
+            assertEquals("The call ended because the service is temporarily unavailable.", manager.callError.value)
+        } finally {
+            answer.countDown()
+            manager.close()
+        }
+    }
+
+    @Test
+    fun theServiceStartsAgainOnlyWhenTheCameraChanges() = runBlocking {
+        val service = CopyOnWriteArrayList<String>()
+        val manager = manager(Server(CopyOnWriteArrayList(), ::seat)) { active, camera -> service += "$active $camera" }
+        try {
+            manager.startOrJoinCall(roomId = "room_1", video = false)
+            manager.toggleAudio()
+            manager.toggleAudio()
+            manager.toggleVideo()
+            manager.toggleAudio()
+            manager.toggleVideo()
+            withTimeout(5_000) { while (service.size < 3) delay(10) }
+            delay(100)
+            assertEquals(listOf("true false", "true true", "true false"), service.toList())
+            manager.leaveCall()
+            service.clear()
+            manager.startOrJoinCall(roomId = "room_1", video = false)
+            assertEquals("the next call starts it again", "true false", service.last { it.startsWith("true") })
         } finally {
             manager.close()
         }

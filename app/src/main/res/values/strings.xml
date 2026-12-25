@@ -161,6 +161,17 @@
     </plurals>
     <string name="call_consent_relay_detail">%1$s joined as a guest. Guests cannot be end-to-end encrypted yet, so on the relay server everyone\'s audio and video are encrypted in transit only, and the server could read them. Nothing goes to the relay until you choose. The server decides who counts as a guest: if this is a colleague, leave the call.</string>
     <string name="call_consent_guests_detail">%1$s joined as a guest. Guests\' audio and video are encrypted in transit only, so the server could read them. The server decides who counts as a guest: if this is a colleague, leave the call.</string>
+    <string name="call_address_guests">Guests take part in this call. In a direct call, guests and members can see each other\'s internet address (IP address).</string>
+    <string name="call_first_title">Before your first call</string>
+    <string name="call_first_address">In a direct call, the other people in the call can see your internet address (IP address), and you can see theirs.</string>
+    <string name="call_first_address_hide">You can hide it with Hide IP during the call; the others may already have seen it.</string>
+    <string name="call_lost_title">Call ended</string>
+    <string name="call_lost_join_again">Join again</string>
+    <string name="call_lost_dismiss">Close</string>
+    <string name="call_alone">You are alone in the call, waiting for others.</string>
+    <string name="call_unlinked">You are not connected with %1$s: the direct link between you does not work.</string>
+    <string name="call_link_connecting">Connecting…</string>
+    <string name="call_link_failed">Not connected</string>
     <string name="call_consent_continue">Continue without end-to-end encryption</string>
     <string name="call_permission_mic_required">Microphone permission is required for voice and video calls.</string>
     <string name="call_permission_cam_required">Camera permission is required to enable video.</string>

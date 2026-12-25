@@ -9,19 +9,27 @@ class CallForegroundServiceTest {
 
     private class FakeActions(
         private val fgsType: Int = 128,
+        private val withoutCamera: Int = fgsType,
+        private val refusedTypes: Set<Int> = emptySet(),
         private val onLiveStart: () -> Unit = {},
         private val onFallbackStart: () -> Unit = {},
     ) : CallForegroundServiceLogic.ServiceActions {
         override var isForeground: Boolean = false
+        override var isLive: Boolean = false
         val liveTypes = mutableListOf<Int>()
         var fallbackStarts = 0
         var stopFgRemoves = 0
         val stoppedStartIds = mutableListOf<Int>()
+        var onRefused: () -> Unit = {}
 
-        override fun computeForegroundType(cameraActive: Boolean): Int = fgsType
+        override fun computeForegroundType(cameraActive: Boolean): Int = if (cameraActive) fgsType else withoutCamera
 
         override fun startForegroundWithType(fgsType: Int) {
             liveTypes += fgsType
+            if (fgsType in refusedTypes) {
+                onRefused()
+                throw SecurityException("not from the background")
+            }
             onLiveStart()
         }
 
@@ -314,5 +322,57 @@ class CallForegroundServiceTest {
         controller.onServiceDestroyed()
         assertTrue(controller.hasActiveCall())
         assertTrue(controller.hasPendingStartDelivery())
+    }
+
+    private fun CallForegroundServiceController.deliver(cameraActive: Boolean, startId: Int, actions: FakeActions) {
+        var issued = 0L
+        assertTrue(requestStart(cameraActive) { gen, _ -> issued = gen; true })
+        CallForegroundServiceLogic.handleStartCommand(this, issued, cameraActive, isStopAction = false, startId, actions)
+    }
+
+    @Test
+    fun `a refused camera type keeps the call with the microphone`() {
+        val controller = CallForegroundServiceController()
+        val actions = FakeActions(fgsType = 192, withoutCamera = 128, refusedTypes = setOf(192))
+        controller.deliver(cameraActive = true, startId = 60, actions)
+        assertEquals(listOf(192, 128), actions.liveTypes)
+        assertEquals(0, actions.fallbackStarts)
+        assertTrue(actions.stoppedStartIds.isEmpty())
+        assertTrue(actions.isLive)
+        assertTrue(controller.hasActiveCall())
+    }
+
+    @Test
+    fun `a running call's service stays when Android refuses to change it`() {
+        val controller = CallForegroundServiceController()
+        val refused = mutableSetOf<Int>()
+        val actions = FakeActions(fgsType = 192, withoutCamera = 128, refusedTypes = refused)
+        controller.deliver(cameraActive = false, startId = 61, actions)
+        refused += setOf(192, 128)
+        controller.deliver(cameraActive = true, startId = 62, actions)
+        assertEquals(listOf(128, 192, 128), actions.liveTypes)
+        assertEquals(0, actions.stopFgRemoves)
+        assertTrue(actions.stoppedStartIds.isEmpty())
+        assertTrue(actions.isForeground)
+        assertTrue(controller.hasActiveCall())
+        assertFalse(controller.hasPendingStartDelivery())
+        var stops = 0
+        controller.requestStop { stops++ }
+        assertEquals("the end of the call still stops it", 1, stops)
+    }
+
+    @Test
+    fun `a call that ends while Android refuses the change takes its notice along`() {
+        val controller = CallForegroundServiceController()
+        val refused = mutableSetOf<Int>()
+        val actions = FakeActions(fgsType = 192, withoutCamera = 128, refusedTypes = refused)
+        controller.deliver(cameraActive = false, startId = 71, actions)
+        refused += setOf(192, 128)
+        actions.onRefused = { controller.requestStop { } }
+        controller.deliver(cameraActive = true, startId = 72, actions)
+        assertEquals(1, actions.stopFgRemoves)
+        assertEquals(listOf(72), actions.stoppedStartIds.toList())
+        assertFalse(actions.isForeground)
+        assertFalse(actions.isLive)
     }
 }

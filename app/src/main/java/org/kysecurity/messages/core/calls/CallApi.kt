@@ -9,7 +9,10 @@ class CallApiException(
     val statusCode: Int,
     val code: String?,
     message: String,
-) : Exception(message)
+) : Exception(message) {
+    /** The server itself refused, so nothing was joined. A gateway's answer leaves that open. */
+    val isRefusal: Boolean get() = statusCode in 400..599 && statusCode != 502 && statusCode != 504
+}
 
 interface CallServerClient {
     fun getCallState(roomId: String): CallStateResponse
@@ -32,6 +35,9 @@ interface CallServerClient {
     ): CallJoinResponse = joinCall(roomId, audio, video, screenShare, protectIp)
 
     fun leaveCall(roomId: String)
+
+    /** Leaves a call that this device lost and may join again: a full call keeps the place for a while. */
+    fun leaveLostCall(roomId: String) = leaveCall(roomId)
     fun escalateCall(roomId: String, reason: String = "manual"): CallState?
 }
 
@@ -87,6 +93,7 @@ class HttpCallServerClient(
             .put("video", video)
             .put("screen_share", screenShare)
             .put("protect_ip", protectIp)
+            .put("direct_rules", DIRECT_RULES)
             .apply {
                 if (!ringId.isNullOrBlank()) put("ring_id", ringId)
             }
@@ -99,8 +106,12 @@ class HttpCallServerClient(
         return parsed
     }
 
-    override fun leaveCall(roomId: String) {
-        callExpectOk("POST", "/api/v1/rooms/${enc(roomId)}/calls/leave", "{}")
+    override fun leaveCall(roomId: String) = leave(roomId, lost = false)
+
+    override fun leaveLostCall(roomId: String) = leave(roomId, lost = true)
+
+    private fun leave(roomId: String, lost: Boolean) {
+        callExpectOk("POST", "/api/v1/rooms/${enc(roomId)}/calls/leave", JSONObject().put("lost", lost).toString())
     }
 
     override fun escalateCall(roomId: String, reason: String): CallState? {
@@ -142,4 +153,9 @@ class HttpCallServerClient(
     }
 
     private fun enc(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
+
+    private companion object {
+        /** The rules for direct calls this app follows; a hosted server refuses an app from before them. */
+        const val DIRECT_RULES = 1
+    }
 }
