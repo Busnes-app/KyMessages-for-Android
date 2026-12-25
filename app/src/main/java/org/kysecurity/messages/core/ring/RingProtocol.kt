@@ -23,8 +23,17 @@ object RingProtocol {
     /** Re-registers after 24 h even with unchanged session/token to reconcile 10-target eviction (§5.1). */
     const val REGISTRATION_REFRESH_MS = 24L * 60L * 60L * 1000L
 
+    /** Our payload is 51 bytes; anything above this is refused before it is decoded or parsed. */
+    const val MAX_WAKE_PAYLOAD_BYTES = 256
+
     /** 32 random bytes base64url (unpadded) = 43 characters (§4.4). */
     private val WAKE_ID_RE = Regex("^[A-Za-z0-9_-]{43}$")
+
+    /** [parseWakePayload] for raw push bytes, bounded by [MAX_WAKE_PAYLOAD_BYTES]. */
+    fun parseWakePayload(content: ByteArray): String? {
+        if (content.size > MAX_WAKE_PAYLOAD_BYTES) return null
+        return parseWakePayload(String(content, StandardCharsets.UTF_8))
+    }
 
     /**
      * Parses a push payload. Accepts ONLY `{"w":"<43 base64url chars>"}` with zero extra keys

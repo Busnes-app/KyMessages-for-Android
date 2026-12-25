@@ -115,6 +115,23 @@ class SessionOwnerAndJournalTest {
         return files
     }
 
+    /** [AccountSessionOwner.snapshot] changes only once something runs; what opens a thing asks the clock. */
+    @Test
+    fun aHostedSessionIsNotActiveOnceItsConfirmationRanOut() {
+        for (hosted in listOf(true, false)) {
+            val owner = AccountSessionOwner()
+            var confirmed = true
+            owner.hostedConfirmed = { confirmed }
+            val account = sampleAccount(hostedKeyring = hosted)
+            val epoch = owner.publishSession(account, AccessState.ACTIVE).accessEpoch
+            fun open() = listOf(owner.current().isActive, owner.isActive(epoch), owner.isActiveFor(account.origin, account.userId))
+            assertEquals(listOf(true, true, true), open())
+            confirmed = false
+            assertEquals(List(3) { !hosted }, open())
+            assertEquals("the ring then waits for the server", if (hosted) AccessState.CLASSIFYING else AccessState.ACTIVE, owner.current().access)
+        }
+    }
+
     @Test
     fun strictClassifierMatchesKyMessagesNativeAndTreatsUnknownOrProxyAsOutage() {
         // Explicit server revocation
@@ -139,6 +156,10 @@ class SessionOwnerAndJournalTest {
         assertEquals(
             ClassifiedAuthResponse.Pause(null),
             AuthResponseClassifier.classifyHttpError(401, "application/json", """{"error":"Authentication required"}"""),
+        )
+        assertEquals(
+            ClassifiedAuthResponse.Pause("org_not_active"),
+            AuthResponseClassifier.classifyHttpError(403, "application/json", """{"code":"org_not_active","error":"Organization is suspended or inactive"}"""),
         )
         assertEquals(
             ClassifiedAuthResponse.Pause("password_change_required"),
@@ -999,6 +1020,7 @@ class SessionOwnerAndJournalTest {
             activeTaskGens: Set<Long>,
             nowMs: Long,
         ): TakeWakeResult = TakeWakeResult.AlreadyHandledOrBusy
+        override fun countWakesWithWindowEnd(afterMs: Long, untilMs: Long): Int = 0
         override fun renewWakeLease(wakeHash: String, owner: String, taskGen: Long, newLeaseUntilMs: Long): Boolean = false
         override fun markWakeRetry(wakeHash: String, owner: String, taskGen: Long, retryAfterMs: Long, attempts: Int): Boolean = false
         override fun markWakeTerminal(wakeHash: String, owner: String, taskGen: Long, state: WakeState, nowMs: Long): Boolean = true
@@ -1147,6 +1169,18 @@ class SessionOwnerAndJournalTest {
             assertEquals(listOf(listOf("hosted", ""), listOf("hosted", "")), wiped)
             assertTrue(journal.committedEntries().isEmpty())
         }
+    }
+
+    @Test
+    fun aSuspensionLastsOnlyWhileItIsTheLatestAnswerAndHidesNoRevocation() {
+        fun after(previous: String?, answered: String?, pending: Boolean = false) =
+            AuthResponseClassifier.pauseReasonAfter(previous, answered, pending)
+        assertEquals("org_not_active", after(null, "org_not_active"))
+        assertEquals("org_not_active", after("session_expired", "org_not_active"))
+        assertEquals("session_expired", after("org_not_active", "session_expired"))
+        assertNull("a plain refusal asks for a sign-in again", after("org_not_active", null))
+        assertEquals("session_expired", after("session_expired", null))
+        assertEquals("session_revoked", after("session_revoked", "org_not_active", pending = true))
     }
 
     @Test

@@ -46,6 +46,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.lifecycle.FakeApp
 import org.kysecurity.messages.core.keyring.lifecycle.FakeServer
 import org.kysecurity.messages.core.keyring.lifecycle.FakeVault
+import org.kysecurity.messages.core.keyring.lifecycle.Fx
 import org.kysecurity.messages.core.keyring.lifecycle.HostedSession
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.core.keyring.lifecycle.KeyringProfile
@@ -203,7 +204,7 @@ class SessionLifecycleEndToEndTest {
             // explicitly JOIN the background validation job so assertions run strictly AFTER
             // validateNow() finishes processing the late response.
             meRelease.countDown()
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
 
             // Confirm pause & revocation marker stayed intact after the late /me completed.
             assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
@@ -264,7 +265,7 @@ class SessionLifecycleEndToEndTest {
                 assertFalse("no store opens before the answer", controller.account.value!!.keyringClassified)
 
                 release.countDown()
-                runBlocking { controller.joinActiveValidationsForTest() }
+                runBlocking { controller.awaitChecks() }
                 assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
                 assertEquals(pendingFrom, owner.snapshot.value.pendingRevocationEndpoint)
                 assertEquals("u-1", controller.account.value!!.userId)
@@ -298,7 +299,7 @@ class SessionLifecycleEndToEndTest {
             try {
                 val owner = AccountSessionOwner()
                 val controller = startSelfHosted(owner, ioScope, canSave)
-                runBlocking { controller.joinActiveValidationsForTest() }
+                runBlocking { controller.awaitChecks() }
                 assertEquals(name, AccessState.ACTIVE, owner.snapshot.value.access)
                 assertTrue(name, controller.account.value!!.keyringClassified)
             } finally {
@@ -396,7 +397,13 @@ class SessionLifecycleEndToEndTest {
         }
     }
 
-    private fun pausedByTheRooms(scope: CoroutineScope, retryAfterMs: Long): Pair<AuthApi, SignInController> {
+    private fun pausedByTheRooms(
+        scope: CoroutineScope,
+        retryAfterMs: Long,
+        owner: AccountSessionOwner = AccountSessionOwner(),
+        journal: WipeJournal? = null,
+        onWipe: () -> Unit = {},
+    ): Pair<AuthApi, SignInController> {
         val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
         var persisted: StoredAccount? = ordinaryAccount()
         val controller = SignInController(
@@ -404,14 +411,16 @@ class SessionLifecycleEndToEndTest {
             loadSession = { persisted },
             saveSession = { persisted = it },
             clearSession = { persisted = null },
+            wipeOrdinaryLocalStoresVerified = { onWipe(); true },
+            wipeJournal = journal,
             advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
             ioDispatcher = Dispatchers.IO,
             scope = scope,
-            sessionOwner = AccountSessionOwner(),
+            sessionOwner = owner,
             confirmationBackoffMs = listOf(retryAfterMs),
             jitterFactor = { 1.0 },
         )
-        kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+        kotlinx.coroutines.runBlocking { controller.awaitChecks() }
         assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
         assertTrue(controller.account.value!!.reauthRequired)
         return api to controller
@@ -421,6 +430,139 @@ class SessionLifecycleEndToEndTest {
         repeat(500) { if (done()) return else Thread.sleep(10) }
         error("$what: never happened")
     }
+
+    /** After another refusal the answer under way no longer counts, so the next look asks again. Its request goes on. */
+    private fun replaceConfirmation(api: AuthApi, controller: SignInController) {
+        assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
+        controller.validateRestoredSession()
+    }
+
+    /** Two confirmations at the second endpoint, the first one replaced; each answers once it is released. */
+    private fun withReplacedConfirmation(
+        first: Pair<Int, String>,
+        second: Pair<Int, String>,
+        then: (controller: SignInController, owner: AccountSessionOwner, answers: List<CountDownLatch>, asked: AtomicInteger) -> Unit,
+    ) {
+        val asked = AtomicInteger(0)
+        val answers = List(2) { CountDownLatch(1) }
+        suiteAppsHandler = { ex ->
+            val n = asked.getAndIncrement()
+            answers.getOrNull(n)?.await(20, TimeUnit.SECONDS)
+            val (code, body) = if (n == 0) first else second
+            respondJson(ex, code, body)
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val owner = AccountSessionOwner()
+            val (api, controller) = pausedByTheRooms(ioScope, retryAfterMs = 60_000L, owner = owner)
+            waitFor("the first check") { asked.get() == 1 }
+            replaceConfirmation(api, controller)
+            waitFor("the second check") { asked.get() == 2 }
+            then(controller, owner, answers, asked)
+        } finally {
+            answers.forEach { it.countDown() }
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aReplacedConfirmationsRefusalDoesNotSpoilTheLaterAnswer() = withReplacedConfirmation(
+        first = 401 to """{"code":"session_expired","error":"expired"}""",
+        second = 200 to """{"apps":[]}""",
+    ) { controller, _, answers, asked ->
+        answers[0].countDown()
+        Thread.sleep(300)
+        answers[1].countDown()
+        waitFor("the later answer opens the session") { controller.account.value?.reauthRequired == false }
+        assertEquals(2, asked.get())
+    }
+
+    @Test
+    fun aReplacedConfirmationThatSaysRevokedErasesTheAccountAlsoAfterAWait() = withReplacedConfirmation(
+        first = 401 to """{"code":"session_revoked","error":"revoked"}""",
+        second = 503 to """{"error":"down"}""",
+    ) { controller, owner, answers, _ ->
+        kotlinx.coroutines.runBlocking { owner.transitionMutex.lock() }
+        val epoch = owner.snapshot.value.accessEpoch
+        answers[0].countDown()
+        waitFor("the removal is confirmed") { owner.snapshot.value.accessEpoch > epoch }
+        Thread.sleep(200)
+        assertNotNull("it waits for the other change", controller.account.value)
+        owner.transitionMutex.unlock()
+        waitFor("the account is gone") { controller.account.value == null }
+    }
+
+    @Test
+    fun waitingForTheChecksIncludesOneThatWasReplaced() = withReplacedConfirmation(
+        first = 503 to """{"error":"down"}""",
+        second = 200 to """{"apps":[]}""",
+    ) { controller, _, answers, _ ->
+        answers[1].countDown()
+        waitFor("the later answer opens the session") { controller.account.value?.reauthRequired == false }
+        kotlinx.coroutines.runBlocking {
+            assertNull(
+                "the first request still runs",
+                kotlinx.coroutines.withTimeoutOrNull(500) { controller.awaitChecks(); true },
+            )
+            answers[0].countDown()
+            kotlinx.coroutines.withTimeout(5_000) { controller.awaitChecks() }
+        }
+    }
+
+    /**
+     * The second endpoint says revoked for an ordinary session that the keyring lifecycle has taken over: before the
+     * answer, or while the confirmed removal waits for another change. Only the lifecycle may remove it now.
+     */
+    private fun handedOverBeforeTheRemoval(whileItWaits: Boolean) {
+        val answer = CountDownLatch(1)
+        val asked = AtomicInteger(0)
+        suiteAppsHandler = { ex ->
+            asked.incrementAndGet()
+            answer.await(20, TimeUnit.SECONDS)
+            respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""")
+        }
+        roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val owner = AccountSessionOwner()
+            val journal = WipeJournal(File(tempDir, "wipes-handed-over-$whileItWaits"))
+            val wipes = AtomicInteger(0)
+            val (_, controller) = pausedByTheRooms(ioScope, 60_000L, owner, journal) { wipes.incrementAndGet() }
+            waitFor("the check") { asked.get() == 1 }
+            val asking = owner.snapshot.value.accessEpoch
+            if (whileItWaits) {
+                kotlinx.coroutines.runBlocking { owner.transitionMutex.lock() }
+                answer.countDown()
+                waitFor("the removal is confirmed") { owner.snapshot.value.accessEpoch > asking }
+            }
+            val before = owner.snapshot.value.accessEpoch
+            controller.publishHostedAccount(controller.account.value!!.copy(hostedKeyring = true))
+            assertTrue("the hand-over starts anew", owner.snapshot.value.accessEpoch > before)
+            if (whileItWaits) owner.transitionMutex.unlock() else answer.countDown()
+            kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(5_000) { controller.awaitChecks() } }
+
+            assertEquals("nothing is removed behind the lifecycle's back", 0, wipes.get())
+            assertTrue(controller.account.value!!.hostedKeyring)
+            assertEquals(AccessState.PAUSED, owner.snapshot.value.access)
+            assertEquals("/api/v1/rooms", owner.snapshot.value.account!!.pendingRevocationEndpoint)
+            assertEquals("nothing is recorded", emptyList<Any>(), (journal.loadResult() as org.kysecurity.messages.core.session.WipeJournalLoadResult.Loaded).entries)
+
+            // Its own updates leave the epoch as it is.
+            val hosted = owner.snapshot.value.accessEpoch
+            controller.publishHostedAccount(controller.account.value!!.copy(displayName = "Alice B."))
+            assertEquals(hosted, owner.snapshot.value.accessEpoch)
+        } finally {
+            answer.countDown()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun aRevocationThatArrivesAfterTheHandOverIsLeftToTheKeyringLifecycle() = handedOverBeforeTheRemoval(whileItWaits = false)
+
+    @Test
+    fun aRemovalThatWaitsDuringTheHandOverIsLeftToTheKeyringLifecycle() = handedOverBeforeTheRemoval(whileItWaits = true)
 
     @Test
     fun aReplacedConfirmationLeavesOnlyOneCheckGoingOn() {
@@ -437,9 +579,12 @@ class SessionLifecycleEndToEndTest {
         roomsHandler = { ex -> respondJson(ex, 401, """{"code":"session_revoked","error":"revoked"}""") }
         val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
-            val (_, controller) = pausedByTheRooms(ioScope, retryAfterMs = 2_000L)
+            val (api, controller) = pausedByTheRooms(ioScope, retryAfterMs = 2_000L)
             waitFor("the first check") { asked.get() == 1 }
-            controller.validateRestoredSession() // asks again and replaces the first one, whose request goes on
+            controller.validateRestoredSession()
+            Thread.sleep(300)
+            assertEquals("one that is asking is left to finish", 1, asked.get())
+            replaceConfirmation(api, controller)
             waitFor("the second check") { asked.get() == 2 }
 
             answers[0].countDown()
@@ -474,7 +619,6 @@ class SessionLifecycleEndToEndTest {
             waitFor("the first probe") { asked.get() == 1 }
             controller.validateRestoredSession() // a good answer ends the pause
             waitFor("the session is open again") { controller.account.value?.reauthRequired == false }
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
             assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
             waitFor("the second probe") { asked.get() == 2 }
 
@@ -524,7 +668,7 @@ class SessionLifecycleEndToEndTest {
             )
             assertEquals(401, api.sendAuthenticatedJson(origin, "/api/v1/rooms", "GET", "tok-1").first)
             assertTrue(suiteEntered.await(5, TimeUnit.SECONDS))
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
 
             controller.retire()
             writes.clear()
@@ -714,6 +858,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-1",
@@ -724,6 +869,7 @@ class SessionLifecycleEndToEndTest {
             )
             app.persisted = restored
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -986,6 +1132,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-pending",
@@ -1003,6 +1150,7 @@ class SessionLifecycleEndToEndTest {
             )
             app.persisted = restored
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -1240,6 +1388,8 @@ class SessionLifecycleEndToEndTest {
                 confirmationBackoffMs = listOf(60_000L),
                 jitterFactor = { 1.0 },
             )
+            // The check from the start first: while it runs, the call below would share it.
+            runBlocking { withTimeout(5_000) { controller.awaitChecks() } }
             // Arm the latch so the next /me validation blocks right between outer epoch check and lock/save.
             controller.beforeOrdinarySessionSaveLockForTest = {
                 heldBeforeSaveLock.countDown()
@@ -1258,7 +1408,7 @@ class SessionLifecycleEndToEndTest {
             // has completely executed (and refused the stale save) before asserting disk state!
             releaseHeldThread.countDown()
             assertTrue(staleAttemptFinished.await(5, TimeUnit.SECONDS))
-            kotlinx.coroutines.runBlocking { controller.joinActiveValidationsForTest() }
+            kotlinx.coroutines.runBlocking { controller.awaitChecks() }
             val reloaded = store.peekResult() as org.kysecurity.messages.storage.SessionLoadResult.Loaded
             assertTrue("reloaded session on disk MUST still have reauthRequired=true", reloaded.account.reauthRequired)
             assertEquals("/api/v1/rooms", reloaded.account.pendingRevocationEndpoint)
@@ -1562,6 +1712,7 @@ class SessionLifecycleEndToEndTest {
             val vault = FakeVault()
             val app = FakeApp()
             val restored = HostedSession(
+                verified = Fx.at(Fx.START_MS),
                 origin = "https://chat.krotri.test",
                 pin = null,
                 token = "tok-hosted-so",
@@ -1604,6 +1755,7 @@ class SessionLifecycleEndToEndTest {
             }
 
             val lc1 = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = customApp,
@@ -1635,6 +1787,7 @@ class SessionLifecycleEndToEndTest {
 
             // Simulated restart from persisted SIGNING_OUT session -> stays locked, never unlocks!
             val lc2 = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = customApp,
@@ -2397,6 +2550,7 @@ class SessionLifecycleEndToEndTest {
             actorDispatcher = dispatcher,
             workDispatcher = dispatcher,
             callbackHosts = setOf("chat.example.test"),
+            clock = { Fx.at(Fx.START_MS) },
         )
         val controller: SignInController = SignInController(
             authApi = api,

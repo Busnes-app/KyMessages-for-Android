@@ -44,7 +44,7 @@ adb shell dumpsys power </dev/null | grep 'mWakefulness=Awake' > /dev/null
 
 # 4) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
 ./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
-  -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.messages.KeyringLockGateInstrumentedTest,org.kysecurity.messages.KeyringDeviceProofTest
+  -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.messages.KeyringLockGateInstrumentedTest,org.kysecurity.messages.KeyringDeviceProofTest,org.kysecurity.messages.OrgInactiveScreenTest,org.kysecurity.messages.ring.RingNotificationEndTest
 
 # 5) Confirm the emulator stayed unlocked throughout the entire test run.
 adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null

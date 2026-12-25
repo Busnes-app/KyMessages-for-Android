@@ -146,6 +146,9 @@ interface CallMediaBackend {
     suspend fun close()
 }
 
+/** `call.migrate` reason: somebody can be signalled now. Its peers name only them. */
+private const val PEER_READY = "peer_signaling_ready"
+
 /**
  * Pure-JVM hybrid call state machine matching `KyMessages-Native/web/src/rtc/hybridCall.ts`
  * (spec §7 + KM-1 + E6 PR 2):
@@ -851,7 +854,7 @@ class CallSessionCoordinator(
     }
 
     private fun preValidateAndRevokeOnMigrate(mig: CallMigratePayload) {
-        if (mig.peers.isEmpty()) return
+        if (mig.peers.isEmpty() || mig.reason == PEER_READY) return
         var keysToRevoke: CallKeys? = null
         var nextMembers: Map<String, String>? = null
         var departedPeers: Set<String> = emptySet()
@@ -1182,17 +1185,18 @@ class CallSessionCoordinator(
                 val prot = protectIp || protectIpPending
                 Data5(p2p, prot, myPeerId, roomId, callId)
             }
-            if (mig.peers.isNotEmpty()) {
+            // This one names only the person who is ready now; the others are still here.
+            val peerReady = mig.reason == PEER_READY
+            if (mig.peers.isNotEmpty() && !peerReady) {
                 syncPeersMeta(mig.peers)
             }
             if (wasP2P) {
-                if (mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
-                    reconcileP2PLinks()
-                }
-                if (mig.reason == "peer_signaling_ready") {
+                if (peerReady) {
                     media.resendUnansweredP2POffers(selfId, mig.peers) { to, kind, data ->
                         signalSocket()?.sendCallSignal(rId, cId, to, kind, data)
                     }
+                } else if (mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
+                    reconcileP2PLinks()
                 }
                 if (!stateLock.withLock { disposed }) emit()
                 return null
@@ -1201,12 +1205,12 @@ class CallSessionCoordinator(
                 pendingP2PStepDown?.takeIf { it.epoch == mig.epoch && it.job.isActive }
             }
             if (existingSameEpoch != null) {
-                val activeJob = if (mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
+                val activeJob = if (!peerReady && mig.peers.isNotEmpty() && stateLock.withLock { mediaReady }) {
                     reconcilePendingP2PStepDownLocked(existingSameEpoch)
                 } else {
                     existingSameEpoch.job
                 }
-                if (mig.reason == "peer_signaling_ready") {
+                if (peerReady) {
                     media.resendUnansweredP2POffers(selfId, mig.peers) { to, kind, data ->
                         signalSocket()?.sendCallSignal(rId, cId, to, kind, data)
                     }

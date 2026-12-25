@@ -336,6 +336,7 @@ class SealFailureMatrixAndLockOrderTest {
     )
 
     private fun hostedSession(sid: String = "sid-host-1") = HostedSession(
+        verified = Fx.at(Fx.START_MS),
         origin = Fx.ORIGIN,
         pin = null,
         token = "tok-host-1",
@@ -802,6 +803,7 @@ class SealFailureMatrixAndLockOrderTest {
                 }
 
                 val lc = KeyringLifecycle(
+                    clock = { Fx.at(Fx.START_MS) },
                     server = server,
                     vault = vault,
                     app = port,
@@ -1393,6 +1395,7 @@ class SealFailureMatrixAndLockOrderTest {
             }
 
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = port,
@@ -1462,6 +1465,7 @@ class SealFailureMatrixAndLockOrderTest {
             }
 
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = port,
@@ -1513,6 +1517,7 @@ class SealFailureMatrixAndLockOrderTest {
             val vault = FakeVault()
             val hostedApp = FakeApp()
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = hostedApp,
@@ -1565,7 +1570,7 @@ class SealFailureMatrixAndLockOrderTest {
 
             // Release the stale mode check returning KEYRING: adoption MUST be rejected.
             releaseModeCheck.countDown()
-            controller.joinActiveValidationsForTest()
+            controller.awaitChecks()
             // Barrier event through KeyringLifecycle's serial actor so any queued Adopt would have run.
             lc.deliverCallback("https://chat.example.test/auth/native/callback?state=barrier").await()
 
@@ -1986,6 +1991,7 @@ class SealFailureMatrixAndLockOrderTest {
             }
             val restored = Fx.session("tok-qfull-1").copy(sessionId = "sid-qfull-actor")
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2050,6 +2056,7 @@ class SealFailureMatrixAndLockOrderTest {
             val app = FakeApp()
             val restored = Fx.session("tok-unverified-1").copy(sessionId = "sid-unverified-second")
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2173,6 +2180,7 @@ class SealFailureMatrixAndLockOrderTest {
                 ensureNamespaceClean = { cleanupReady.get() }
             }
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2226,7 +2234,7 @@ class SealFailureMatrixAndLockOrderTest {
     }
 
     @Test
-    fun supersededProfileRefreshAuthenticatedFalseDoesNotRePauseAfterNewerRefreshResumes() = runTest {
+    fun aRefusedProfileRefreshStaysPausedUntilTheNextOneSucceeds() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val testScope = CoroutineScope(SupervisorJob() + dispatcher)
         try {
@@ -2260,6 +2268,7 @@ class SealFailureMatrixAndLockOrderTest {
                 sessionState = SavedSessionState.PAUSED,
             )
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2274,18 +2283,17 @@ class SealFailureMatrixAndLockOrderTest {
             testScheduler.runCurrent()
             firstRefreshStarted.await()
 
-            // Newer refresh #2 starts and succeeds -> resumes to Ready!
+            // A second one shares the first, so an older refusal can no longer follow a newer success.
+            lc.refreshProfile()
+            testScheduler.runCurrent()
+            assertEquals(1, profileCallNum.get())
+            releaseFirstRefresh.complete(Unit)
+            testScheduler.runCurrent()
+            assertTrue("refused, got ${lc.state.value}", lc.state.value is KeyringUiState.Locked)
+
             lc.refreshProfile()
             advanceUntilIdle()
-            assertTrue("expected Ready after newer refresh succeeded, got ${lc.state.value}", lc.state.value is KeyringUiState.Ready)
-
-            // Now release the superseded refresh #1 returning authenticated:false -> must NOT re-pause!
-            releaseFirstRefresh.complete(Unit)
-            advanceUntilIdle()
-            assertTrue(
-                "superseded authenticated:false from an older refresh must not re-pause Ready session, got ${lc.state.value}",
-                lc.state.value is KeyringUiState.Ready,
-            )
+            assertTrue("expected Ready after the next refresh succeeded, got ${lc.state.value}", lc.state.value is KeyringUiState.Ready)
             assertFalse(app.persisted?.reauthRequired ?: true)
         } finally {
             testScope.cancel()
@@ -2293,13 +2301,71 @@ class SealFailureMatrixAndLockOrderTest {
     }
 
     @Test
-    fun profileRefreshRefusalStillPausesWhenNewerRefreshFailsWithOutage() = runTest {
+    fun aRefusalOfAReplacedRefreshDoesNotSpoilTheNewerOnesAnswer() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val refusal = AuthResponseClassifier.verifyHttpError(401, "application/json", """{"code":"session_expired","error":"expired"}""")!!
+            val answers = List(2) { CompletableDeferred<Unit>() }
+            val asked = AtomicInteger(0)
+            val server = object : FakeServer() {
+                override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
+                    val n = asked.getAndIncrement()
+                    // The request goes on when it is replaced, as a real one does.
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { answers.getOrNull(n)?.await() }
+                    if (n == 0) throw org.kysecurity.messages.core.keyring.lifecycle.KeyringServerException(
+                        statusCode = 401,
+                        message = "refused",
+                        errorCode = refusal.errorCode,
+                        classification = refusal.classification,
+                        verifiedRejection = refusal,
+                    )
+                    return Fx.profile
+                }
+            }
+            val app = FakeApp()
+            val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
+                server = server,
+                vault = FakeVault().apply { seed() },
+                app = app,
+                restored = Fx.session("tok-0").copy(
+                    sessionId = "sid-replaced",
+                    reauthRequired = true,
+                    sessionState = SavedSessionState.PAUSED,
+                ),
+                scope = testScope,
+                actorDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                callbackHosts = setOf(KeyringOriginPolicy.hostOf(Fx.ORIGIN)!!),
+            )
+            testScheduler.runCurrent()
+            assertEquals(1, asked.get())
+            // Refused elsewhere, so the first refresh can't open the session any more and is replaced.
+            lc.onRejection(Fx.ORIGIN, "tok-0", refusal, "/api/v1/rooms")
+            lc.refreshProfile()
+            testScheduler.runCurrent()
+            assertEquals(2, asked.get())
+
+            answers[0].complete(Unit)
+            testScheduler.runCurrent()
+            assertTrue("refused, got ${lc.state.value}", lc.state.value is KeyringUiState.Locked)
+            answers[1].complete(Unit)
+            testScheduler.runCurrent()
+            assertTrue("the newer answer counts, got ${lc.state.value}", lc.state.value is KeyringUiState.Ready)
+            assertEquals(2, asked.get())
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun profileRefreshRefusalStillPausesWhenAskedForTwice() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val testScope = CoroutineScope(SupervisorJob() + dispatcher)
         try {
             val firstRefreshStarted = CompletableDeferred<Unit>()
             val releaseFirstRefresh = CompletableDeferred<Unit>()
-            val secondRefreshDone = CompletableDeferred<Unit>()
             val profileCallNum = AtomicInteger(0)
             val server = object : FakeServer() {
                 override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
@@ -2317,10 +2383,7 @@ class SealFailureMatrixAndLockOrderTest {
                                 verifiedRejection = unauth,
                             )
                         }
-                        else -> {
-                            secondRefreshDone.complete(Unit)
-                            throw java.io.IOException("network offline")
-                        }
+                        else -> throw java.io.IOException("network offline")
                     }
                 }
             }
@@ -2328,6 +2391,7 @@ class SealFailureMatrixAndLockOrderTest {
             val app = FakeApp()
             val restored = Fx.session("tok-refusal-wins").copy(sessionId = "sid-refusal-wins")
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2346,11 +2410,11 @@ class SealFailureMatrixAndLockOrderTest {
             testScheduler.runCurrent()
             firstRefreshStarted.await()
 
-            // Refresh #2 starts and fails with an IOException outage (posts nothing).
+            // Refresh #2 shares it instead of replacing it.
             lc.refreshProfile()
             testScheduler.runCurrent()
-            secondRefreshDone.await()
-            assertTrue("outage on refresh #2 must not pause by itself", lc.state.value is KeyringUiState.Ready)
+            assertEquals(1, profileCallNum.get())
+            assertTrue("waiting must not pause by itself", lc.state.value is KeyringUiState.Ready)
 
             // Release refresh #1's verified authenticated:false -> confirmed refusal MUST win and pause!
             releaseFirstRefresh.complete(Unit)
@@ -2370,7 +2434,7 @@ class SealFailureMatrixAndLockOrderTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val testScope = CoroutineScope(SupervisorJob() + dispatcher)
         try {
-            // Sub-case A: session starts ACTIVE -> refresh #1 valid held back -> refresh #2 refused (bumps epoch + records refusal) -> #1 released -> stays PAUSED.
+            // Sub-case A: session starts ACTIVE -> refresh #1 valid held back -> another request refused (bumps epoch + records refusal) -> #1 released -> stays PAUSED.
             run {
                 val firstRefreshStarted = CompletableDeferred<Unit>()
                 val releaseFirstRefresh = CompletableDeferred<Unit>()
@@ -2398,6 +2462,7 @@ class SealFailureMatrixAndLockOrderTest {
                 val app = FakeApp()
                 val restored = Fx.session("tok-mirror-active").copy(sessionId = "sid-mirror-active")
                 val lc = KeyringLifecycle(
+                    clock = { Fx.at(Fx.START_MS) },
                     server = server,
                     vault = vault,
                     app = app,
@@ -2415,8 +2480,14 @@ class SealFailureMatrixAndLockOrderTest {
                 testScheduler.runCurrent()
                 firstRefreshStarted.await()
 
-                lc.refreshProfile()
-                advanceUntilIdle()
+                // Another request, sent after it, is refused.
+                lc.onRejection(
+                    origin = Fx.ORIGIN,
+                    token = "tok-mirror-active",
+                    rejection = AuthResponseClassifier.verifyMe200("application/json", """{"authenticated":false}""")!!,
+                    path = "/api/v1/rooms",
+                )
+                testScheduler.runCurrent()
                 assertTrue("newer refusal must pause active session", lc.state.value is KeyringUiState.Locked)
 
                 releaseFirstRefresh.complete(Unit)
@@ -2425,8 +2496,8 @@ class SealFailureMatrixAndLockOrderTest {
                 assertTrue(app.persisted?.reauthRequired == true)
             }
 
-            // Sub-case B: session starts ALREADY PAUSED (so refresh #2 refusal does not bump epoch) ->
-            // refresh #1 valid held back -> refresh #2 refused -> #1 released -> MUST stay PAUSED!
+            // Sub-case B: session starts ALREADY PAUSED (so the refusal does not bump epoch) ->
+            // refresh #1 valid held back -> another request refused -> #1 released -> MUST stay PAUSED!
             run {
                 val firstRefreshStarted = CompletableDeferred<Unit>()
                 val releaseFirstRefresh = CompletableDeferred<Unit>()
@@ -2458,6 +2529,7 @@ class SealFailureMatrixAndLockOrderTest {
                     sessionState = SavedSessionState.PAUSED,
                 )
                 val lc = KeyringLifecycle(
+                    clock = { Fx.at(Fx.START_MS) },
                     server = server,
                     vault = vault,
                     app = app,
@@ -2471,9 +2543,14 @@ class SealFailureMatrixAndLockOrderTest {
                 testScheduler.runCurrent()
                 firstRefreshStarted.await()
 
-                // Newer refresh #2 gets authenticated:false while already PAUSED.
-                lc.refreshProfile()
-                advanceUntilIdle()
+                // Another request, sent after it, is refused while already PAUSED.
+                lc.onRejection(
+                    origin = Fx.ORIGIN,
+                    token = "tok-mirror-paused",
+                    rejection = AuthResponseClassifier.verifyMe200("application/json", """{"authenticated":false}""")!!,
+                    path = "/api/v1/rooms",
+                )
+                testScheduler.runCurrent()
                 assertTrue(lc.state.value is KeyringUiState.Locked)
 
                 // Release older refresh #1's valid 200 profile -> MUST NOT resume over newer refusal!
@@ -2544,6 +2621,7 @@ class SealFailureMatrixAndLockOrderTest {
                 storageNamespace = "hosted",
                 keyringSubject = Fx.scope.userId,
                 keyringOrgId = Fx.scope.orgId,
+                keyringVerified = Fx.at(Fx.START_MS),
             )
             assertTrue(env.sessionStore.saveChecked(hostedAcct))
             val vaultPending = AtomicBoolean(false)
@@ -2566,6 +2644,7 @@ class SealFailureMatrixAndLockOrderTest {
             }
             val restored = hostedAcct.toHostedSession()
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = FakeServer(),
                 vault = vault,
                 app = app,
@@ -2679,6 +2758,7 @@ class SealFailureMatrixAndLockOrderTest {
                 }
             }
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -2768,6 +2848,7 @@ class SealFailureMatrixAndLockOrderTest {
                 reauthRequired = true,
             )
             lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = FakeServer(),
                 vault = vault,
                 app = app,
@@ -2931,6 +3012,7 @@ class SealFailureMatrixAndLockOrderTest {
             val server = FakeServer()
             val vault = FakeVault().apply { seed() }
             val lc = KeyringLifecycle(
+                clock = { Fx.at(Fx.START_MS) },
                 server = server,
                 vault = vault,
                 app = app,
@@ -3646,7 +3728,7 @@ class SealFailureMatrixAndLockOrderTest {
                         vault = FakeVault().apply { seed(Fx.scope, Fx.subkey) },
                         app = env.hostedPort(owner, FakeApp().apply { persisted = sess }),
                         restored = sess, scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
-                        callbackHosts = setOf("chat.example.test"), confirmationBackoffMs = listOf(60_000L), jitterFactor = { 1.0 },
+                        callbackHosts = setOf("chat.example.test"), confirmationBackoffMs = listOf(60_000L), jitterFactor = { 1.0 }, clock = { Fx.at(Fx.START_MS) },
                     )
                     lc.unlock()
                     testScheduler.runCurrent()
@@ -3818,7 +3900,7 @@ class SealFailureMatrixAndLockOrderTest {
             fun lifecycle(restored: HostedSession) = KeyringLifecycle(
                 server = server, vault = vault, app = env.hostedPort(owner, FakeApp().apply { persisted = restored }),
                 restored = restored, scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
-                callbackHosts = setOf("chat.example.test"), confirmationBackoffMs = listOf(60_000L), jitterFactor = { 1.0 },
+                callbackHosts = setOf("chat.example.test"), confirmationBackoffMs = listOf(60_000L), jitterFactor = { 1.0 }, clock = { Fx.at(Fx.START_MS) },
             )
             try {
                 assertTrue(env.sessionStore.saveChecked(sess.toStoredAccount()))
@@ -4254,6 +4336,7 @@ class SealFailureMatrixAndLockOrderTest {
             server = FakeServer(), vault = vault, app = port, restored = restored, scope = scope,
             actorDispatcher = dispatcher, workDispatcher = dispatcher, callbackHosts = setOf("chat.example.test"),
             confirmationBackoffMs = listOf(60_000L), jitterFactor = { 1.0 },
+            clock = { Fx.at(Fx.START_MS) },
         )
         try {
             val sess = hostedSession("sid-host-pending")

@@ -9,6 +9,8 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.util.Rational
 import android.view.WindowManager
 import android.widget.Toast
@@ -51,6 +53,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -58,6 +61,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.messages.calls.CallManager
+import org.kysecurity.messages.core.NewDocument
 import org.kysecurity.messages.core.ServerSettings
 import org.kysecurity.messages.core.calls.CallSnapshot
 import org.kysecurity.messages.core.chat.ChatEngine
@@ -101,6 +105,9 @@ class MainActivity : ComponentActivity() {
     private var pendingDownloadAttachmentId: String? = null
     private var notificationPermissionRequested = false
     private var inPictureInPicture by mutableStateOf(false)
+
+    /** Goes up each time the screen comes back: the phone may have slept for days. */
+    private var starts by mutableIntStateOf(0)
     private var showCallScreen by mutableStateOf(true)
     private var pendingOpenRoomId by mutableStateOf<String?>(null)
     private val callPermissionSlot = org.kysecurity.messages.core.ring.CallPermissionSlot()
@@ -151,14 +158,12 @@ class MainActivity : ComponentActivity() {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             if (camGranted) {
                 val app = application as KyMessagesApp
-                val snap = app.sessionOwner.snapshot.value
+                val snap = app.sessionOwner.current()
                 val active = snap.account ?: return
                 if (!snap.isActive) return
                 val startEpoch = snap.accessEpoch
                 lifecycleScope.launch {
-                    val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active, expectedEpoch = startEpoch) }
-                    val mgr = app.callManagerFor(active, engine, expectedEpoch = startEpoch)
-                    mgr.toggleVideo()
+                    callManagerOrToast(active, startEpoch)?.toggleVideo()
                 }
             } else {
                 Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
@@ -195,7 +200,7 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!granted) return@registerForActivityResult
             val app = application as KyMessagesApp
-            val snap = app.sessionOwner.snapshot.value
+            val snap = app.sessionOwner.current()
             val active = snap.account ?: return@registerForActivityResult
             if (!snap.isActive) return@registerForActivityResult
             val startEpoch = snap.accessEpoch
@@ -235,11 +240,7 @@ class MainActivity : ComponentActivity() {
         pendingDownloadDescriptor = null
         pendingDownloadAttachmentId = null
         if (uri == null) return@registerForActivityResult
-        if (desc != null) {
-            downloadAndSaveAttachment(uri, desc)
-        } else if (!attachmentId.isNullOrBlank()) {
-            downloadAndSaveAttachmentById(uri, attachmentId)
-        }
+        saveAttachment(uri, desc, attachmentId)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -327,13 +328,27 @@ class MainActivity : ComponentActivity() {
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 val pendingMfa by app.signInController.pendingMfa.collectAsState()
                 val lifecycleState by app.keyring.state.collectAsState()
+                var clockReads by remember { mutableIntStateOf(0) }
+                // Read from the clock on every start and change, so nothing shows after the limit.
+                val overdue = remember(starts, lifecycleState, sessionSnap, clockReads) {
+                    lifecycleState is KeyringUiState.Ready && !app.keyring.isConfirmed()
+                }
+                if (lifecycleState is KeyringUiState.Ready) {
+                    LaunchedEffect(starts, lifecycleState, overdue) {
+                        while (true) {
+                            delay(if (overdue) 250L else app.keyring.nextClockReadMs())
+                            clockReads++
+                        }
+                    }
+                }
                 val handOverRefusal = app.signInController.handOverRefusal.collectAsState().value
                     ?.takeIf { it.appliesTo(sessionSnap) }
                 // Between two tries the lifecycle is idle for a moment; the reason stays on the screen.
-                val keyringState = if (handOverRefusal != null && lifecycleState is KeyringUiState.Idle) {
-                    KeyringUiState.Locked(reason = handOverRefusal.reason, origin = active?.origin)
-                } else {
-                    lifecycleState
+                val keyringState = when {
+                    overdue -> KeyringUiState.Unlocking
+                    handOverRefusal != null && lifecycleState is KeyringUiState.Idle ->
+                        KeyringUiState.Locked(reason = handOverRefusal.reason, origin = active?.origin)
+                    else -> lifecycleState
                 }
                 val hasCachedSubkey by app.keyring.hasCachedSubkey.collectAsState()
                 LaunchedEffect(keyringState) {
@@ -687,7 +702,11 @@ class MainActivity : ComponentActivity() {
                                     hasCachedSubkey = hasCachedSubkey,
                                     hasUnsentDrafts = lockRoomDrafts.isNotEmpty(),
                                     onRetryPausedConnection = {
-                                        app.signInController.validateRestoredSession()
+                                        if (active.hostedKeyring) {
+                                            app.keyring.refreshProfile()
+                                        } else {
+                                            app.signInController.validateRestoredSession()
+                                        }
                                     },
                                     onRetrySignOut = {
                                         app.signInController.retryPendingSignOut()
@@ -1156,6 +1175,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        starts++
         (application as? KyMessagesApp)?.setActiveActivity(this)
     }
 
@@ -1275,22 +1295,50 @@ class MainActivity : ComponentActivity() {
         startCallWithPermissions(roomId, video, ringId)
     }
 
+    /**
+     * Sends a durable decline so the caller and other devices do not keep ringing until expiry;
+     * falls back to local teardown if the ring is no longer active.
+     */
+    private fun declineAnsweredRing(ringId: String) {
+        val controller = (application as? KyMessagesApp)?.ringController ?: return
+        if (!controller.onDeclineByRingId(ringId)) controller.finishAnsweredOrEndedRing(ringId)
+    }
+
+    /** Null, with the reason on screen, when the session was paused or ended meanwhile. */
+    private suspend fun callManagerOrToast(
+        account: org.kysecurity.messages.storage.StoredAccount,
+        epoch: Long,
+    ): org.kysecurity.messages.calls.CallManager? {
+        val app = application as KyMessagesApp
+        return try {
+            val engine = withContext(Dispatchers.IO) { app.chatEngineFor(account, expectedEpoch = epoch) }
+            app.callManagerFor(account, engine, expectedEpoch = epoch)
+        } catch (e: IllegalStateException) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Toast.makeText(this, e.message, Toast.LENGTH_LONG).show()
+            null
+        }
+    }
+
     private fun startCallWithPermissions(roomId: String, video: Boolean, ringId: String? = null) {
         val app = application as KyMessagesApp
         if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
             return
         }
-        val snap = app.sessionOwner.snapshot.value
+        val snap = app.sessionOwner.current()
         val active = snap.account ?: return
         if (!snap.isActive) return
         val startEpoch = snap.accessEpoch
         showCallScreen = true
         lifecycleScope.launch {
-            val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active, expectedEpoch = startEpoch) }
+            val mgr = callManagerOrToast(active, startEpoch)
             if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
                 return@launch
             }
-            val mgr = app.callManagerFor(active, engine, expectedEpoch = startEpoch)
+            if (mgr == null) {
+                ringId?.let(::declineAnsweredRing)
+                return@launch
+            }
             mgr.startOrJoinCall(
                 roomId = roomId,
                 video = video,
@@ -1316,7 +1364,7 @@ class MainActivity : ComponentActivity() {
         existingIdempotencyKey: String? = null,
     ) {
         val app = application as KyMessagesApp
-        val snap = app.sessionOwner.snapshot.value
+        val snap = app.sessionOwner.current()
         val active = snap.account ?: return
         if (!snap.isActive) return
         val startEpoch = snap.accessEpoch
@@ -1336,68 +1384,56 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun downloadAndSaveAttachmentById(uri: Uri, attachmentId: String) {
+    private fun saveAttachment(uri: Uri, known: FileAttachmentDescriptor?, attachmentId: String?) {
         val app = application as KyMessagesApp
-        val snap = app.sessionOwner.snapshot.value
-        val active = snap.account ?: return
-        if (!snap.isActive) return
+        val snap = app.sessionOwner.current()
+        val active = snap.account?.takeIf { snap.isActive }
         val startEpoch = snap.accessEpoch
-        lifecycleScope.launch {
-            val descriptor = withContext(Dispatchers.IO) {
-                runCatching {
-                    app.chatEngineFor(active, expectedEpoch = startEpoch).findAttachmentDescriptor(attachmentId)
-                }.getOrNull()
-            }
-            if (descriptor == null) {
-                Toast.makeText(
-                    this@MainActivity,
-                    getString(R.string.chat_attachment_download_failed),
-                    Toast.LENGTH_LONG,
-                ).show()
-                return@launch
-            }
-            downloadAndSaveAttachment(uri, descriptor)
-        }
-    }
-
-    private fun downloadAndSaveAttachment(uri: Uri, descriptor: FileAttachmentDescriptor) {
-        val app = application as KyMessagesApp
-        val snap = app.sessionOwner.snapshot.value
-        val active = snap.account ?: return
-        if (!snap.isActive) return
-        val startEpoch = snap.accessEpoch
-        val job = lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val engine = app.chatEngineFor(active, expectedEpoch = startEpoch)
-                    val plaintext = engine.downloadAndDecryptAttachment(descriptor)
-                    try {
-                        if (!app.sessionOwner.isActive(startEpoch)) {
-                            throw CancellationException("Session access changed before writing attachment.")
-                        }
-                        contentResolver.openOutputStream(uri)?.use { out ->
+        val document = NewDocument(
+            size = {
+                contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { it.documentSize() }
+            },
+            delete = { DocumentsContract.deleteDocument(contentResolver, uri) },
+        )
+        // Undispatched, so that a cancellation can't come before the document is looked after.
+        val job = lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var name = ""
+            val result = runCatching {
+                document.keepOnlyIfSaved(Dispatchers.IO) {
+                    if (active == null) return@keepOnlyIfSaved false
+                    withContext(Dispatchers.IO) {
+                        val engine = app.chatEngineFor(active, expectedEpoch = startEpoch)
+                        val descriptor = known
+                            ?: attachmentId?.takeIf { it.isNotBlank() }?.let { engine.findAttachmentDescriptor(it) }
+                            ?: return@withContext false
+                        name = descriptor.name
+                        val plaintext = engine.downloadAndDecryptAttachment(descriptor)
+                        try {
                             if (!app.sessionOwner.isActive(startEpoch)) {
                                 throw CancellationException("Session access changed before writing attachment.")
                             }
-                            out.write(plaintext)
-                            out.flush()
-                        } ?: error("Could not open destination file")
-                    } finally {
-                        plaintext.fill(0)
+                            contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                                if (!app.sessionOwner.isActive(startEpoch)) {
+                                    throw CancellationException("Session access changed before writing attachment.")
+                                }
+                                out.write(plaintext)
+                                out.flush()
+                            } ?: error("Could not open destination file")
+                        } finally {
+                            plaintext.fill(0)
+                        }
+                        true
                     }
                 }
             }
-            result.onSuccess {
+            val err = result.exceptionOrNull()
+            if (err is CancellationException) return@launch
+            if (result.getOrNull() == true) {
+                Toast.makeText(this@MainActivity, getString(R.string.chat_attachment_saved, name), Toast.LENGTH_SHORT).show()
+            } else {
                 Toast.makeText(
                     this@MainActivity,
-                    getString(R.string.chat_attachment_saved, descriptor.name),
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }.onFailure { err ->
-                if (err is CancellationException) return@onFailure
-                Toast.makeText(
-                    this@MainActivity,
-                    err.message ?: getString(R.string.chat_attachment_download_failed),
+                    err?.message ?: getString(R.string.chat_attachment_download_failed),
                     Toast.LENGTH_LONG,
                 ).show()
             }

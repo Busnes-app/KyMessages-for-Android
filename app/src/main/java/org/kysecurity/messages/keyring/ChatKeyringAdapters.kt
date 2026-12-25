@@ -66,6 +66,7 @@ class AuthApiKeyringServer(private val api: () -> AuthApi) : KeyringServer {
             SessionCheckStatus.REVOKED -> SessionCheck.REVOKED
             SessionCheckStatus.EXPIRED -> SessionCheck.EXPIRED
             SessionCheckStatus.UNAUTHENTICATED -> SessionCheck.UNAUTHENTICATED
+            SessionCheckStatus.ORG_NOT_ACTIVE -> SessionCheck.ORG_NOT_ACTIVE
             SessionCheckStatus.TRANSIENT_ERROR -> SessionCheck.TRANSIENT_ERROR
         }
 
@@ -129,6 +130,7 @@ fun StoredAccount.toHostedSession() = HostedSession(
     storageNamespace = storageNamespace,
     sessionState = sessionState,
     pauseReason = pauseReason,
+    verified = keyringVerified,
 )
 
 fun HostedSession.toStoredAccount() = StoredAccount(
@@ -155,6 +157,7 @@ fun HostedSession.toStoredAccount() = StoredAccount(
     storageNamespace = storageNamespace,
     sessionState = sessionState,
     pauseReason = pauseReason,
+    keyringVerified = verified,
 )
 
 /** A [CryptoStorage] whose every access goes through [fence], so nothing lands after a wipe. */

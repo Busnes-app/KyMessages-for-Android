@@ -5,6 +5,7 @@ import androidx.annotation.CheckResult
 import org.json.JSONObject
 import org.kysecurity.messages.BuildConfig
 import org.kysecurity.messages.core.keyring.SavedSessionState
+import org.kysecurity.messages.core.keyring.lifecycle.PhoneTime
 import org.kysecurity.messages.core.session.AtomicFileOps
 import org.kysecurity.messages.core.session.WipeJournalEntry
 import org.kysecurity.messages.core.session.WipeStage
@@ -57,6 +58,8 @@ data class StoredAccount(
     },
     /** Optional machine-readable reason when [sessionState] is [SavedSessionState.PAUSED]. */
     val pauseReason: String? = null,
+    /** When the server last accepted the hosted session. */
+    val keyringVerified: PhoneTime? = null,
 )
 
 /** Typed load result distinguishing absence from an unreadable/corrupt session file. */
@@ -208,6 +211,14 @@ class SessionStore(
                 storageNamespace = json.optString("storageNamespace", "").trim(),
                 sessionState = parsedSessionState,
                 pauseReason = json.optString("pauseReason", "").ifBlank { null },
+                // Missing in a session saved by an older version: not confirmed.
+                keyringVerified = if (json.has("keyringVerifiedElapsedMs") && json.has("keyringVerifiedBoot")) {
+                    PhoneTime(
+                        json.getLong("keyringVerifiedAtMs"), json.getLong("keyringVerifiedElapsedMs"), json.getInt("keyringVerifiedBoot"),
+                    )
+                } else {
+                    null
+                },
             ),
             migrated = false,
             persisted = true,
@@ -300,6 +311,9 @@ class SessionStore(
             .put("serverMode", serverMode)
             .put("sessionState", effective.sessionState.wireValue)
             .put("pauseReason", effective.pauseReason ?: "")
+            .put("keyringVerifiedAtMs", effective.keyringVerified?.wallMs)
+            .put("keyringVerifiedElapsedMs", effective.keyringVerified?.elapsedMs)
+            .put("keyringVerifiedBoot", effective.keyringVerified?.boot)
             .put("reauthRequired", effective.reauthRequired || effective.sessionState != SavedSessionState.ACTIVE)
             .put("pendingRevocationEndpoint", effective.pendingRevocationEndpoint ?: "")
             .put("sessionId", effective.sessionId)

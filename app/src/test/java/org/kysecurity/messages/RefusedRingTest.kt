@@ -168,6 +168,7 @@ class RefusedRingTest {
             workDispatcher = Dispatchers.IO,
             callbackHosts = setOf("127.0.0.1"),
             allowLoopbackHttp = true,
+            clock = { Fx.at(Fx.START_MS) },
             confirmationBackoffMs = listOf(20L),
             jitterFactor = { 1.0 },
         )
