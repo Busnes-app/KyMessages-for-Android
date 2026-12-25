@@ -2252,12 +2252,12 @@ class KeyringLifecycleTest {
         server.handoffExpected = false
         val lc = lifecycle()
         signIn(lc)
-        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertEquals(KeyringLifecycle.USE_BROWSER, (lc.state.value as KeyringUiState.Locked).reason)
 
         server.handoffExpected = true
         server.bindingHandoffExpected = false
         signIn(lc)
-        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertEquals(KeyringLifecycle.USE_BROWSER, (lc.state.value as KeyringUiState.Locked).reason)
 
         server.bindingHandoffExpected = true
         server.bindingOrg = ""

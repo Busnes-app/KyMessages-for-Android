@@ -50,6 +50,18 @@ class CryptoEngineInteropTest {
         var failSignDeviceCount = 0
         var failDeleteDeviceCount = 0
         var forceReserveEpoch: Long? = null
+        var failClaims = false
+        var failSends = false
+        val claimedDevices = ArrayList<String>()
+
+        /** Hands out [change]d keys for one device, as a faulty or hostile server would. */
+        fun changeClaimableKeys(userId: String, deviceId: String, change: (SignedKeyPayload) -> SignedKeyPayload) {
+            val sd = devices.getValue(userId).getValue(deviceId)
+            val changed = sd.otks.map(change)
+            sd.otks.clear()
+            sd.otks.addAll(changed)
+            sd.fallback = sd.fallback?.let(change)
+        }
 
         fun forgetDevice(userId: String, deviceId: String) {
             devices[userId]?.remove(deviceId)
@@ -133,8 +145,10 @@ class CryptoEngineInteropTest {
             }
 
             override fun claimKeys(devices: List<Pair<String, String>>): List<ClaimedOneTimeKey> {
+                if (failClaims) throw java.io.IOException("Simulated claim failure")
                 val out = ArrayList<ClaimedOneTimeKey>()
                 for ((uid, did) in devices) {
+                    claimedDevices += did
                     val sd = this@FakeKeyServer.devices[uid]?.get(did) ?: continue
                     val otk = sd.otks.removeFirstOrNull()
                     if (otk != null) {
@@ -148,6 +162,7 @@ class CryptoEngineInteropTest {
             }
 
             override fun sendToDevice(deviceId: String, messages: List<OutboundToDeviceMessage>) {
+                if (failSends) throw java.io.IOException("Simulated send failure")
                 val sender = devices[userId]?.get(deviceId) ?: error("Unknown sender device")
                 val m = masters[userId]
                 require(m?.deviceList?.deviceIds?.contains(deviceId) == true) {
@@ -565,29 +580,174 @@ class CryptoEngineInteropTest {
         assertEquals(setup.fingerprintHex, restored.fingerprintHex)
     }
 
+    /** Alice writes to Bob and Carol. Bob's device is the one the server has no usable key for. */
+    private class KeylessRoom {
+        val server = FakeKeyServer()
+        val aliceStorage = InMemoryCryptoStorage()
+        val bobStorage = InMemoryCryptoStorage()
+        var alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
+        val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), bobStorage)
+        val carol = CryptoEngine.open("usr_carol", server.clientFor("usr_carol"), InMemoryCryptoStorage())
+
+        init {
+            listOf(alice, bob, carol).forEach { it.setupIdentity() }
+        }
+
+        fun send(text: String): String = alice.encryptRoomMessage(
+            "rm_nokey",
+            listOf("usr_alice", "usr_bob", "usr_carol"),
+            RoomMessageInner("rm_nokey", "text", text),
+        )
+
+        fun restartAlice() {
+            alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
+        }
+
+        fun bobWasAsked(): Boolean = (bob.deviceId in server.claimedDevices).also { server.claimedDevices.clear() }
+
+        fun open(reader: CryptoEngine, env: String): DecryptedMessageResult {
+            reader.receiveToDevice()
+            return reader.decryptRoomMessage(SealedRoomMessage("m_${env.hashCode()}", "rm_nokey", "usr_alice", env))
+        }
+
+        fun assertReads(reader: CryptoEngine, text: String, env: String) =
+            assertEquals(text, (open(reader, env) as DecryptedMessageResult.Decrypted).inner.body)
+
+        fun assertWaits(reader: CryptoEngine, env: String) =
+            assertTrue(open(reader, env) is DecryptedMessageResult.WaitingForKey)
+    }
+
     @Test
-    fun encryptRefusesWhenRequiredRecipientHasNoClaimableKeys() {
+    fun aSkippedDeviceIsTriedOnEverySendAlsoAfterARestartAndGetsTheKeyFromThereOn() = with(KeylessRoom()) {
+        server.clearClaimableKeys("usr_bob", bob.deviceId)
+        val sent = ArrayList<String>()
+        for (n in 0..3) {
+            if (n == 2) restartAlice()
+            sent += send("message $n")
+            assertTrue("send $n must ask for a key again", bobWasAsked())
+            assertReads(carol, "message $n", sent[n])
+            // Bob sees that a message is there and that its key is not.
+            assertWaits(bob, sent[n])
+        }
+
+        bob.publishKeys()
+        restartAlice()
+        val next = send("message 4")
+        assertReads(bob, "message 4", next)
+        assertReads(bob, "message 5", send("message 5"))
+        // The key travels from its current index on: the messages before it stay closed.
+        sent.forEach { assertTrue(open(bob, it) is DecryptedMessageResult.Failed) }
+        // Same session all along: skipping did not start a new one.
+        assertEquals(JSONObject(sent[0]).getString("session_id"), JSONObject(next).getString("session_id"))
+    }
+
+    @Test
+    fun aDeviceWhoseKeyIsBadlySignedOrUnusableIsSkippedToo() {
+        val changes = listOf<(KeylessRoom, SignedKeyPayload) -> SignedKeyPayload>(
+            { _, k -> k.copy(signature = E2eeId.encodeBase64(ByteArray(64))) },
+            { _, k -> k.copy(signature = "not a signature") },
+            { room, k ->
+                // Properly signed by the device, and still no key.
+                val acct = VodozemacAccount.fromPickle(room.bobStorage.load().accountPickle, room.bobStorage.pickleKey())
+                try {
+                    val bad = "not a key"
+                    val text = TrustEvaluator.oneTimeKeySignedString("usr_bob", room.bob.deviceId, k.keyId, bad)
+                    k.copy(key = bad, signature = acct.sign(text))
+                } finally {
+                    acct.close()
+                }
+            },
+        )
+        for (change in changes) {
+            with(KeylessRoom()) {
+                server.changeClaimableKeys("usr_bob", bob.deviceId) { change(this, it) }
+                val first = send("first")
+                assertReads(carol, "first", first)
+                assertWaits(bob, first)
+                server.clearClaimableKeys("usr_bob", bob.deviceId)
+                bob.publishKeys()
+                assertReads(bob, "second", send("second"))
+            }
+        }
+    }
+
+    @Test
+    fun aMessageThatNoOtherPersonsDeviceCanReadIsNotSent() {
         val server = FakeKeyServer()
         val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
         val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
-        alice.setupIdentity()
+        val recovery = alice.setupIdentity().recoveryKey
         bob.setupIdentity()
+        // Alice's own second device can always be reached, and doesn't count.
+        val tablet = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        tablet.restoreWithRecoveryKey(recovery)
+        fun send(text: String, vararg members: String) =
+            alice.encryptRoomMessage("rm_dm", members.toList(), RoomMessageInner("rm_dm", "text", text))
 
         server.clearClaimableKeys("usr_bob", bob.deviceId)
-        try {
-            alice.encryptRoomMessage("rm_nokey", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_nokey", "text", "must not drop"))
-            fail("Expected MissingRecipientKeysException")
-        } catch (e: MissingRecipientKeysException) {
-            assertEquals(listOf("usr_bob" to bob.deviceId), e.missingDevices)
+        repeat(2) {
+            val e = org.junit.Assert.assertThrows(NoReachableDeviceException::class.java) { send("lost", "usr_alice", "usr_bob") }
+            assertFalse(e.identityChanged)
         }
+        assertEquals("no key was handed out for it", 0, server.mailboxSize("usr_alice", tablet.deviceId))
 
-        // Once Bob republishes keys, retry succeeds and Bob decrypts the very first message (index 0).
         bob.publishKeys()
-        val env = alice.encryptRoomMessage("rm_nokey", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_nokey", "text", "delivered cleanly"))
-        assertTrue(bob.receiveToDevice().isNotEmpty())
-        val dec = bob.decryptRoomMessage(SealedRoomMessage("m0", "rm_nokey", "usr_alice", env))
-        assertTrue(dec is DecryptedMessageResult.Decrypted)
-        assertEquals("delivered cleanly", (dec as DecryptedMessageResult.Decrypted).inner.body)
+        val env = send("repeated", "usr_alice", "usr_bob")
+        bob.receiveToDevice()
+        val read = bob.decryptRoomMessage(SealedRoomMessage("m1", "rm_dm", "usr_alice", env))
+        assertEquals("repeated", (read as DecryptedMessageResult.Decrypted).inner.body)
+        // Bob already has this session's key: no new one is needed.
+        server.clearClaimableKeys("usr_bob", bob.deviceId)
+        send("next", "usr_alice", "usr_bob")
+        // Somebody who has no device at all, and a room of one's own.
+        org.junit.Assert.assertThrows(NoReachableDeviceException::class.java) { send("lost", "usr_alice", "usr_dora") }
+        send("note", "usr_alice")
+    }
+
+    @Test
+    fun anIdentityChangeFoundByARefusedMessageIsThereToAccept() {
+        val server = FakeKeyServer()
+        val aliceStorage = InMemoryCryptoStorage()
+        val alice = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
+        alice.setupIdentity()
+        CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage()).setupIdentity()
+        fun send() = alice.encryptRoomMessage("rm_dm", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_dm", "text", "hi"))
+        send()
+        // Alice has no other device that would have to be reached.
+        val bobV2 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        val changed = bobV2.setupIdentity(reset = true).fingerprintHex
+        assertRefusedForAChangedIdentity { send() }
+        assertEquals(changed, aliceStorage.load().trustState.pendingChanges.getValue("usr_bob").candidateFingerprint)
+        val change = alice.identityStatus().pendingChanges.single()
+        alice.acceptIdentityChange("usr_bob", change.pinnedFingerprint, change.candidateFingerprint)
+        send()
+        assertEquals(1, bobV2.receiveToDevice().size)
+    }
+
+    @Test
+    fun aFailedClaimOrDeliveryFailsTheSendAndSkipsNobodyWhenItIsRepeated() {
+        val faults = listOf<(FakeKeyServer, Boolean) -> Unit>(
+            { s, on -> s.failClaims = on },
+            { s, on -> s.failSends = on },
+        )
+        for (setFault in faults) {
+            with(KeylessRoom()) {
+                setFault(server, true)
+                repeat(2) {
+                    try {
+                        send("lost")
+                        fail("the send must fail")
+                    } catch (_: java.io.IOException) {
+                        // Expected: nobody is skipped because of a network error.
+                    }
+                }
+                setFault(server, false)
+                restartAlice()
+                val env = send("repeated")
+                assertReads(bob, "repeated", env)
+                assertReads(carol, "repeated", env)
+            }
+        }
     }
 
     @Test
@@ -656,7 +816,7 @@ class CryptoEngineInteropTest {
         assertNotEquals(bobOrig.fingerprintHex, bobSub.fingerprintHex)
 
         // Both recovered Alice2 and QR-verified Alice3 must block the substituted Bob and send zero room keys to him.
-        alice2.encryptRoomMessage("rm_pin", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_pin", "text", "from alice2"))
+        assertRefusedForAChangedIdentity { alice2.encryptRoomMessage("rm_pin", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_pin", "text", "from alice2")) }
         assertEquals(0, server.mailboxSize("usr_bob", bobImposter.deviceId))
         val pending2 = alice2.identityStatus().pendingChanges
         assertEquals(1, pending2.size)
@@ -664,7 +824,7 @@ class CryptoEngineInteropTest {
         assertEquals(bobOrig.fingerprintHex, pending2[0].pinnedFingerprint)
         assertEquals(bobSub.fingerprintHex, pending2[0].candidateFingerprint)
 
-        alice3.encryptRoomMessage("rm_pin", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_pin", "text", "from alice3"))
+        assertRefusedForAChangedIdentity { alice3.encryptRoomMessage("rm_pin", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_pin", "text", "from alice3")) }
         assertEquals(0, server.mailboxSize("usr_bob", bobImposter.deviceId))
         val pending3 = alice3.identityStatus().pendingChanges
         assertEquals(1, pending3.size)
@@ -851,12 +1011,12 @@ class CryptoEngineInteropTest {
         // Bob resets to bobV2 -> Alice1 sees bobV2 (not accepted yet).
         val bob2 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
         val bobV2 = bob2.setupIdentity(reset = true)
-        alice1.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "see v2"))
+        assertRefusedForAChangedIdentity { alice1.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "see v2")) }
 
         // Bob resets again to bobV3 -> Alice2 sees bobV3 while remote pin is still bobOrig.
         val bob3 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
         val bobV3 = bob3.setupIdentity(reset = true)
-        alice2.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "see v3"))
+        assertRefusedForAChangedIdentity { alice2.encryptRoomMessage("rm_rec", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_rec", "text", "see v3")) }
         assertEquals(bobOrig.fingerprintHex, alice2.identityStatus().pendingChanges.single().pinnedFingerprint)
 
         // Meanwhile Alice1 accepts bobV2, advancing the synced pin set to bobV2.
@@ -885,13 +1045,15 @@ class CryptoEngineInteropTest {
         val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
         val alice2 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
         val bob1 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
+        // Someone else in the room, so that a message without Bob is still sent.
+        CryptoEngine.open("usr_carol", server.clientFor("usr_carol"), InMemoryCryptoStorage()).setupIdentity()
         val aliceSetup = alice1.setupIdentity()
         val bobOrig = bob1.setupIdentity()
 
         // Alice1 and Alice2 both establish sessions with Bob's original identity (bobOrig).
         alice1.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "init"))
         alice2.restoreWithRecoveryKey(aliceSetup.recoveryKey)
-        val envBefore = alice2.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "before reset"))
+        val envBefore = alice2.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob", "usr_carol"), RoomMessageInner("rm_sup", "text", "before reset"))
         val sidBefore = JSONObject(envBefore).getString("session_id")
         assertTrue(bob1.receiveToDevice().isNotEmpty())
         assertEquals(0, server.mailboxSize("usr_bob", bob1.deviceId))
@@ -902,14 +1064,14 @@ class CryptoEngineInteropTest {
         // Bob resets to bobV2, and Alice1 accepts bobV2 (updating Alice's synced pin set to bobV2).
         val bob2 = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
         val bobV2 = bob2.setupIdentity(reset = true)
-        alice1.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "trigger change"))
+        assertRefusedForAChangedIdentity { alice1.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "trigger change")) }
         alice1.acceptIdentityChange("usr_bob", bobOrig.fingerprintHex, bobV2.fingerprintHex)
 
         // Malicious server replays Bob1's superseded master identity to Alice2.
         server.setMasterFor("usr_bob", bobOrigMaster)
 
         // Alice2 must reconcile pins to bobV2, rotate the outbound session, and send zero room keys to Bob1.
-        val envAfter = alice2.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob"), RoomMessageInner("rm_sup", "text", "after supersession"))
+        val envAfter = alice2.encryptRoomMessage("rm_sup", listOf("usr_alice", "usr_bob", "usr_carol"), RoomMessageInner("rm_sup", "text", "after supersession"))
         val sidAfter = JSONObject(envAfter).getString("session_id")
         assertNotEquals("Outbound Megolm session must rotate when superseded device loses trust", sidBefore, sidAfter)
         assertEquals(0, server.mailboxSize("usr_bob", bob1.deviceId))
@@ -1046,3 +1208,7 @@ class CryptoEngineInteropTest {
         assertEquals(loadsAfterReopen, bobStorage.loadCount)
     }
 }
+
+/** Nobody but a person whose identity changed is in the room: nothing is sent, and the change is there to accept. */
+internal fun assertRefusedForAChangedIdentity(send: () -> Unit) =
+    assertTrue(org.junit.Assert.assertThrows(NoReachableDeviceException::class.java) { send() }.identityChanged)

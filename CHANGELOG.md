@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Files stay with a message that was edited on the web. When the server can't show the right first copy of the message, the app says that its files aren't available instead of dropping them, and asks for it again later. Files that were already readable stay readable.
+- Every file a message names is shown: one that the server doesn't list reads "attachment unavailable", and files the message doesn't name are hidden and counted. Files from before encryption show by name.
+- Messages stored by an earlier version of the app can be edited again.
+- A message is sent also when one member's device has no key left to encrypt to, as in the web app. That device gets the key with the next message. If nobody else in the chat could read the message, it isn't sent and the app says so, naming anyone whose encryption key changed.
+- A stored message keeps its sender, whatever a later answer for it says.
+- An account that can't be used in the app, such as an administrator's, is told to use a browser.
 - Direct calls follow the same rules as in the browser: before the first call of an account Chat says that the others can see your internet address and, where the server has a call server, that Hide IP hides it during the call, a call that cannot connect ends and says why, the names of people you have no connection with are shown, and a lost call can be joined again with Hide IP as it was. If the server allows video only in smaller calls, the camera waits until the call has moved to the call server, or Chat says why it stays off. A camera or microphone that the call server does not take is shown as off. When a third person joins, the connections between the others stay as they are. If signing in is needed again just as a call starts, Chat says so and no longer closes.
 - While Hide IP is on or asked for, a call never opens a new direct connection; without a call server it ends. A call also ends at once, with the reason, when the server can't serve it, and goes on with the microphone when Android refuses the camera in the background.
 - When an organization is suspended, Chat keeps the account and its messages on the device, says why access is paused, and opens again by itself once the organization is active.

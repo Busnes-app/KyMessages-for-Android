@@ -34,4 +34,24 @@ class HttpChatServerClientTest {
         assertEquals(setOf("seq"), json.keys().asSequence().toSet())
         assertEquals(7L, json.getLong("seq"))
     }
+
+    @Test
+    fun uploadsAreReadWithTheirNamesMadeSafe() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/rooms/rm_1/messages/m1") { ex ->
+            val reply = """{"message":{"id":"m1","room_id":"rm_1","attachments":[
+                {"id":"att_1","filename":"../plan.pdf"},{"id":"att_2"},"att_3",{"filename":"no id"}]}}""".toByteArray()
+            ex.sendResponseHeaders(200, reply.size.toLong())
+            ex.responseBody.use { it.write(reply) }
+        }
+        server.start()
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val m = HttpChatServerClient(api, "http://127.0.0.1:${server.address.port}", "token").getMessage("rm_1", "m1")
+            assertEquals(listOf("att_1", "att_2", "att_3"), m.attachmentIds)
+            assertEquals(mapOf("att_1" to ".._plan.pdf"), m.attachmentNames)
+        } finally {
+            server.stop(0)
+        }
+    }
 }

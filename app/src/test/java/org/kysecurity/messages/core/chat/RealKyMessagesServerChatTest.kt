@@ -14,6 +14,10 @@ import org.kysecurity.messages.core.crypto.HttpKeyServerClient
 import org.kysecurity.messages.core.crypto.InMemoryCryptoStorage
 import java.io.File
 import java.net.ServerSocket
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.file.Files
 
 /**
@@ -69,7 +73,11 @@ class RealKyMessagesServerChatTest {
             }
 
             val keyServer = HttpKeyServerClient(authApi, origin, session.sessionToken, session.pin)
-            val chatApi = HttpChatServerClient(authApi, origin, session.sessionToken, session.pin)
+            val chatApi = JvmPatchClient(
+                HttpChatServerClient(authApi, origin, session.sessionToken, session.pin),
+                origin,
+                session.sessionToken,
+            )
 
             val crypto1 = CryptoEngine.open(session.user.id, keyServer, InMemoryCryptoStorage())
             val setup = crypto1.setupIdentity()
@@ -110,6 +118,22 @@ class RealKyMessagesServerChatTest {
             val downloaded = engine2.downloadAndDecryptAttachment(attDesc2)
             assertArrayEquals(fileBytes, downloaded)
 
+            // The server keeps the first envelope of an edited message, so its file survives two edits
+            // on both devices, and a device that first sees the message after them reads it too.
+            engine1.editMessage(room.id, attMsg.id, "Caption, corrected")
+            val edited = engine1.editMessage(room.id, attMsg.id, "Caption, corrected twice")
+            assertEquals("quarterly-report.txt", edited.attachments().single().name)
+            engine1.editMessage(room.id, reply.id, "Thread reply, corrected")
+            val lateEngine = ChatEngine(session.user.id, chatApi, crypto2, InMemoryChatStorage())
+            for (engine in listOf(engine2, lateEngine)) {
+                val timeline = engine.syncRoom(room.id)
+                val after = timeline.single { it.id == attMsg.id }
+                assertEquals("Caption, corrected twice", after.body)
+                assertEquals(null, after.filesNote)
+                assertArrayEquals(fileBytes, engine.downloadAndDecryptAttachment(after.attachments().single()))
+                assertEquals("Thread reply, corrected", timeline.single { it.id == reply.id }.body)
+            }
+
             // On-device search finds needleword on Device 2.
             val hitsBefore = engine2.searchOnDevice("needleword")
             assertEquals(1, hitsBefore.size)
@@ -126,6 +150,25 @@ class RealKyMessagesServerChatTest {
             proc.destroyForcibly()
             proc.waitFor()
             dataDir.deleteRecursively()
+        }
+    }
+
+    /** The JDK's `HttpURLConnection` refuses `PATCH`, which Android's takes: only that request goes another way. */
+    private class JvmPatchClient(
+        private val app: ChatServerClient,
+        private val origin: String,
+        private val token: String,
+    ) : ChatServerClient by app {
+        override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage {
+            val body = JSONObject().put("encoding", "e2ee_room_v1").put("body", ciphertextEnvelope).toString()
+            val request = HttpRequest.newBuilder(URI("$origin/api/v1/rooms/$roomId/messages/$messageId"))
+                .method("PATCH", HttpRequest.BodyPublishers.ofString(body))
+                .header("Authorization", "Bearer $token")
+                .header("Content-Type", "application/json")
+                .build()
+            val response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString())
+            assertEquals(response.body(), 200, response.statusCode())
+            return app.getMessage(roomId, messageId)
         }
     }
 

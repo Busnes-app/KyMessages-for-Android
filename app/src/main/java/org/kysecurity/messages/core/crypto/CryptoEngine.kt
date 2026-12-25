@@ -12,6 +12,14 @@ class NotVerifiedException(
     message: String = "Set up encryption or verify this device before sending encrypted messages.",
 ) : Exception(message)
 
+/**
+ * No device of anyone else in the room can be given the message's key, so nothing was sent.
+ * [changedUserIds]: those of them with a changed identity that isn't accepted yet;
+ * [identityChanged]: that is all of them, so waiting won't help.
+ */
+class NoReachableDeviceException(val changedUserIds: List<String>, val identityChanged: Boolean) :
+    Exception("No other device in this room can receive encrypted messages right now.")
+
 class IdentityMismatchException(message: String) : Exception(message)
 
 /**
@@ -23,10 +31,6 @@ class IdentityMismatchException(message: String) : Exception(message)
 class LegacyKeyIdentityException(
     message: String = "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring.",
 ) : Exception(message)
-
-class MissingRecipientKeysException(
-    val missingDevices: List<Pair<String, String>>,
-) : Exception("Could not claim one-time or fallback keys for ${missingDevices.size} recipient device(s).")
 
 open class CallKeyException(message: String) : Exception(message)
 
@@ -111,7 +115,10 @@ data class RoomMessageInner(
     val replyToId: String? = null,
     val messageId: String? = null,
     val ref: String? = null,
+    /** The files sent with a message, `[]` for none. Never on an edit, which has [originalJson]. */
     val filesJson: String? = null,
+    /** On an edit: what the edited message was sent with (`core.chat.Provenance`). */
+    val originalJson: String? = null,
 )
 
 data class SealedRoomMessage(
@@ -1673,6 +1680,20 @@ class CryptoEngine private constructor(
             }
 
             val need = targets.filter { t -> out.shared[devKey(t.userId, t.deviceId)] != sharedTag(t) }
+            openOlmSessions(snap, need)
+            // One device without a usable key is skipped, but a message nobody else could read is not
+            // sent at all. Checked before anything is handed out; your own devices don't count.
+            val others = memberSet - userId
+            val reachesSomeone = targets.any { t ->
+                t.userId != userId &&
+                    (out.shared[devKey(t.userId, t.deviceId)] == sharedTag(t) || hasOlmSession(snap, t.curve25519))
+            }
+            if (others.isNotEmpty() && !reachesSomeone) {
+                // Kept, so that Settings shows an identity change found just now.
+                saveSnapshotLocked(snap)
+                val changed = others.filter { it in snap.trustState.pendingChanges }
+                throw NoReachableDeviceException(changed, identityChanged = changed.size == others.size)
+            }
             if (need.isNotEmpty()) {
                 val sent = shareRoomKey(snap, roomId, session, need)
                 for (t in sent) {
@@ -1689,6 +1710,7 @@ class CryptoEngine private constructor(
                     inner.messageId?.let { put("message_id", it) }
                     inner.ref?.let { put("ref", it) }
                     inner.filesJson?.let { put("files", JSONArray(it)) }
+                    inner.originalJson?.let { put("original", JSONObject(it)) }
                 }
                 .toString()
 
@@ -1801,7 +1823,15 @@ class CryptoEngine private constructor(
         return arrived
     }
 
-    fun decryptRoomMessage(message: SealedRoomMessage): DecryptedMessageResult = lock.withLock {
+    /**
+     * Opens a stored `e2ee_room_v1` message. [refuse] names why the content can't be this message,
+     * and is asked before the content's ratchet index is recorded for it, so a substitute never
+     * takes that index.
+     */
+    fun decryptRoomMessage(
+        message: SealedRoomMessage,
+        refuse: (RoomMessageInner) -> String? = { null },
+    ): DecryptedMessageResult = lock.withLock {
         val snap = readSnapshotLocked()
         val env = try {
             JSONObject(message.body)
@@ -1851,13 +1881,26 @@ class CryptoEngine private constructor(
         if (innerRoomId != message.roomId) {
             return DecryptedMessageResult.Failed("This message was encrypted for another room.")
         }
-        if (innerType !in ALLOWED_INNER_TYPES || !innerObj.has("body")) {
+        if (innerType !in ALLOWED_INNER_TYPES || !innerObj.has("body") ||
+            (innerObj.has("files") && innerObj.optJSONArray("files") == null)
+        ) {
             return DecryptedMessageResult.Failed("This message is damaged.")
         }
         val editTarget = innerObj.optString("message_id", "").takeIf { it.isNotEmpty() }
         if (innerType == "edit" && editTarget != message.id) {
             return DecryptedMessageResult.Failed("This edit belongs to another message.")
         }
+        val inner = RoomMessageInner(
+            roomId = innerRoomId,
+            type = innerType,
+            body = innerObj.optString("body", ""),
+            replyToId = innerObj.optString("reply_to_id", "").takeIf { it.isNotEmpty() },
+            messageId = editTarget,
+            ref = innerObj.optString("ref", "").takeIf { it.isNotEmpty() },
+            filesJson = innerObj.optJSONArray("files")?.toString(),
+            originalJson = innerObj.opt("original")?.toString(),
+        )
+        refuse(inner)?.let { return DecryptedMessageResult.Failed(it) }
 
         val seenSlot = "$senderKey\n$sessionId\n${decrypted.messageIndex}"
         val replayDetected = withStorageLock {
@@ -1877,15 +1920,7 @@ class CryptoEngine private constructor(
         }
 
         DecryptedMessageResult.Decrypted(
-            inner = RoomMessageInner(
-                roomId = innerRoomId,
-                type = innerType,
-                body = innerObj.optString("body", ""),
-                replyToId = innerObj.optString("reply_to_id", "").takeIf { it.isNotEmpty() },
-                messageId = editTarget,
-                ref = innerObj.optString("ref", "").takeIf { it.isNotEmpty() },
-                filesJson = innerObj.optJSONArray("files")?.toString(),
-            ),
+            inner = inner,
             authenticated = via.verified && !via.fromBackup,
             restoredFromBackup = via.fromBackup,
         )
@@ -2195,23 +2230,21 @@ class CryptoEngine private constructor(
         }
     }
 
+    /** Hands the room key to [targets] this device has an Olm session with ([openOlmSessions]), and returns those. */
     private fun shareRoomKey(
         snap: CryptoSnapshot,
         roomId: String,
         session: VodozemacGroupSession,
         targets: List<TrustedTarget>,
     ): List<TrustedTarget> {
-        openOlmSessions(snap, targets)
-        // Fail before encrypting or ratcheting if any trusted recipient lacks a claimable OTK/fallback key,
-        // so we never send messages that a required recipient can never recover.
-        val missing = targets.filter { t -> snap.olmSessions.keys.none { it.startsWith("olm:${t.curve25519}:") } }
-        if (missing.isNotEmpty()) {
-            throw MissingRecipientKeysException(missing.map { it.userId to it.deviceId })
-        }
         val sessionKey = session.sessionKey
         val messages = ArrayList<OutboundToDeviceMessage>()
         val sent = ArrayList<TrustedTarget>()
         for (t in targets) {
+            // The server answered without a usable key for this device (none left, a bad signature, or
+            // one the crypto library refuses): it is skipped, as on the web and in the bot, so it can't
+            // block the message for everyone else. It is not in the result: every send tries it again.
+            // A failed claim request throws instead, and the send can be repeated.
             val found = latestOlmSession(snap, t.curve25519) ?: continue
             val (storeKey, olm) = found
             try {
@@ -2283,7 +2316,7 @@ class CryptoEngine private constructor(
     }
 
     private fun openOlmSessions(snap: CryptoSnapshot, targets: List<TrustedTarget>) {
-        val missing = targets.filter { t -> snap.olmSessions.keys.none { it.startsWith("olm:${t.curve25519}:") } }
+        val missing = targets.filterNot { hasOlmSession(snap, it.curve25519) }
         if (missing.isEmpty()) return
         val acct = VodozemacAccount.fromPickle(snap.accountPickle, pickleKey)
         try {
@@ -2318,6 +2351,9 @@ class CryptoEngine private constructor(
             acct.close()
         }
     }
+
+    private fun hasOlmSession(snap: CryptoSnapshot, curve: String): Boolean =
+        snap.olmSessions.keys.any { it.startsWith("olm:$curve:") }
 
     private fun latestOlmSession(snap: CryptoSnapshot, curve: String): Pair<String, VodozemacSession>? {
         val prefix = "olm:$curve:"
