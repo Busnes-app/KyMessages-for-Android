@@ -1388,6 +1388,8 @@ class SessionLifecycleEndToEndTest {
                 confirmationBackoffMs = listOf(60_000L),
                 jitterFactor = { 1.0 },
             )
+            // The check from the start first: while it runs, the call below would share it.
+            runBlocking { withTimeout(5_000) { controller.awaitChecks() } }
             // Arm the latch so the next /me validation blocks right between outer epoch check and lock/save.
             controller.beforeOrdinarySessionSaveLockForTest = {
                 heldBeforeSaveLock.countDown()

@@ -121,7 +121,7 @@ class CallManager internal constructor(
     val callError: StateFlow<String?> = _callError.asStateFlow()
 
     /** A call that ended because its connection was lost: [why] to show, and what joining again needs. */
-    data class LostCall(val roomId: String, val video: Boolean, val why: String)
+    data class LostCall(val roomId: String, val video: Boolean, val protectIp: Boolean, val why: String)
 
     private val _lostCall = MutableStateFlow<LostCall?>(null)
     val lostCall: StateFlow<LostCall?> = _lostCall.asStateFlow()
@@ -447,9 +447,9 @@ class CallManager internal constructor(
                             }
                         }
                     },
-                    onLost = { hadVideo, why ->
+                    onLost = { hadVideo, hidIp, why ->
                         lostHere.set(true)
-                        handleLost(expectedEpoch = myEpoch, lost = createdCoord, roomId = roomId, video = hadVideo, why = why)
+                        handleLost(myEpoch, createdCoord, LostCall(roomId, hadVideo, hidIp, why))
                     },
                     onUnavailable = { endCallAsUnavailable() },
                     onKeyFailure = { restart, message ->
@@ -596,6 +596,7 @@ class CallManager internal constructor(
         lost: Boolean = false,
         seatRefused: Boolean = false,
         thenShow: LostCall? = null,
+        thenSay: String? = null,
     ): Long? {
         // Atomically bump callEpoch, detach any active or in-flight call, and register the
         // room's pending server-leave job BEFORE waiting on opMutex so:
@@ -640,6 +641,7 @@ class CallManager internal constructor(
             _activeCall.value = null
             _renderState.value = null
             if (thenShow != null) _lostCall.value = thenShow
+            if (thenSay != null) _callError.value = thenSay
             stopForegroundService()
             CallTeardownTarget(epochNow, room, coord, media)
         }
@@ -751,7 +753,7 @@ class CallManager internal constructor(
      * The connection is gone for good and media is already stopped: say why, and leave. Joining
      * again waits for that leave, because a late one would take the new seat.
      */
-    private fun handleLost(expectedEpoch: Long, lost: CallSessionCoordinator?, roomId: String, video: Boolean, why: String) {
+    private fun handleLost(expectedEpoch: Long, lost: CallSessionCoordinator?, notice: LostCall) {
         if (lost == null) return
         // Undispatched: the call is claimed before a start() that is still running looks at it.
         teardownScope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -760,7 +762,7 @@ class CallManager internal constructor(
                 expectedCoordinator = lost,
                 lost = true,
                 seatRefused = lost.seatRefused,
-                thenShow = LostCall(roomId, video, why),
+                thenShow = notice,
             )
         }
     }
@@ -772,10 +774,8 @@ class CallManager internal constructor(
             callEpoch.get()
         }
         teardownScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val left = leaveCallInternal(expectedEpoch = epoch, expectedCoordinator = null) ?: return@launch
-            synchronized(callStateLock) {
-                if (!closed && callEpoch.get() == left) _callError.value = CALL_UNAVAILABLE
-            }
+            // Said before the leave: the server may answer that late or never.
+            leaveCallInternal(expectedEpoch = epoch, expectedCoordinator = null, thenSay = CALL_UNAVAILABLE)
         }
     }
 
@@ -803,7 +803,7 @@ class CallManager internal constructor(
                     Triple(
                         snap?.audio ?: fallbackAudio,
                         snap?.video ?: fallbackVideo,
-                        snap?.protectIp ?: fallbackProtectIp,
+                        snap?.let { it.protectIp || it.protectIpPending } ?: fallbackProtectIp,
                     )
                 }
             } ?: return@launch

@@ -900,6 +900,27 @@ class ChatEngineTest {
     }
 
     @Test
+    fun aMessageThatCannotBeReadWaitsBeforeItIsAskedForAgain() {
+        val w = WebEdit(withOriginal = true)
+        w.tamper { it.copy(originalBody = null) }
+        assertTrue(w.synced().filesIncomplete())
+        var asked = 0
+        val failing = object : ChatServerClient by w.chatApi {
+            override fun getMessage(roomId: String, messageId: String): WireMessage {
+                asked++
+                throw java.io.IOException("not now")
+            }
+        }
+        var now = 1_000_000L
+        val engine = ChatEngine("usr_alice", failing, w.crypto, w.storage, clockMs = { now })
+        repeat(3) { engine.syncRoom(w.room.id) }
+        assertEquals(1, asked)
+        now += ChatEngine.FILES_REFETCH_MS
+        engine.syncRoom(w.room.id)
+        assertEquals(2, asked)
+    }
+
+    @Test
     fun askingAgainNeverGivesUpAFirstEnvelopeThatStillWaitsForItsKey() {
         val w = WebEdit()
         w.tamper { it.copy(originalBody = JSONObject(w.first).put("session_id", "not-here-yet").toString()) }

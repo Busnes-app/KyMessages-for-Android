@@ -405,11 +405,12 @@ class CallSocket(
                 "call.signal" -> {
                     if (data == null) return null
                     val sig = CallJsonParser.parseCallSignal(data, roomId) ?: return null
-                    CallWireEvent.CallSignalEvent(sig.roomId.ifBlank { roomId }, sig)
+                    if (sig.roomId.isBlank()) return null
+                    CallWireEvent.CallSignalEvent(sig.roomId, sig)
                 }
                 "call.migrate" -> {
                     if (data == null) return null
-                    val mig = CallJsonParser.parseMigratePayload(data, roomId)
+                    val mig = CallJsonParser.parseMigratePayload(data, roomId) ?: return null
                     if (mig.roomId.isEmpty() || mig.callId.isEmpty()) return null
                     CallWireEvent.CallMigrateEvent(mig.roomId, mig)
                 }
