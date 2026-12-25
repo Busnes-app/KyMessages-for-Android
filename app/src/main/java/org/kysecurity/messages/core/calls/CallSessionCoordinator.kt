@@ -194,7 +194,7 @@ class CallSessionCoordinator(
      * The call server, our seat or every direct link is gone for good, so the call is over; [video]
      * says whether the camera was on, [why] is the text to show. Media is already stopped.
      */
-    private val onLost: ((video: Boolean, why: String) -> Unit)? = null,
+    private val onLost: ((video: Boolean, protectIp: Boolean, why: String) -> Unit)? = null,
     /** The server can't serve the session for now and has ended the person's calls. */
     private val onUnavailable: (() -> Unit)? = null,
     private val directLimits: DirectCallLimits = DirectCallLimits(),
@@ -633,12 +633,19 @@ class CallSessionCoordinator(
             }
             acceptedRejoin = true
             val effectiveMode = if (hasRelayAccess) CallMode.SFU_LIVEKIT else CallMode.P2P_MESH
-            if (!sameP2PSeat && !hasRelayAccess) {
+            // What the user agreed to counted for the old call only, so nothing of it goes on into another
+            // one; an unencrypted connection to the call server goes on only with that agreement.
+            val (sameCall, mayKeepRelay) = stateLock.withLock {
+                val same = resp.callId == callId
+                same to (same && prevRelay != null && (prevRelay.c || mayDropE2EELocked()))
+            }
+            if (!sameCall || (prevRelay != null && !mayKeepRelay) || (!sameP2PSeat && !hasRelayAccess)) {
                 closeAllLinks()
                 disconnectSfuInternal()
                 if (stateLock.withLock { disposed }) return
             }
             stateLock.withLock {
+                heldRelay = null // the answer decides; [relayOrHold] asks again
                 callId = resp.callId
                 myPeerId = resp.peerId.ifBlank { localUserId }
                 epoch = resp.epoch
@@ -667,6 +674,7 @@ class CallSessionCoordinator(
             if (hasRelayAccess) {
                 val targetEpoch = resp.epoch
                 val keepExistingRelay = prevRelay != null &&
+                    mayKeepRelay &&
                     media.isSfuConnected() &&
                     prevRelay.a == (lkUrl to lkToken) &&
                     stateLock.withLock { relayE2EE == sfuE2EELocked() }
@@ -683,7 +691,7 @@ class CallSessionCoordinator(
                             url = lkUrl,
                             token = lkToken,
                             targetEpoch = targetEpoch,
-                            preserveExistingOnFailure = prevRelay != null,
+                            preserveExistingOnFailure = mayKeepRelay,
                         )
                     }
                     if (!stateLock.withLock { disposed } && media.isSfuConnected()) {
@@ -896,6 +904,8 @@ class CallSessionCoordinator(
             }
             val ok = !disposed &&
                 signal.callId == callId &&
+                signal.roomId == roomId &&
+                (signal.toPeerId.isEmpty() || signal.toPeerId == myPeerId) &&
                 !isSelf
             Data5(ok, mode == CallMode.P2P_MESH || pendingP2PStepDown != null, roomId, callId, callKeys)
         }
@@ -1354,14 +1364,17 @@ class CallSessionCoordinator(
         }
 
         if (mig.targetMode == CallMode.P2P_MESH) {
+            // This one names only the person who is ready now; the others are still here. It moves nobody.
+            val peerReady = mig.reason == PEER_READY
+            if (peerReady && stateLock.withLock { mode != CallMode.P2P_MESH && pendingP2PStepDown == null }) return null
             val (wasP2P, hidesIp, rId, cId) = stateLock.withLock {
-                heldRelay = null
                 epoch = mig.epoch
                 val p2p = mode == CallMode.P2P_MESH
+                // The server is back at direct links, which we never left. Otherwise the question about
+                // the call server stays until [completeP2PStepDownLocked] has really taken them.
+                if (p2p && !peerReady) heldRelay = null
                 Data4(p2p, hidesIpLocked(), roomId, callId)
             }
-            // This one names only the person who is ready now; the others are still here.
-            val peerReady = mig.reason == PEER_READY
             if (mig.peers.isNotEmpty() && !peerReady) {
                 syncPeersMeta(mig.peers)
             }
@@ -1519,6 +1532,7 @@ class CallSessionCoordinator(
         val hidden = stateLock.withLock {
             if (hidesIpLocked()) return@withLock true // asked for while we disconnected
             mode = CallMode.P2P_MESH
+            heldRelay = null
             appliedSfuEpoch = 0
             pendingP2PStepDown = null
             migrating = false
@@ -1866,15 +1880,15 @@ class CallSessionCoordinator(
 
     /** Ends the call here for good and says why. */
     private fun lost(why: String) {
-        val video = stateLock.withLock {
+        val (video, hideIp) = stateLock.withLock {
             if (disposed) return
             disposed = true
-            videoEnabled
+            videoEnabled to (hidesIpLocked() || relayOnly)
         }
         abortImmediately()
         val tell = onLost
         if (tell != null) {
-            tell(video, why)
+            tell(video, hideIp, why)
         } else {
             teardownScope.launch {
                 dispose()
