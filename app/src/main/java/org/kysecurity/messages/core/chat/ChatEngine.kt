@@ -49,6 +49,7 @@ class ChatEngine(
     private val storage: ChatStorage,
     private val cacheLock: ReentrantLock = ReentrantLock(),
     private val clockMs: () -> Long = System::currentTimeMillis,
+    backupPauseMs: (failures: Int) -> Long = KeyBackupJob::growingPause,
 ) : ChatSession {
     private val closed = AtomicBoolean(false)
     private var cachedSnapshot: ChatSnapshot? = null
@@ -74,6 +75,12 @@ class ChatEngine(
     var lastBootstrapSfuAvailable: Boolean = false
         private set
 
+    private val keyBackup = KeyBackupJob(backupPauseMs) { crypto.flushBackup() }
+
+    init {
+        crypto.backupRooms = { withCacheRead { it.rooms.keys.toSet() } }
+    }
+
     private fun roomSyncLock(roomId: String): ReentrantLock =
         roomSyncLocks.computeIfAbsent(roomId) { ReentrantLock() }
 
@@ -82,6 +89,7 @@ class ChatEngine(
      * still running after account teardown or sign-out can no longer write to [storage].
      */
     fun close() {
+        keyBackup.close()
         crypto.close()
         cacheLock.withLock {
             closed.set(true)
@@ -153,12 +161,12 @@ class ChatEngine(
     }
 
     /**
-     * Takes in the room keys that wait on the server and backs them up at once, so that somebody
-     * who only reads can restore those messages too. Neither step ever stops a sync.
+     * Takes in the room keys that wait on the server and has them backed up, so that somebody who
+     * only reads can restore those messages too. Neither ever stops a sync.
      */
     private fun receiveKeys() {
         runCatching { crypto.receiveToDevice() }
-        runCatching { crypto.flushBackup() }
+        keyBackup.ask()
     }
 
     override fun syncBootstrap(): List<RoomSummary> {
@@ -219,6 +227,8 @@ class ChatEngine(
             }
         }
         if (changed) notifyCacheListeners()
+        // Keys of a room that is new here had to wait for this list.
+        keyBackup.ask()
         return rooms
     }
 
@@ -669,7 +679,7 @@ class ChatEngine(
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             Unit to applyCachedUpdate(roomId, map, wire.id, cached)
         }
-        runCatching { crypto.flushBackup() }
+        keyBackup.ask()
         return cached
     }
 
@@ -720,7 +730,7 @@ class ChatEngine(
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             Unit to applyCachedUpdate(roomId, map, wire.id, cached)
         }
-        runCatching { crypto.flushBackup() }
+        keyBackup.ask()
         return cached
     }
 
@@ -1133,8 +1143,9 @@ class ChatEngine(
 
     /** The server's current copy of [cached], or null when it can't be read. Nothing already kept is given up. */
     private fun refetchFiles(cached: CachedMessage): CachedMessage? {
-        val wire = runCatching { chatApi.getMessage(cached.roomId, cached.id) }.getOrNull() ?: return null
+        // Before the answer: a message that can't be read must not take a turn from the others at every sync.
         filesRefetchedAt[deletedKey(cached.roomId, cached.id)] = clockMs()
+        val wire = runCatching { chatApi.getMessage(cached.roomId, cached.id) }.getOrNull() ?: return null
         if (wire.roomId != cached.roomId || wire.id != cached.id || wire.senderId != cached.senderId) return null
         val fresh = openWireMessage(cached.roomId, wire)
         return if (fresh.state == DecryptState.DECRYPTED) fresh.keepingFilesOf(cached) else null

@@ -6,7 +6,7 @@ import java.security.SecureRandom
 
 /**
  * A device's keys as first seen. [vouched]: its user's identity signed them. A pin without it is from
- * an earlier version, which also stored keys nobody had vouched for.
+ * an earlier version.
  */
 data class DevicePin(
     val curve25519: String,
@@ -389,8 +389,8 @@ class CryptoSnapshot(
                     }
                 }
             }
-            // An earlier version also stored counts the server only claimed, which could block every later sync.
-            // Its marks are dropped once; the next set that opens under this account's key sets them again.
+            // Marks without the checked flag are dropped once; the next set that opens under this account's key
+            // sets them again.
             root.optJSONObject("pins_marks")?.takeIf { root.optBoolean("pins_marks_checked", false) }?.let { obj ->
                 val keys = obj.keys()
                 while (keys.hasNext()) {

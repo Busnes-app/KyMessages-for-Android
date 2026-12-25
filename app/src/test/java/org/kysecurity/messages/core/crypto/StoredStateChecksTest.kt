@@ -200,7 +200,7 @@ class StoredStateChecksTest {
     }
 
     @Test
-    fun aWrongPinCountStoredByAnEarlierVersionIsForgottenOnce() {
+    fun pinCountsWithoutTheCheckedMarkAreForgottenOnce() {
         setUpBoth()
         alice.send("one")
         val snap = aliceStorage.load()

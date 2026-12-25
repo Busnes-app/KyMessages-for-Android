@@ -124,9 +124,6 @@ fun EncryptionSettingsCard(
         scope.launch {
             try {
                 check()
-                if (crypto.backupFull.value) {
-                    withContext(Dispatchers.IO) { runCatching { crypto.flushBackup(retryRefused = true) } }
-                }
             } finally {
                 busy = false
             }
@@ -134,6 +131,12 @@ fun EncryptionSettingsCard(
     }
 
     LaunchedEffect(crypto, pendingRecoveryKey) { refresh() }
+    // Beside the status, which doesn't wait for it.
+    LaunchedEffect(crypto) {
+        withContext(Dispatchers.IO) {
+            if (crypto.backupFull.value) runCatching { crypto.flushBackup(retryRefused = true) }
+        }
+    }
 
     LaunchedEffect(scannedQrText) {
         if (!scannedQrText.isNullOrBlank()) {

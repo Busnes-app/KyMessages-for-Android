@@ -429,6 +429,14 @@ fun KeyringLockScreen(
     }
 }
 
+/** Whether the data can still be opened from this lock screen. Otherwise there is nothing to keep by staying signed in. */
+internal fun hasWayBack(account: StoredAccount, gate: SessionShellGate, state: KeyringUiState, hasCachedSubkey: Boolean): Boolean = when {
+    orgInactive(account, gate, state) || unconfirmed(state) -> true
+    account.keyringUnverifiedBuild || state is KeyringUiState.UnverifiedBuild -> false
+    state is KeyringUiState.Locked -> state.allowRetry || (state.requiresDeviceAuth && hasCachedSubkey)
+    else -> true
+}
+
 /** The session is good and opens by itself, so the screen offers no new sign-in. */
 private fun unconfirmed(state: KeyringUiState): Boolean =
     (state as? KeyringUiState.Locked)?.errorCode == KeyringLifecycle.UNCONFIRMED_ERROR_CODE

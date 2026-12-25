@@ -1,0 +1,52 @@
+package org.kysecurity.messages.core.chat
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * Backs up room keys beside everything else, one [upload] at a time. After an error it tries
+ * again by itself, and waits longer each time.
+ */
+internal class KeyBackupJob(
+    private val pauseMs: (failures: Int) -> Long,
+    private val upload: () -> Unit,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val asked = Channel<Unit>(Channel.CONFLATED)
+
+    init {
+        scope.launch {
+            for (ask in asked) uploadUntilDone()
+        }
+    }
+
+    private suspend fun uploadUntilDone() {
+        var failures = 0
+        while (true) {
+            try {
+                return upload()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                delay(pauseMs(++failures))
+            }
+        }
+    }
+
+    fun ask() {
+        asked.trySend(Unit)
+    }
+
+    fun close() = scope.cancel()
+
+    companion object {
+        /** 5 s, doubled each time, at most 15 minutes. */
+        fun growingPause(failures: Int): Long = (5_000L shl (failures - 1).coerceAtMost(8)).coerceAtMost(15 * 60_000L)
+    }
+}

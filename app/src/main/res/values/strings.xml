@@ -123,7 +123,7 @@
     <string name="e2ee_state_missing">The server no longer lists this account\'s encryption key. Nothing was changed on this device. Try again later, or ask your administrator.</string>
     <string name="e2ee_state_checking">Checking this device…</string>
     <string name="e2ee_state_unknown">Whether this device is still verified could not be checked just now. Nothing was changed.</string>
-    <string name="backup_full_banner">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If this app\'s data is cleared, you may not be able to read them again.</string>
+    <string name="backup_full_banner">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If this session is ended from another device or by an administrator, or this app\'s data is cleared, you may not be able to read them again.</string>
     <string name="backup_full_banner_hosted">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If you sign out here, this session ends or this app\'s data is cleared, you may not be able to read them again.</string>
     <string name="sign_out_loses_keys_title">Sign out anyway?</string>
     <string name="sign_out_loses_keys_body">Some messages may only be readable on this device, because their keys are not in your key backup. If you sign out, you may not be able to read them again.</string>

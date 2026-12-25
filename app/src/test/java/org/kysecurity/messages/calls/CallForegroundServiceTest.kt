@@ -20,12 +20,16 @@ class CallForegroundServiceTest {
         var fallbackStarts = 0
         var stopFgRemoves = 0
         val stoppedStartIds = mutableListOf<Int>()
+        var onRefused: () -> Unit = {}
 
         override fun computeForegroundType(cameraActive: Boolean): Int = if (cameraActive) fgsType else withoutCamera
 
         override fun startForegroundWithType(fgsType: Int) {
             liveTypes += fgsType
-            if (fgsType in refusedTypes) throw SecurityException("not from the background")
+            if (fgsType in refusedTypes) {
+                onRefused()
+                throw SecurityException("not from the background")
+            }
             onLiveStart()
         }
 
@@ -355,5 +359,20 @@ class CallForegroundServiceTest {
         var stops = 0
         controller.requestStop { stops++ }
         assertEquals("the end of the call still stops it", 1, stops)
+    }
+
+    @Test
+    fun `a call that ends while Android refuses the change takes its notice along`() {
+        val controller = CallForegroundServiceController()
+        val refused = mutableSetOf<Int>()
+        val actions = FakeActions(fgsType = 192, withoutCamera = 128, refusedTypes = refused)
+        controller.deliver(cameraActive = false, startId = 71, actions)
+        refused += setOf(192, 128)
+        actions.onRefused = { controller.requestStop { } }
+        controller.deliver(cameraActive = true, startId = 72, actions)
+        assertEquals(1, actions.stopFgRemoves)
+        assertEquals(listOf(72), actions.stoppedStartIds.toList())
+        assertFalse(actions.isForeground)
+        assertFalse(actions.isLive)
     }
 }

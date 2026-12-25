@@ -55,7 +55,12 @@ class CryptoEngineInteropTest {
 
         /** How many room keys a backup takes; the rest is refused. */
         var backupCap = Int.MAX_VALUE
+        @Volatile
         var backupPuts = 0
+
+        /** Runs before a backup is taken in; what it returns is answered instead. */
+        @Volatile
+        var onBackupPut: ((put: Int, sent: Int) -> BackupPutResponse?)? = null
         fun backedUp(userId: String): Int = backups[userId]?.size ?: 0
         var failSends = false
         val claimedDevices = ArrayList<String>()
@@ -356,6 +361,7 @@ class CryptoEngineInteropTest {
             ): BackupPutResponse {
                 backupPuts++
                 if (failBackupPuts) throw java.io.IOException("offline")
+                onBackupPut?.invoke(backupPuts, sessions.size)?.let { return it }
                 val m = masters[userId] ?: throw KeyServerConflictException("No master")
                 if (m.version != version || m.backupGeneration != generation) throw KeyServerConflictException("Backup conflict")
                 val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))

@@ -9,6 +9,7 @@ import org.kysecurity.messages.core.crypto.SealedReplayJournal
 import org.kysecurity.messages.core.session.AtomicFileOps
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -70,7 +71,10 @@ class AndroidCryptoStorage(
         }
         val raw = cipher.open(sealed, stateAad)
         return try {
-            CryptoSnapshot.fromJsonString(String(raw, StandardCharsets.UTF_8))
+            CryptoSnapshot.fromJsonString(String(raw, StandardCharsets.UTF_8)).also {
+                // None yet from an earlier version, or one an interrupted save left.
+                runCatching { setKeysOnlyHere(onlyHereFile, it.hasKeysOnlyHere) }
+            }
         } finally {
             raw.fill(0)
         }
@@ -117,23 +121,41 @@ class AndroidCryptoStorage(
     }
 
     companion object {
-        /** An empty file: some room keys are stored nowhere else. Readable while the keys are locked. */
+        /** "1": some room keys are stored nowhere else, "0": none are. Readable while the keys are locked. */
         private const val ONLY_HERE_SUFFIX = ".only-here"
 
-        /** The mark is set before and cleared after [save], so an interrupted save asks once too often, never too rarely. */
+        /** "1" is set before [save] and "0" after it, so an interrupted save asks once too often, never too rarely. */
         internal fun markKeysOnlyHere(mark: File, onlyHere: Boolean, save: () -> Unit) {
-            if (onlyHere && !mark.exists()) mark.createNewFile()
+            // Without a mark a sign-out asks as well.
+            if (onlyHere && runCatching { setKeysOnlyHere(mark, true) }.isFailure && !mark.delete() && mark.exists()) {
+                throw IOException("Could not mark ${mark.name}.")
+            }
             save()
-            if (!onlyHere) mark.delete()
+            if (!onlyHere) runCatching { setKeysOnlyHere(mark, false) }
         }
 
-        /** Whether erasing this account's stores would delete room keys that no backup has. */
+        private fun setKeysOnlyHere(mark: File, onlyHere: Boolean) {
+            val text = if (onlyHere) "1" else "0"
+            if (mark.exists() && mark.readText() == text) return
+            FileOutputStream(mark).use {
+                it.write(text.toByteArray())
+                it.fd.sync()
+            }
+        }
+
+        /**
+         * Whether erasing this account's stores may delete room keys that no backup has. A store
+         * without a mark is from an earlier version, and can't be read while the keys are locked.
+         */
         fun hasKeysOnlyHere(
             filesDir: File,
             origin: String,
             userId: String,
             storageNamespace: String = "",
-        ): Boolean = File(File(filesDir, "e2ee"), filePrefix(origin, userId, storageNamespace) + ONLY_HERE_SUFFIX).exists()
+        ): Boolean {
+            val mark = File(File(filesDir, "e2ee"), filePrefix(origin, userId, storageNamespace) + ONLY_HERE_SUFFIX)
+            return if (mark.exists()) mark.readText() != "0" else hasStoredData(filesDir, origin, userId, storageNamespace)
+        }
 
         fun accountHash(origin: String, userId: String): String = MessageDigest.getInstance("SHA-256")
             .digest("$origin\n$userId".toByteArray(StandardCharsets.UTF_8))

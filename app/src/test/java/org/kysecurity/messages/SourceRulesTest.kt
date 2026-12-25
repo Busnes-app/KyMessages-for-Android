@@ -75,7 +75,7 @@ class SourceRulesTest {
         val app = File("src/main/java/org/kysecurity/messages/KyMessagesApp.kt").readText()
         val calls = Regex("""Android(Crypto|Chat)Storage\.wipeVerified\((.*)\)""")
         assertEquals(List(2) { "this, named, userId, ns" }, calls.findAll(app).map { it.groupValues[2] }.toList())
-        assertTrue(app.contains("for (named in WipeJournalExecutor.originsToWipeFor(origin)) {"))
+        assertTrue(app.contains("for ((named, ns) in WipeJournalExecutor.storesToWipeFor(origin, storageNamespace, hostedKeyring, keepOrdinaryStores)) {"))
         val others = sources.filter { it.name != "KyMessagesApp.kt" && calls.containsMatchIn(it.readText()) }.map { it.name }
         assertEquals(emptyList<String>(), others)
     }

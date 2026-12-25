@@ -171,7 +171,8 @@ class KeyringLifecycle(
             }
         }
         state.collectLatest { open ->
-            while (open is KeyringUiState.Ready) {
+            // Ends when the state changes: collectLatest cancels it.
+            if (open is KeyringUiState.Ready) while (true) {
                 delay(if (isConfirmed()) nextClockReadMs() else CLOSING_WAIT_MS)
             }
         }
