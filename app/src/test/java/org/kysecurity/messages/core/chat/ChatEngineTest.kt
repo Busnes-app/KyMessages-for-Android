@@ -7,6 +7,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.kysecurity.messages.core.crypto.BackupEntryPayload
 import org.kysecurity.messages.core.crypto.BackupPageResponse
@@ -37,6 +38,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 class ChatEngineTest {
 
@@ -657,6 +660,91 @@ class ChatEngineTest {
         assertEquals(DecryptState.DECRYPTED, retried.state)
         assertEquals("arrived before key", retried.body)
         assertNull(retried.rawEnvelope)
+    }
+
+    private fun waitUntil(what: String, done: () -> Boolean) {
+        repeat(1_000) {
+            if (done()) return
+            Thread.sleep(10)
+        }
+        fail("$what: never happened")
+    }
+
+    private val backupUsers = listOf("usr_alice", "usr_bob")
+
+    @Test
+    fun aKeyThatArrivesIsBackedUpWithoutSendingAnything() {
+        val keyServer = CryptoEngineInteropTest.FakeKeyServer()
+        val (alice, bob) = backupUsers.map { user ->
+            CryptoEngine.open(user, keyServer.clientFor(user), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        }
+        val chatApi = FakeChatServer()
+        val reader = ChatEngine("usr_alice", chatApi, alice, InMemoryChatStorage(), backupPauseMs = { 20L })
+        fun bobWrites(room: String) = bob.encryptRoomMessage(room, backupUsers, RoomMessageInner(room, "text", "hello"))
+
+        val first = chatApi.createChannel("first").id
+        bobWrites(first)
+        reader.syncBootstrap()
+        waitUntil("the key goes up once the room is known") { keyServer.backedUp("usr_alice") == 1 }
+
+        // A backup that can't be reached never stops a sync, and is tried again without one.
+        val second = chatApi.createChannel("second").id
+        reader.syncBootstrap()
+        bobWrites(second)
+        keyServer.failBackupPuts = true
+        val puts = keyServer.backupPuts
+        reader.syncRoomPage(second)
+        waitUntil("it tries more than once") { keyServer.backupPuts > puts + 2 }
+        assertEquals(1, keyServer.backedUp("usr_alice"))
+        keyServer.failBackupPuts = false
+        waitUntil("the key goes up by itself") { keyServer.backedUp("usr_alice") == 2 }
+
+        // Many messages in many rooms at once: every key goes up.
+        val rooms = List(8) { chatApi.createChannel("many-$it").id }
+        reader.syncBootstrap()
+        rooms.forEach { room -> repeat(5) { bobWrites(room) } }
+        reader.syncBootstrap()
+        waitUntil("every key goes up") { keyServer.backedUp("usr_alice") == 2 + rooms.size }
+        reader.close()
+    }
+
+    @Test
+    fun messagesLoadWhileTheBackupWaitsForTheServer() {
+        val keyServer = CryptoEngineInteropTest.FakeKeyServer()
+        val (alice, bob) = backupUsers.map { user ->
+            CryptoEngine.open(user, keyServer.clientFor(user), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        }
+        val asked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        keyServer.onBackupPut = { _, _ -> asked.countDown(); release.await(); null }
+        val chatApi = FakeChatServer()
+        val reader = ChatEngine("usr_alice", chatApi, alice, InMemoryChatStorage())
+        val room = chatApi.createChannel("room").id
+        chatApi.roomMembers[room] = backupUsers
+        fun bobSends(text: String) {
+            val list = chatApi.messagesByRoom.getOrPut(room) { ArrayList() }
+            val body = bob.encryptRoomMessage(room, backupUsers, RoomMessageInner(room, "text", text))
+            list += WireMessage(
+                id = "msg_$text", roomId = room, seq = list.size + 1L, senderId = "usr_bob", senderName = "Bob", encoding = "e2ee_room_v1",
+                body = body, replyToId = null, createdAtMs = 1L, editedAtMs = null, deleted = false, attachmentIds = emptyList(),
+                reactions = emptyList(),
+            )
+        }
+        try {
+            bobSends("first")
+            reader.syncBootstrap()
+            assertTrue(asked.await(10, TimeUnit.SECONDS))
+            bobSends("second")
+            val bodies = AtomicReference<List<String>>()
+            thread { bodies.set(reader.syncRoomPage(room).messages.map { it.body }) }
+            waitUntil("the messages load") { bodies.get() != null }
+            assertEquals(listOf("first", "second"), bodies.get())
+            assertEquals(0, keyServer.backedUp("usr_alice"))
+        } finally {
+            release.countDown()
+        }
+        waitUntil("the backup goes on") { keyServer.backedUp("usr_alice") == 1 }
+        reader.close()
     }
 
     @Test

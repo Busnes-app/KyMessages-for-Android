@@ -88,6 +88,7 @@ fun AppShell(
     onRetrySyncConnection: () -> Unit = {},
     onReauthenticatePaused: () -> Unit = {},
     cacheRetrySignal: Long = 0L,
+    backupFullBanner: String? = null,
     deviceReregisteredBanner: String? = null,
     onDismissDeviceReregisteredBanner: () -> Unit = {},
 ) {
@@ -130,6 +131,9 @@ fun AppShell(
                                 message = serverModeNoticeBanner,
                                 onSignIn = onServerModeSignIn,
                             )
+                        }
+                        if (!backupFullBanner.isNullOrBlank()) {
+                            BackupFullBanner(backupFullBanner)
                         }
                         if (!deviceReregisteredBanner.isNullOrBlank()) {
                             DeviceReregisteredBanner(
@@ -239,6 +243,9 @@ fun AppShell(
                             onSignIn = onServerModeSignIn,
                         )
                     }
+                    if (!backupFullBanner.isNullOrBlank()) {
+                        BackupFullBanner(backupFullBanner)
+                    }
                     if (!deviceReregisteredBanner.isNullOrBlank()) {
                         DeviceReregisteredBanner(
                             message = deviceReregisteredBanner,
@@ -335,6 +342,21 @@ private fun ServerModeNoticeBanner(
                 Text(stringResource(R.string.server_mode_changed_action))
             }
         }
+    }
+}
+
+@Composable
+private fun BackupFullBanner(message: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        )
     }
 }
 

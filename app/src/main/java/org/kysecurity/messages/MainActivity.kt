@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -84,6 +85,7 @@ import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
 import org.kysecurity.messages.ui.KeyringLockScreen
+import org.kysecurity.messages.ui.hasWayBack
 import org.kysecurity.messages.ui.KyMessagesTheme
 import org.kysecurity.messages.ui.SettingsScreen
 import org.kysecurity.messages.ui.SignInScreen
@@ -639,8 +641,13 @@ class MainActivity : ComponentActivity() {
                             var showPausedSignOutDialog by rememberSaveable(active.origin, active.userId) {
                                 mutableStateOf(false)
                             }
+                            var showLosesKeysDialog by rememberSaveable(active.origin, active.userId) {
+                                mutableStateOf(false)
+                            }
+                            val signOutScope = rememberCoroutineScope()
                             val signOutFromLock: () -> Unit = {
                                 showPausedSignOutDialog = false
+                                showLosesKeysDialog = false
                                 showSettings = false
                                 showCallScreen = true
                                 destination = TopDestination.CHATS
@@ -648,6 +655,7 @@ class MainActivity : ComponentActivity() {
                                 app.messageNotifier.showUnreadSummary(0)
                                 app.signInController.signOut()
                             }
+                            if (showLosesKeysDialog) LosesKeysDialog(onSignOut = signOutFromLock, onDismiss = { showLosesKeysDialog = false })
                             if (showPausedSignOutDialog) {
                                 AlertDialog(
                                     onDismissRequest = { showPausedSignOutDialog = false },
@@ -765,7 +773,11 @@ class MainActivity : ComponentActivity() {
                                     onOpenSettings = { showSettings = true },
                                     onSignOut = {
                                         if (active.hostedKeyring) {
-                                            signOutFromLock()
+                                            signOutScope.launch {
+                                                val ask = hasWayBack(active, shellGate, keyringState, hasCachedSubkey) &&
+                                                    app.signOutLosesKeys(active)
+                                                if (ask) showLosesKeysDialog = true else signOutFromLock()
+                                            }
                                         } else {
                                             showPausedSignOutDialog = true
                                         }
@@ -850,6 +862,9 @@ class MainActivity : ComponentActivity() {
                         var showOrdinarySignOutDialog by rememberSaveable(active.origin, active.userId) {
                             mutableStateOf(false)
                         }
+                        var showLosesKeysDialog by rememberSaveable(active.origin, active.userId) {
+                            mutableStateOf(false)
+                        }
                         val pendingQrVerification by app.pendingQrVerification.collectAsState()
                         val pendingAnswerSeq by app.ringController.pendingAnswerSeq.collectAsState()
                         val deviceUnlockedSeq by app.deviceUnlockedSeq.collectAsState()
@@ -912,6 +927,7 @@ class MainActivity : ComponentActivity() {
                                 refreshJob?.cancel()
                             }
                         }
+                        val backupFull by chatEngine.crypto.backupFull.collectAsState()
                         var showDeviceReregisteredNotice by remember(chatEngine) {
                             mutableStateOf(false)
                         }
@@ -1105,8 +1121,10 @@ class MainActivity : ComponentActivity() {
                                     (keyringState as KeyringUiState.Locked).reason
                                 else -> null
                             }
+                            val signOutScope = rememberCoroutineScope()
                             val executeSignOut: () -> Unit = {
                                 showOrdinarySignOutDialog = false
+                                showLosesKeysDialog = false
                                 showSettings = false
                                 showCallScreen = true
                                 destination = TopDestination.CHATS
@@ -1114,6 +1132,7 @@ class MainActivity : ComponentActivity() {
                                 app.messageNotifier.showUnreadSummary(0)
                                 app.signInController.signOut()
                             }
+                            if (showLosesKeysDialog) LosesKeysDialog(onSignOut = executeSignOut, onDismiss = { showLosesKeysDialog = false })
                             if (showOrdinarySignOutDialog) {
                                 AlertDialog(
                                     onDismissRequest = { showOrdinarySignOutDialog = false },
@@ -1159,7 +1178,9 @@ class MainActivity : ComponentActivity() {
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = {
                                     if (active.hostedKeyring) {
-                                        executeSignOut()
+                                        signOutScope.launch {
+                                            if (app.signOutLosesKeys(active)) showLosesKeysDialog = true else executeSignOut()
+                                        }
                                     } else {
                                         showOrdinarySignOutDialog = true
                                     }
@@ -1215,6 +1236,11 @@ class MainActivity : ComponentActivity() {
                                 onRetrySyncConnection = { app.signInController.validateRestoredSession() },
                                 onReauthenticatePaused = executeSignOut,
                                 cacheRetrySignal = deviceUnlockedSeq,
+                                backupFullBanner = when {
+                                    !backupFull -> null
+                                    active.hostedKeyring -> stringResource(R.string.backup_full_banner_hosted)
+                                    else -> stringResource(R.string.backup_full_banner)
+                                },
                                 deviceReregisteredBanner = if (showDeviceReregisteredNotice) {
                                     stringResource(R.string.e2ee_device_reregistered_banner)
                                 } else {
@@ -1658,4 +1684,16 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }
+}
+
+/** Asked before a sign-out that may delete keys no backup has. */
+@Composable
+private fun LosesKeysDialog(onSignOut: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.sign_out_loses_keys_title)) },
+        text = { Text(stringResource(R.string.sign_out_loses_keys_body)) },
+        confirmButton = { TextButton(onClick = onSignOut) { Text(stringResource(R.string.action_sign_out)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
+    )
 }

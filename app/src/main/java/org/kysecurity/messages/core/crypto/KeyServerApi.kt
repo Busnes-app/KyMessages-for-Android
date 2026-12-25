@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
+import java.io.IOException
 import java.net.URLEncoder
 
 data class SignedKeyPayload(
@@ -100,7 +101,12 @@ data class BackupPutResponse(
     val kept: Int,
     val full: Boolean,
     val refused: List<Int>,
-)
+) {
+    /** Whether this accounts for each of [sent] entries exactly once. Anything else says nothing about any of them. */
+    fun covers(sent: Int): Boolean = stored >= 0 && kept >= 0 &&
+        stored.toLong() + kept + refused.size == sent.toLong() &&
+        refused.toSet().size == refused.size && refused.all { it in 0 until sent }
+}
 
 data class PairingStartResponse(
     val pairingId: String,
@@ -531,19 +537,15 @@ class HttpKeyServerClient(
             .put("sessions", arr)
             .put("signature", signature)
         val json = callObject("PUT", "/api/v1/keys/backup", body.toString())
-        val refusedArr = json.optJSONArray("refused")
-        val refused = ArrayList<Int>()
-        if (refusedArr != null) {
-            for (i in 0 until refusedArr.length()) {
-                refused += refusedArr.optInt(i)
-            }
-        }
-        return BackupPutResponse(
-            stored = json.optInt("stored", 0),
-            kept = json.optInt("kept", 0),
+        val refused = json.optJSONArray("refused")
+        val answer = BackupPutResponse(
+            stored = json.opt("stored") as? Int ?: -1,
+            kept = json.opt("kept") as? Int ?: -1,
             full = json.optBoolean("full", false),
-            refused = refused,
+            refused = refused?.let { arr -> List(arr.length()) { arr.opt(it) as? Int ?: -1 } } ?: listOf(-1),
         )
+        if (!answer.covers(sessions.size)) throw IOException("The server's answer to the key backup is incomplete.")
+        return answer
     }
 
     override fun deleteBackup(version: Long): Long {

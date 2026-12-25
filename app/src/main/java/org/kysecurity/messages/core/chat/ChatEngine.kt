@@ -49,6 +49,7 @@ class ChatEngine(
     private val storage: ChatStorage,
     private val cacheLock: ReentrantLock = ReentrantLock(),
     private val clockMs: () -> Long = System::currentTimeMillis,
+    backupPauseMs: (failures: Int) -> Long = KeyBackupJob::growingPause,
 ) : ChatSession {
     private val closed = AtomicBoolean(false)
     private var cachedSnapshot: ChatSnapshot? = null
@@ -74,6 +75,12 @@ class ChatEngine(
     var lastBootstrapSfuAvailable: Boolean = false
         private set
 
+    private val keyBackup = KeyBackupJob(backupPauseMs) { crypto.flushBackup() }
+
+    init {
+        crypto.backupRooms = { withCacheRead { it.rooms.keys.toSet() } }
+    }
+
     private fun roomSyncLock(roomId: String): ReentrantLock =
         roomSyncLocks.computeIfAbsent(roomId) { ReentrantLock() }
 
@@ -82,6 +89,7 @@ class ChatEngine(
      * still running after account teardown or sign-out can no longer write to [storage].
      */
     fun close() {
+        keyBackup.close()
         crypto.close()
         cacheLock.withLock {
             closed.set(true)
@@ -152,9 +160,18 @@ class ChatEngine(
         return result
     }
 
+    /**
+     * Takes in the room keys that wait on the server and has them backed up, so that somebody who
+     * only reads can restore those messages too. Neither ever stops a sync.
+     */
+    private fun receiveKeys() {
+        runCatching { crypto.receiveToDevice() }
+        keyBackup.ask()
+    }
+
     override fun syncBootstrap(): List<RoomSummary> {
         // Drain any pending to-device room keys before updating room summaries.
-        runCatching { crypto.receiveToDevice() }
+        receiveKeys()
         val myBootstrapGen = bootstrapGeneration.incrementAndGet()
         val startedAtVersion = roomMutationVersion.get()
         val boot = chatApi.bootstrap()
@@ -210,6 +227,8 @@ class ChatEngine(
             }
         }
         if (changed) notifyCacheListeners()
+        // Keys of a room that is new here had to wait for this list.
+        keyBackup.ask()
         return rooms
     }
 
@@ -358,7 +377,7 @@ class ChatEngine(
         limit: Int,
         markRead: Boolean,
     ): RoomSyncPage = roomSyncLock(roomId).withLock {
-        runCatching { crypto.receiveToDevice() }
+        receiveKeys()
         val (prevSyncedSeq, existingCached) = withCacheRead { snap ->
             ensureRoomReadableLocked(snap, roomId)
             val synced = snap.syncedSeqByRoom[roomId] ?: 0L
@@ -599,7 +618,7 @@ class ChatEngine(
                 }
                 return@withLock RoomSyncPage(messages = existing, hasMore = false, syncedSeq = synced)
             }
-            runCatching { crypto.receiveToDevice() }
+            receiveKeys()
             val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
             val matched = page.messages.filter { it.roomId == roomId }
             val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
@@ -660,7 +679,7 @@ class ChatEngine(
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             Unit to applyCachedUpdate(roomId, map, wire.id, cached)
         }
-        runCatching { crypto.flushBackup() }
+        keyBackup.ask()
         return cached
     }
 
@@ -711,7 +730,7 @@ class ChatEngine(
             val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
             Unit to applyCachedUpdate(roomId, map, wire.id, cached)
         }
-        runCatching { crypto.flushBackup() }
+        keyBackup.ask()
         return cached
     }
 
