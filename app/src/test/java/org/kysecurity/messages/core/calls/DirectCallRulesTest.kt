@@ -11,6 +11,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.kysecurity.messages.core.AuthApi
@@ -38,6 +39,9 @@ class DirectCallRulesTest {
         var resends = 0
         var linksConnect: CompletableDeferred<Unit>? = null
         @Volatile var sfu = false
+        val sfuConnects = CopyOnWriteArrayList<Boolean>()
+        var videoCheck: () -> Boolean = { true }
+        var stagedLinksWork = true
         private var ids = 0L
 
         fun tell(peer: String, event: DirectLinkEvent) = listener!!.invoke(peer, open.getValue(peer), event)
@@ -58,13 +62,16 @@ class DirectCallRulesTest {
         ) {
             sfuBlock?.await()
             sfuError?.let { throw it }
+            sfuConnects += e2ee
             sfu = true
         }
+
+        override fun setP2PVideoCheck(mayAdd: () -> Boolean) { videoCheck = mayAdd }
 
         override suspend fun disconnectSfu() { sfu = false }
         override suspend fun awaitP2PConnected(peerIds: Set<String>, timeoutMs: Long): Boolean {
             linksConnect?.await()
-            return true
+            return stagedLinksWork
         }
         override fun isSfuConnected() = sfu
         override suspend fun reconcileP2P(
@@ -148,6 +155,7 @@ class DirectCallRulesTest {
     private val media = Links()
     private val wire = Wire()
     private val lost = CopyOnWriteArrayList<Pair<Boolean, String>>()
+    private val lostHiding = CopyOnWriteArrayList<Boolean>()
     @Volatile private var shown: CallSnapshot? = null
     @Volatile private var onShown: () -> Unit = {}
     private var coord: CallSessionCoordinator? = null
@@ -186,7 +194,7 @@ class DirectCallRulesTest {
         val c = CallSessionCoordinator(
             localUserId = "alice", localDisplayName = "Alice", isGuest = false, sfuAvailableInitial = false,
             crypto = Crypto, media = media, sharedSocket = { wire }, rejoin = rejoin,
-            onChange = { onShown(); shown = it }, onLost = { hadVideo, why -> lost += hadVideo to why }, directLimits = limits,
+            onChange = { onShown(); shown = it }, onLost = { hadVideo, hidIp, why -> lostHiding += hidIp; lost += hadVideo to why }, directLimits = limits,
             protectIpTimeoutMs = hideIpMs,
         )
         coord = c
@@ -623,6 +631,7 @@ class DirectCallRulesTest {
         assertTrue(shown!!.protectIpPending)
         until("the call ends") { lost.isNotEmpty() }
         assertEquals(listOf(false to DirectCallTexts.CALL_LOST), lost)
+        assertEquals("joining again keeps Hide IP", listOf(true), lostHiding)
         assertEquals(0, media.opened)
     }
 
@@ -630,6 +639,7 @@ class DirectCallRulesTest {
     fun aCallThatHidesTheAddressEndsAtOnceWhereNoCallServerExists() = runBlocking {
         start(seat(person("bob")), hideIp = true)
         until("the call ends") { lost.isNotEmpty() }
+        assertEquals("joining again keeps Hide IP", listOf(true), lostHiding)
         assertEquals(0, media.opened)
     }
 
@@ -736,6 +746,145 @@ class DirectCallRulesTest {
         assertEquals(setOf("bob"), media.open.keys)
         c.toggleProtectIp()
         assertEquals(setOf("bob", "carol"), media.open.keys)
+    }
+
+    @Test
+    fun aLostCallSaysWhetherTheAddressWasHidden() = runBlocking {
+        for (state in listOf("on", "pending", "off")) {
+            lost.clear()
+            lostHiding.clear()
+            val mode = if (state == "on") CallMode.SFU_LIVEKIT else CallMode.P2P_MESH
+            val c = start(
+                seat(person("bob"), mode = mode, relay = true), hideIp = state == "on",
+                rejoin = { _, _, _, _ -> throw CallApiException(409, null, "gone") },
+            )
+            if (state == "pending") c.toggleProtectIp()
+            c.handleSharedSocketReconnect()
+            assertEquals(state, listOf(state != "off"), lostHiding)
+            c.dispose()
+        }
+    }
+
+    // ---- what was agreed to for one call
+
+    private fun guestSeat(mode: CallMode, call: String = "c1") =
+        seat(person("gast", guest = true), mode = mode, relay = true).copy(callId = call)
+
+    @Test
+    fun anUnencryptedConnectionEndsWithItsCallAndIsAskedAboutAgain() = runBlocking {
+        var next = "c1"
+        val c = start(guestSeat(CallMode.SFU_LIVEKIT), rejoin = { _, _, _, _ -> guestSeat(CallMode.SFU_LIVEKIT, next) })
+        assertEquals(CallConsent.RELAY, shown!!.consent)
+        c.allowWithoutE2EE()
+        assertEquals(listOf(false), media.sfuConnects)
+
+        c.handleSharedSocketReconnect()
+        assertEquals("the same call goes on as it was", listOf(false), media.sfuConnects)
+        assertTrue(media.sfu)
+        assertNull(shown!!.consent)
+
+        next = "c2"
+        c.handleSharedSocketReconnect()
+        assertFalse("nothing goes on into the new call", media.sfu)
+        assertEquals(CallConsent.RELAY, shown!!.consent)
+        assertTrue(lost.isEmpty())
+        c.allowWithoutE2EE()
+        assertEquals(listOf(false, false), media.sfuConnects)
+        assertNull(shown!!.consent)
+    }
+
+    @Test
+    fun directLinksEndWithTheirCallToo() = runBlocking {
+        val c = start(guestSeat(CallMode.P2P_MESH), rejoin = { _, _, _, _ -> guestSeat(CallMode.SFU_LIVEKIT, "c2") })
+        c.allowWithoutE2EE()
+        assertEquals(setOf("gast"), media.open.keys)
+        c.handleSharedSocketReconnect()
+        assertTrue("the guest is asked about again", media.open.isEmpty())
+        assertEquals(CallConsent.RELAY, shown!!.consent)
+        assertTrue(media.sfuConnects.isEmpty())
+    }
+
+    @Test
+    fun aCallServerNoLongerOfferedIsNotAskedAboutOrOpened() = runBlocking {
+        val c = start(guestSeat(CallMode.P2P_MESH), rejoin = { _, _, _, _ -> guestSeat(CallMode.P2P_MESH) })
+        c.migrate("ice_failed", CallMode.SFU_LIVEKIT, 1)
+        assertEquals(CallConsent.RELAY, shown!!.consent)
+        c.handleSharedSocketReconnect()
+        assertEquals(CallConsent.GUESTS, shown!!.consent)
+        c.allowWithoutE2EE()
+        assertTrue(media.sfuConnects.isEmpty())
+        assertEquals(setOf("gast"), media.open.keys)
+    }
+
+    // ---- moves
+
+    @Test
+    fun somebodyWhoIsReadyMovesNobody() = runBlocking {
+        val direct = start(guestSeat(CallMode.P2P_MESH))
+        direct.migrate("ice_failed", CallMode.SFU_LIVEKIT, 1)
+        direct.ready(person("gast", guest = true))
+        assertEquals("the question about the call server stays", CallConsent.RELAY, shown!!.consent)
+        direct.dispose()
+
+        val relayed = start(seat(person("bob"), mode = CallMode.SFU_LIVEKIT, relay = true))
+        relayed.ready(person("bob"))
+        assertEquals(CallMode.SFU_LIVEKIT, shown!!.mode)
+        assertEquals(0, media.stagings)
+        assertTrue(media.sfu)
+    }
+
+    @Test
+    fun aStepToDirectLinksThatFailsLeavesTheQuestionAboutTheCallServer() = runBlocking {
+        val c = start(seat(person("bob"), mode = CallMode.SFU_LIVEKIT, relay = true))
+        c.roster(person("bob"), person("gast", guest = true))
+        assertEquals(CallConsent.RELAY, shown!!.consent)
+        media.stagedLinksWork = false
+        c.migrate("within_p2p_budget", CallMode.P2P_MESH, 2, person("bob"), person("gast", guest = true))
+        until("the step has failed") { !shown!!.migrating }
+        assertEquals(CallMode.SFU_LIVEKIT, shown!!.mode)
+        assertEquals(CallConsent.RELAY, shown!!.consent)
+    }
+
+    @Test
+    fun aModeWeDoNotKnowIsNeverTakenForDirectLinks() {
+        fun frame(target: String) = CallSocket.parseServerFrame(
+            """{"t":"call.migrate","room":"r1","d":{"call_id":"c1","room_id":"r1","epoch":2$target}}""",
+        )
+        assertNull(frame(""))
+        assertNull(frame(""","target_mode":"sfu_new""""))
+        assertEquals(CallMode.P2P_MESH, (frame(""","target_mode":"p2p_mesh"""") as CallWireEvent.CallMigrateEvent).migrate.targetMode)
+        for (mode in listOf("", ""","mode":"sfu_new"""")) {
+            val answer = JSONObject("""{"call_id":"c1","room_id":"r1","peer_id":"alice"$mode}""")
+            assertEquals(502, assertThrows(CallApiException::class.java) { CallJsonParser.parseJoinResponse(answer) }.statusCode)
+        }
+    }
+
+    // ---- whose signals
+
+    @Test
+    fun onlySignalsForUsInThisRoomCount() = runBlocking {
+        val c = start(seat(person("bob")))
+        suspend fun hear(room: String, to: String) = c.handleSignalSync(CallSignal("c1", room, "bob", to, CallSignalKind.ICE, JSONObject()))
+        hear("r2", "alice")
+        hear("r1", "carol")
+        assertTrue("${media.heard}", media.heard.isEmpty())
+        hear("r1", "alice")
+        hear("r1", "")
+        assertEquals(2, media.heard.size)
+
+        fun frame(room: String) = CallSocket.parseServerFrame(
+            """{"t":"call.signal","room":"$room","d":{"call_id":"c1","from_peer_id":"bob","kind":"ice","data":{}}}""",
+        )
+        assertNull(frame(""))
+        assertEquals("r1", (frame("r1") as CallWireEvent.CallSignalEvent).signal.roomId)
+    }
+
+    @Test
+    fun aLinksCameraAsksWhetherThereIsRoom() = runBlocking {
+        val c = start(seat(person("bob"), max = 2))
+        assertTrue(media.videoCheck())
+        c.roster(person("bob"), person("carol"))
+        assertFalse(media.videoCheck())
     }
 
     // ---- what the server hears and says

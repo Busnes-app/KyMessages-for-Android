@@ -511,30 +511,44 @@ private fun ParticipantTileCard(
                 }
             }
 
-            Row(
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(8.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.78f))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = tile.displayName,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (tile.isGuest) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Text(
-                        text = stringResource(R.string.call_guest_badge),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        text = tile.displayName,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        // A long name gives way to what stands beside it.
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (tile.isGuest) {
+                        Text(
+                            text = stringResource(R.string.call_guest_badge),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (!tile.audio) {
+                        Icon(
+                            imageVector = Icons.Rounded.MicOff,
+                            contentDescription = stringResource(R.string.call_mute),
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
                 }
+                // On its own line, so that no name can push it out of the tile.
                 tile.link?.let { link ->
                     Text(
                         text = stringResource(
@@ -542,14 +556,7 @@ private fun ParticipantTileCard(
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (!tile.audio) {
-                    Icon(
-                        imageVector = Icons.Rounded.MicOff,
-                        contentDescription = stringResource(R.string.call_mute),
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(14.dp),
+                        maxLines = 1,
                     )
                 }
             }

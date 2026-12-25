@@ -11,7 +11,11 @@ esac
 #    cannot let the emulator's default 30s screen timeout auto-lock the device before tests start.
 ./gradlew --no-daemon "$@" "assemble${variant}Debug" "assemble${variant}DebugAndroidTest"
 
-# 2) Keep the emulator display permanently awake and disable auto-lock for the test run.
+# 2) Wait until the emulator's first start is really over, so that nothing of it runs into the tests.
+ready="$(dirname "${BASH_SOURCE[0]}")/emulator-ready.sh"
+sh "$ready" settle
+
+#    Keep the emulator display permanently awake and disable auto-lock for the test run.
 adb shell settings put global hide_error_dialogs 1 </dev/null
 adb shell svc power stayon true </dev/null
 adb shell settings put global stay_on_while_plugged_in 7 </dev/null
@@ -42,9 +46,13 @@ adb shell wm dismiss-keyguard </dev/null || true
 adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null
 adb shell dumpsys power </dev/null | grep 'mWakefulness=Awake' > /dev/null
 
-# 4) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
+# 4) hide_error_dialogs only stops new windows. One of another app that is already open keeps the
+#    focus, and then no test can read a screen. A window of ours is never closed.
+sh "$ready" windows
+
+# 5) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
 ./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
   -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.messages.KeyringLockGateInstrumentedTest,org.kysecurity.messages.KeyringDeviceProofTest,org.kysecurity.messages.OrgInactiveScreenTest,org.kysecurity.messages.CallNoticesInstrumentedTest,org.kysecurity.messages.ring.RingNotificationEndTest
 
-# 5) Confirm the emulator stayed unlocked throughout the entire test run.
+# 6) Confirm the emulator stayed unlocked throughout the entire test run.
 adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null

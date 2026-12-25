@@ -144,6 +144,12 @@ internal object CallForegroundServiceLogic {
 
         if (!liveStarted && actions.isLive) {
             controller.markGenerationHandled(generation) // as it was started for this call before
+            if (!controller.hasActiveCall()) { // unless the call ended meanwhile
+                runCatching { actions.stopForegroundRemove() }
+                actions.isForeground = false
+                actions.isLive = false
+                actions.stopSelfForStart(startId)
+            }
             return
         }
         if (!liveStarted) {
