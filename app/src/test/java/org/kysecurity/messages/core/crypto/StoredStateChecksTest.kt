@@ -271,7 +271,10 @@ class StoredStateChecksTest {
 
         for ((name, action) in actions) {
             aliceServer.query = { b -> b.copy(devices = b.devices.mapValues { (_, l) -> l.map { it.copy(masterSignature = "", xwingKey = "") } }) }
-            assertEquals(name, CryptoEngine.NO_LONGER_VERIFIED, assertThrows(name, NotVerifiedException::class.java) { action() }.message)
+            val text = assertThrows(name, NotVerifiedException::class.java) { action() }.message!!
+            assertTrue(text, text.startsWith(CryptoEngine.NO_LONGER_VERIFIED))
+            // Only the mark is made outside Settings.
+            assertEquals(name == "mark", "Settings" in text)
             aliceServer.query = { throw java.io.IOException("offline") }
             assertThrows(name, VerificationCheckFailedException::class.java) { action() }
             aliceServer.query = { it }
@@ -358,5 +361,270 @@ class StoredStateChecksTest {
         assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
         assertEquals("what is stored here stays readable", 0, unlock(alice))
         assertThrows(Exception::class.java) { alice.send("refused") }
+    }
+
+    private val aliceSeed get() = E2eeId.decodeBase64(aliceStorage.load().localIdentity!!.masterSeedBase64)
+
+    /** A device list of Alice's current identity as her own key signs it. */
+    private fun signedList(epoch: Long, ids: List<String>): SignedDeviceList {
+        val local = aliceStorage.load().localIdentity!!
+        val msg = E2eeId.deviceListMessage(local.tenantId, "usr_alice", local.version, epoch, ids)
+        return SignedDeviceList(epoch, ids, E2eeId.encodeBase64(E2eeId.masterFromSeed(aliceSeed).sign(E2eeId.DOMAIN_DEVICE_LIST, msg)))
+    }
+
+    private fun serve(change: (ServerMasterIdentity) -> ServerMasterIdentity) =
+        server.setMasterFor("usr_alice", change(server.masterFor("usr_alice")!!))
+
+    private fun assertRefusedEverywhere(name: String) {
+        assertEquals(name, IdentityState.UNVERIFIED, alice.identityStatus().state)
+        assertThrows(name, NotVerifiedException::class.java) { alice.offerQrVerification() }
+        assertThrows(name, Exception::class.java) { alice.send("refused") }
+    }
+
+    private fun assertWorksAgain(name: String) {
+        assertEquals(name, IdentityState.VERIFIED, alice.identityStatus().state)
+        alice.offerQrVerification()
+        alice.send("works again")
+    }
+
+    @Test
+    fun aPinSetThatIsOlderOrDoesNotOpenShowsNotVerifiedUntilTheRightOneIsBack() {
+        setUpBoth()
+        alice.send("pins bob")
+        val good = server.masterFor("usr_alice")!!
+        for ((name, bad) in listOf(
+            "older" to good.copy(pinsCounter = 0L, pinsSealed = ""),
+            "missing" to good.copy(pinsSealed = ""),
+            "damaged" to good.copy(pinsSealed = E2eeId.encodeBase64(ByteArray(64))),
+        )) {
+            serve { bad }
+            assertRefusedEverywhere(name)
+            serve { good }
+            assertWorksAgain(name)
+        }
+    }
+
+    @Test
+    fun twoListsAtOneNumberCountAsAForkUntilASignedListWithAHigherNumber() {
+        setUpBoth()
+        val real = server.masterFor("usr_alice")!!.deviceList!!
+        val other = signedList(real.epoch, (real.deviceIds + "zz_other").sorted())
+        val mark = { aliceStorage.load().trustState.listMarks.entries.single { "usr_alice" in it.key }.value }
+
+        // Only the key query shows the other list: what the check finds there is kept too.
+        aliceServer.query = { b -> b.copy(masterKeys = b.masterKeys.mapValues { (_, m) -> m.copy(deviceList = other) }) }
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+        assertTrue(mark().forked)
+        aliceServer.query = { it }
+        assertRefusedEverywhere("the first list again")
+
+        serve { it.copy(deviceList = signedList(real.epoch + 1, real.deviceIds)) }
+        assertWorksAgain("a higher number")
+        assertEquals(ListHighWaterMark(real.epoch + 1, E2eeId.deviceListDigest(real.deviceIds)), mark())
+
+        // Sending finds and keeps a fork just the same.
+        serve { it.copy(deviceList = signedList(real.epoch + 1, other.deviceIds)) }
+        assertThrows(Exception::class.java) { alice.send("refused") }
+        assertTrue(mark().forked)
+        assertRefusedEverywhere("found while sending")
+        serve { it.copy(deviceList = signedList(real.epoch + 2, real.deviceIds)) }
+        assertWorksAgain("a higher number again")
+    }
+
+    @Test
+    fun unlockingAlreadyNotesWhatIsNewest() {
+        unlock(alice)
+        bob.setupIdentity()
+        alice.send("pins bob")
+        val good = server.masterFor("usr_alice")!!
+        val marks = aliceStorage.load().let { it.trustState.listMarks.filterKeys { k -> "usr_alice" in k } to it.pinsMarks.toMap() }
+        edit { it.trustState.listMarks.clear(); it.pinsMarks.clear() }
+        val updated = CryptoEngine.open("usr_alice", aliceServer, aliceStorage)
+        unlock(updated)
+        assertEquals(marks, aliceStorage.load().let { it.trustState.listMarks.toMap() to it.pinsMarks.toMap() })
+        serve { it.copy(pinsCounter = 0L, pinsSealed = "") }
+        assertEquals(IdentityState.UNVERIFIED, updated.identityStatus().state)
+        serve { good }
+        assertEquals(IdentityState.VERIFIED, updated.identityStatus().state)
+    }
+
+    @Test
+    fun anUnlockThatStillHasToListThisDeviceOpensTheAppDespiteAnUnusableList() {
+        unlock(alice)
+        val real = server.masterFor("usr_alice")!!.deviceList!!
+        serve { it.copy(deviceList = signedList(real.epoch + 1, real.deviceIds)) }
+        alice.identityStatus()
+        serve { it.copy(deviceList = real) }
+        edit { it.pendingEnlistment = true }
+        assertEquals(0, unlock(CryptoEngine.open("usr_alice", aliceServer, aliceStorage, publish = false)))
+    }
+
+    @Test
+    fun aStatusThatArrivesAfterTheEngineClosedSaysNothing() {
+        setUpBoth()
+        aliceServer.master = { r -> alice.close(); r }
+        assertThrows(IllegalStateException::class.java) { alice.identityStatus() }
+    }
+
+    @Test
+    fun aContactShowsAsVerifiedOnlyAfterEveryCheckIsFinished() {
+        setUpBoth()
+        alice.send("pins bob")
+        val bobFp = aliceStorage.load().pinRecords.getValue("usr_bob").fingerprint
+        alice.markContactVerified("usr_bob", bobFp, true)
+        val good = server.masterFor("usr_alice")!!
+        fun bobKey() = alice.contactKeys(members).single()
+        assertTrue(bobKey().run { verified && checked })
+        assertEquals(emptyList<ContactKey>(), alice.contactKeys(listOf("usr_alice", "usr_carol")))
+
+        val offline = java.io.IOException("offline")
+        fun assertNotChecked(name: String) = assertThrows(name, ContactKeysNotCheckedException::class.java) { alice.contactKeys(members) }.message
+        val texts = mutableSetOf<String?>()
+        aliceServer.master = { throw offline }
+        texts += assertNotChecked("no answer about this device")
+        aliceServer.master = { it }
+        aliceServer.query = { b -> if ("usr_bob" in b.masterKeys) throw offline else b }
+        texts += assertNotChecked("no answer about bob")
+        aliceServer.query = { it }
+        serve { it.copy(pinsCounter = it.pinsCounter - 1) }
+        texts += assertNotChecked("an older pin set")
+        serve { good }
+        assertEquals("one neutral text", 1, texts.size)
+
+        // Bob's key itself is not shown, or is not validly his.
+        aliceServer.query = { b -> b.copy(masterKeys = b.masterKeys - "usr_bob") }
+        assertTrue(bobKey().run { !verified && !checked })
+        aliceServer.query = { b -> b.copy(masterKeys = b.masterKeys.mapValues { (u, m) -> if (u == "usr_bob") m.copy(selfSignature = good.selfSignature) else m }) }
+        assertTrue(bobKey().run { !verified && !checked })
+        aliceServer.query = { it }
+        assertTrue("by itself once the server answers properly", bobKey().run { verified && checked })
+
+        // A key that changed is found here already, not only by the next message.
+        CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage()).setupIdentity(reset = true)
+        assertEquals(emptyList<ContactKey>(), alice.contactKeys(members))
+        assertEquals(bobFp, alice.identityStatus().pendingChanges.single().pinnedFingerprint)
+    }
+
+    @Test
+    fun aDeviceThatMayNotSendPutsNobodyIntoTheSharedPins() {
+        setUpBoth()
+        val before = server.masterFor("usr_alice")!!
+        val key = CallKey("rm", "call", 1, E2eeId.encodeBase64(ByteArray(32)), emptyList())
+        aliceServer.query = { b -> b.copy(devices = b.devices.mapValues { (u, l) -> if (u == "usr_alice") l.map { it.copy(masterSignature = "", xwingKey = "") } else l }) }
+        assertThrows(NotVerifiedException::class.java) { alice.send("refused") }
+        assertThrows(NotVerifiedException::class.java) { alice.sealCallKey("usr_bob", bob.deviceId, key) }
+        assertEquals(before, server.masterFor("usr_alice"))
+        assertEquals(null, aliceStorage.load().run { pinRecords["usr_bob"]?.fingerprint ?: trustState.pinnedMasters["usr_bob"] })
+
+        aliceServer.query = { it }
+        alice.send("allowed")
+        assertEquals(before.pinsCounter + 1, server.masterFor("usr_alice")!!.pinsCounter)
+        assertTrue("usr_bob" in aliceStorage.load().pinRecords)
+    }
+
+    @Test
+    fun aDeviceWithoutAnIdentityVouchesForNothing() {
+        val recovery = alice.setupIdentity().recoveryKey
+        bob.setupIdentity()
+        val env = bob.send("hello")
+        val sealed = bob.sealCallKey("usr_alice", alice.deviceId, CallKey("rm", "call", 1, E2eeId.encodeBase64(ByteArray(32)), emptyList()))!!
+        edit { it.localIdentity = null; it.trustState.pinnedMasters.clear(); it.trustState.listMarks.clear() }
+        val phone = CryptoEngine.open("usr_alice", aliceServer, aliceStorage)
+
+        phone.receiveToDevice()
+        assertThrows(CallKeyException::class.java) { phone.openCallKey("usr_bob", sealed) }
+        val snap = aliceStorage.load()
+        assertEquals(listOf(false), snap.inboundSessions.values.map { it.verified })
+        assertTrue(snap.trustState.pinnedMasters.isEmpty() && snap.devicePins.isEmpty() && snap.backupQueue.isEmpty() && snap.pinRecords.isEmpty())
+        val read = phone.decryptRoomMessage(SealedRoomMessage("m", "rm", "usr_bob", env)) as DecryptedMessageResult.Decrypted
+        assertEquals("hello" to false, read.inner.body to read.authenticated)
+
+        // What an earlier version stored in that state: it doesn't reach the shared pins by itself.
+        edit {
+            it.trustState.pinnedMasters["usr_bob"] = "ab".repeat(32)
+            it.trustState.pinnedMasters["usr_eve"] = "cd".repeat(32)
+            it.trustState.pqKeys[bobPin] = "other"
+            it.devicePins[bobPin] = DevicePin("other", "other", vouched = true)
+            it.inboundSessions.replaceAll { _, r -> r.copy(verified = true) }
+            it.backupQueue += it.inboundSessions.keys
+        }
+        phone.restoreWithRecoveryKey(recovery)
+        assertEquals(0L, server.masterFor("usr_alice")!!.pinsCounter)
+        val adopted = aliceStorage.load()
+        assertEquals(setOf("usr_alice"), adopted.trustState.pinnedMasters.keys)
+        assertEquals(listOf(false), adopted.inboundSessions.values.map { it.verified })
+        assertTrue(adopted.backupQueue.isEmpty())
+        phone.send("bob is learned anew")
+        assertEquals(DevicePin(bob.curve25519, bob.ed25519, vouched = true), aliceStorage.load().devicePins[bobPin])
+        assertEquals(server.masterFor("usr_bob")!!.masterKey.let { E2eeId.fingerprintHex(HybridSig.parsePublicKey(E2eeId.decodeBase64(it))) }, aliceStorage.load().pinRecords.getValue("usr_bob").fingerprint)
+    }
+
+    @Test
+    fun aFirstIdentityMadeHereDropsWhatWasBelievedWithoutOne() {
+        edit { it.trustState.pinnedMasters["usr_eve"] = "cd".repeat(32) }
+        alice.setupIdentity()
+        assertEquals(setOf("usr_alice"), aliceStorage.load().trustState.pinnedMasters.keys)
+    }
+
+    @Test
+    fun anOlderIdentityIsNeverTakenOnOverANewerOne() {
+        val firstKey = alice.setupIdentity().recoveryKey
+        val first = server.masterFor("usr_alice")!!
+        alice.setupIdentity(reset = true)
+        val second = server.masterFor("usr_alice")!!
+        val held = aliceStorage.load().localIdentity
+
+        serve { first }
+        assertEquals(IdentityState.IDENTITY_MOVED, alice.identityStatus().state)
+        assertThrows(NewerIdentityException::class.java) { alice.restoreWithRecoveryKey(firstKey) }
+        assertEquals(held, aliceStorage.load().localIdentity)
+        serve { second }
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+    }
+
+    @Test
+    fun aVersionIsReplacedOnlyWithinReachOfTheNewestKnownOne() {
+        alice.setupIdentity()
+        for (version in listOf(1_000_002L, (1L shl 53) - 1, Long.MAX_VALUE, -1L)) {
+            serve { it.copy(version = version) }
+            val before = server.masterFor("usr_alice")
+            assertThrows("$version", IdentityMismatchException::class.java) { alice.setupIdentity(reset = true) }
+            assertEquals(before, server.masterFor("usr_alice"))
+        }
+        serve { it.copy(version = 1_000_001L) }
+        assertEquals(1_000_002L, alice.setupIdentity(reset = true).version)
+        // The newest one this device can check counts, not the first.
+        serve { it.copy(version = 2_000_002L) }
+        assertEquals(2_000_003L, alice.setupIdentity(reset = true).version)
+        edit { it.localIdentity = it.localIdentity!!.copy(version = (1L shl 53) - 2) }
+        serve { it.copy(version = (1L shl 53) - 1) }
+        assertThrows(IdentityMismatchException::class.java) { alice.setupIdentity(reset = true) }
+    }
+
+    @Test
+    fun aListNumberIsSignedOnlyWithinReachOfTheLastOne() {
+        server.forceReserveEpoch = 1_000_001L
+        assertThrows(IdentityMismatchException::class.java) { alice.setupIdentity() }
+        server.forceReserveEpoch = 1_000_000L
+        val recovery = alice.setupIdentity().recoveryKey
+        assertEquals(1_000_000L, server.masterFor("usr_alice")!!.deviceList!!.epoch)
+
+        val last = (1L shl 53) - 2
+        fun tablet() = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), InMemoryCryptoStorage())
+        serve { it.copy(deviceList = signedList(last, listOf(alice.deviceId))) }
+        server.forceReserveEpoch = last + 1
+        assertThrows(IdentityMismatchException::class.java) { tablet().restoreWithRecoveryKey(recovery) }
+        serve { it.copy(deviceList = signedList(last - 1, listOf(alice.deviceId))) }
+        server.forceReserveEpoch = last
+        tablet().restoreWithRecoveryKey(recovery)
+        assertEquals(last, server.masterFor("usr_alice")!!.deviceList!!.epoch)
+    }
+
+    @Test
+    fun theTextForADeviceWithoutAnIdentityClaimsNothingAboutAList() {
+        bob.setupIdentity()
+        val text = assertThrows(NotVerifiedException::class.java) { alice.offerQrVerification() }.message
+        assertEquals(CryptoEngine.NOT_VERIFIED, text)
+        assertTrue("Settings" !in CryptoEngine.NO_LONGER_VERIFIED)
     }
 }

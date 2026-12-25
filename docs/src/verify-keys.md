@@ -11,6 +11,7 @@
 
 ## Key changes and trust evaluation
 
+- A verified mark shows only after the app checked this device, your synced list of verified contacts and the contact's present key. If a check can't be finished, the app says so; choose **Retry**.
 - `TrustEvaluator` tracks per-contact device lists and pin-set high-water marks to detect unexpected identity changes, forks, or rollbacks after initial trust-on-first-use (TOFU) observation.
 - Demo mode displays fixed sample keys in memory so you can preview the verification UI without touching real keys.
 

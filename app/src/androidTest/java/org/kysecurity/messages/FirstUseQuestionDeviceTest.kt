@@ -48,6 +48,7 @@ class FirstUseQuestionDeviceTest {
         for ((button, usedBefore) in listOf(setUpButton to false, usedBeforeButton to true)) {
             val answer = ask()
             waitUntil("the question") { shows(title) }
+            assertTrue(shows(app.getString(R.string.e2ee_first_use_account, "alice")))
             tap(button)
             assertEquals(button, usedBefore, answer.get(5, TimeUnit.SECONDS))
             waitUntil("the question closes") { !shows(title) }
@@ -90,7 +91,7 @@ class FirstUseQuestionDeviceTest {
         }
     }
 
-    private fun ask(): CompletableFuture<Boolean> = CompletableFuture.supplyAsync { app.firstUseQuestion.ask(fence) }
+    private fun ask(): CompletableFuture<Boolean> = CompletableFuture.supplyAsync { app.firstUseQuestion.ask(fence, "alice") }
 
     private fun tap(text: String) {
         var button = find(text)

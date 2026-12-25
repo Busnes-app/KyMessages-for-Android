@@ -1495,7 +1495,7 @@ class KyMessagesApp : Application() {
             },
             scope = scope,
             subkey = subkey,
-            usedBefore = { firstUseQuestion.ask(fence) },
+            usedBefore = { firstUseQuestion.ask(fence, session.profile.run { username.ifBlank { displayName } }) },
         )
 
         override fun prepare(session: HostedSession) {

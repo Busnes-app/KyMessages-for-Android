@@ -18,6 +18,8 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -637,6 +639,11 @@ class KeyringLockGateInstrumentedTest {
         app.keyring.awaitState { it == KeyringUiState.Unlocking }
         assertFalse("no engine while unlocking", app.hasAnyCachedChatEngineForTest())
         gate2.complete(Unit)
+        // A first identity is made only after the person said that they are new.
+        val question = withTimeout(10_000) { app.firstUseQuestion.pending.filterNotNull().first() }
+        assertEquals(account.username, question.account)
+        assertFalse("no engine before the answer", app.hasAnyCachedChatEngineForTest())
+        question.answer(usedBefore = false)
         val ready = app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
         assertTrue("expected Ready; got $ready", ready is KeyringUiState.Ready)
         assertNotNull("the lifecycle publishes the engine at Ready", app.peekChatEngine(account))

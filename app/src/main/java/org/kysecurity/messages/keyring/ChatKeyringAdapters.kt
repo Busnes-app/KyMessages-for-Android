@@ -209,8 +209,8 @@ object ChatKeyringCrypto {
                 IdentityState.IDENTITY_MISSING -> throw IdentityMissingException()
                 IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> {
                     if (status.holdsIdentity) crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
-                    crypto.publishKeys()
                     try {
+                        crypto.publishKeys()
                         crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup).restoredSessions
                     } catch (e: IdentityMismatchException) {
                         // The device list or pin set the server shows is not usable. What this device holds stays

@@ -123,7 +123,7 @@ class ChatKeyringCryptoTest {
         val question = FirstUseQuestion()
         val fence = WriteFence()
         var outcome: VerifyOutcome? = null
-        val worker = thread { outcome = verifyAsking(InMemoryCryptoStorage(), fence) { question.ask(fence) } }
+        val worker = thread { outcome = verifyAsking(InMemoryCryptoStorage(), fence) { question.ask(fence, "alice") } }
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (question.pending.value == null && System.nanoTime() < end) Thread.sleep(5)
         val open = question.pending.value!!
@@ -136,12 +136,48 @@ class ChatKeyringCryptoTest {
         assertNull(server.masterFor("chat-u1"))
     }
 
+    private fun waitForQuestion(question: FirstUseQuestion, account: String): FirstUseQuestion.Pending {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (question.pending.value?.account != account && System.nanoTime() < end) Thread.sleep(5)
+        return question.pending.value!!.also { assertEquals(account, it.account) }
+    }
+
+    @Test
+    fun aLateCallOfAnEndedSignInLeavesThePresentQuestionAlone() {
+        val question = FirstUseQuestion()
+        var answer: Boolean? = null
+        val worker = thread { answer = question.ask(WriteFence(), "present") }
+        val present = waitForQuestion(question, "present")
+        val ended = WriteFence().apply { close() }
+        assertThrows(FencedException::class.java) { question.ask(ended, "late") }
+        assertTrue(question.pending.value === present)
+        present.answer(false)
+        worker.join(5_000)
+        assertEquals(false, answer)
+    }
+
+    @Test
+    fun aQuestionThatIsReplacedEndsWithoutAnAnswer() {
+        val question = FirstUseQuestion()
+        var first: Result<Boolean>? = null
+        val worker = thread { first = runCatching { question.ask(WriteFence(), "first") } }
+        waitForQuestion(question, "first")
+        var second: Boolean? = null
+        val other = thread { second = question.ask(WriteFence(), "second") }
+        worker.join(5_000)
+        assertTrue("$first", first!!.exceptionOrNull() is QuestionReplacedException)
+        waitForQuestion(question, "second").answer(true)
+        other.join(5_000)
+        assertEquals(true, second)
+        assertNull(question.pending.value)
+    }
+
     @Test
     fun theFirstAnswerCountsAndClosesTheQuestion() {
         for (usedBefore in listOf(true, false)) {
             val question = FirstUseQuestion()
             var answer: Boolean? = null
-            val worker = thread { answer = question.ask(WriteFence()) }
+            val worker = thread { answer = question.ask(WriteFence(), "alice") }
             val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             while (question.pending.value == null && System.nanoTime() < end) Thread.sleep(5)
             question.pending.value!!.run { answer(usedBefore); answer(!usedBefore) }

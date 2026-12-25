@@ -399,7 +399,7 @@ class MainActivity : ComponentActivity() {
                     showSettings = false
                 }
                 val firstUse by app.firstUseQuestion.pending.collectAsState()
-                firstUse?.let { question -> FirstUseDialog(onAnswer = question::answer) }
+                firstUse?.let { question -> FirstUseDialog(onAnswer = question::answer, account = question.account) }
                 when {
                     sessionSnap.access == AccessState.STORAGE_ERROR -> Surface(modifier = Modifier.fillMaxSize()) {
                         Column(

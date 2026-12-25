@@ -66,6 +66,8 @@
     <string name="verify_keys_action">Verify keys</string>
     <string name="verify_keys_title">Verify keys</string>
     <string name="verify_keys_loading">Checking keys…</string>
+    <string name="verify_keys_not_checked">The keys could not be checked just now, so none is shown as verified.</string>
+    <string name="verify_keys_contact_not_checked">%1$s\'s key could not be checked, so it is not shown as verified.</string>
     <string name="verify_keys_nobody">Nobody else is in this chat.</string>
     <string name="verify_keys_none_yet">No key to compare yet. %1$s needs encryption set up, and this device must be verified.</string>
     <string name="verify_keys_verified">You verified %1$s\'s key.</string>
@@ -117,6 +119,7 @@
     <string name="demo_attachment_disabled">Attachments are disabled in demo mode.</string>
     <string name="e2ee_state_moved">Your encryption identity changed on another device</string>
     <string name="e2ee_first_use_title">Is this your first time using Chat?</string>
+    <string name="e2ee_first_use_account">You\'re signing in as %1$s.</string>
     <string name="e2ee_first_use_body">If it is, Chat will create the key that keeps your messages private.\n\nIf you\'ve used Chat before, don\'t set it up again: a new key can\'t open your earlier messages.</string>
     <string name="e2ee_first_use_setup">Yes, set up Chat</string>
     <string name="e2ee_first_use_used_before">No, I\'ve used it before</string>

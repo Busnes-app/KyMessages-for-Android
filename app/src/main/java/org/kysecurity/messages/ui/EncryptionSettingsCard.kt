@@ -56,10 +56,12 @@ import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.IdentityNotFoundException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.IdentityStatusSnapshot
+import org.kysecurity.messages.core.crypto.NotVerifiedException
 import org.kysecurity.messages.core.crypto.QrVerificationJoin
 import org.kysecurity.messages.core.crypto.QrVerificationOffer
 import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
+import org.kysecurity.messages.core.crypto.VerificationCheckFailedException
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.storage.StoredAccount
@@ -116,6 +118,11 @@ fun EncryptionSettingsCard(
         if (mine != checks.get()) return
         status = answer
         checkFailed = answer == null
+    }
+
+    /** Right after an action was refused because this device isn't verified, or may not be: show what holds now. */
+    suspend fun checkAfter(e: Exception) {
+        if (e is NotVerifiedException || e is VerificationCheckFailedException) check()
     }
 
     fun refresh() {
@@ -527,6 +534,7 @@ fun EncryptionSettingsCard(
                                         onStartQrOffer()
                                     } catch (e: Exception) {
                                         error = e.message ?: "Could not start verification."
+                                        checkAfter(e)
                                     } finally {
                                         busy = false
                                     }
@@ -615,6 +623,7 @@ fun EncryptionSettingsCard(
                                             message = "Verification approved."
                                         } catch (e: Exception) {
                                             error = e.message ?: "Could not approve verification."
+                                            checkAfter(e)
                                         } finally {
                                             busy = false
                                         }
@@ -693,6 +702,7 @@ fun EncryptionSettingsCard(
                                             check()
                                         } catch (e: Exception) {
                                             error = e.message ?: "Could not accept identity change."
+                                            checkAfter(e)
                                         } finally {
                                             busy = false
                                         }
