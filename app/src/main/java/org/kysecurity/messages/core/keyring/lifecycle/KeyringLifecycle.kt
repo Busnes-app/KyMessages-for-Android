@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.core.keyring.AllowedBrowser
 import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
 import org.kysecurity.messages.core.keyring.BrowserSelection
@@ -154,6 +155,19 @@ class KeyringLifecycle(
         if (ringSnapshot.first?.verified.within(CONFIRM_LIMIT_MS)) return true
         if (closeOverduePosted.compareAndSet(false, true)) post(Event.CloseOverdue)
         return false
+    }
+
+    /** Whether a hosted session is held whose last confirmation is old enough to ask again. */
+    fun isCheckDue(): Boolean = ringSnapshot.first?.let { !it.verified.within(CONFIRM_EVERY_MS) } ?: false
+
+    /**
+     * Asks the server if that is due and waits for the answer to be acted on, [SCREEN_WAIT_MS] at
+     * most: without an answer the session stays open until [CONFIRM_LIMIT_MS]. A pause or an ended
+     * session that was noted has left [KeyringUiState.Ready] by then, so its own screen is shown.
+     */
+    suspend fun awaitDueCheck() {
+        checkWhenDue()
+        withTimeoutOrNull(SCREEN_WAIT_MS) { awaitChecks() }
     }
 
     /** One [Event.CloseOverdue] waits; screens and notifications may read many times before it is handled. */
@@ -918,6 +932,12 @@ class KeyringLifecycle(
 
     private fun handoff(e: Event.Handoff) {
         if (e.epoch != epoch) return dispose(e)
+        if (isAnotherAccount(e.session)) {
+            e.subkey.fill(0)
+            logout(e.session)
+            setState(anotherAccountLocked(e.session.origin))
+            return
+        }
         val previous = lastSession
         if (previous != null && !sameAccount(previous, e.session) && sameStorageNamespace(previous, e.session)) {
             if (!wipePreviousAccountBeforeReplace(previous)) {
@@ -1546,11 +1566,11 @@ class KeyringLifecycle(
         // Step 1: seal durably BEFORE changing live state or deleting stores.
         val sealOutcome = SessionSeal.sealBeforeChange(
             intent = SealIntent.WIPE,
-            persistPrimary = { app.recordWipeCommitted(last) },
+            persistPrimary = { app.recordWipeCommitted(last, accessEnded = true) },
             clearFallbackMarker = {
                 last.sessionId.isBlank() || app.clearWipePersistPending(last.sessionId)
             },
-            persistFallbackMarker = { app.markWipePersistPending(last) },
+            persistFallbackMarker = { app.markWipePersistPending(last, accessEnded = true) },
             // The key may already protect another saved session.
             destroySessionKey = { clearingLive && app.destroySessionKey() },
         )
@@ -1567,7 +1587,7 @@ class KeyringLifecycle(
         refreshCached()
         if (sealOutcome is SealOutcome.SealedFallback || (sealOutcome is SealOutcome.Failed && clearingLive)) {
             // Without a committed wipe journal entry, keep the account sealed; never transition to Idle.
-            if (unrecorded) app.keepUnrecordedWipe(last)
+            if (unrecorded) app.keepUnrecordedWipe(last, accessEnded = true)
             app.publishStorageError(last, STORAGE_ERROR_REASON)
             if (clearingLive) {
                 setState(storageErrorLocked(last.origin))
@@ -1607,11 +1627,12 @@ class KeyringLifecycle(
             vaultWiped && sessionCleared && storesWiped && journalRemoved && !markerLeftAtSeal
         }
         val allGone = vaultWiped && sessionCleared && storesWiped && journalRemoved && fallbackCleared
-        if (unrecorded && !allGone) app.keepUnrecordedWipe(last)
+        if (unrecorded && !allGone) app.keepUnrecordedWipe(last, accessEnded = true)
         if (allGone && !keyDestroyed) {
             if (clearingLive) {
                 session = null
                 ringSnapshot = null to epoch
+                app.onEndedAccountErased()
                 setState(
                     if (interruptedSignIn) locked(PREVIOUS_SESSION_ENDED_REASON, signInOrigin ?: last.origin) else KeyringUiState.Idle,
                 )
@@ -2445,6 +2466,16 @@ class KeyringLifecycle(
     private fun otherEndpoint(endpoint: ConfirmEndpoint): ConfirmEndpoint =
         if (endpoint == ConfirmEndpoint.SUITE_APPS) ConfirmEndpoint.ME else ConfirmEndpoint.SUITE_APPS
 
+    /**
+     * The account on this phone has to sign out first: its messages and drafts would go with the sign-in.
+     * Not one whose removal is final but unfinished: the sign-in finishes that first.
+     */
+    private fun isAnotherAccount(next: HostedSession): Boolean =
+        applied != Severity.REVOKED && session?.let { !sameAccount(it, next) } == true
+
+    private fun anotherAccountLocked(origin: String) =
+        locked(ANOTHER_ACCOUNT_REASON, origin).copy(errorCode = ANOTHER_ACCOUNT_ERROR_CODE)
+
     private fun sameAccount(a: HostedSession, b: HostedSession): Boolean =
         KeyringOriginPolicy.normalizeOrigin(a.origin) == KeyringOriginPolicy.normalizeOrigin(b.origin) &&
             a.profile.id == b.profile.id &&
@@ -2593,6 +2624,9 @@ class KeyringLifecycle(
         const val REAUTH_REQUIRED_ERROR_CODE = "reauth_required"
         const val SIGNING_OUT_ERROR_CODE = "signing_out"
         const val STORAGE_ERROR_CODE = "storage_error"
+        const val ANOTHER_ACCOUNT_ERROR_CODE = "another_account"
+        const val ANOTHER_ACCOUNT_REASON =
+            "Another account is signed in on this phone. Sign out of it first, then sign in again."
         const val PAUSED_REAUTH_REASON = "Syncing is paused. Sign in again to continue."
         const val ORG_INACTIVE_REASON = "Your organization's access is suspended. Your messages stay on this device."
         const val UNCONFIRMED_ERROR_CODE = "unconfirmed"
@@ -2604,6 +2638,9 @@ class KeyringLifecycle(
 
         /** How often it is renewed while the app is in use. */
         const val CONFIRM_EVERY_MS = 15 * 60 * 1000L
+
+        /** The longest a screen waits for a due answer before it shows what is still open. */
+        const val SCREEN_WAIT_MS = 3_000L
 
         /** An open screen closes at most this long after the limit. */
         const val CLOCK_READ_EVERY_MS = 30_000L

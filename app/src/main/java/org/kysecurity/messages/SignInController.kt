@@ -168,6 +168,8 @@ class SignInController(
     private val clearDeniedPersistPending: (String) -> Boolean = { true },
     private val markWipePersistPending: (WipeJournalEntry) -> Boolean = { false },
     private val clearWipePersistPending: (String) -> Boolean = { true },
+    /** Everything of an account whose access ended is verified gone, and no account is open. */
+    private val onEndedAccountErased: () -> Unit = {},
     private val loadFallbackPendingWipes: () -> List<WipeJournalEntry> = { emptyList() },
     private val destroySessionKey: () -> Boolean = { false },
     /** Deletes the session file after [destroySessionKey]: nobody can read it any more. */
@@ -1450,13 +1452,13 @@ class SignInController(
                 storageNamespace = account.storageNamespace,
                 hostedKeyring = false,
                 stage = WipeStage.INTENDED,
-                reason = "confirmed_revocation",
+                reason = WipeJournal.REASON_ACCESS_ENDED,
                 createdAtMs = nowMs(),
                 confirmed = true,
             )
             // What is not cleaned up yet stays in the journal; the account is gone either way.
             try {
-                WipeJournalExecutor.executeJournaledWipe(
+                val erased = WipeJournalExecutor.executeJournaledWipe(
                     owner = sessionOwner,
                     journal = journal,
                     entry = entry,
@@ -1476,6 +1478,7 @@ class SignInController(
                         !retired && sessionOwner.snapshot.value.let { it.sessionId != sessionId || it.account?.hostedKeyring != true }
                     },
                 )
+                if (erased && sessionOwner.snapshot.value.account == null) onEndedAccountErased()
             } finally {
                 dropAccountOfEndedSession(sessionId)
             }
@@ -1496,7 +1499,7 @@ class SignInController(
                                 storageNamespace = account.storageNamespace,
                                 hostedKeyring = false,
                                 stage = WipeStage.COMMITTED,
-                                reason = "confirmed_revocation",
+                                reason = WipeJournal.REASON_ACCESS_ENDED,
                                 createdAtMs = nowMs(),
                                 confirmed = true,
                             ),
@@ -2149,12 +2152,15 @@ class SignInController(
         val unverifiedBuild = pinned && !isAppLinkVerified(session.origin)
         val namespace = if (hostedKeyring) SessionStore.HOSTED_STORAGE_NAMESPACE else ""
         val namespaceKey = AccountNamespaceKey.of(session.origin, session.user.id, namespace)
+        var anotherAccount = false
         var notSaved: String? = null
         val committed = sessionOwner.transitionMutex.withLock {
             // [retire] runs under this lock, so this holds until the end of the block.
             failIfRetired()
             // A sign-out may have begun while the server was asked for its mode.
             if (sessionOwner.newSessionRefusal() != null) return@withLock false
+            anotherAccount = isAnotherAccountOpen(session)
+            if (anotherAccount) return@withLock false
             // If an earlier confirmed wipe for this exact namespace failed verification, finish & verify it
             // before opening stores for the same user; other accounts are never blocked.
             val journal = wipeJournal
@@ -2236,10 +2242,18 @@ class SignInController(
                 true
             }
         }
+        if (anotherAccount) refuseNewSession(KeyringLifecycle.ANOTHER_ACCOUNT_REASON)
         if (!committed) {
             if (notSaved == null) retryPendingSignOut()
             refuseNewSession(notSaved)
         }
+    }
+
+    /** The account on this phone has to sign out first: a new sign-in never takes its place. */
+    private fun isAnotherAccountOpen(next: SignedInSession): Boolean {
+        val open = _account.value ?: return false
+        return open.authMode != AuthMode.DEMO &&
+            (open.userId != next.user.id || KeyringOriginPolicy.normalizeOrigin(open.origin) != KeyringOriginPolicy.normalizeOrigin(next.origin))
     }
 
     /** The new session never replaces the saved one; [commitSession] ends it. */

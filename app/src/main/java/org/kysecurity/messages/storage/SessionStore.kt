@@ -566,19 +566,44 @@ class PreferencesStore(context: Context) {
     fun clearVaultWipePending(): Boolean =
         prefs.edit().remove(KEY_VAULT_WIPE_PENDING).commit()
 
+    /** What the sign-in screen says until the next account opens: the last one was erased from here. */
+    fun accountEndedNotice(): Boolean = prefs.getBoolean(KEY_ACCOUNT_ENDED_NOTICE, false)
+
+    fun setAccountEndedNotice(shown: Boolean) {
+        prefs.edit().putBoolean(KEY_ACCOUNT_ENDED_NOTICE, shown).apply()
+    }
+
+    /** Drops every note about a saved session. Only when nothing of any account is left. */
+    @CheckResult
+    fun clearSessionMarkers(): Boolean {
+        val prefixes = listOf(
+            KEY_PAUSE_PENDING_PREFIX,
+            KEY_SIGNING_OUT_PENDING_PREFIX,
+            KEY_DENIED_PENDING_PREFIX,
+            KEY_WIPE_PENDING_PREFIX,
+            KEY_VAULT_WIPE_PENDING,
+        )
+        val editor = prefs.edit()
+        prefs.all.keys.filter { key -> prefixes.any { key.startsWith(it) } }.forEach { editor.remove(it) }
+        return editor.commit()
+    }
+
+    /** What [keyringOrigins] holds. Throws when it can't be read. */
+    fun rememberedKeyringOrigins(): Set<String> = prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
         // Stored entries are canonicalized on read too, so an entry saved in an older form still matches.
         override fun isKeyring(origin: String): Boolean {
             val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
-            return prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+            return rememberedKeyringOrigins()
                 .any { org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(it) == norm }
         }
 
         override fun remember(origin: String) {
             val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
             synchronized(this) {
-                val now = prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+                val now = rememberedKeyringOrigins()
                 if (norm !in now) prefs.edit().putStringSet(KEY_KEYRING_ORIGINS, now + norm).commit()
             }
         }
@@ -594,6 +619,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_SIGNING_OUT_PENDING_PREFIX = "signing_out_pending_"
         private const val KEY_DENIED_PENDING_PREFIX = "denied_pending_"
         private const val KEY_WIPE_PENDING_PREFIX = "wipe_pending_"
+        private const val KEY_ACCOUNT_ENDED_NOTICE = "account_ended_notice"
         private const val KEY_VAULT_WIPE_PENDING = "vault_wipe_pending"
     }
 }

@@ -221,9 +221,15 @@ class AccountSessionOwner {
     var savedSessionUnread: Boolean = false
         internal set
 
+    /** "Remove from this phone" was asked for and isn't finished: it would take a new session with it. */
+    @Volatile
+    var removalUnfinished: Boolean = false
+        internal set
+
     /** Why no new session may be saved now, or null: it would replace one that is not dealt with yet. */
     fun newSessionRefusal(): String? = when {
         hasUnfinishedSignOut() -> KeyringLifecycle.SIGN_OUT_PENDING_REASON
+        removalUnfinished -> StartupSessionLoader.REMOVAL_UNFINISHED_REASON
         savedSessionUnread -> StartupSessionLoader.SESSION_UNREADABLE_REASON
         else -> null
     }

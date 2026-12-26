@@ -191,12 +191,12 @@ interface HostedAppPort {
     fun clearSigningOutPersistPending(sessionId: String): Boolean = true
 
     /** Fallback marker when committing a wipe to `WipeJournal` fails on disk. */
-    fun markWipePersistPending(session: HostedSession): Boolean = false
+    fun markWipePersistPending(session: HostedSession, accessEnded: Boolean = false): Boolean = false
 
     fun clearWipePersistPending(sessionId: String): Boolean = true
 
     /** Remembers for the life of the process a confirmed removal that is neither recorded nor finished. */
-    fun keepUnrecordedWipe(session: HostedSession) = Unit
+    fun keepUnrecordedWipe(session: HostedSession, accessEnded: Boolean = false) = Unit
 
     /** Disk-free last-resort seal: deletes `SessionStore`'s Keystore key so restart cannot reopen the old session. */
     fun destroySessionKey(): Boolean = false
@@ -252,8 +252,14 @@ interface HostedAppPort {
     /** Closes the engine and stops all sync and background work; no write survives the return. */
     fun unpublish()
 
-    /** Records a durable `COMMITTED` wipe journal entry BEFORE clearing the session file. */
-    fun recordWipeCommitted(session: HostedSession): Boolean = true
+    /**
+     * Records a durable `COMMITTED` wipe journal entry BEFORE clearing the session file.
+     * [accessEnded]: two endpoints said this phone no longer has access; nobody signed out here.
+     */
+    fun recordWipeCommitted(session: HostedSession, accessEnded: Boolean = false): Boolean = true
+
+    /** Everything of the account whose access ended is verified gone, and no account is open. */
+    fun onEndedAccountErased() {}
 
     /** True if the next start would delete [session]'s data, also when recording that reported a failure. */
     fun isWipeRecorded(session: HostedSession): Boolean = false

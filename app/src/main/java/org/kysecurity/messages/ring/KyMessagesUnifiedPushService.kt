@@ -21,6 +21,7 @@ class KyMessagesUnifiedPushService : PushService() {
         if (!message.decrypted) return
         val wakeId = RingProtocol.parseWakePayload(message.content) ?: return
         val app = applicationContext as? KyMessagesApp ?: return
+        if (app.appReset.owed) return
         app.ringController.onWakeReceived(wakeId)
     }
 
@@ -28,6 +29,7 @@ class KyMessagesUnifiedPushService : PushService() {
         val pubKey = endpoint.pubKeySet?.pubKey ?: return
         val auth = endpoint.pubKeySet?.auth ?: return
         val app = applicationContext as? KyMessagesApp ?: return
+        if (app.appReset.owed) return
         app.nativePushRegistrar.onNewUnifiedPushEndpoint(
             endpointUrl = endpoint.url,
             p256dh = pubKey,
