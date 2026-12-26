@@ -316,9 +316,14 @@ class AfterServerRestoreTest {
         assertEquals(arrives, phone.deviceId in master().deviceList!!.deviceIds)
     }
 
-    private fun restart(signed: () -> Unit = {}): CryptoEngine {
+    private fun restart(beforeQuery: () -> Unit = {}, signed: () -> Unit = {}): CryptoEngine {
         val real = server.clientFor("usr_alice")
         return CryptoEngine.open("usr_alice", object : KeyServerClient by real {
+            override fun queryKeys(userIds: List<String>): KeyQueryBatch {
+                beforeQuery()
+                return real.queryKeys(userIds)
+            }
+
             override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
                 signed()
                 real.signDevice(deviceId, version, signature, xwingKey)
@@ -432,6 +437,61 @@ class AfterServerRestoreTest {
         serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, list.epoch, without)) }
         runCatching { alice.identityStatus() }
         assertNull("two lists with one number", stored().takenOff)
+    }
+
+    @Test
+    fun aPhoneThatIsTakenOffWhileInUseIsNotListedByAnUnlock() {
+        val scope = KeyringSubkeyScope("https://id.example", "org", "sub_alice", "client", "1", 1)
+        fun unlock(engine: CryptoEngine) =
+            ChatKeyringCrypto.unlockOrProvision(engine, scope, ByteArray(32) { 7 }, false) { false }
+        unlock(alice)
+        bob.setupIdentity()
+        bob.publishKeys()
+        assertReads(bob, "listed", alice.send("listed"))
+        for ((step, sends) in listOf(1L to true, 50_000L to true, 1L to false, 50_000L to false)) {
+            val before = aliceStorage.load()
+            val listed = master()
+            val off = before.deviceId
+            if (sends) {
+                takeOffTheList(off, step)
+                runCatching { restart().send("off") }
+            } else {
+                // Between the two requests of one check: only the answer to the second shows it.
+                var asked = false
+                restart(beforeQuery = {
+                    if (!asked) takeOffTheList(off, step)
+                    asked = true
+                }).identityStatus()
+            }
+            val shown = master()
+            assertFalse(off in shown.deviceList!!.deviceIds)
+            assertTrue("step $step, sends $sends", stored().trustState.listMarks.any { off in it.value.removed })
+            unlock(restart())
+            assertEquals(shown, master())
+            assertEquals(off to off, stored().run { deviceId to takenOff })
+            aliceStorage.save(before)
+            serve { listed }
+        }
+    }
+
+    @Test
+    fun aListFarAheadTellsNothingAboutAnotherPersonsDevices() {
+        alice.setupIdentity()
+        bob.setupIdentity()
+        bob.publishKeys()
+        alice.send("first")
+        val old = master("usr_bob").deviceList!!
+        val more = (old.deviceIds + "zz_a" + "zz_b").sorted()
+        fun removed() = stored().trustState.listMarks.entries.single { "\nusr_bob\n" in it.key }.value.removed
+        fun list(epoch: Long, ids: List<String>) {
+            serve("usr_bob") { it.copy(deviceList = signedList("usr_bob", bobStorage, epoch, ids)) }
+            alice.send("epoch $epoch")
+        }
+        list(old.epoch + 1, more)
+        list(old.epoch + 1_001, more - "zz_a")
+        assertEquals(emptyList<String>(), removed())
+        list(old.epoch + 1_002, old.deviceIds)
+        assertEquals(listOf("zz_b"), removed())
     }
 
     @Test
