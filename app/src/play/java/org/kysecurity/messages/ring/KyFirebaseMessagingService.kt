@@ -13,11 +13,13 @@ class KyFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val wakeId = RingProtocol.parseWakeMap(message.data) ?: return
         val app = applicationContext as? KyMessagesApp ?: return
+        if (app.appReset.owed) return
         app.ringController.onWakeReceived(wakeId)
     }
 
     override fun onNewToken(token: String) {
         val app = applicationContext as? KyMessagesApp ?: return
+        if (app.appReset.owed) return
         app.nativePushRegistrar.onNewFcmToken(token)
     }
 }

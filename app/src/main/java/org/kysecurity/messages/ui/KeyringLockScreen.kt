@@ -365,7 +365,7 @@ fun KeyringLockScreen(
                                 }
                                 if (hasUnsentDrafts) {
                                     Text(
-                                        text = stringResource(R.string.keyring_unsent_drafts_account_switch_warning),
+                                        text = stringResource(R.string.keyring_unsent_drafts_sign_out_warning),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         textAlign = TextAlign.Center,

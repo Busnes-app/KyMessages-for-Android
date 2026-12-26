@@ -46,6 +46,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -77,6 +78,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SessionShellGate
 import org.kysecurity.messages.core.keyring.lifecycle.SignInRequest
 import org.kysecurity.messages.core.keyring.toAdvert
+import org.kysecurity.messages.core.session.AppReset
 import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
@@ -88,6 +90,7 @@ import org.kysecurity.messages.ui.FirstUseDialog
 import org.kysecurity.messages.ui.KeyringLockScreen
 import org.kysecurity.messages.ui.hasWayBack
 import org.kysecurity.messages.ui.KyMessagesTheme
+import org.kysecurity.messages.ui.RemoveFromPhoneButton
 import org.kysecurity.messages.ui.SettingsScreen
 import org.kysecurity.messages.ui.SignInScreen
 import org.kysecurity.messages.ui.TopDestination
@@ -113,6 +116,9 @@ class MainActivity : ComponentActivity() {
 
     /** Goes up each time the screen comes back: the phone may have slept for days. */
     private var starts by mutableIntStateOf(0)
+
+    /** Over the chats from a return until the server has answered, when its last confirmation is old. */
+    private val returnCover = org.kysecurity.messages.ui.ReturnCover(this)
     private var showCallScreen by mutableStateOf(true)
     private var pendingOpenRoomId by mutableStateOf<String?>(null)
     private val callPermissionSlot = org.kysecurity.messages.core.ring.CallPermissionSlot()
@@ -352,13 +358,16 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             KyMessagesTheme(selection = themeSelection) {
-                var showSettings by rememberSaveable { mutableStateOf(false) }
-                var destination by rememberSaveable { mutableStateOf(TopDestination.CHATS) }
-                var selectedRoomId by rememberSaveable { mutableStateOf<String?>(null) }
                 val sessionSnap by app.sessionOwner.snapshot.collectAsState()
                 val active = app.signInController.account.collectAsState().value
+                // Whatever ends an account, its open screens end with it and never open for the next one.
+                var showSettings by rememberSaveable(active?.origin, active?.userId) { mutableStateOf(false) }
+                var destination by rememberSaveable(active?.origin, active?.userId) { mutableStateOf(TopDestination.CHATS) }
+                var selectedRoomId by rememberSaveable(active?.origin, active?.userId) { mutableStateOf<String?>(null) }
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
+                val resetting by app.resetting.collectAsState()
+                val accountEnded by app.accountEndedNotice.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 val pendingMfa by app.signInController.pendingMfa.collectAsState()
                 val lifecycleState by app.keyring.state.collectAsState()
@@ -375,11 +384,23 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                // Access that opens on an old confirmation waits for a new one, for a few seconds at most.
+                val ready = lifecycleState is KeyringUiState.Ready
+                var openedAnswered by remember(ready) { mutableStateOf(!ready || !app.keyring.isCheckDue()) }
+                LaunchedEffect(starts, ready) {
+                    if (ready && app.keyring.isCheckDue()) app.keyring.awaitDueCheck()
+                    openedAnswered = true
+                    if (returnCover.isUp) {
+                        // What the answer changed is drawn first, so the chats never show in between.
+                        repeat(2) { withFrameNanos { } }
+                        returnCover.lift()
+                    }
+                }
                 val handOverRefusal = app.signInController.handOverRefusal.collectAsState().value
                     ?.takeIf { it.appliesTo(sessionSnap) }
                 // Between two tries the lifecycle is idle for a moment; the reason stays on the screen.
                 val keyringState = when {
-                    overdue -> KeyringUiState.Unlocking
+                    overdue || !openedAnswered -> KeyringUiState.Unlocking
                     handOverRefusal != null && lifecycleState is KeyringUiState.Idle ->
                         KeyringUiState.Locked(reason = handOverRefusal.reason, origin = active?.origin)
                     else -> lifecycleState
@@ -401,6 +422,27 @@ class MainActivity : ComponentActivity() {
                 val firstUse by app.firstUseQuestion.pending.collectAsState()
                 firstUse?.let { question -> FirstUseDialog(onAnswer = question::answer, account = question.account) }
                 when {
+                    resetting != null -> Surface(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.signin_account_ended),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            if (resetting == AppReset.Step.RESET) {
+                                Text(
+                                    text = stringResource(R.string.reset_after_access_ended),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                     sessionSnap.access == AccessState.STORAGE_ERROR -> Surface(modifier = Modifier.fillMaxSize()) {
                         Column(
                             modifier = Modifier
@@ -432,6 +474,7 @@ class MainActivity : ComponentActivity() {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                RemoveFromPhoneButton(onRemove = { app.removeEverythingFromPhone() })
                             }
                         }
                     }
@@ -440,6 +483,7 @@ class MainActivity : ComponentActivity() {
                         authApi = app.authApi,
                         signInBusy = signInBusy,
                         signInError = signInError,
+                        accountEnded = accountEnded,
                         awaitingSsoPair = awaitingSsoPair,
                         pendingMfa = pendingMfa,
                         pendingScannedPayload = scannedPairPayload,
@@ -985,7 +1029,7 @@ class MainActivity : ComponentActivity() {
                         val lostRoom = rooms.firstOrNull { it.id == lostCall?.roomId }
                         // A room that is closed, or that they are no longer in, has no call to go back to.
                         val roomIsOver = lostRoom?.closed ?: rooms.isNotEmpty()
-                        lostCall?.takeIf { activeCall == null && !roomIsOver }?.let { lost ->
+                        lostCall?.takeIf { !returnCover.isUp && activeCall == null && !roomIsOver }?.let { lost ->
                             AlertDialog(
                                 onDismissRequest = { callManager.clearLostCall() },
                                 title = { Text(stringResource(R.string.call_lost_title)) },
@@ -1269,7 +1313,9 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         starts++
-        (application as? KyMessagesApp)?.setActiveActivity(this)
+        val app = application as? KyMessagesApp ?: return
+        if (app.keyring.state.value is KeyringUiState.Ready && app.keyring.isCheckDue()) returnCover.put()
+        app.setActiveActivity(this)
     }
 
     override fun onStop() {

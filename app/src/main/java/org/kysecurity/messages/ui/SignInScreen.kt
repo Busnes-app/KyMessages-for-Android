@@ -86,6 +86,7 @@ fun SignInScreen(
     onSubmitMfa: (code: String, isRecoveryCode: Boolean) -> Unit,
     onSubmitManualPairing: (String) -> Unit,
     onEnterDemo: () -> Unit,
+    accountEnded: Boolean = false,
     keyringState: KeyringUiState = KeyringUiState.Idle,
     onStartKeyringSignIn: (origin: String, settings: ServerSettings?, fresh: Boolean) -> Boolean = { _, _, _ -> false },
     onRetryKeyringSignIn: (origin: String, fresh: Boolean) -> Unit = { origin, fresh ->
@@ -183,6 +184,20 @@ fun SignInScreen(
                             },
                             shape = SegmentedButtonDefaults.itemShape(idx, tabs.size),
                             label = { Text(label, maxLines = 1) },
+                        )
+                    }
+                }
+
+                if (accountEnded) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = MaterialTheme.shapes.medium,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.signin_account_ended),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
                         )
                     }
                 }

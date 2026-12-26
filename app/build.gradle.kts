@@ -114,7 +114,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "org.kysecurity.messages.KyMessagesTestRunner"
         // FLAG_SECURE is unconditional unless the debug type below overrides this.
         buildConfigField("boolean", "ALLOW_SCREENSHOTS", "false")
         // Wave 3 hosted keyring origin & issuer pins (staging buildType overrides to staging hosts).

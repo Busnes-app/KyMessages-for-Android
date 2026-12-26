@@ -56,6 +56,10 @@ object StartupSessionLoader {
         "Could not verify local data cleanup. Unlock your device and tap Retry."
     const val SESSION_MIGRATION_FAILED_REASON =
         "Could not save migrated session ID to storage. Free space or unlock your device and tap Retry."
+    const val REMOVAL_UNFINISHED_REASON =
+        "Not all of this app's data is deleted yet. Unlock your device and tap Retry."
+    const val REMOVAL_NOT_SAVED_REASON =
+        "Nothing was deleted, because the removal could not be saved. Free some space, then try again."
     const val REJECTED_FOR_BUILD_REASON =
         "A session for another server environment is saved on this device and cannot be opened in this build."
 
@@ -113,7 +117,17 @@ object StartupSessionLoader {
         isVaultWipePending: () -> Boolean = { false },
         wipeHostedVaultVerified: () -> Boolean = { true },
         clearVaultWipePending: () -> Boolean = { true },
+        finishRemoval: () -> Boolean = { true },
     ): StartupAccountLoadResult {
+        // First of all: a recorded removal also takes the journal and the session read below.
+        val removed = synchronized(sessionOwner.persistenceLock) {
+            finishRemoval().also { sessionOwner.removalUnfinished = !it }
+        }
+        if (!removed) {
+            val everyone = AccountNamespaceKey.of("", "", "")
+            sessionOwner.publishStorageError(reason = REMOVAL_UNFINISHED_REASON, sealedAccount = everyone)
+            return StartupAccountLoadResult.UnverifiedWipe(REMOVAL_UNFINISHED_REASON, everyone)
+        }
         val drain = WipeJournalExecutor.drainOnStartup(
             journal = wipeJournal,
             clearSessionIfMatches = clearSessionIfMatches,
@@ -263,6 +277,7 @@ object StartupSessionLoader {
         isVaultWipePending: () -> Boolean = { false },
         wipeHostedVaultVerified: () -> Boolean = { true },
         clearVaultWipePending: () -> Boolean = { true },
+        finishRemoval: () -> Boolean = { true },
         onSignedOut: () -> Unit,
         onRestored: (StoredAccount) -> Unit,
     ): StartupAccountLoadResult {
@@ -288,6 +303,7 @@ object StartupSessionLoader {
             isVaultWipePending = isVaultWipePending,
             wipeHostedVaultVerified = wipeHostedVaultVerified,
             clearVaultWipePending = clearVaultWipePending,
+            finishRemoval = finishRemoval,
         )
         if (!recovering) return result
         if (result !is StartupAccountLoadResult.JournalUnreadable && result !is StartupAccountLoadResult.SessionUnreadable) {
@@ -353,5 +369,32 @@ object StartupSessionLoader {
             sessionOwner.savedSessionUnread = false
             if (!sessionOwner.hasUnfinishedSignOut()) sessionOwner.finishToNone(null)
         }
+    }
+
+    /**
+     * The person chose "Remove from this phone" on the recovery screen and confirmed it. A session that
+     * opens by now is kept: only one that still can't be opened is deleted, with everything else. [record]
+     * comes before anything is deleted; then [retry], which is [retryRecovery], does it and goes on with it
+     * until nothing is left.
+     */
+    fun removeEverything(
+        sessionOwner: AccountSessionOwner,
+        record: () -> Boolean,
+        retry: () -> StartupAccountLoadResult,
+    ) {
+        if (sessionOwner.snapshot.value.access != AccessState.STORAGE_ERROR) return
+        when (retry()) {
+            is StartupAccountLoadResult.SessionUnreadable,
+            is StartupAccountLoadResult.JournalUnreadable,
+            is StartupAccountLoadResult.RejectedForBuild,
+            -> Unit
+            else -> return
+        }
+        val recorded = synchronized(sessionOwner.persistenceLock) {
+            // A sign-out can have begun meanwhile; its server logout is still owed.
+            if (sessionOwner.hasUnfinishedSignOut()) return
+            record().also { sessionOwner.removalUnfinished = it }
+        }
+        if (recorded) retry() else sessionOwner.publishStorageError(reason = REMOVAL_NOT_SAVED_REASON)
     }
 }
