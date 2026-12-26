@@ -157,8 +157,8 @@ class KyMessagesApp : Application() {
     val accountEndedNotice: StateFlow<Boolean> = _accountEndedNotice.asStateFlow()
 
     /** The ended account is wiped and the app is about to be reset: nothing can be started any more. */
-    private val _resetting = MutableStateFlow(false)
-    val resetting: StateFlow<Boolean> = _resetting.asStateFlow()
+    private val _resetting = MutableStateFlow<AppReset.Step?>(null)
+    val resetting: StateFlow<AppReset.Step?> = _resetting.asStateFlow()
     lateinit var authApi: AuthApi
         private set
     lateinit var signInController: SignInController
@@ -857,12 +857,12 @@ class KyMessagesApp : Application() {
      */
     private fun startOwedReset(): Job? {
         if (!appReset.owed || !resetRunning.compareAndSet(false, true)) return null
-        if (_accountEndedNotice.value) _resetting.value = true
+        if (_accountEndedNotice.value) _resetting.value = AppReset.Step.WAIT
         return appScope.launch {
             try {
                 finishOwedReset()
             } finally {
-                _resetting.value = false
+                _resetting.value = null
                 resetRunning.set(false)
             }
         }
@@ -900,7 +900,7 @@ class KyMessagesApp : Application() {
 
     private suspend fun resetNow() {
         if (!appReset.nextTry()) return appReset.drop()
-        _resetting.value = true
+        _resetting.value = AppReset.Step.RESET
         // The push service keeps an entry of its own for this app, which the reset can't reach.
         nativePushRegistrar.unregisterAndClear(null, unregisterProvider = true)
         withTimeoutOrNull(RESET_UNREGISTER_MS) { nativePushRegistrar.awaitUnregistered() }

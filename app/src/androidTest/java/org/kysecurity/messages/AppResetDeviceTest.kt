@@ -28,6 +28,8 @@ import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.PendingLogoutEntry
 import org.kysecurity.messages.storage.PendingLogoutStore
+import org.kysecurity.messages.storage.SessionLoadResult
+import org.kysecurity.messages.storage.SessionStore
 import org.kysecurity.messages.storage.StoredAccount
 
 /** When the real app asks Android to reset it, and when it leaves that alone. Android itself is stood in for. */
@@ -38,6 +40,8 @@ class AppResetDeviceTest {
     private val asked = AtomicInteger()
     private val marker = File(app.filesDir, AppReset.FILENAME)
     private val stores = LocalRemoval.STORE_DIRS.associate { File(app.filesDir, it) to File(app.filesDir, "$it.aside") }
+    private val session = File(app.filesDir, SessionStore.FILENAME)
+    private val sessionAside = File(app.filesDir, "${SessionStore.FILENAME}.aside")
     private var before: (Context) -> Boolean = PhoneReset.clear
 
     @Before
@@ -48,6 +52,8 @@ class AppResetDeviceTest {
         // What other tests, or an account signed out on this phone, left behind: back in place afterwards.
         stores.forEach { (dir, aside) -> if (dir.exists()) assertTrue(dir.renameTo(aside)) }
         stores.keys.forEach { it.mkdirs() }
+        if (session.exists()) assertTrue(session.renameTo(sessionAside))
+        assertEquals("a saved session counts as another account", SessionLoadResult.Empty, app.sessionStore.peekResult())
         PendingLogoutStore(app).saveAll(emptyList())
     }
 
@@ -58,6 +64,7 @@ class AppResetDeviceTest {
         AndroidCryptoStorage(app, origin, "u-reset").clear()
         AndroidChatStorage(app, origin, "u-reset").clear()
         PendingLogoutStore(app).saveAll(emptyList())
+        if (sessionAside.exists()) sessionAside.renameTo(session)
         stores.forEach { (dir, aside) ->
             if (aside.exists()) {
                 dir.deleteRecursively()

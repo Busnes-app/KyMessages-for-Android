@@ -78,6 +78,7 @@ import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SessionShellGate
 import org.kysecurity.messages.core.keyring.lifecycle.SignInRequest
 import org.kysecurity.messages.core.keyring.toAdvert
+import org.kysecurity.messages.core.session.AppReset
 import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
@@ -421,7 +422,7 @@ class MainActivity : ComponentActivity() {
                 val firstUse by app.firstUseQuestion.pending.collectAsState()
                 firstUse?.let { question -> FirstUseDialog(onAnswer = question::answer, account = question.account) }
                 when {
-                    resetting -> Surface(modifier = Modifier.fillMaxSize()) {
+                    resetting != null -> Surface(modifier = Modifier.fillMaxSize()) {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -433,11 +434,13 @@ class MainActivity : ComponentActivity() {
                                 text = stringResource(R.string.signin_account_ended),
                                 style = MaterialTheme.typography.titleMedium,
                             )
-                            Text(
-                                text = stringResource(R.string.reset_after_access_ended),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            if (resetting == AppReset.Step.RESET) {
+                                Text(
+                                    text = stringResource(R.string.reset_after_access_ended),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                     sessionSnap.access == AccessState.STORAGE_ERROR -> Surface(modifier = Modifier.fillMaxSize()) {
