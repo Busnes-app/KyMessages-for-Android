@@ -1477,6 +1477,7 @@ class KyMessagesApp : Application() {
             scope: KeyringSubkeyScope,
             subkey: ByteArray,
             fence: WriteFence,
+            again: Boolean,
         ): VerifyOutcome = ChatKeyringCrypto.verify(
             fence = fence,
             open = {
@@ -1495,8 +1496,17 @@ class KyMessagesApp : Application() {
             },
             scope = scope,
             subkey = subkey,
+            again = again,
             usedBefore = { firstUseQuestion.ask(fence, session.profile.run { username.ifBlank { displayName } }) },
         )
+
+        override fun isTakenOffDeviceList(session: HostedSession): Boolean {
+            val (origin, user, ns) = Triple(session.origin, session.profile.id, session.storageNamespace)
+            if (!AndroidCryptoStorage.hasStoredData(filesDir, origin, user, ns)) return false
+            return storeLocksFor(origin, user, ns).cryptoLock.withLock {
+                AndroidCryptoStorage(this@KyMessagesApp, origin, user, ns).load().takenOff != null
+            }
+        }
 
         override fun prepare(session: HostedSession) {
             val account = session.toStoredAccount()

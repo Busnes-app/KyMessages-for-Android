@@ -52,6 +52,8 @@ data class PendingNativeFlow(
     val codeChallenge: String,
     val expiresAtMs: Long,
     val fresh: Boolean = false,
+    /** This device had been taken off the user's list when they started the sign-in: it verifies it again. */
+    val afterRemoval: Boolean = false,
 ) {
     fun wipe() {
         seed.fill(0)

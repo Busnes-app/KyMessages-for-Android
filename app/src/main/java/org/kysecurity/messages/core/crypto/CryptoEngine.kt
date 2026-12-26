@@ -222,8 +222,11 @@ class CryptoEngine private constructor(
      *  answered. */
     private var refusedOffered = false
 
-    /** Whether [flushBackup] has once compared what the server shows with what this device keeps. */
-    private var identityChecked = false
+    /** Set under [lock] while the user verifies this device or makes a new identity. */
+    private var verifying = false
+
+    /** When [flushBackup] last compared what the server shows with what this device keeps. */
+    private var identityCheckedAtMs: Long? = null
 
     /** The rooms this person is in. Received keys of other rooms wait; null backs up all. */
     @Volatile
@@ -265,6 +268,7 @@ class CryptoEngine private constructor(
         withStorageLock {
             if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
             cachedSnapshot = null
+            takenOffId(snap)?.let { snap.takenOff = it }
             storage.save(snap)
             cachedSnapshot = snap
             _backupFull.value = snap.backupRefused.isNotEmpty()
@@ -310,7 +314,7 @@ class CryptoEngine private constructor(
                     if (!reregistered && snap.registered && err.statusCode == 404) {
                         reregistered = true
                         acct.close()
-                        acct = rotateToFreshDeviceLocked(snap)
+                        acct = rotateToFreshDeviceLocked(snap, lost = true)
                         acct.generateFallbackKey()
                         snap.fallbackGenerated = true
                         uploadPending(snap, acct)
@@ -338,13 +342,16 @@ class CryptoEngine private constructor(
         }
     }
 
-    /** Signs and lists this device under its identity. A restored server gets that identity back first. */
+    /**
+     * Signs and lists this device under its identity. A restored server gets that identity back first. If the
+     * user has taken this device off the list since, it stays off until they verify it again.
+     */
     private fun enlistPending() {
         if (readSnapshotLocked().localIdentity != null) putIdentityBack(askForIdentity())
         // Loaded after the identity went back, which stores its own changes.
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity
-        if (local != null) {
+        if (local != null && !isOff(snap, local)) {
             val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
             try {
                 crossSignAndEnlistSelf(snap, local, E2eeId.masterFromSeed(masterSeed))
@@ -358,20 +365,28 @@ class CryptoEngine private constructor(
 
     /**
      * Replaces local device keys with a fresh device when the server answers 404 for a
-     * previously registered device (issue #23), matching web `e2ee.ts` recovery: generates a new
+     * previously registered device (issue #23, [lost]), matching web `e2ee.ts` recovery: generates a new
      * `deviceId`, Vodozemac account, and X-Wing keypair, clears device-bound Olm/outbound state,
-     * marks `registered = false`, and sets `reregisteredNotice = true`.
+     * marks `registered = false`, and sets `reregisteredNotice = true`. The old ID is kept: if it was taken
+     * off the user's list, the new one doesn't list itself. Without [lost] the user is verifying this device,
+     * which lists the new ID.
      */
-    private fun rotateToFreshDeviceLocked(snap: CryptoSnapshot): VodozemacAccount {
+    private fun rotateToFreshDeviceLocked(snap: CryptoSnapshot, lost: Boolean): VodozemacAccount {
         val idBytes = ByteArray(16).also { random.nextBytes(it) }
         val freshId = E2eeId.encodeBase64Url(idBytes)
         val freshAcct = VodozemacAccount.create()
         val xw = XWing.generate()
+        if (lost) {
+            if (snap.localIdentity != null || snap.enlisting != null) snap.formerDevices += snap.deviceId
+        } else {
+            snap.formerDevices.clear()
+            snap.enlisting = null
+        }
         snap.deviceId = freshId
         snap.registered = false
         snap.fallbackGenerated = false
-        snap.reregisteredNotice = true
-        snap.pendingEnlistment = snap.localIdentity != null
+        if (lost) snap.reregisteredNotice = true
+        snap.pendingEnlistment = lost && snap.localIdentity != null
         snap.accountPickle = freshAcct.pickle(pickleKey)
         snap.xwingSeedBase64 = E2eeId.encodeBase64(xw.seed)
         snap.xwingPublicBase64 = E2eeId.encodeBase64(xw.publicKey.bytes)
@@ -499,6 +514,7 @@ class CryptoEngine private constructor(
                 if (mark != null) raiseMarks(listMarks = mapOf(listMarkKey(local) to mark))
                 if (refusal != null) return false
             }
+            if (isOff(readSnapshotLocked(), local)) return false
             val seen = stored.pinsMarks[pinsMarkKey(local)] ?: 0L
             try {
                 openPinSet(local, masterSeed, master, seen)
@@ -581,7 +597,7 @@ class CryptoEngine private constructor(
 
     /** [TrustEvaluator.evaluate] as this device. */
     private fun evaluate(tenantId: String, ids: List<String>, batches: List<KeyQueryBatch>, state: TrustState): TrustEvaluation =
-        TrustEvaluator.evaluate(tenantId, ids, batches, state, self = userId to deviceId)
+        TrustEvaluator.evaluate(tenantId, ids, batches, state, selfUserId = userId)
 
     /**
      * [queryInBatches], once more if the server showed an older list of this user's own devices than this
@@ -609,6 +625,7 @@ class CryptoEngine private constructor(
             noteSignedAgain(snap, "")
             return batches
         }
+        if (isOff(snap, local)) return batches
         val keys = listOf(local.fingerprintHex, local.version, deviceId, curve25519, ed25519, xwingPublicBase64).joinToString("\n")
         val withoutXWing = signedAs(evaluation, null)
         if (!withoutXWing) {
@@ -654,7 +671,8 @@ class CryptoEngine private constructor(
 
     /**
      * The identity as the server shows it. Where that is [local] with an older device list or pin set than
-     * this device keeps, the server gets the kept one back, and is asked again.
+     * this device keeps, the server gets the kept one back, and is asked again. Not from a device that
+     * [isOff].
      */
     private fun ownMaster(snap: CryptoSnapshot, local: LocalMasterIdentity, first: GetMasterResponse? = null): GetMasterResponse {
         val mark = snap.trustState.listMarks[listMarkKey(local)]?.takeIf { !it.forked }
@@ -666,6 +684,7 @@ class CryptoEngine private constructor(
         repeat(PUT_BACK_TRIES) {
             val m = got.master ?: return got
             if (got.tenantId != local.tenantId || m.version != local.version || m.masterKey != local.masterKeyBase64) return got
+            if (isOff(snap, local, m.deviceList)) return got
             var again = false
             val ids = mark?.deviceIds
             if (ids != null && !listRefused && mark.epoch > (m.deviceList?.epoch ?: 0L)) {
@@ -705,20 +724,23 @@ class CryptoEngine private constructor(
     }
 
     /**
-     * Gives the server back this device's identity if it is the one right after what [shown] has. Room keys
-     * from here go into the key backup again with it: the server may have lost those too.
+     * Gives the server back this device's identity if [shown] has none, or exactly the one that the user
+     * replaced with it on this device. Over any other identity only the user decides. This device's room
+     * keys go into the key backup again with it: the server may have lost those too.
      */
     private fun putIdentityBack(shown: GetMasterResponse): PutBack {
         val version = shown.master?.version ?: 0L
         val now = readSnapshotLocked()
         val local = now.localIdentity ?: return PutBack.NOTHING
         val kept = now.keptIdentity ?: return PutBack.NOTHING
+        if (isOff(now)) return PutBack.NOTHING
         if (kept.tenantId != shown.tenantId || kept.version != version + 1L) return PutBack.NOTHING
+        if (shown.master != null && shown.master.masterKey != kept.replaced) return PutBack.NOTHING
         if (local.tenantId != kept.tenantId || local.version != kept.version || local.masterKeyBase64 != kept.masterKey) {
             return PutBack.NOTHING
         }
         val snap = loadMutableSnapshotLocked()
-        snap.backupQueue += keysFromHere(snap)
+        snap.backupQueue += verifiedKeys(snap)
         snap.signedAgainFor = ""
         saveSnapshotLocked(snap)
         try {
@@ -734,11 +756,9 @@ class CryptoEngine private constructor(
         return PutBack.DONE
     }
 
-    /** Verified room keys that this device didn't get out of the key backup. */
-    private fun keysFromHere(snap: CryptoSnapshot): List<String> =
-        listOf(snap.inboundSessions, snap.backupCovers).flatMap { keys ->
-            keys.filterValues { it.verified && !it.fromBackup }.keys
-        }
+    /** What belongs in the key backup. Keys that came out of it count too: a restored server may lack them. */
+    private fun verifiedKeys(snap: CryptoSnapshot): List<String> =
+        listOf(snap.inboundSessions, snap.backupCovers).flatMap { keys -> keys.filterValues { it.verified }.keys }
 
     /**
      * Keeps [m], which the caller has checked, as what the server gets back if it loses it. Only an identity
@@ -809,7 +829,7 @@ class CryptoEngine private constructor(
         val restored = restore != snap.restoreSeen && !answered
         if (restored) {
             snap.outboundSessions.clear()
-            snap.backupRefill += keysFromHere(snap)
+            snap.backupRefill += verifiedKeys(snap)
             snap.backupRereading = BackupRereading(local.version, notBeforeMs = now + random.nextInt(RESTORE_SPREAD_MS))
             snap.restoreSeen = restore
             snap.restoreAtMs = now
@@ -853,6 +873,13 @@ class CryptoEngine private constructor(
         snap.backupQueue.clear()
     }
 
+    /** What was known about this device's place on the list belongs to the identity before the one just made. */
+    private fun startOwnList(snap: CryptoSnapshot) {
+        snap.takenOff = null
+        snap.formerDevices.clear()
+        snap.enlisting = null
+    }
+
     /** Whether this account had an identity here before, under whatever organization the server names now. */
     private fun knowsOwnIdentity(snap: CryptoSnapshot): Boolean =
         snap.localIdentity != null || userId in snap.trustState.pinnedMasters
@@ -884,13 +911,15 @@ class CryptoEngine private constructor(
                 if (knowsOwnIdentity(snap)) throw IdentityMissingException()
                 0L
             }
-            val reused = existingPending?.takeIf { it.expectedVersion == expectedVersion }
+            val replaced = remoteMaster?.masterKey.orEmpty()
+            val reused = existingPending?.takeIf { it.expectedVersion == expectedVersion && it.replaced == replaced }
             val chosen = reused ?: PendingIdentitySetup(
                 tenantId = tenantId,
                 expectedVersion = expectedVersion,
                 masterSeedBase64 = E2eeId.encodeBase64(E2eeId.masterSeed(HybridSig.generate())),
                 backupSeedBase64 = E2eeId.encodeBase64(XWing.generate().seed),
                 recoverySecretBase64 = E2eeId.encodeBase64(E2eeId.newSecret()),
+                replaced = replaced,
             ).also {
                 // Persist before calling putMaster so a failure during publish or enlistment can resume cleanly.
                 snap.pendingIdentitySetup = it
@@ -927,6 +956,7 @@ class CryptoEngine private constructor(
                 backupSignature = E2eeId.encodeBase64(backupSig),
                 wrappedMasterKey = E2eeId.encodeBase64(wrappedMaster),
                 wrappedBackupKey = E2eeId.encodeBase64(wrappedBackup),
+                replaced = pending.replaced,
             )
         }
         val version = alreadyPublishedVersion ?: publish(made)
@@ -952,13 +982,17 @@ class CryptoEngine private constructor(
         snap.trustState.pinnedMasters[userId] = fp
         if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
             requeueVerifiedHistoryForBackup(snap)
+            startOwnList(snap)
         }
         saveSnapshotLocked(snap)
 
-        crossSignAndEnlistSelf(snap, local, masterPriv)
-        // Clear pending setup only after enlistment completes and recovery key is ready to return.
-        snap.pendingIdentitySetup = null
-        saveSnapshotLocked(snap)
+        whileVerifying {
+            val listing = withUsableId(snap, local)
+            if (!crossSignAndEnlistSelf(listing, local, masterPriv)) throw NotVerifiedException()
+            // Clear pending setup only after enlistment completes and recovery key is ready to return.
+            listing.pendingIdentitySetup = null
+            saveSnapshotLocked(listing)
+        }
 
         SetupIdentityResult(
             recoveryKey = E2eeId.formatRecoveryKey(recoverySecret),
@@ -1035,6 +1069,7 @@ class CryptoEngine private constructor(
                 backupSignature = E2eeId.encodeBase64(backupSig),
                 wrappedMasterKey = E2eeId.encodeBase64(wrappedMaster),
                 wrappedBackupKey = E2eeId.encodeBase64(wrappedBackup),
+                replaced = remoteMaster?.masterKey.orEmpty(),
             )
             val version = publish(made)
 
@@ -1058,10 +1093,13 @@ class CryptoEngine private constructor(
             snap.trustState.pinnedMasters[userId] = fp
             if (previousLocal == null || previousLocal.version != version || previousLocal.fingerprintHex != fp) {
                 requeueVerifiedHistoryForBackup(snap)
+                startOwnList(snap)
             }
             snap.pendingIdentitySetup = null
             saveSnapshotLocked(snap)
-            crossSignAndEnlistSelf(snap, local, masterPriv)
+            whileVerifying {
+                if (!crossSignAndEnlistSelf(snap, local, masterPriv)) throw NotVerifiedException()
+            }
             saveSnapshotLocked(snap)
 
             SetupIdentityResult(
@@ -1150,9 +1188,10 @@ class CryptoEngine private constructor(
      * Hosted keyring restore (spec §6, owner option b): unwraps the server's master and backup
      * seeds using the two HKDF-derived keyring secrets (`master`, `backup`). Fails closed with
      * [LegacyKeyIdentityException] if the server holds a pre-keyring recovery-key-wrapped
-     * identity (never silently resets).
+     * identity (never silently resets). A device that was taken off the list is only verified [again], after
+     * a sign-in that the user started since; without that it throws [NotVerifiedException].
      */
-    fun restoreWithKeyring(masterSecret: ByteArray, backupSecret: ByteArray): RestoreResult = lock.withLock {
+    fun restoreWithKeyring(masterSecret: ByteArray, backupSecret: ByteArray, again: Boolean = false): RestoreResult = lock.withLock {
         require(masterSecret.size == E2eeId.SECRET_BYTES && backupSecret.size == E2eeId.SECRET_BYTES) {
             "Keyring wrap secrets must be ${E2eeId.SECRET_BYTES} bytes."
         }
@@ -1186,7 +1225,7 @@ class CryptoEngine private constructor(
             throw e
         }
         try {
-            adoptIdentityAndRestore(remote, m, masterSeed, backupSeed, expectedFingerprintHex = null)
+            adoptIdentityAndRestore(remote, m, masterSeed, backupSeed, expectedFingerprintHex = null, again = again)
         } finally {
             masterSeed.fill(0)
             backupSeed.fill(0)
@@ -1212,7 +1251,7 @@ class CryptoEngine private constructor(
             userId,
             E2eeId.decodeBase64(m.wrappedBackupKey),
         )
-        adoptIdentityAndRestore(remote, m, masterSeed, backupSeed, expectedFingerprintHex = null)
+        adoptIdentityAndRestore(remote, m, masterSeed, backupSeed, expectedFingerprintHex = null, again = true)
     }
 
     fun offerQrVerification(): QrVerificationOffer = lock.withLock {
@@ -1320,15 +1359,21 @@ class CryptoEngine private constructor(
                 saveSnapshotLocked(snap)
             }
         }
-        finishPendingQrAdoptionLocked(pending)
+        finishPendingQrAdoptionLocked(pending, again = true)
     }
 
     fun resumePendingQrAdoption(): RestoreResult? = lock.withLock {
-        val pending = readSnapshotLocked().pendingQrAdoption ?: return null
-        finishPendingQrAdoptionLocked(pending)
+        val snap = loadMutableSnapshotLocked()
+        val pending = snap.pendingQrAdoption ?: return null
+        if (isOff(snap)) {
+            snap.pendingQrAdoption = null
+            saveSnapshotLocked(snap)
+            return null
+        }
+        finishPendingQrAdoptionLocked(pending, again = false)
     }
 
-    private fun finishPendingQrAdoptionLocked(pending: PendingQrAdoption): RestoreResult {
+    private fun finishPendingQrAdoptionLocked(pending: PendingQrAdoption, again: Boolean): RestoreResult {
         val remote = server.getMaster()
         val m = remote.master ?: throw IdentityMismatchException("Server has no master identity for pairing.")
         val result = adoptIdentityAndRestore(
@@ -1337,6 +1382,7 @@ class CryptoEngine private constructor(
             masterSeed = E2eeId.decodeBase64(pending.masterSeedBase64),
             backupSeed = E2eeId.decodeBase64(pending.backupSeedBase64),
             expectedFingerprintHex = pending.expectedFingerprintHex,
+            again = again,
         )
         val updated = loadMutableSnapshotLocked()
         updated.pendingQrAdoption = null
@@ -1344,12 +1390,14 @@ class CryptoEngine private constructor(
         return result
     }
 
+    /** Only a user who has asked for it verifies a device [again] that was taken off the list. */
     private fun adoptIdentityAndRestore(
         remote: GetMasterResponse,
         shown: ServerMasterIdentity,
         masterSeed: ByteArray,
         backupSeed: ByteArray,
         expectedFingerprintHex: String?,
+        again: Boolean,
     ): RestoreResult {
         val tenantId = remote.tenantId
         val masterPriv = E2eeId.masterFromSeed(masterSeed)
@@ -1381,8 +1429,29 @@ class CryptoEngine private constructor(
             throw IdentityMismatchException("Recovered backup key does not match server identity.")
         }
 
-        val snap = loadMutableSnapshotLocked()
-        if (shown.version < newestHeld(snap, tenantId)) throw NewerIdentityException()
+        val held = loadMutableSnapshotLocked()
+        if (shown.version < newestHeld(held, tenantId)) throw NewerIdentityException()
+        if (!again) {
+            takenOffId(held, identity, shown.deviceList)?.let { noteTakenOff(held, it) }
+            if (isOff(held)) throw NotVerifiedException()
+            return adoptAs(held, remote, shown, identity, masterSeed, backupPriv)
+        }
+        return whileVerifying { adoptAs(withUsableId(held, identity, shown.deviceList), remote, shown, identity, masterSeed, backupPriv) }
+    }
+
+    /** The rest of [adoptIdentityAndRestore], once this device may be listed under its present ID. */
+    private fun adoptAs(
+        snap: CryptoSnapshot,
+        remote: GetMasterResponse,
+        shown: ServerMasterIdentity,
+        identity: LocalMasterIdentity,
+        masterSeed: ByteArray,
+        backupPriv: XWing.PrivateKey,
+    ): RestoreResult {
+        val tenantId = identity.tenantId
+        val masterPriv = E2eeId.masterFromSeed(masterSeed)
+        val masterPub = masterPriv.publicKey
+        val fp = identity.fingerprintHex
         val remoteMaster = ownMaster(snap, identity, remote).master
         if (remoteMaster == null || !isPublished(identity, masterPub, remoteMaster)) {
             throw IdentityMismatchException("The server's identity changed meanwhile. Try again.")
@@ -1405,7 +1474,7 @@ class CryptoEngine private constructor(
             initialRemote = remoteMaster,
         )
 
-        crossSignAndEnlistSelf(snap, local, masterPriv)
+        if (!crossSignAndEnlistSelf(snap, local, masterPriv)) throw NotVerifiedException()
         val previousLocal = snap.localIdentity
         snap.localIdentity = local.copy(pinsCounter = syncedCounter)
         keepRecord(snap, tenantId, record(tenantId, shown))
@@ -1469,16 +1538,7 @@ class CryptoEngine private constructor(
 
     private fun requeueVerifiedHistoryForBackup(snap: CryptoSnapshot) {
         snap.backupRefused.clear()
-        for ((k, rec) in snap.inboundSessions) {
-            if (rec.verified) {
-                snap.backupQueue += k
-            }
-        }
-        for ((k, rec) in snap.backupCovers) {
-            if (rec.verified) {
-                snap.backupQueue += k
-            }
-        }
+        snap.backupQueue += verifiedKeys(snap)
     }
 
     fun syncPins() = lock.withLock {
@@ -1852,7 +1912,9 @@ class CryptoEngine private constructor(
             var finalCounter = remoteMaster.pinsCounter
             val mergedCanon = canonicalPinSetJson(merged)
             val remoteCanon = canonicalPinSetJson(remotePins)
-            if (mergedCanon != remoteCanon) {
+            val off = isOff(snap, local)
+            if (off && (accept != null || verify != null)) throw NotVerifiedException(NO_LONGER_VERIFIED)
+            if (mergedCanon != remoteCanon && !off) {
                 val nextCounter = remoteMaster.pinsCounter + 1L
                 val sealedBytes = E2eeId.sealPins(
                     masterSeed = masterSeed,
@@ -1920,34 +1982,145 @@ class CryptoEngine private constructor(
         server.signDevice(deviceId, local.version, E2eeId.encodeBase64(devSig), xwingPublicBase64)
     }
 
+    /** The list of this user's devices as the server shows it, checked and noted in [snap]. */
+    private fun ownDeviceList(snap: CryptoSnapshot, local: LocalMasterIdentity, masterPub: HybridSig.PublicKey): SignedDeviceList? {
+        val shown = ownMaster(snap, local)
+        val latest = shown.master
+            ?: throw IdentityMismatchException("Server master identity vanished while updating device list.")
+        if (shown.tenantId != local.tenantId || !isPublished(local, masterPub, latest)) {
+            throw IdentityMismatchException("Master identity changed while updating device list.")
+        }
+        val list = latest.deviceList
+        if (list != null && !verifyOwnDeviceList(local, masterPub, list)) {
+            throw IdentityMismatchException("Existing device list signature or encoding is invalid.")
+        }
+        observeOwnDeviceList(snap, local, list)
+        return list
+    }
+
+    /**
+     * The ID under which this device was on the list of [local] and was taken off it, or null. [shown] counts
+     * too, if it is newer than the list this device keeps and validly signed. A fork says nothing. After a list
+     * that this device published without hearing the answer, a newer one without it counts as taken off.
+     */
+    private fun takenOffId(
+        snap: CryptoSnapshot,
+        local: LocalMasterIdentity? = snap.localIdentity,
+        shown: SignedDeviceList? = null,
+    ): String? {
+        if (local == null) return null
+        val key = listMarkKey(local)
+        var mark = snap.trustState.listMarks[key]
+        if (shown != null && shown.epoch > (mark?.epoch ?: 0L) &&
+            verifyOwnDeviceList(local, HybridSig.parsePublicKey(E2eeId.decodeBase64(local.masterKeyBase64)), shown)
+        ) {
+            mark = ListHighWaterMark.after(mark, shown)
+        }
+        if (mark == null || mark.forked) return null
+        val unheard = snap.enlisting
+            ?.takeIf { it.list == key && mark.epoch > it.epoch && mark.deviceIds?.contains(it.device) == false }?.device
+        return when {
+            snap.deviceId in mark.removed || unheard == snap.deviceId -> snap.deviceId
+            else -> snap.formerDevices.firstOrNull { it in mark.removed || it == unheard }
+        }
+    }
+
+    /**
+     * Whether this device was taken off the list and the user hasn't verified it again since. It then does
+     * nothing in the name of the identity: it signs nothing and gives the server nothing back.
+     */
+    private fun isOff(snap: CryptoSnapshot, local: LocalMasterIdentity? = snap.localIdentity, shown: SignedDeviceList? = null): Boolean =
+        !verifying && (snap.takenOff != null || takenOffId(snap, local, shown) != null)
+
+    /** Runs [work], which the user has asked for to verify this device or to make a new identity. */
+    private fun <T> whileVerifying(work: () -> T): T {
+        verifying = true
+        try {
+            return work()
+        } finally {
+            verifying = false
+        }
+    }
+
+    /** Stored on its own, like [noteSignedAgain]. */
+    private fun noteTakenOff(snap: CryptoSnapshot, id: String) {
+        if (snap.takenOff == id) return
+        val stored = loadMutableSnapshotLocked()
+        stored.takenOff = id
+        saveSnapshotLocked(stored)
+        snap.takenOff = id
+    }
+
+    /**
+     * An ID that was taken off the list stays off for good, for everybody else too. So before the user's
+     * verification lists this device again, it gets a new ID and new keys. Returns the snapshot to go on with.
+     */
+    private fun withUsableId(snap: CryptoSnapshot, local: LocalMasterIdentity, shown: SignedDeviceList? = null): CryptoSnapshot {
+        val off = listOfNotNull(snap.takenOff, takenOffId(snap, local, shown), takenOffId(snap))
+        if (off.isEmpty()) return snap
+        if (deviceId in off) {
+            snap.takenOff = deviceId
+            rotateToFreshDeviceLocked(snap, lost = false).close()
+        } else if (snap.registered) {
+            return snap
+        }
+        publishKeys()
+        return loadMutableSnapshotLocked()
+    }
+
+    /** Stored on its own, like [noteSignedAgain]. */
+    private fun noteEnlisting(snap: CryptoSnapshot, enlisting: Enlisting?) {
+        if (snap.enlisting == enlisting) return
+        val stored = loadMutableSnapshotLocked()
+        stored.enlisting = enlisting
+        saveSnapshotLocked(stored)
+        snap.enlisting = enlisting
+    }
+
+    /** This device is on the list as the server has it now. Stored at once, so that nothing asks for it again. */
+    private fun noteListed(snap: CryptoSnapshot, local: LocalMasterIdentity) {
+        val markKey = listMarkKey(local)
+        val stored = loadMutableSnapshotLocked()
+        for (s in listOf(stored, snap)) {
+            snap.trustState.listMarks[markKey]?.let { s.trustState.listMarks[markKey] = it }
+            s.trustState.pqKeys["$userId\n$deviceId"] = xwingPublicBase64
+            s.takenOff = null
+            s.enlisting = null
+            s.formerDevices.clear()
+            s.pendingEnlistment = false
+        }
+        saveSnapshotLocked(stored)
+    }
+
+    /** False if this device was taken off the list, which is noted then. It isn't signed or listed. */
     private fun crossSignAndEnlistSelf(
         snap: CryptoSnapshot,
         local: LocalMasterIdentity,
         masterPriv: HybridSig.PrivateKey,
-    ) {
+    ): Boolean {
+        fun staysOff(): Boolean {
+            val off = takenOffId(snap, local)
+            if (off != null) noteTakenOff(snap, off)
+            return isOff(snap, local) || off == deviceId
+        }
+        ownDeviceList(snap, local, masterPriv.publicKey)
+        if (staysOff()) return false
         signSelf(local, masterPriv)
-        snap.trustState.pqKeys["$userId\n$deviceId"] = xwingPublicBase64
 
         val markKey = listMarkKey(local)
         // Reserve & publish signed device list with retry on 409 conflict.
         repeat(5) {
-            val latestResp = ownMaster(snap, local)
-            val latest = latestResp.master
-                ?: throw IdentityMismatchException("Server master identity vanished while updating device list.")
-            if (latestResp.tenantId != local.tenantId || !isPublished(local, masterPriv.publicKey, latest)) {
-                throw IdentityMismatchException("Master identity changed while updating device list.")
-            }
-            val currentList = latest.deviceList
-            if (currentList != null && !verifyOwnDeviceList(local, masterPriv.publicKey, currentList)) {
-                throw IdentityMismatchException("Existing device list signature or encoding is invalid.")
-            }
-            observeOwnDeviceList(snap, local, currentList)
+            val currentList = ownDeviceList(snap, local, masterPriv.publicKey)
+            if (staysOff()) return false
 
             val currentIds = currentList?.deviceIds.orEmpty().toSet()
             // A device that was removed once doesn't come back with an older list.
             val removed = snap.trustState.listMarks[markKey]?.removed.orEmpty()
             val nextIds = (currentIds - removed.toSet() + deviceId).sorted()
-            if (nextIds.toSet() == currentIds) return
+            if (nextIds.toSet() == currentIds) {
+                noteListed(snap, local)
+                return true
+            }
             val expectedEpoch = currentList?.epoch ?: 0L
             val markBeforeReserve = snap.trustState.listMarks[markKey]
             val digest = E2eeId.deviceListDigest(nextIds)
@@ -1980,6 +2153,7 @@ class CryptoEngine private constructor(
                     throw KeyServerConflictException("Device list reservation expired before publishing.")
                 }
                 val signature = E2eeId.encodeBase64(listSig)
+                noteEnlisting(snap, Enlisting(markKey, grant.epoch, deviceId))
                 val publishedEpoch = server.putDeviceList(
                     version = local.version,
                     expectedEpoch = expectedEpoch,
@@ -1994,9 +2168,11 @@ class CryptoEngine private constructor(
                 }
                 snap.trustState.listMarks[markKey] =
                     ListHighWaterMark.after(snap.trustState.listMarks[markKey], SignedDeviceList(grant.epoch, nextIds, signature))
-                return
+                noteListed(snap, local)
+                return true
             } catch (_: KeyServerConflictException) {
-                // Retry with updated epoch.
+                // Retry with updated epoch. The refused list was not published.
+                noteEnlisting(snap, null)
             }
         }
         throw KeyServerConflictException("Could not update signed device list after retries.")
@@ -2020,13 +2196,16 @@ class CryptoEngine private constructor(
     }
 
     /**
-     * Once per engine, sees to it that the server has what this device keeps for it, and goes on reading
-     * the backup again after a restore of the server. A failure doesn't hold up the upload.
+     * Once per engine and then every [IDENTITY_CHECK_MS], sees to it that the server has what this device
+     * keeps for it, and goes on reading the backup again after a restore of the server. A failure doesn't
+     * hold up the upload.
      */
     private fun repairBackup(): Exception? = try {
-        if (!identityChecked && lock.withLock { readSnapshotLocked().localIdentity } != null) {
+        val now = clockMs()
+        val due = identityCheckedAtMs?.let { now - it !in 0 until IDENTITY_CHECK_MS } ?: true
+        if (due && lock.withLock { readSnapshotLocked().localIdentity } != null) {
             identityStatus()
-            identityChecked = true
+            identityCheckedAtMs = now
         }
         rereadBackup()
         null
@@ -2100,7 +2279,7 @@ class CryptoEngine private constructor(
             uploaded += answer.stored
             if (answer.refused.isNotEmpty()) break
         }
-        if (withRefused && lock.withLock { readSnapshotLocked().localIdentity } != null) refusedOffered = true
+        if (withRefused && lock.withLock { readSnapshotLocked().run { localIdentity != null && !isOff(this) } }) refusedOffered = true
         return uploaded
     }
 
@@ -2114,6 +2293,7 @@ class CryptoEngine private constructor(
     private fun takeBackupBatch(rooms: Set<String>?, withRefused: Boolean): BackupBatch? = lock.withLock {
         val snap = readSnapshotLocked()
         val local = snap.localIdentity ?: return null
+        if (isOff(snap)) return null
         val items = ArrayList<BackupItem>()
         val gone = ArrayList<String>()
         val otherRooms = ArrayList<String>()
@@ -2235,6 +2415,7 @@ class CryptoEngine private constructor(
         ids: List<String>,
         batches: List<KeyQueryBatch>,
     ): TrustEvaluation {
+        if (isOff(snap, local)) throw NotVerifiedException()
         val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
         val masterPriv = E2eeId.masterFromSeed(masterSeed)
         fun judge(sights: Map<String, String>): TrustEvaluation {
@@ -3214,6 +3395,7 @@ class CryptoEngine private constructor(
 
         /** Over this time all devices spread reading the key backup again after a restore of the server. */
         private const val RESTORE_SPREAD_MS = 5 * 60_000
+        private const val IDENTITY_CHECK_MS = 6 * 3_600_000L
 
         /** The largest number Chat web can count one up from. */
         private const val MAX_COUNT = (1L shl 53) - 2

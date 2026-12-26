@@ -666,7 +666,9 @@ class KeyringLifecycle(
         deviceName = req.deviceName.ifBlank { "Android" }
         setState(KeyringUiState.Starting)
         val ep = epoch
+        val known = lastSession?.takeIf { KeyringOriginPolicy.normalizeOrigin(it.origin) == norm }
         work(ep) {
+            val afterRemoval = known != null && runCatching { app.isTakenOffDeviceList(known) }.getOrDefault(false)
             val advert = if (e.refetch) {
                 val fetched = try {
                     server.advert(norm, req.pin)
@@ -709,6 +711,7 @@ class KeyringLifecycle(
                     codeChallenge = creds.codeChallenge,
                     expiresAtMs = clock().wallMs + KeyringProtocol.SEED_TTL_MS,
                     fresh = req.fresh,
+                    afterRemoval = afterRemoval,
                 )
                 Event.Started(ep, flow, url, req)
             } catch (x: Exception) {
@@ -894,7 +897,7 @@ class KeyringLifecycle(
                 verified = asked,
             )
             handedOff = true
-            return Event.Handoff(ep, session, scope, subkey, flow.fresh)
+            return Event.Handoff(ep, session, scope, subkey, flow.fresh, flow.afterRemoval)
         } catch (x: Exception) {
             if (x is CancellationException) throw x
             return Event.Failed(ep, locked(x.message ?: "Could not complete sign-in.", origin))
@@ -944,7 +947,7 @@ class KeyringLifecycle(
             var sealError: Exception? = null
             try {
                 outcome = try {
-                    app.verify(e.session, e.scope, e.subkey, f)
+                    app.verify(e.session, e.scope, e.subkey, f, again = e.afterRemoval)
                 } catch (x: Exception) {
                     if (x is CancellationException) throw x
                     VerifyOutcome.Failed(x.message)
@@ -1143,7 +1146,7 @@ class KeyringLifecycle(
                 val ep = epoch
                 work(ep, cleanup = { f.close() }) {
                     val outcome = try {
-                        app.verify(e.session, r.scope, r.subkey, f)
+                        app.verify(e.session, r.scope, r.subkey, f, again = false)
                     } catch (x: Exception) {
                         if (x is CancellationException) throw x
                         VerifyOutcome.Failed(x.message)
@@ -2482,6 +2485,7 @@ class KeyringLifecycle(
             val scope: KeyringSubkeyScope,
             val subkey: ByteArray,
             val fresh: Boolean,
+            val afterRemoval: Boolean,
         ) : Event()
         class SignInVerified(
             val epoch: Long,

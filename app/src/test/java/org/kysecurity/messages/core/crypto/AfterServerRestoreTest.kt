@@ -4,12 +4,14 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.kysecurity.messages.core.keyring.KeyringSubkeyScope
 import org.kysecurity.messages.keyring.ChatKeyringCrypto
+import java.io.IOException
 
 /** What this device does once the server was restored from a backup (`docs/RESTORE.md` of the server). */
 class AfterServerRestoreTest {
@@ -240,6 +242,398 @@ class AfterServerRestoreTest {
     }
 
     @Test
+    fun aNewerIdentityDoesNotGoOverOneMadeElsewhereAfterTheRestore() {
+        alice.setupIdentity()
+        val restore = server.backUp()
+        alice.setupIdentity(reset = true)
+        alice.setupIdentity(reset = true)
+        restore()
+        val other = open("usr_alice", InMemoryCryptoStorage())
+        other.setupIdentity(reset = true)
+        val theirs = master()
+        assertEquals(2L to 3L, theirs.version to stored().keptIdentity!!.version)
+
+        val status = alice.identityStatus()
+        assertEquals(IdentityState.IDENTITY_MOVED to false, status.state to status.putBack)
+        alice.publishKeys()
+        runCatching { open("usr_alice", aliceStorage).flushBackup() }
+        assertEquals(theirs, master())
+        assertEquals(IdentityState.VERIFIED, other.identityStatus().state)
+    }
+
+    @Test
+    fun anIdentityTakenOverFromAnotherDeviceDoesNotGoOverAnOlderOne() {
+        alice.setupIdentity()
+        val restore = server.backUp()
+        val recovery = open("usr_alice", InMemoryCryptoStorage()).setupIdentity(reset = true).recoveryKey
+        alice.restoreWithRecoveryKey(recovery)
+        assertEquals(2L to null, stored().keptIdentity!!.run { version to replaced })
+        restore()
+        val shown = master()
+        assertEquals(IdentityState.IDENTITY_MOVED, alice.identityStatus().state)
+        assertEquals(shown, master())
+    }
+
+    @Test
+    fun aResetWhoseAnswerWasLostStillKnowsWhatItReplaced() {
+        alice.setupIdentity()
+        val first = master()
+        val restore = server.backUp()
+        val real = server.clientFor("usr_alice")
+        var lose = true
+        val phone = CryptoEngine.open("usr_alice", object : KeyServerClient by real {
+            override fun putMaster(
+                expectedVersion: Long, masterKey: String, selfSignature: String, backupPublicKey: String,
+                backupSignature: String, wrappedMasterKey: String, wrappedBackupKey: String,
+            ): Long {
+                val v = real.putMaster(expectedVersion, masterKey, selfSignature, backupPublicKey, backupSignature, wrappedMasterKey, wrappedBackupKey)
+                if (lose) throw IOException("no answer")
+                return v
+            }
+        }, aliceStorage, clockMs = { now })
+        assertThrows(IOException::class.java) { phone.setupIdentity(reset = true) }
+        lose = false
+        phone.setupIdentity(reset = true)
+        val made = master()
+        assertEquals(2L to first.masterKey, stored().keptIdentity!!.run { version to replaced })
+        restore()
+        assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+        assertEquals(made.masterKey, master().masterKey)
+    }
+
+    /** Alice's phone with new device keys, whose own list reached the server or didn't, but without an answer. */
+    private fun listedWithoutAnAnswer(arrives: Boolean) {
+        server.forgetDevice("usr_alice", stored().deviceId)
+        val real = server.clientFor("usr_alice")
+        val phone = CryptoEngine.open("usr_alice", object : KeyServerClient by real {
+            override fun putDeviceList(version: Long, expectedEpoch: Long, epoch: Long, deviceIds: List<String>, signature: String): Long {
+                if (arrives) real.putDeviceList(version, expectedEpoch, epoch, deviceIds, signature)
+                throw IOException("no answer")
+            }
+        }, aliceStorage, publish = false, clockMs = { now })
+        assertThrows(IOException::class.java) { phone.publishKeys() }
+        assertTrue(stored().pendingEnlistment)
+        assertEquals(arrives, phone.deviceId in master().deviceList!!.deviceIds)
+    }
+
+    private fun restart(signed: () -> Unit = {}): CryptoEngine {
+        val real = server.clientFor("usr_alice")
+        return CryptoEngine.open("usr_alice", object : KeyServerClient by real {
+            override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
+                signed()
+                real.signDevice(deviceId, version, signature, xwingKey)
+            }
+        }, aliceStorage, publish = false, clockMs = { now })
+    }
+
+    private fun assertStaysOff(recovery: String) {
+        var signings = 0
+        val phone = restart { signings++ }
+        val shown = master()
+        repeat(2) { phone.publishKeys() }
+        assertEquals(shown, master())
+        assertEquals(0, signings)
+        assertFalse(stored().pendingEnlistment)
+        assertEquals(IdentityState.UNVERIFIED, phone.identityStatus().state)
+        restart { signings++ }.publishKeys()
+        assertEquals(shown to 0, master() to signings)
+
+        val off = phone.deviceId
+        phone.restoreWithRecoveryKey(recovery)
+        assertVerifiedWithANewId(phone, off, recovery)
+        restart().publishKeys()
+        assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+    }
+
+    /** The phone counts for a contact and for another device, and stays on the list when that one changes it. */
+    private fun assertVerifiedWithANewId(phone: CryptoEngine, off: String, recovery: String) {
+        assertNotEquals(off, phone.deviceId)
+        assertEquals(phone.deviceId, stored().deviceId)
+        assertNull(stored().takenOff)
+        assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+        master().deviceList!!.deviceIds.let { assertTrue("$it", phone.deviceId in it && off !in it) }
+        if (server.masterFor("usr_bob") == null) bob.setupIdentity()
+        bob.publishKeys()
+        assertReads(bob, "from the new ID", phone.send("from the new ID"))
+        assertReads(phone, "to the new ID", bob.send("to the new ID"))
+        val tablet = open("usr_alice", InMemoryCryptoStorage())
+        tablet.restoreWithRecoveryKey(recovery)
+        master().deviceList!!.deviceIds.let { assertTrue("$it", it.containsAll(listOf(tablet.deviceId, phone.deviceId)) && off !in it) }
+        assertReads(tablet, "to the new ID, again", bob.send("to the new ID, again"))
+        assertReads(phone, "and more", bob.send("and more"))
+    }
+
+    private fun takeOffTheList(id: String) = master().deviceList!!.let { list ->
+        serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, list.epoch + 1, list.deviceIds - id)) }
+    }
+
+    @Test
+    fun aPhoneTakenOffTheListBeforeItKnewItWasOnItStaysOff() {
+        val recovery = alice.setupIdentity().recoveryKey
+        listedWithoutAnAnswer(arrives = true)
+        takeOffTheList(stored().deviceId)
+        assertStaysOff(recovery)
+    }
+
+    @Test
+    fun aPhoneThatSawItselfOnTheListAndIsTakenOffStaysOff() {
+        val recovery = alice.setupIdentity().recoveryKey
+        listedWithoutAnAnswer(arrives = true)
+        restart().identityStatus()
+        assertTrue(stored().pendingEnlistment)
+        takeOffTheList(stored().deviceId)
+        aliceStorage.save(stored().also { it.enlisting = null })
+        assertStaysOff(recovery)
+    }
+
+    @Test
+    fun aPhoneThatIsOffDoesNothingInItsUsersName() {
+        alice.setupIdentity()
+        bob.setupIdentity()
+        assertReads(alice, "early", bob.send("early"))
+        val puts = server.backupPuts
+        val bobsKey = alice.contactKeys(listOf("usr_bob")).single().theirFingerprint
+        takeOffTheList(alice.deviceId)
+        val shown = master()
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+        assertEquals(stored().deviceId, stored().takenOff)
+        assertTrue("a sign-out has to warn", stored().hasKeysOnlyHere)
+        runCatching { alice.flushBackup() }
+        runCatching { alice.syncPins() }
+        assertThrows(NotVerifiedException::class.java) {
+            alice.markContactVerified("usr_bob", bobsKey, true)
+        }
+        runCatching { alice.send("not signed for") }
+        assertEquals(shown to puts, master() to server.backupPuts)
+        assertTrue(stored().hasKeysOnlyHere)
+        assertNotNull("the identity is kept", stored().localIdentity)
+
+        // Not even an identity the server lost is given back by it.
+        server.loseMaster("usr_alice")
+        alice.identityStatus()
+        alice.publishKeys()
+        assertNull(server.masterFor("usr_alice"))
+    }
+
+    @Test
+    fun onlyAListTheUserSignedTakesThisPhoneOff() {
+        alice.setupIdentity()
+        bob.setupIdentity()
+        val list = master().deviceList!!
+        val without = (list.deviceIds - alice.deviceId + "zz_other").sorted()
+        serve { it.copy(deviceList = signedList("usr_bob", bobStorage, list.epoch + 1, without)) }
+        runCatching { alice.identityStatus() }
+        assertNull(stored().takenOff)
+        serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, list.epoch - 1, without)) }
+        runCatching { alice.identityStatus() }
+        assertNull("an older one", stored().takenOff)
+        serve { it.copy(deviceList = list) }
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+        serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, list.epoch, without)) }
+        runCatching { alice.identityStatus() }
+        assertNull("two lists with one number", stored().takenOff)
+    }
+
+    @Test
+    fun aPhoneTakenOffWhoseRowIsGoneTooDoesNotListItsNewId() {
+        val recovery = alice.setupIdentity().recoveryKey
+        for (knewIt in listOf(true, false)) {
+            val old = stored().deviceId
+            takeOffTheList(old)
+            if (knewIt) alice.identityStatus()
+            server.forgetDevice("usr_alice", old)
+            val shown = master()
+            val phone = restart()
+            repeat(2) { phone.publishKeys() }
+            val newId = stored().deviceId
+            assertNotEquals(old, newId)
+            assertEquals(shown, master())
+            assertEquals(IdentityState.UNVERIFIED, phone.identityStatus().state)
+            restart().publishKeys()
+            assertEquals(shown, master())
+
+            phone.restoreWithRecoveryKey(recovery)
+            assertVerifiedWithANewId(phone, old, recovery)
+        }
+    }
+
+    @Test
+    fun aPhoneThatStoppedBetweenItsNewIdAndTheListNeverListsTheOldOne() {
+        val recovery = alice.setupIdentity().recoveryKey
+        val off = alice.deviceId
+        takeOffTheList(off)
+        val shown = master()
+        val real = server.clientFor("usr_alice")
+        for (step in listOf("sign", "list")) {
+            val phone = CryptoEngine.open("usr_alice", object : KeyServerClient by real {
+                override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
+                    assertNotEquals(off, deviceId)
+                    if (step == "sign") throw IOException("stopped")
+                    real.signDevice(deviceId, version, signature, xwingKey)
+                }
+
+                override fun putDeviceList(version: Long, expectedEpoch: Long, epoch: Long, deviceIds: List<String>, signature: String): Long {
+                    assertFalse("$deviceIds", off in deviceIds)
+                    throw IOException("stopped")
+                }
+            }, aliceStorage, publish = false, clockMs = { now })
+            assertThrows(IOException::class.java) { phone.restoreWithRecoveryKey(recovery) }
+            assertNotEquals(off, stored().deviceId)
+            assertNotNull(stored().takenOff)
+            val again = restart()
+            again.publishKeys()
+            assertEquals(shown, master())
+            assertEquals(IdentityState.UNVERIFIED, again.identityStatus().state)
+        }
+        val newId = stored().deviceId
+        val phone = restart()
+        phone.restoreWithRecoveryKey(recovery)
+        assertEquals("one new ID is enough", newId, phone.deviceId)
+        assertVerifiedWithANewId(phone, off, recovery)
+    }
+
+    @Test
+    fun anotherDeviceVerifiesThePhoneAgainWithAQrCode() {
+        val recovery = alice.setupIdentity().recoveryKey
+        val tablet = open("usr_alice", InMemoryCryptoStorage())
+        tablet.restoreWithRecoveryKey(recovery)
+        val off = alice.deviceId
+        takeOffTheList(off)
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+        val offer = tablet.offerQrVerification()
+        val join = alice.joinQrVerification(offer.qrText)
+        tablet.approveQrVerification(offer, tablet.pollQrVerification(offer)!!)
+        assertNotNull(alice.pollAndFinishQrVerification(join))
+        assertVerifiedWithANewId(alice, off, recovery)
+    }
+
+    @Test
+    fun aNewIdentityEndsIt() {
+        alice.setupIdentity()
+        val off = alice.deviceId
+        takeOffTheList(off)
+        assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
+        val recovery = alice.setupIdentity(reset = true).recoveryKey
+        assertNull(stored().takenOff)
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+        val tablet = open("usr_alice", InMemoryCryptoStorage())
+        tablet.restoreWithRecoveryKey(recovery)
+        assertTrue(master().deviceList!!.deviceIds.containsAll(listOf(tablet.deviceId, alice.deviceId)))
+    }
+
+    @Test
+    fun onlyASignInTheUserStartedAfterwardsVerifiesAHostedPhoneAgain() {
+        val scope = KeyringSubkeyScope("https://id.example", "org", "sub_alice", "client", "1", 1)
+        fun unlock(engine: CryptoEngine, again: Boolean) =
+            ChatKeyringCrypto.unlockOrProvision(engine, scope, ByteArray(32) { 7 }, again) { false }
+        unlock(alice, false)
+        assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
+        val off = alice.deviceId
+        takeOffTheList(off)
+        val shown = master()
+        repeat(2) {
+            // First without knowing it yet, then with.
+            unlock(restart(), again = false)
+            assertEquals(shown, master())
+            assertEquals(off to off, stored().run { deviceId to takenOff })
+        }
+        val phone = restart()
+        unlock(phone, again = true)
+        assertNotEquals(off, phone.deviceId)
+        assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+        master().deviceList!!.deviceIds.let { assertTrue(phone.deviceId in it && off !in it) }
+        unlock(restart(), again = false)
+        assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+    }
+
+    @Test
+    fun aPhoneWhoseListDidNotArriveIsListedAtTheNextStart() {
+        alice.setupIdentity()
+        for (arrives in listOf(false, true)) {
+            listedWithoutAnAnswer(arrives)
+            val phone = restart()
+            phone.publishKeys()
+            assertTrue(phone.deviceId in master().deviceList!!.deviceIds)
+            assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+            assertEquals(false to null, stored().run { pendingEnlistment to enlisting })
+        }
+    }
+
+    @Test
+    fun anotherDeviceThatIsListedAtTheSameTimeDoesNotKeepThisOneOff() {
+        alice.setupIdentity()
+        server.forgetDevice("usr_alice", alice.deviceId)
+        val real = server.clientFor("usr_alice")
+        var first = true
+        val phone = CryptoEngine.open("usr_alice", object : KeyServerClient by real {
+            override fun putDeviceList(version: Long, expectedEpoch: Long, epoch: Long, deviceIds: List<String>, signature: String): Long {
+                if (!first) return real.putDeviceList(version, expectedEpoch, epoch, deviceIds, signature)
+                first = false
+                val list = master().deviceList!!
+                serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, epoch + 1, (list.deviceIds + "zz_tablet").sorted())) }
+                throw KeyServerConflictException("Epoch conflict")
+            }
+        }, aliceStorage, publish = false, clockMs = { now })
+        phone.publishKeys()
+        assertTrue(master().deviceList!!.deviceIds.containsAll(listOf("zz_tablet", phone.deviceId)))
+        assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+    }
+
+    @Test
+    fun roomKeysThatCameFromTheBackupGoBackIntoIt() {
+        for (withIdentity in listOf(true, false)) {
+            val room = "r_$withIdentity"
+            val user = "usr_carol_$withIdentity"
+            val carol = open(user, InMemoryCryptoStorage())
+            if (withIdentity) carol.setupIdentity()
+            if (server.masterFor("usr_bob") == null) bob.setupIdentity()
+            val restore = server.backUp()
+            val recovery = if (withIdentity) carol.setupIdentity(reset = true).recoveryKey else carol.setupIdentity().recoveryKey
+            val snapshot = server.backUp().takeIf { withIdentity } ?: restore
+            val env = bob.encryptRoomMessage(room, listOf(user, "usr_bob"), RoomMessageInner(room, "text", "old"))
+            carol.receiveToDevice()
+            carol.flushBackup()
+            assertEquals(1, server.backedUp(user))
+            fun assertReadsUnverified(engine: CryptoEngine) {
+                val r = engine.read(env, room) as DecryptedMessageResult.Decrypted
+                assertEquals("old" to false, r.inner.body to r.authenticated)
+            }
+
+            val storage = InMemoryCryptoStorage()
+            val tablet = open(user, storage)
+            tablet.restoreWithRecoveryKey(recovery)
+            assertFalse(storage.load().hasKeysOnlyHere)
+            snapshot()
+            assertEquals(0, server.backedUp(user))
+            tablet.publishKeys()
+            tablet.identityStatus()
+            assertTrue("a sign-out has to warn", storage.load().hasKeysOnlyHere)
+            now += 5 * 60_000L
+            tablet.flushBackup()
+            assertEquals(1, server.backedUp(user))
+            assertFalse(storage.load().hasKeysOnlyHere)
+            assertReadsUnverified(tablet)
+
+            val fresh = open(user, InMemoryCryptoStorage())
+            fresh.restoreWithRecoveryKey(recovery)
+            assertReadsUnverified(fresh)
+        }
+    }
+
+    @Test
+    fun aRestoreIsNoticedWhileTheAppRuns() {
+        alice.setupIdentity()
+        alice.flushBackup()
+        server.restore++
+        now += 6 * 3_600_000L - 1
+        alice.flushBackup()
+        assertEquals(0L, stored().restoreSeen)
+        now += 1
+        alice.flushBackup()
+        assertEquals(1L, stored().restoreSeen)
+    }
+
+    @Test
     fun aRestoreIsAnsweredWithNewSendingKeysAtMostOnceADay() {
         alice.setupIdentity()
         bob.setupIdentity()
@@ -455,7 +849,11 @@ class AfterServerRestoreTest {
     fun whatIsKeptForTheServerSurvivesTheStore() {
         val snap = CryptoSnapshot()
         snap.keptPins["k"] = "sealed"
-        snap.keptIdentity = KeptIdentity("t", 3, "mk", "ss", "bp", "bs", "wm", "wb")
+        snap.keptIdentity = KeptIdentity("t", 3, "mk", "ss", "bp", "bs", "wm", "wb", replaced = "")
+        snap.enlisting = Enlisting("m", 6, "dev")
+        snap.takenOff = "dev"
+        snap.formerDevices += "older"
+        snap.pendingIdentitySetup = PendingIdentitySetup("t", 3, "ms", "bs", "rs", replaced = "old")
         snap.restoreSeen = 7
         snap.restoreAtMs = 8
         snap.backupRereading = BackupRereading(3, 9, "r", "s", "i")
@@ -465,12 +863,16 @@ class AfterServerRestoreTest {
         val read = CryptoSnapshot.fromJsonString(snap.toJsonString())
         assertEquals(snap.toJsonString(), read.toJsonString())
         assertEquals(snap.keptIdentity to snap.backupRereading, read.keptIdentity to read.backupRereading)
+        assertEquals(snap.enlisting to snap.pendingIdentitySetup, read.enlisting to read.pendingIdentitySetup)
         assertEquals(snap.trustState.listMarks, read.trustState.listMarks)
+        assertEquals("dev" to listOf("older"), read.takenOff to read.formerDevices.toList())
         assertEquals(listOf("sealed", 7L, 8L, setOf("x"), "keys"), read.run { listOf(keptPins["k"], restoreSeen, restoreAtMs, backupRefill, signedAgainFor) })
 
         // A store from before has none of it.
         val old = CryptoSnapshot.fromJsonString("""{"trust":{"list_marks":{"m":{"epoch":5,"digest":"d"}}}}""")
         assertEquals(ListHighWaterMark(5, "d"), old.trustState.listMarks["m"])
         assertNull(old.keptIdentity)
+        val before = """{"kept_identity":{"version":2},"pending_setup":{"expected_version":1}}"""
+        CryptoSnapshot.fromJsonString(before).run { assertEquals(null to null, keptIdentity!!.replaced to pendingIdentitySetup!!.replaced) }
     }
 }

@@ -162,14 +162,14 @@ object TrustEvaluator {
     /**
      * Evaluates one or more [KeyQueryBatch]es belonging to [expectedTenantId] in a single
      * stage-then-commit pass. Call [TrustEvaluation.commitTo] only if the caller accepts the result.
-     * [self] is this device, as user and device id: its user's own list has to be the current one.
+     * [selfUserId] is this device's user: their own list has to be the current one.
      */
     fun evaluate(
         expectedTenantId: String,
         recipientUserIds: List<String>,
         batches: List<KeyQueryBatch>,
         state: TrustState,
-        self: Pair<String, String>? = null,
+        selfUserId: String? = null,
     ): TrustEvaluation {
         require(batches.all { it.tenantId == expectedTenantId }) {
             "Key query tenant mismatch (expected $expectedTenantId)"
@@ -288,16 +288,14 @@ object TrustEvaluator {
                 bad || mark == null || mark.forked -> null
                 bestValid != null && bestValid.epoch == mark.epoch -> bestValid.deviceIds
                 // The server shows an older list, or none. A list that isn't signed is neither.
-                uid == self?.first || (bestValid == null && invalid) -> null
+                uid == selfUserId || (bestValid == null && invalid) -> null
                 else -> mark.deviceIds
             }
             if (ids == null) {
                 blocked += uid
                 continue
             }
-            finalDeviceIdsByUser[uid] = ids.filterTo(LinkedHashSet()) {
-                it !in mark!!.removed || (uid == self?.first && it == self.second)
-            }
+            finalDeviceIdsByUser[uid] = ids.filterTo(LinkedHashSet()) { it !in mark!!.removed }
         }
 
         // 4. Collect trusted targets for every requested recipient (humans and bots).

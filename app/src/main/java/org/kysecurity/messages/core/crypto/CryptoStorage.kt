@@ -60,6 +60,8 @@ data class PendingIdentitySetup(
     val masterSeedBase64: String,
     val backupSeedBase64: String,
     val recoverySecretBase64: String,
+    /** See [KeptIdentity.replaced]. */
+    val replaced: String? = null,
 )
 
 /**
@@ -89,7 +91,8 @@ data class ContactPinRecord(
 
 /**
  * The newest identity this device has checked, as the server had it: public keys, their signatures and the
- * wrapped private keys. It is what the server gets back if it lost it.
+ * wrapped private keys. It is what the server gets back if it lost it. [replaced] is the master key it was
+ * made to replace on this device, empty if there was none, and null if this device doesn't know.
  */
 data class KeptIdentity(
     val tenantId: String,
@@ -100,7 +103,11 @@ data class KeptIdentity(
     val backupSignature: String,
     val wrappedMasterKey: String,
     val wrappedBackupKey: String,
+    val replaced: String? = null,
 )
+
+/** The number of the device list [device] was about to publish with itself in it, and whose list. */
+data class Enlisting(val list: String, val epoch: Long, val device: String)
 
 /** Where reading the key backup of identity [version] again goes on, and from when on it may start. */
 data class BackupRereading(
@@ -122,6 +129,12 @@ class CryptoSnapshot(
     var fallbackGenerated: Boolean = false,
     var reregisteredNotice: Boolean = false,
     var pendingEnlistment: Boolean = false,
+    /** Set until the answer is known: the list may have been published without this device hearing of it. */
+    var enlisting: Enlisting? = null,
+    /** The ID of this device that was taken off the user's list. Set until the user verifies this device again. */
+    var takenOff: String? = null,
+    /** Earlier IDs of this device that the server didn't know any more, until the present one is listed. */
+    val formerDevices: MutableList<String> = ArrayList(),
     var accountPickle: String = "",
     var xwingSeedBase64: String = "",
     var xwingPublicBase64: String = "",
@@ -191,7 +204,8 @@ class CryptoSnapshot(
                     .put("expected_version", p.expectedVersion)
                     .put("master_seed", p.masterSeedBase64)
                     .put("backup_seed", p.backupSeedBase64)
-                    .put("recovery_secret", p.recoverySecretBase64),
+                    .put("recovery_secret", p.recoverySecretBase64)
+                    .put("replaced", p.replaced),
             )
         }
         pendingQrAdoption?.let { q ->
@@ -273,9 +287,15 @@ class CryptoSnapshot(
                     .put("backup_pub", k.backupPublicKey)
                     .put("backup_signature", k.backupSignature)
                     .put("wrapped_master", k.wrappedMasterKey)
-                    .put("wrapped_backup", k.wrappedBackupKey),
+                    .put("wrapped_backup", k.wrappedBackupKey)
+                    .put("replaced", k.replaced),
             )
         }
+        enlisting?.let {
+            root.put("enlisting", JSONObject().put("list", it.list).put("epoch", it.epoch).put("device", it.device))
+        }
+        root.put("taken_off", takenOff)
+        if (formerDevices.isNotEmpty()) root.put("former_devices", JSONArray(formerDevices))
         root.put("restore_seen", restoreSeen).put("restore_at", restoreAtMs)
         backupRereading?.let { b ->
             root.put(
@@ -377,6 +397,7 @@ class CryptoSnapshot(
                     masterSeedBase64 = p.optString("master_seed", ""),
                     backupSeedBase64 = p.optString("backup_seed", ""),
                     recoverySecretBase64 = p.optString("recovery_secret", ""),
+                    replaced = if (p.has("replaced")) p.getString("replaced") else null,
                 )
             }
             root.optJSONObject("pending_qr_adoption")?.let { q ->
@@ -477,8 +498,14 @@ class CryptoSnapshot(
                     backupSignature = k.optString("backup_signature", ""),
                     wrappedMasterKey = k.optString("wrapped_master", ""),
                     wrappedBackupKey = k.optString("wrapped_backup", ""),
+                    replaced = if (k.has("replaced")) k.getString("replaced") else null,
                 )
             }
+            root.optJSONObject("enlisting")?.let {
+                snap.enlisting = Enlisting(it.optString("list", ""), it.optLong("epoch", 0L), it.optString("device", ""))
+            }
+            snap.takenOff = if (root.has("taken_off")) root.getString("taken_off") else null
+            root.optJSONArray("former_devices")?.let { ids -> for (i in 0 until ids.length()) snap.formerDevices += ids.getString(i) }
             snap.restoreSeen = root.optLong("restore_seen", 0L)
             snap.restoreAtMs = root.optLong("restore_at", 0L)
             root.optJSONObject("backup_rereading")?.let { b ->

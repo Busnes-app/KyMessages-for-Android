@@ -334,7 +334,7 @@ class CryptoEngineInteropTest {
                 val m = masters[userId] ?: throw KeyServerConflictException("No master")
                 if (m.version != version) throw KeyServerConflictException("Version mismatch")
                 val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey))
-                val sd = devices[userId]?.get(deviceId) ?: error("Unknown device")
+                val sd = devices[userId]?.get(deviceId) ?: throw AuthApiException(404, "Unknown device $deviceId")
                 val ok = if (!xwingKey.isNullOrEmpty()) {
                     val xw = XWing.parsePublicKey(E2eeId.decodeBase64(xwingKey))
                     pub.verify(

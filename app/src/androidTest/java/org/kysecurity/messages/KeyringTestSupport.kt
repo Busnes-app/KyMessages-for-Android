@@ -81,7 +81,7 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         persisted = null
     }
 
-    override suspend fun verify(session: HostedSession, scope: KeyringSubkeyScope, subkey: ByteArray, fence: WriteFence): VerifyOutcome {
+    override suspend fun verify(session: HostedSession, scope: KeyringSubkeyScope, subkey: ByteArray, fence: WriteFence, again: Boolean): VerifyOutcome {
         verifiedSubkey = subkey.copyOf()
         return outcome
     }
