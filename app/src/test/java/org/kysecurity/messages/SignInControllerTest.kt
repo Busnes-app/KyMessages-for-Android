@@ -1295,15 +1295,13 @@ class SignInControllerTest {
             controller.validateRestoredSession() // the UI asks too, and shares the startup check
 
             release[0].countDown() // startup check: "ordinary", so an engine may open
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (controller.account.value?.keyringClassified != true && System.nanoTime() < deadline) Thread.sleep(10)
+            runBlocking { withTimeout(5_000) { controller.awaitChecks() } }
             assertTrue(controller.account.value!!.keyringClassified)
 
+            // One question only: this owner leaves the session as it is, so more could hand it over twice.
             release[1].countDown() // the next answer: "keyring"
-            while (owner.adopted.isEmpty() && System.nanoTime() < deadline + TimeUnit.SECONDS.toNanos(5)) {
-                controller.validateRestoredSession()
-                Thread.sleep(10)
-            }
+            controller.validateRestoredSession()
+            runBlocking { withTimeout(5_000) { controller.awaitChecks() } }
             assertEquals("the keyring answer takes the session to the lifecycle", 1, owner.adopted.size)
             assertTrue(owner.adopted.single().hostedKeyring)
         } finally {
