@@ -900,10 +900,18 @@ class KyMessagesApp : Application() {
     )
 
     private suspend fun resetNow() {
-        if (!appReset.nextTry()) return appReset.drop()
+        val going = sessionOwner.transitionMutex.withLock {
+            // Decided under the locks a sign-in takes: one that is already there keeps its push entry, and a
+            // later one registers again after this.
+            synchronized(sessionOwner.persistenceLock) {
+                (appReset.owed && resetStep() == AppReset.Step.RESET && appReset.nextTry()).also {
+                    // The push service keeps an entry of its own for this app, which the reset can't reach.
+                    if (it) nativePushRegistrar.unregisterAndClear(null, unregisterProvider = true)
+                }
+            }
+        }
+        if (!going) return appReset.drop()
         _resetting.value = AppReset.Step.RESET
-        // The push service keeps an entry of its own for this app, which the reset can't reach.
-        nativePushRegistrar.unregisterAndClear(null, unregisterProvider = true)
         withTimeoutOrNull(RESET_UNREGISTER_MS) { nativePushRegistrar.awaitUnregistered() }
         if (activeActivityRef.get() != null) delay(RESET_READ_MS)
         sessionOwner.transitionMutex.withLock {
