@@ -75,11 +75,14 @@ class AppResetTest {
     }
 
     @Test
-    fun aMarkerThatCannotBeSavedHoldsNothingUp() {
-        val reset = AppReset(marker) { _, _ -> throw IOException("full") }
-        reset.record()
-        assertTrue(reset.owed)
-        assertTrue(reset.nextTry())
+    fun withoutASavedCountThereIsNoReset() {
+        val writes = listOf<(File, ByteArray) -> Boolean>({ _, _ -> throw IOException("full") }, { _, _ -> false })
+        for (write in writes) {
+            val reset = AppReset(marker, write)
+            reset.record()
+            assertTrue("this process still knows", reset.owed)
+            assertFalse(reset.nextTry())
+        }
     }
 
     @Test

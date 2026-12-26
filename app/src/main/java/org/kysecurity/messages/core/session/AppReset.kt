@@ -36,13 +36,15 @@ class AppReset(
         }
     }
 
-    /** Counts a try. False once there were [MAX_TRIES], so no phone starts into a reset for ever. */
+    /**
+     * Counts a try. False once there were [MAX_TRIES] or if the try can't be saved, so no phone starts into
+     * a reset for ever.
+     */
     @Synchronized
     fun nextTry(): Boolean {
         val before = runCatching { marker.readBytes().firstOrNull()?.toInt() }.getOrNull() ?: 0
         if (before >= MAX_TRIES) return false
-        runCatching { write(marker, byteArrayOf((before + 1).toByte())) }
-        return true
+        return runCatching { write(marker, byteArrayOf((before + 1).toByte())) }.getOrDefault(false)
     }
 
     enum class Step { WAIT, KEEP_OTHERS, RESET }

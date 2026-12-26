@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.AuthenticatedRejection
@@ -176,6 +177,8 @@ class SignInController(
     private val discardSessionWithoutKey: () -> Boolean = { false },
     private val inspectStoredSession: () -> StoredSessionCheck = { StoredSessionCheck.Absent },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    /** Must count while the phone sleeps, which this default does not do on a phone. */
+    private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000 },
     private val mintSessionId: () -> String = { UUID.randomUUID().toString() },
 ) {
     /** This controller's own jobs; [retire] ends them without touching the caller's scope. */
@@ -290,6 +293,24 @@ class SignInController(
             if (running.isEmpty()) break
             running.forEach { it.join() }
         }
+    }
+
+    /** The ordinary session the server last confirmed, and when. Kept for this process only. */
+    @Volatile
+    private var ordinaryConfirmed: Pair<String, Long>? = null
+
+    /** Whether an ordinary session is open whose last confirmation is old enough to ask again. */
+    fun isCheckDue(): Boolean {
+        val snap = sessionOwner.snapshot.value
+        val account = snap.account ?: return false
+        if (!snap.isActive || account.hostedKeyring || account.authMode == AuthMode.DEMO) return false
+        val (sessionId, at) = ordinaryConfirmed ?: return true
+        return sessionId != snap.sessionId || elapsedMs() - at >= KeyringLifecycle.CONFIRM_EVERY_MS
+    }
+
+    /** Asks the server if that is due and waits for the answer to be acted on, a few seconds at most. */
+    suspend fun awaitDueCheck() {
+        if (isCheckDue()) withTimeoutOrNull(KeyringLifecycle.SCREEN_WAIT_MS) { checkAccess() }
     }
 
     private fun trackCheck(job: Job) {
@@ -681,6 +702,7 @@ class SignInController(
                 // The profile could not be saved (a full disk); that doesn't keep the session closed.
                 openIfOrdinary()
             } else if (committed.access == AccessState.ACTIVE) {
+                ordinaryConfirmed = sessionId to elapsedMs()
                 cancelOrdinaryBackgroundIfCurrent(sessionId, committed.accessEpoch)
             }
         } catch (e: AuthApiException) {
@@ -1326,6 +1348,7 @@ class SignInController(
                 )
             } ?: return OrdinaryResumeOutcome.RETRY_LATER
             if (published.access == AccessState.ACTIVE) {
+                ordinaryConfirmed = sessionId to elapsedMs()
                 cancelOrdinaryBackgroundIfCurrent(sessionId, published.accessEpoch)
                 OrdinaryResumeOutcome.RESUMED
             } else {

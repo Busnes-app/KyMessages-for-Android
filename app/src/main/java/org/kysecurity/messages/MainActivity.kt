@@ -389,6 +389,7 @@ class MainActivity : ComponentActivity() {
                 var openedAnswered by remember(ready) { mutableStateOf(!ready || !app.keyring.isCheckDue()) }
                 LaunchedEffect(starts, ready) {
                     if (ready && app.keyring.isCheckDue()) app.keyring.awaitDueCheck()
+                    app.signInController.awaitDueCheck()
                     openedAnswered = true
                     if (returnCover.isUp) {
                         // What the answer changed is drawn first, so the chats never show in between.
@@ -1314,7 +1315,9 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         starts++
         val app = application as? KyMessagesApp ?: return
-        if (app.keyring.state.value is KeyringUiState.Ready && app.keyring.isCheckDue()) returnCover.put()
+        if (app.keyring.state.value is KeyringUiState.Ready && app.keyring.isCheckDue() || app.signInController.isCheckDue()) {
+            returnCover.put()
+        }
         app.setActiveActivity(this)
     }
 

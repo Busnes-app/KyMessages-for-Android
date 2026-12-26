@@ -19,11 +19,13 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -699,7 +701,12 @@ class KeyringLockGateInstrumentedTest {
         question.answer(usedBefore = false)
         val ready = app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
         assertTrue("expected Ready; got $ready", ready is KeyringUiState.Ready)
-        assertNotNull("the lifecycle publishes the engine at Ready", app.peekChatEngine(account))
+        // The engine is published right after the state, never before it.
+        val engine = withTimeoutOrNull(5_000) {
+            while (app.peekChatEngine(account) == null) delay(10)
+            app.peekChatEngine(account)
+        }
+        assertNotNull("the lifecycle publishes the engine at Ready", engine)
         assertEquals(
             "unlock must never issue chat/bootstrap/room/ws requests",
             emptyList<String>(),

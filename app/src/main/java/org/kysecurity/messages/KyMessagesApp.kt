@@ -1246,6 +1246,7 @@ class KyMessagesApp : Application() {
         signInController = SignInController(
             authApi = authApi,
             loadSession = { restored },
+            elapsedMs = { phoneTime(this).elapsedMs },
             saveSession = {
                 sessionStore.save(it)
                 UnreadPollScheduler.schedule(this)
