@@ -2,7 +2,6 @@ package org.kysecurity.messages.ui
 
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -23,7 +22,7 @@ fun RemoveFromPhoneButton(onRemove: () -> Unit) {
         Text(stringResource(R.string.storage_recovery_remove), color = MaterialTheme.colorScheme.error)
     }
     if (!asking) return
-    AlertDialog(
+    AppDialog(
         onDismissRequest = { asking = false },
         title = { Text(stringResource(R.string.storage_recovery_remove_title)) },
         text = {

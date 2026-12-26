@@ -26,6 +26,7 @@ import org.kysecurity.messages.core.chat.ScopedRoomDraftStore
 import org.kysecurity.messages.core.keyring.HostedKeyringAccessGate
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.core.keyring.SessionShellGate
+import org.kysecurity.messages.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.messages.keyring.ServerMode
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
@@ -282,6 +283,50 @@ class OrdinaryAccountLifecycleAndDraftScopeTest {
             } finally {
                 restartedScope.cancel()
             }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun aReturnAfterAWhileAsksTheServerFirst() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            var now = 0L
+            var persisted: StoredAccount? = ordinaryAccount()
+            val controller = SignInController(
+                authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true),
+                loadSession = { persisted },
+                saveSession = { persisted = it },
+                clearSession = { persisted = null },
+                advertisesKeyring = { _, _ -> ServerMode.ORDINARY },
+                ioDispatcher = dispatcher,
+                scope = scope,
+                elapsedMs = { now },
+            )
+            controller.checkAccess()
+            assertFalse("confirmed a moment ago", controller.isCheckDue())
+
+            now += KeyringLifecycle.CONFIRM_EVERY_MS
+            assertTrue(controller.isCheckDue())
+            meStatus = 503
+            controller.awaitDueCheck()
+            assertTrue("an outage confirms nothing", controller.isCheckDue())
+            assertEquals("and closes nothing", SessionShellGate.ALLOW_APP_SHELL, gateFor(controller.account.value))
+
+            meStatus = 200
+            controller.awaitDueCheck()
+            assertFalse(controller.isCheckDue())
+
+            now += KeyringLifecycle.CONFIRM_EVERY_MS
+            meStatus = 401
+            meBody = """{"error":"Authentication required"}"""
+            suiteAppsStatus = 401
+            suiteAppsBody = meBody
+            controller.awaitDueCheck()
+            assertEquals("paused before the wait ends", SessionShellGate.SESSION_PAUSED, gateFor(controller.account.value))
+            assertFalse("a paused account has its own screen", controller.isCheckDue())
         } finally {
             scope.cancel()
         }

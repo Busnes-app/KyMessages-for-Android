@@ -4,8 +4,10 @@ import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.app.job.JobService
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import kotlinx.coroutines.Job
 import org.kysecurity.messages.KyMessagesApp
 
@@ -62,5 +64,13 @@ class UnreadPollJobService : JobService() {
         activePollJob?.cancel()
         activePollJob = null
         return true
+    }
+}
+
+/** Has the check scheduled again after an update, also when nobody opens the app. */
+class UpdatedReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        (context.applicationContext as? KyMessagesApp)?.keepUnreadPoll()
     }
 }

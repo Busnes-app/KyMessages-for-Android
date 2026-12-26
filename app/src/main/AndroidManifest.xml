@@ -122,6 +122,15 @@
             android:directBootAware="false"
             android:exported="false" />
 
+        <receiver
+            android:name=".notifications.UpdatedReceiver"
+            android:directBootAware="false"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".ring.PendingDeclineJobService"
             android:directBootAware="false"

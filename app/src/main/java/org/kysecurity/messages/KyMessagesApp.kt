@@ -807,14 +807,20 @@ class KyMessagesApp : Application() {
         registerDeviceUnlockRecoveryReceiver()
         registerNetworkRecoveryCallback()
         ringController.onStart()
+        keepUnreadPoll()
         val restored = signInController.account.value
         if (restored != null && restored.authMode != AuthMode.DEMO) {
-            UnreadPollScheduler.schedule(this)
             if (!restored.hostedKeyring && sessionOwner.snapshot.value.isActive && restored.keyringClassified) {
                 nativePushRegistrar.ensureRegistered(restored, isHostedReady = false)
             }
         }
         startOwedReset()
+    }
+
+    /** Has the background check scheduled if an account is signed in, also while it is paused or locked. */
+    internal fun keepUnreadPoll() {
+        val account = signInController.account.value ?: return
+        if (account.authMode != AuthMode.DEMO) UnreadPollScheduler.schedule(this)
     }
 
     private fun wipeJournalEntryStoresVerified(entry: WipeJournalEntry): Boolean {
@@ -1246,6 +1252,7 @@ class KyMessagesApp : Application() {
         signInController = SignInController(
             authApi = authApi,
             loadSession = { restored },
+            elapsedMs = { phoneTime(this).elapsedMs },
             saveSession = {
                 sessionStore.save(it)
                 UnreadPollScheduler.schedule(this)

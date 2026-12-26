@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -64,6 +64,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.NewDocument
 import org.kysecurity.messages.core.ServerSettings
@@ -84,6 +85,7 @@ import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
 import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AuthMode
+import org.kysecurity.messages.ui.AppDialog
 import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
 import org.kysecurity.messages.ui.FirstUseDialog
@@ -357,7 +359,7 @@ class MainActivity : ComponentActivity() {
         var requireDeviceLockForKeyring by mutableStateOf(app.preferencesStore.requireDeviceLockForKeyring())
 
         setContent {
-            KyMessagesTheme(selection = themeSelection) {
+            CompositionLocalProvider(org.kysecurity.messages.ui.LocalReturnCover provides returnCover) { KyMessagesTheme(selection = themeSelection) {
                 val sessionSnap by app.sessionOwner.snapshot.collectAsState()
                 val active = app.signInController.account.collectAsState().value
                 // Whatever ends an account, its open screens end with it and never open for the next one.
@@ -389,6 +391,7 @@ class MainActivity : ComponentActivity() {
                 var openedAnswered by remember(ready) { mutableStateOf(!ready || !app.keyring.isCheckDue()) }
                 LaunchedEffect(starts, ready) {
                     if (ready && app.keyring.isCheckDue()) app.keyring.awaitDueCheck()
+                    app.signInController.awaitDueCheck()
                     openedAnswered = true
                     if (returnCover.isUp) {
                         // What the answer changed is drawn first, so the chats never show in between.
@@ -704,7 +707,7 @@ class MainActivity : ComponentActivity() {
                             }
                             if (showLosesKeysDialog) LosesKeysDialog(onSignOut = signOutFromLock, onDismiss = { showLosesKeysDialog = false })
                             if (showPausedSignOutDialog) {
-                                AlertDialog(
+                                AppDialog(
                                     onDismissRequest = { showPausedSignOutDialog = false },
                                     title = { Text(stringResource(R.string.ordinary_sign_out_dialog_title)) },
                                     text = { Text(stringResource(R.string.ordinary_sign_out_dialog_body)) },
@@ -853,6 +856,12 @@ class MainActivity : ComponentActivity() {
                                 } else {
                                     value = EngineLoadState.Loading
                                     value = try {
+                                        // The lifecycle says Ready a moment before it publishes the engine.
+                                        if (active.hostedKeyring) {
+                                            withTimeoutOrNull(HOSTED_ENGINE_WAIT_MS) {
+                                                while (app.peekChatEngine(active) == null) delay(50)
+                                            }
+                                        }
                                         val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
                                         // Here and not while the screen is drawn: a pause in between is a message, not a crash.
                                         EngineLoadState.Ready(engine, app.callManagerFor(active, engine))
@@ -1030,7 +1039,7 @@ class MainActivity : ComponentActivity() {
                         // A room that is closed, or that they are no longer in, has no call to go back to.
                         val roomIsOver = lostRoom?.closed ?: rooms.isNotEmpty()
                         lostCall?.takeIf { !returnCover.isUp && activeCall == null && !roomIsOver }?.let { lost ->
-                            AlertDialog(
+                            AppDialog(
                                 onDismissRequest = { callManager.clearLostCall() },
                                 title = { Text(stringResource(R.string.call_lost_title)) },
                                 text = {
@@ -1181,7 +1190,7 @@ class MainActivity : ComponentActivity() {
                             }
                             if (showLosesKeysDialog) LosesKeysDialog(onSignOut = executeSignOut, onDismiss = { showLosesKeysDialog = false })
                             if (showOrdinarySignOutDialog) {
-                                AlertDialog(
+                                AppDialog(
                                     onDismissRequest = { showOrdinarySignOutDialog = false },
                                     title = { Text(stringResource(R.string.ordinary_sign_out_dialog_title)) },
                                     text = { Text(stringResource(R.string.ordinary_sign_out_dialog_body)) },
@@ -1306,7 +1315,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-            }
+            } }
         }
     }
 
@@ -1314,7 +1323,9 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         starts++
         val app = application as? KyMessagesApp ?: return
-        if (app.keyring.state.value is KeyringUiState.Ready && app.keyring.isCheckDue()) returnCover.put()
+        if (app.keyring.state.value is KeyringUiState.Ready && app.keyring.isCheckDue() || app.signInController.isCheckDue()) {
+            returnCover.put()
+        }
         app.setActiveActivity(this)
     }
 
@@ -1434,7 +1445,7 @@ class MainActivity : ComponentActivity() {
             }
             manager.sfuAvailable.collect { value = it }
         }
-        AlertDialog(
+        AppDialog(
             onDismissRequest = cancel,
             title = { Text(stringResource(R.string.call_first_title)) },
             text = {
@@ -1732,13 +1743,14 @@ class MainActivity : ComponentActivity() {
         const val STATE_CALL_ADDRESS_NOTICE = "call_address_notice"
         const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
+        const val HOSTED_ENGINE_WAIT_MS = 5_000L
     }
 }
 
 /** Asked before a sign-out that may delete keys no backup has. */
 @Composable
 private fun LosesKeysDialog(onSignOut: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
+    AppDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sign_out_loses_keys_title)) },
         text = { Text(stringResource(R.string.sign_out_loses_keys_body)) },

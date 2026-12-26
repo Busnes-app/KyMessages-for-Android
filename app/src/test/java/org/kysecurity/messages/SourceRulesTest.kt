@@ -117,6 +117,13 @@ class SourceRulesTest {
         assertTrue("camera switched on", source.subList(maxOf(0, publish - 12), publish).any { "!mayAddVideo()" in it })
     }
 
+    /** Only a dialog that knows the cover waits for it (ReturnCover). */
+    @Test
+    fun everyDialogWaitsForTheCover() {
+        val window = Regex("""\b(AlertDialog|Dialog|Popup|DropdownMenu|ModalBottomSheet)\(""")
+        assertEquals(listOf("ReturnCover.kt"), sources.filter { window.containsMatchIn(it.readText()) }.map { it.name })
+    }
+
     @Test
     fun coreHasNoAndroidImports() {
         val core = sources.filter { it.path.contains("/core/") }
