@@ -186,6 +186,7 @@ class KeyringSubkeyStore(
             .put("keyring_pk", flow.keyringPk)
             .put("expires_at_ms", flow.expiresAtMs)
             .put("fresh", flow.fresh)
+            .put("after_removal", flow.afterRemoval)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
         // A fresh id and Keystore key per flow, so one flow's leftovers can never open another's.
@@ -242,6 +243,7 @@ class KeyringSubkeyStore(
                     codeChallenge = sec.getString("code_challenge"),
                     expiresAtMs = expiresAtMs,
                     fresh = meta.optBoolean("fresh", false),
+                    afterRemoval = meta.optBoolean("after_removal", false),
                 )
             } finally {
                 raw.fill(0)

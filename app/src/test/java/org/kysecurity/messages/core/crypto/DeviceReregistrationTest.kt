@@ -64,6 +64,12 @@ class DeviceReregistrationTest {
             signature: String,
         ): ReserveDeviceListResponse = error("unused")
 
+        override fun putKeptPins(version: Long, expectedCounter: Long, counter: Long, sealed: String, signature: String): Long =
+            error("unused")
+
+        override fun putKeptDeviceList(version: Long, epoch: Long, deviceIds: List<String>, signature: String): Long =
+            error("unused")
+
         override fun putDeviceList(
             version: Long,
             expectedEpoch: Long,

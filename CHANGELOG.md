@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- After the server was restored from a backup, the app gives it back the encryption identity, device list and saved contact keys that it had since, backs up message keys again that the server lost, and sends with new keys. If the server first wants a fresh sign-in for that, Settings says so.
+- A device that was removed from somebody's list stays removed. Messages it sent before can still be read. If you verify it again, it is listed as a new device.
 - Message keys that arrive are backed up right away, not only when you send a message, so a new device can read what you only received.
 - When your key backup is full, the app says so, and it asks before a sign-out that would delete message keys stored only on this device. Keys the backup didn't take are offered again later.
 - Files stay with a message that was edited on the web. When the server can't show the right first copy of the message, the app says that its files aren't available instead of dropping them, and asks for it again later. Files that were already readable stay readable.

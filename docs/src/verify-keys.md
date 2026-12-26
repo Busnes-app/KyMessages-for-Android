@@ -19,3 +19,7 @@
 
 - Open **Settings → Encryption & device verification** (`EncryptionSettingsCard`) to manage your device identity, post-quantum X-Wing key backup, and two-layer QR transfer (`kymessages.qr-transfer.v1`) when linking a new device.
 - Keep your recovery key or backup secret outside the server; the server only stores ciphertext it cannot decrypt.
+
+## After the server was restored from a backup
+
+The app gives the server back what this device has kept: your encryption identity, your device list, your list of verified contacts and message keys. If **Settings → Encryption & device verification** says that the server needs your keys back, confirm it's you there, or sign out and sign in again. A device that was removed stays removed. If you verify it again, it is listed as a new device.

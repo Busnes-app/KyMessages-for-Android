@@ -58,6 +58,11 @@ jobs:
           languages: ${{ matrix.language }}
           queries: security-and-quality
           build-mode: ${{ matrix.build-mode }}
+          # In Kotlin this rule only finds variables that the compiler makes for data objects.
+          config: |
+            query-filters:
+              - exclude:
+                  id: java/local-variable-is-never-read
       - name: Provision placeholder google-services.json for CI
         if: matrix.build-mode == 'manual'
         run: bash scripts/ci-google-services.sh

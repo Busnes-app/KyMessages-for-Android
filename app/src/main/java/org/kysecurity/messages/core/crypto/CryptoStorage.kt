@@ -60,6 +60,8 @@ data class PendingIdentitySetup(
     val masterSeedBase64: String,
     val backupSeedBase64: String,
     val recoverySecretBase64: String,
+    /** See [KeptIdentity.replaced]. */
+    val replaced: String? = null,
 )
 
 /**
@@ -88,6 +90,35 @@ data class ContactPinRecord(
 )
 
 /**
+ * The newest identity this device has checked, as the server had it: public keys, their signatures and the
+ * wrapped private keys. It is what the server gets back if it lost it. [replaced] is the master key it was
+ * made to replace on this device, empty if there was none, and null if this device doesn't know.
+ */
+data class KeptIdentity(
+    val tenantId: String,
+    val version: Long,
+    val masterKey: String,
+    val selfSignature: String,
+    val backupPublicKey: String,
+    val backupSignature: String,
+    val wrappedMasterKey: String,
+    val wrappedBackupKey: String,
+    val replaced: String? = null,
+)
+
+/** The number of the device list [device] was about to publish with itself in it, and whose list. */
+data class Enlisting(val list: String, val epoch: Long, val device: String)
+
+/** Where reading the key backup of identity [version] again goes on, and from when on it may start. */
+data class BackupRereading(
+    val version: Long,
+    val notBeforeMs: Long,
+    val afterRoom: String = "",
+    val afterSender: String = "",
+    val afterSession: String = "",
+)
+
+/**
  * Atomic on-disk E2EE state for one `(origin, userId)` account.
  * Persisted encrypted at rest under Android Keystore AES-256-GCM; all vodozemac sessions
  * are additionally pickled with a random 32-byte [pickleKey].
@@ -98,6 +129,12 @@ class CryptoSnapshot(
     var fallbackGenerated: Boolean = false,
     var reregisteredNotice: Boolean = false,
     var pendingEnlistment: Boolean = false,
+    /** Set until the answer is known: the list may have been published without this device hearing of it. */
+    var enlisting: Enlisting? = null,
+    /** The ID of this device that was taken off the user's list. Set until the user verifies this device again. */
+    var takenOff: String? = null,
+    /** Earlier IDs of this device that the server didn't know any more, until the present one is listed. */
+    val formerDevices: MutableList<String> = ArrayList(),
     var accountPickle: String = "",
     var xwingSeedBase64: String = "",
     var xwingPublicBase64: String = "",
@@ -115,10 +152,22 @@ class CryptoSnapshot(
     val devicePins: MutableMap<String, DevicePin> = LinkedHashMap(),
     val pinRecords: MutableMap<String, ContactPinRecord> = LinkedHashMap(),
     val pinsMarks: MutableMap<String, Long> = LinkedHashMap(),
+    /** The sealed pin set that belongs to the counter in [pinsMarks], under the same key. */
+    val keptPins: MutableMap<String, String> = LinkedHashMap(),
+    var keptIdentity: KeptIdentity? = null,
+    /** The number of the server's last restore this device has answered (0 for none), and when. */
+    var restoreSeen: Long = 0L,
+    var restoreAtMs: Long = 0L,
+    var backupRereading: BackupRereading? = null,
+    /** Room keys to back up again if [backupRereading] doesn't find them in the backup. */
+    val backupRefill: MutableSet<String> = LinkedHashSet(),
+    /** The identity and device keys this device last signed itself for again, until the server shows it. */
+    var signedAgainFor: String = "",
     val trustState: TrustState = TrustState(),
 ) {
     /** Whether some room keys are stored nowhere but on this device. */
-    val hasKeysOnlyHere: Boolean get() = backupQueue.isNotEmpty() || backupRefused.isNotEmpty()
+    val hasKeysOnlyHere: Boolean
+        get() = backupQueue.isNotEmpty() || backupRefused.isNotEmpty() || backupRefill.isNotEmpty()
 
     fun toJsonString(): String {
         val root = JSONObject()
@@ -155,7 +204,8 @@ class CryptoSnapshot(
                     .put("expected_version", p.expectedVersion)
                     .put("master_seed", p.masterSeedBase64)
                     .put("backup_seed", p.backupSeedBase64)
-                    .put("recovery_secret", p.recoverySecretBase64),
+                    .put("recovery_secret", p.recoverySecretBase64)
+                    .put("replaced", p.replaced),
             )
         }
         pendingQrAdoption?.let { q ->
@@ -225,6 +275,41 @@ class CryptoSnapshot(
             },
         )
         root.put("pins_marks_checked", true)
+        root.put("kept_pins", JSONObject(keptPins))
+        keptIdentity?.let { k ->
+            root.put(
+                "kept_identity",
+                JSONObject()
+                    .put("tenant_id", k.tenantId)
+                    .put("version", k.version)
+                    .put("master_key", k.masterKey)
+                    .put("self_signature", k.selfSignature)
+                    .put("backup_pub", k.backupPublicKey)
+                    .put("backup_signature", k.backupSignature)
+                    .put("wrapped_master", k.wrappedMasterKey)
+                    .put("wrapped_backup", k.wrappedBackupKey)
+                    .put("replaced", k.replaced),
+            )
+        }
+        enlisting?.let {
+            root.put("enlisting", JSONObject().put("list", it.list).put("epoch", it.epoch).put("device", it.device))
+        }
+        root.put("taken_off", takenOff)
+        if (formerDevices.isNotEmpty()) root.put("former_devices", JSONArray(formerDevices))
+        root.put("restore_seen", restoreSeen).put("restore_at", restoreAtMs)
+        backupRereading?.let { b ->
+            root.put(
+                "backup_rereading",
+                JSONObject()
+                    .put("version", b.version)
+                    .put("not_before", b.notBeforeMs)
+                    .put("after_room", b.afterRoom)
+                    .put("after_sender", b.afterSender)
+                    .put("after_session", b.afterSession),
+            )
+        }
+        root.put("backup_refill", JSONArray(backupRefill.toList()))
+        root.put("signed_again_for", signedAgainFor)
         root.put(
             "trust",
             JSONObject()
@@ -272,7 +357,10 @@ class CryptoSnapshot(
     private fun encodeMarks(map: Map<String, ListHighWaterMark>): JSONObject =
         JSONObject().apply {
             for ((k, m) in map) {
-                put(k, JSONObject().put("epoch", m.epoch).put("digest", m.digest).put("forked", m.forked))
+                val obj = JSONObject().put("epoch", m.epoch).put("digest", m.digest).put("forked", m.forked)
+                m.deviceIds?.let { obj.put("ids", JSONArray(it)).put("signature", m.signature) }
+                if (m.removed.isNotEmpty()) obj.put("removed", JSONArray(m.removed))
+                put(k, obj)
             }
         }
 
@@ -309,6 +397,7 @@ class CryptoSnapshot(
                     masterSeedBase64 = p.optString("master_seed", ""),
                     backupSeedBase64 = p.optString("backup_seed", ""),
                     recoverySecretBase64 = p.optString("recovery_secret", ""),
+                    replaced = if (p.has("replaced")) p.getString("replaced") else null,
                 )
             }
             root.optJSONObject("pending_qr_adoption")?.let { q ->
@@ -397,7 +486,39 @@ class CryptoSnapshot(
                     val k = keys.next()
                     snap.pinsMarks[k] = obj.optLong(k, 0L)
                 }
+                copyStringMap(root.optJSONObject("kept_pins"), snap.keptPins)
             }
+            root.optJSONObject("kept_identity")?.let { k ->
+                snap.keptIdentity = KeptIdentity(
+                    tenantId = k.optString("tenant_id", ""),
+                    version = k.optLong("version", 0L),
+                    masterKey = k.optString("master_key", ""),
+                    selfSignature = k.optString("self_signature", ""),
+                    backupPublicKey = k.optString("backup_pub", ""),
+                    backupSignature = k.optString("backup_signature", ""),
+                    wrappedMasterKey = k.optString("wrapped_master", ""),
+                    wrappedBackupKey = k.optString("wrapped_backup", ""),
+                    replaced = if (k.has("replaced")) k.getString("replaced") else null,
+                )
+            }
+            root.optJSONObject("enlisting")?.let {
+                snap.enlisting = Enlisting(it.optString("list", ""), it.optLong("epoch", 0L), it.optString("device", ""))
+            }
+            snap.takenOff = if (root.has("taken_off")) root.getString("taken_off") else null
+            root.optJSONArray("former_devices")?.let { ids -> for (i in 0 until ids.length()) snap.formerDevices += ids.getString(i) }
+            snap.restoreSeen = root.optLong("restore_seen", 0L)
+            snap.restoreAtMs = root.optLong("restore_at", 0L)
+            root.optJSONObject("backup_rereading")?.let { b ->
+                snap.backupRereading = BackupRereading(
+                    version = b.optLong("version", 0L),
+                    notBeforeMs = b.optLong("not_before", 0L),
+                    afterRoom = b.optString("after_room", ""),
+                    afterSender = b.optString("after_sender", ""),
+                    afterSession = b.optString("after_session", ""),
+                )
+            }
+            snap.backupRefill += strings(root.optJSONArray("backup_refill")).orEmpty()
+            snap.signedAgainFor = root.optString("signed_again_for", "")
             root.optJSONObject("trust")?.let { t ->
                 copyStringMap(t.optJSONObject("pinned_masters"), snap.trustState.pinnedMasters)
                 t.optJSONObject("pending_changes")?.let { pc ->
@@ -449,9 +570,14 @@ class CryptoSnapshot(
                     epoch = v.optLong("epoch", 0L),
                     digest = v.optString("digest", ""),
                     forked = v.optBoolean("forked", false),
+                    deviceIds = strings(v.optJSONArray("ids")),
+                    signature = v.optString("signature", ""),
+                    removed = strings(v.optJSONArray("removed")).orEmpty(),
                 )
             }
         }
+
+        private fun strings(arr: JSONArray?): List<String>? = arr?.let { (0 until it.length()).map { i -> it.optString(i, "") } }
 
         private fun copyStringMap(obj: JSONObject?, dst: MutableMap<String, String>) {
             if (obj == null) return

@@ -34,6 +34,7 @@ import org.kysecurity.messages.core.crypto.ServerMasterIdentity
 import org.kysecurity.messages.core.crypto.RoomMessageInner
 import org.kysecurity.messages.core.crypto.SealedRoomMessage
 import org.kysecurity.messages.core.crypto.SignedDeviceList
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -139,6 +140,12 @@ class ChatEngineTest {
             digest: String,
             signature: String,
         ): ReserveDeviceListResponse = ReserveDeviceListResponse(epoch = expectedEpoch + 1, expiresInMs = 30_000L)
+
+        override fun putKeptPins(version: Long, expectedCounter: Long, counter: Long, sealed: String, signature: String): Long =
+            error("unused")
+
+        override fun putKeptDeviceList(version: Long, epoch: Long, deviceIds: List<String>, signature: String): Long =
+            error("unused")
 
         override fun putDeviceList(
             version: Long,
@@ -1803,10 +1810,11 @@ class ChatEngineTest {
 
     @Test
     fun dmMembershipMismatchBlocksTextAttachmentAndEditBeforeKeyDistribution() {
-        val queriedUsers = ArrayList<List<String>>()
+        // The key backup checks this device's own identity in the background: only other people's keys count.
+        val queriedUsers = CopyOnWriteArrayList<String>()
         val keyServer = object : StubKeyServer() {
             override fun queryKeys(userIds: List<String>): KeyQueryBatch {
-                queriedUsers += userIds
+                queriedUsers += userIds - "usr_alice"
                 return super.queryKeys(userIds)
             }
         }

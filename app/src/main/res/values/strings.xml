@@ -124,6 +124,9 @@
     <string name="e2ee_first_use_setup">Yes, set up Chat</string>
     <string name="e2ee_first_use_used_before">No, I\'ve used it before</string>
     <string name="e2ee_state_missing">The server no longer lists this account\'s encryption key. Nothing was changed on this device. Try again later, or ask your administrator.</string>
+    <string name="e2ee_put_back">This phone has your newest encryption keys, and the server needs them back. Confirm it\'s you to go on.</string>
+    <string name="e2ee_put_back_button">Confirm it\'s you</string>
+    <string name="e2ee_put_back_sign_in">This phone has your newest encryption keys, and the server needs them back. Sign out and sign in again to go on.</string>
     <string name="e2ee_state_checking">Checking this device…</string>
     <string name="e2ee_state_unknown">Whether this device is still verified could not be checked just now. Nothing was changed.</string>
     <string name="backup_full_banner">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If this session is ended from another device or by an administrator, or this app\'s data is cleared, you may not be able to read them again.</string>

@@ -1862,6 +1862,31 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun onlyASignInStartedAfterThePhoneWasTakenOffVerifiesItAgain() = runTest {
+        for (offAtTheStart in listOf(true, false)) {
+            vault.seed()
+            app.verifiedAgain.clear()
+            app.takenOff = offAtTheStart
+            val held = Fx.session("tok-0").copy(verified = Fx.at(nowMs))
+            val firstProcess = lifecycle(restored = held)
+            firstProcess.beginSignIn(request())
+            advanceUntilIdle()
+            assertTrue(firstProcess.state.value.toString(), firstProcess.state.value is KeyringUiState.AwaitingBrowser)
+            scopes.removeAt(scopes.lastIndex).cancel()
+
+            app.takenOff = true
+            val lc = lifecycle(restored = held)
+            lc.unlock()
+            advanceUntilIdle()
+            assertEquals("a key still held is not enough", listOf(false), app.verifiedAgain)
+            lc.deliverCallback(server.callback())
+            advanceUntilIdle()
+            assertEquals(listOf(false, offAtTheStart), app.verifiedAgain)
+            scopes.removeAt(scopes.lastIndex).cancel()
+        }
+    }
+
+    @Test
     fun anUnlockUnderWayEndsWhenTheTimeIsOver() = runSuspended {
         for (noticed in listOf(true, false)) {
             vault.seed()

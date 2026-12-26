@@ -74,6 +74,8 @@ data class ServerMasterIdentity(
 data class GetMasterResponse(
     val tenantId: String,
     val master: ServerMasterIdentity?,
+    /** A number that changes with each restore of the server from a backup; 0 for none. Only ever compared. */
+    val restore: Long = 0L,
 )
 
 data class ReserveDeviceListResponse(
@@ -157,9 +159,16 @@ interface KeyServerClient {
     ): Long
 
     fun putPins(version: Long, expectedCounter: Long, sealed: String, signature: String): Long
+
+    /** Gives the server back a pin set it had with [counter], over the older one it shows. */
+    fun putKeptPins(version: Long, expectedCounter: Long, counter: Long, sealed: String, signature: String): Long
+
     fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?)
     fun reserveDeviceList(version: Long, expectedEpoch: Long, digest: String, signature: String): ReserveDeviceListResponse
     fun putDeviceList(version: Long, expectedEpoch: Long, epoch: Long, deviceIds: List<String>, signature: String): Long
+
+    /** Gives the server back a device list it had, with the signature it had. */
+    fun putKeptDeviceList(version: Long, epoch: Long, deviceIds: List<String>, signature: String): Long
 
     fun getBackup(
         version: Long,
@@ -396,7 +405,7 @@ class HttpKeyServerClient(
                 pinsSealed = pins?.optString("sealed", "").orEmpty(),
             )
         }
-        return GetMasterResponse(tenantId = tenantId, master = master)
+        return GetMasterResponse(tenantId = tenantId, master = master, restore = json.optLong("restore", 0L))
     }
 
     override fun putMaster(
@@ -436,6 +445,17 @@ class HttpKeyServerClient(
             .put("signature", signature)
         val json = callObject("PUT", "/api/v1/keys/pins", body.toString())
         return json.optLong("counter", expectedCounter + 1)
+    }
+
+    override fun putKeptPins(version: Long, expectedCounter: Long, counter: Long, sealed: String, signature: String): Long {
+        val body = JSONObject()
+            .put("version", version)
+            .put("expected_counter", expectedCounter)
+            .put("counter", counter)
+            .put("sealed", sealed)
+            .put("signature", signature)
+        val json = callObject("PUT", "/api/v1/keys/pins", body.toString())
+        return json.optLong("counter", counter)
     }
 
     override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
@@ -479,6 +499,18 @@ class HttpKeyServerClient(
             .put("epoch", epoch)
             .put("device_ids", JSONArray(deviceIds))
             .put("signature", signature)
+        val json = callObject("PUT", "/api/v1/keys/devices/list", body.toString())
+        return json.optLong("epoch", epoch)
+    }
+
+    override fun putKeptDeviceList(version: Long, epoch: Long, deviceIds: List<String>, signature: String): Long {
+        val body = JSONObject()
+            .put("version", version)
+            .put("expected_epoch", 0L)
+            .put("epoch", epoch)
+            .put("device_ids", JSONArray(deviceIds))
+            .put("signature", signature)
+            .put("kept", true)
         val json = callObject("PUT", "/api/v1/keys/devices/list", body.toString())
         return json.optLong("epoch", epoch)
     }
