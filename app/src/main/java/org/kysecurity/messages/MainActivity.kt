@@ -64,6 +64,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.calls.CallManager
 import org.kysecurity.messages.core.NewDocument
 import org.kysecurity.messages.core.ServerSettings
@@ -854,6 +855,12 @@ class MainActivity : ComponentActivity() {
                                 } else {
                                     value = EngineLoadState.Loading
                                     value = try {
+                                        // The lifecycle says Ready a moment before it publishes the engine.
+                                        if (active.hostedKeyring) {
+                                            withTimeoutOrNull(HOSTED_ENGINE_WAIT_MS) {
+                                                while (app.peekChatEngine(active) == null) delay(50)
+                                            }
+                                        }
                                         val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
                                         // Here and not while the screen is drawn: a pause in between is a message, not a crash.
                                         EngineLoadState.Ready(engine, app.callManagerFor(active, engine))
@@ -1735,6 +1742,7 @@ class MainActivity : ComponentActivity() {
         const val STATE_CALL_ADDRESS_NOTICE = "call_address_notice"
         const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
+        const val HOSTED_ENGINE_WAIT_MS = 5_000L
     }
 }
 
