@@ -893,6 +893,7 @@ class KyMessagesApp : Application() {
         othersData = {
             inspectStoredSessionForJournal() != StoredSessionCheck.Absent ||
                 AppReset.hasAccountFiles(filesDir) ||
+                AppReset.knowsOtherServers(preferencesStore.rememberedKeyringOrigins(), BuildConfig.IS_STAGING) ||
                 // An earlier account's sign-out that its server doesn't know about yet.
                 PendingLogoutStore(this).loadResult() != PendingLogoutLoadResult.Empty
         },

@@ -1,10 +1,11 @@
 package org.kysecurity.messages.core.session
 
 import java.io.File
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 
 /**
  * What is still to do after the server confirmed that this phone lost access to its account: once that
- * account's own data is wiped, the whole app is reset, unless another account has something here.
+ * account's own data is wiped, the whole app is reset, unless something here has to stay.
  *
  * [marker] is written before the first deletion, so an erase that was cut short goes on at the next
  * start. While it is [owed] nothing that comes in is shown or stored.
@@ -52,7 +53,7 @@ class AppReset(
 
         /**
          * [wipePending]: the ended account isn't wiped yet. [accountOpen]: an account is signed in, which may
-         * still be the ended one. [othersData]: something here isn't the ended account's, or can't be told.
+         * still be the ended one. [othersData]: something here isn't the ended account's alone, or can't be told.
          */
         fun decide(wipePending: Boolean, accountOpen: Boolean, othersData: () -> Boolean): Step = when {
             wipePending || accountOpen -> Step.WAIT
@@ -62,6 +63,13 @@ class AppReset(
 
         /** Whether any account's message or key files are left in [filesDir]; also true if it can't be listed. */
         fun hasAccountFiles(filesDir: File): Boolean = LocalRemoval.STORE_DIRS.any { hasFile(File(filesDir, it)) }
+
+        /**
+         * Whether [keyringOrigins], which only ever grows, names a server this build doesn't know by itself.
+         * A reset would lose that; the built-in server stays known.
+         */
+        fun knowsOtherServers(keyringOrigins: Set<String>, stagingEnabled: Boolean): Boolean =
+            keyringOrigins.any { !KeyringOriginPolicy.isPinnedHostedOrigin(it, stagingEnabled) }
 
         private fun hasFile(file: File): Boolean = when {
             file.isDirectory -> file.listFiles()?.any(::hasFile) ?: true

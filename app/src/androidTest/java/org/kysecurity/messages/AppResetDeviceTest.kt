@@ -20,6 +20,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.core.session.AppReset
 import org.kysecurity.messages.core.session.LocalRemoval
@@ -42,6 +43,9 @@ class AppResetDeviceTest {
     private val stores = LocalRemoval.STORE_DIRS.associate { File(app.filesDir, it) to File(app.filesDir, "$it.aside") }
     private val session = File(app.filesDir, SessionStore.FILENAME)
     private val sessionAside = File(app.filesDir, "${SessionStore.FILENAME}.aside")
+    private val prefs = app.getSharedPreferences("kymessages_ui_prefs", Context.MODE_PRIVATE)
+    private val servers = "keyring_origins"
+    private var serversBefore: Set<String>? = null
     private var before: (Context) -> Boolean = PhoneReset.clear
 
     @Before
@@ -55,11 +59,14 @@ class AppResetDeviceTest {
         if (session.exists()) assertTrue(session.renameTo(sessionAside))
         assertEquals("a saved session counts as another account", SessionLoadResult.Empty, app.sessionStore.peekResult())
         PendingLogoutStore(app).saveAll(emptyList())
+        serversBefore = prefs.getStringSet(servers, null)?.toSet()
+        assertTrue(prefs.edit().remove(servers).commit())
     }
 
     @After
     fun tearDown() {
         PhoneReset.clear = before
+        assertTrue(prefs.edit().putStringSet(servers, serversBefore).commit())
         app.appReset.drop()
         AndroidCryptoStorage(app, origin, "u-reset").clear()
         AndroidChatStorage(app, origin, "u-reset").clear()
@@ -107,6 +114,29 @@ class AppResetDeviceTest {
         recordAndFinish()
         assertEquals(0, asked.get())
         assertEquals(setOf("r\ns\ni"), other.load().backupQueue)
+    }
+
+    @Test
+    fun theBuiltInServerAloneIsNoReasonToKeepTheApp() {
+        val builtIn = if (BuildConfig.IS_STAGING) KeyringOriginPolicy.STAGING_CHAT_ORIGIN else KeyringOriginPolicy.PROD_CHAT_ORIGIN
+        app.preferencesStore.keyringOrigins.remember(builtIn)
+        recordAndFinish()
+        assertEquals(1, asked.get())
+    }
+
+    @Test
+    fun aRememberedServerStaysAndNothingIsReset() {
+        app.preferencesStore.keyringOrigins.remember(origin)
+        recordAndFinish()
+        assertEquals(0, asked.get())
+        assertTrue(app.preferencesStore.keyringOrigins.isKeyring(origin))
+    }
+
+    @Test
+    fun aServerListThatCannotBeReadStaysAndNothingIsReset() {
+        assertTrue(prefs.edit().putString(servers, "not a list").commit())
+        recordAndFinish()
+        assertEquals(0, asked.get())
     }
 
     @Test

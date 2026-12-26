@@ -8,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.session.AppReset.Step
 
 class AppResetTest {
@@ -35,6 +36,23 @@ class AppResetTest {
             assertTrue(dir, AppReset.hasAccountFiles(folder.root))
             file.delete()
         }
+    }
+
+    @Test
+    fun aRememberedServerThatIsNotBuiltInKeepsTheAppFromBeingReset() {
+        fun step(vararg origins: String, staging: Boolean = false) =
+            AppReset.decide(false, false) { AppReset.knowsOtherServers(origins.toSet(), staging) }
+        assertEquals(Step.KEEP_OTHERS, step("https://chat.example.test"))
+        assertEquals(Step.KEEP_OTHERS, step(KeyringOriginPolicy.PROD_CHAT_ORIGIN, "https://chat.example.test"))
+        assertEquals("not this build's own", Step.KEEP_OTHERS, step(KeyringOriginPolicy.STAGING_CHAT_ORIGIN))
+        assertEquals("not even an address", Step.KEEP_OTHERS, step(""))
+    }
+
+    @Test
+    fun theBuiltInServerAloneDoesNotHoldTheResetUp() {
+        assertFalse(AppReset.knowsOtherServers(emptySet(), stagingEnabled = false))
+        assertFalse(AppReset.knowsOtherServers(setOf(KeyringOriginPolicy.PROD_CHAT_ORIGIN, "https://chat.krotri.app:443/"), stagingEnabled = false))
+        assertFalse(AppReset.knowsOtherServers(setOf(KeyringOriginPolicy.STAGING_CHAT_ORIGIN), stagingEnabled = true))
     }
 
     @Test

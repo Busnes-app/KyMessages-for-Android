@@ -3,7 +3,7 @@
 ## Unreleased
 
 - When this phone no longer has access to your account, its open screens close and the sign-in screen says that its messages, keys and drafts were deleted from the phone, once that is finished.
-- After that, if no other account has data in the app, the whole app is reset and closes. You can open it again and sign in.
+- After that, if no other account has data in the app and it has used Krotri Account sign-in only with the built-in server, the whole app is reset and closes. You can open it again and sign in.
 - When you come back to the app after a while, chats show once the server has confirmed your access. Without a connection they show after three seconds, as long as the last confirmation is less than a day old.
 - If saved data can't be opened, you can now remove everything from this phone and start again.
 - While an account is signed in, another one can sign in only after you sign out. The sign-out question also mentions drafts that haven't been sent.

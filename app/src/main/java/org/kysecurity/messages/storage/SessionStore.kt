@@ -588,19 +588,22 @@ class PreferencesStore(context: Context) {
         return editor.commit()
     }
 
+    /** What [keyringOrigins] holds. Throws when it can't be read. */
+    fun rememberedKeyringOrigins(): Set<String> = prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : org.kysecurity.messages.keyring.KeyringOriginMemory {
         // Stored entries are canonicalized on read too, so an entry saved in an older form still matches.
         override fun isKeyring(origin: String): Boolean {
             val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
-            return prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+            return rememberedKeyringOrigins()
                 .any { org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(it) == norm }
         }
 
         override fun remember(origin: String) {
             val norm = org.kysecurity.messages.core.keyring.KeyringOriginPolicy.normalizeOrigin(origin)
             synchronized(this) {
-                val now = prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+                val now = rememberedKeyringOrigins()
                 if (norm !in now) prefs.edit().putStringSet(KEY_KEYRING_ORIGINS, now + norm).commit()
             }
         }
