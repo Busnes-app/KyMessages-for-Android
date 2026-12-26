@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.AuthApiException
+import java.io.IOException
 import java.net.URLEncoder
 
 data class SignedKeyPayload(
@@ -73,6 +74,8 @@ data class ServerMasterIdentity(
 data class GetMasterResponse(
     val tenantId: String,
     val master: ServerMasterIdentity?,
+    /** A number that changes with each restore of the server from a backup; 0 for none. Only ever compared. */
+    val restore: Long = 0L,
 )
 
 data class ReserveDeviceListResponse(
@@ -100,7 +103,12 @@ data class BackupPutResponse(
     val kept: Int,
     val full: Boolean,
     val refused: List<Int>,
-)
+) {
+    /** Whether this accounts for each of [sent] entries exactly once. Anything else says nothing about any of them. */
+    fun covers(sent: Int): Boolean = stored >= 0 && kept >= 0 &&
+        stored.toLong() + kept + refused.size == sent.toLong() &&
+        refused.toSet().size == refused.size && refused.all { it in 0 until sent }
+}
 
 data class PairingStartResponse(
     val pairingId: String,
@@ -151,9 +159,16 @@ interface KeyServerClient {
     ): Long
 
     fun putPins(version: Long, expectedCounter: Long, sealed: String, signature: String): Long
+
+    /** Gives the server back a pin set it had with [counter], over the older one it shows. */
+    fun putKeptPins(version: Long, expectedCounter: Long, counter: Long, sealed: String, signature: String): Long
+
     fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?)
     fun reserveDeviceList(version: Long, expectedEpoch: Long, digest: String, signature: String): ReserveDeviceListResponse
     fun putDeviceList(version: Long, expectedEpoch: Long, epoch: Long, deviceIds: List<String>, signature: String): Long
+
+    /** Gives the server back a device list it had, with the signature it had. */
+    fun putKeptDeviceList(version: Long, epoch: Long, deviceIds: List<String>, signature: String): Long
 
     fun getBackup(
         version: Long,
@@ -390,7 +405,7 @@ class HttpKeyServerClient(
                 pinsSealed = pins?.optString("sealed", "").orEmpty(),
             )
         }
-        return GetMasterResponse(tenantId = tenantId, master = master)
+        return GetMasterResponse(tenantId = tenantId, master = master, restore = json.optLong("restore", 0L))
     }
 
     override fun putMaster(
@@ -430,6 +445,17 @@ class HttpKeyServerClient(
             .put("signature", signature)
         val json = callObject("PUT", "/api/v1/keys/pins", body.toString())
         return json.optLong("counter", expectedCounter + 1)
+    }
+
+    override fun putKeptPins(version: Long, expectedCounter: Long, counter: Long, sealed: String, signature: String): Long {
+        val body = JSONObject()
+            .put("version", version)
+            .put("expected_counter", expectedCounter)
+            .put("counter", counter)
+            .put("sealed", sealed)
+            .put("signature", signature)
+        val json = callObject("PUT", "/api/v1/keys/pins", body.toString())
+        return json.optLong("counter", counter)
     }
 
     override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
@@ -473,6 +499,18 @@ class HttpKeyServerClient(
             .put("epoch", epoch)
             .put("device_ids", JSONArray(deviceIds))
             .put("signature", signature)
+        val json = callObject("PUT", "/api/v1/keys/devices/list", body.toString())
+        return json.optLong("epoch", epoch)
+    }
+
+    override fun putKeptDeviceList(version: Long, epoch: Long, deviceIds: List<String>, signature: String): Long {
+        val body = JSONObject()
+            .put("version", version)
+            .put("expected_epoch", 0L)
+            .put("epoch", epoch)
+            .put("device_ids", JSONArray(deviceIds))
+            .put("signature", signature)
+            .put("kept", true)
         val json = callObject("PUT", "/api/v1/keys/devices/list", body.toString())
         return json.optLong("epoch", epoch)
     }
@@ -531,19 +569,15 @@ class HttpKeyServerClient(
             .put("sessions", arr)
             .put("signature", signature)
         val json = callObject("PUT", "/api/v1/keys/backup", body.toString())
-        val refusedArr = json.optJSONArray("refused")
-        val refused = ArrayList<Int>()
-        if (refusedArr != null) {
-            for (i in 0 until refusedArr.length()) {
-                refused += refusedArr.optInt(i)
-            }
-        }
-        return BackupPutResponse(
-            stored = json.optInt("stored", 0),
-            kept = json.optInt("kept", 0),
+        val refused = json.optJSONArray("refused")
+        val answer = BackupPutResponse(
+            stored = json.opt("stored") as? Int ?: -1,
+            kept = json.opt("kept") as? Int ?: -1,
             full = json.optBoolean("full", false),
-            refused = refused,
+            refused = refused?.let { arr -> List(arr.length()) { arr.opt(it) as? Int ?: -1 } } ?: listOf(-1),
         )
+        if (!answer.covers(sessions.size)) throw IOException("The server's answer to the key backup is incomplete.")
+        return answer
     }
 
     override fun deleteBackup(version: Long): Long {

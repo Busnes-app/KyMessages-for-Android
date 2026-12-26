@@ -37,10 +37,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -84,6 +86,7 @@ import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
 import org.kysecurity.messages.ui.FirstUseDialog
 import org.kysecurity.messages.ui.KeyringLockScreen
+import org.kysecurity.messages.ui.hasWayBack
 import org.kysecurity.messages.ui.KyMessagesTheme
 import org.kysecurity.messages.ui.RemoveFromPhoneButton
 import org.kysecurity.messages.ui.SettingsScreen
@@ -95,7 +98,7 @@ class MainActivity : ComponentActivity() {
 
     private sealed interface EngineLoadState {
         data object Loading : EngineLoadState
-        data class Ready(val engine: ChatEngine) : EngineLoadState
+        data class Ready(val engine: ChatEngine, val callManager: CallManager) : EngineLoadState
         data class Failed(val message: String?) : EngineLoadState
     }
 
@@ -117,10 +120,12 @@ class MainActivity : ComponentActivity() {
     private var permissionPromptClosedSeq by mutableIntStateOf(0)
     private var pendingEnableVideo = false
 
-    /** The account whose first call waits in [callPermissionSlot] for its address notice. */
+    /** The account, and its stretch of access, whose first call waits in [callPermissionSlot] for its address notice. */
     private var callAddressNoticeFor by mutableStateOf<String?>(null)
 
-    private fun noticeKey(account: org.kysecurity.messages.storage.StoredAccount) = account.origin + "\n" + account.userId
+    /** After a pause this is another one, so nobody is asked about an old call. */
+    private fun noticeKey(account: org.kysecurity.messages.storage.StoredAccount, accessEpoch: Long) =
+        account.origin + "\n" + account.userId + "\n" + accessEpoch
 
     private fun isRingAnswerCurrent(ringId: String): Boolean =
         (application as? KyMessagesApp)?.ringController?.isRingAnswerStillCurrent(ringId) == true
@@ -138,6 +143,11 @@ class MainActivity : ComponentActivity() {
 
         if (pending != null) {
             val pendingRingId = pending.ringId
+            val now = (application as KyMessagesApp).sessionOwner.current()
+            if (pending.account != null && pending.account != now.account?.let { noticeKey(it, now.accessEpoch) }) {
+                pendingRingId?.let(::declineAnsweredRing)
+                return
+            }
             val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (!micGranted) {
@@ -151,7 +161,7 @@ class MainActivity : ComponentActivity() {
             if (pending.video && !camGranted) {
                 Toast.makeText(this, getString(R.string.call_permission_cam_required), Toast.LENGTH_SHORT).show()
             }
-            startCallWithPermissions(pending.roomId, wantVideo, pendingRingId)
+            startCallWithPermissions(pending.roomId, wantVideo, pendingRingId, pending.protectIp)
             return
         }
         if (enableVideoAfterGrant) {
@@ -172,12 +182,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    internal fun setPendingCallLaunchForTest(roomId: String, video: Boolean, ringId: String?) {
+    internal fun setPendingCallLaunchForTest(roomId: String, video: Boolean, ringId: String?, account: String? = null, protectIp: Boolean = false) {
         callPermissionSlot.setForTest(
             org.kysecurity.messages.core.ring.PendingCallPermission(
                 roomId = roomId,
                 video = video,
                 ringId = ringId,
+                account = account,
+                protectIp = protectIp,
             ),
         )
     }
@@ -262,6 +274,8 @@ class MainActivity : ComponentActivity() {
             outState.putBoolean(STATE_PENDING_CALL_VIDEO, launch.video)
             launch.ringId?.let { outState.putString(STATE_PENDING_CALL_RING_ID, it) }
             outState.putBoolean(STATE_PENDING_CALL_CANCELLED, launch.cancelled)
+            outState.putString(STATE_PENDING_CALL_ACCOUNT, launch.account)
+            outState.putBoolean(STATE_PENDING_CALL_PROTECT_IP, launch.protectIp)
         }
         outState.putBoolean(STATE_PENDING_ENABLE_VIDEO, pendingEnableVideo)
         outState.putString(STATE_CALL_ADDRESS_NOTICE, callAddressNoticeFor)
@@ -294,6 +308,8 @@ class MainActivity : ComponentActivity() {
                         video = state.getBoolean(STATE_PENDING_CALL_VIDEO, false),
                         ringId = state.getString(STATE_PENDING_CALL_RING_ID),
                         cancelled = state.getBoolean(STATE_PENDING_CALL_CANCELLED, false),
+                        account = state.getString(STATE_PENDING_CALL_ACCOUNT),
+                        protectIp = state.getBoolean(STATE_PENDING_CALL_PROTECT_IP, false),
                     ),
                     ::isRingAnswerCurrent,
                 )
@@ -312,10 +328,16 @@ class MainActivity : ComponentActivity() {
         }
         closeEndedCallAddressNotice() // its ring may have ended while the app was not running
         lifecycleScope.launch {
-            // The question belongs to one account: the next one gets its own.
+            var opened = false
             app.sessionOwner.snapshot.collect { snap ->
-                if (callAddressNoticeFor != null && callAddressNoticeFor != snap.account?.let(::noticeKey)) {
+                opened = opened || snap.isActive
+                // Android restarted the app and the keys aren't open yet: that is no pause.
+                if (callAddressNoticeFor == null || (!opened && snap.access == AccessState.CLASSIFYING)) return@collect
+                if (!snap.isActive || callAddressNoticeFor != snap.account?.let { noticeKey(it, snap.accessEpoch) }) {
+                    // Also a ring of the session before, which no longer counts as current.
+                    val ringId = callPermissionSlot.current?.ringId
                     closeCallAddressNotice()
+                    ringId?.let(::declineAnsweredRing)
                 }
             }
         }
@@ -380,7 +402,7 @@ class MainActivity : ComponentActivity() {
                     showSettings = false
                 }
                 val firstUse by app.firstUseQuestion.pending.collectAsState()
-                firstUse?.let { question -> FirstUseDialog(onAnswer = question::answer) }
+                firstUse?.let { question -> FirstUseDialog(onAnswer = question::answer, account = question.account) }
                 when {
                     sessionSnap.access == AccessState.STORAGE_ERROR -> Surface(modifier = Modifier.fillMaxSize()) {
                         Column(
@@ -630,6 +652,7 @@ class MainActivity : ComponentActivity() {
                             var showLosesKeysDialog by rememberSaveable(active.origin, active.userId) {
                                 mutableStateOf(false)
                             }
+                            val signOutScope = rememberCoroutineScope()
                             val signOutFromLock: () -> Unit = {
                                 showPausedSignOutDialog = false
                                 showLosesKeysDialog = false
@@ -640,23 +663,7 @@ class MainActivity : ComponentActivity() {
                                 app.messageNotifier.showUnreadSummary(0)
                                 app.signInController.signOut()
                             }
-                            if (showLosesKeysDialog) {
-                                AlertDialog(
-                                    onDismissRequest = { showLosesKeysDialog = false },
-                                    title = { Text(stringResource(R.string.sign_out_loses_keys_title)) },
-                                    text = { Text(stringResource(R.string.sign_out_loses_keys_body)) },
-                                    confirmButton = {
-                                        TextButton(onClick = signOutFromLock) {
-                                            Text(stringResource(R.string.action_sign_out))
-                                        }
-                                    },
-                                    dismissButton = {
-                                        TextButton(onClick = { showLosesKeysDialog = false }) {
-                                            Text(stringResource(R.string.action_cancel))
-                                        }
-                                    },
-                                )
-                            }
+                            if (showLosesKeysDialog) LosesKeysDialog(onSignOut = signOutFromLock, onDismiss = { showLosesKeysDialog = false })
                             if (showPausedSignOutDialog) {
                                 AlertDialog(
                                     onDismissRequest = { showPausedSignOutDialog = false },
@@ -774,7 +781,11 @@ class MainActivity : ComponentActivity() {
                                     onOpenSettings = { showSettings = true },
                                     onSignOut = {
                                         if (active.hostedKeyring) {
-                                            if (app.signOutLosesKeys(active)) showLosesKeysDialog = true else signOutFromLock()
+                                            signOutScope.launch {
+                                                val ask = hasWayBack(active, shellGate, keyringState, hasCachedSubkey) &&
+                                                    app.signOutLosesKeys(active)
+                                                if (ask) showLosesKeysDialog = true else signOutFromLock()
+                                            }
                                         } else {
                                             showPausedSignOutDialog = true
                                         }
@@ -785,28 +796,32 @@ class MainActivity : ComponentActivity() {
                         var engineInitAttempt by remember(active.origin, active.userId, active.sessionToken) {
                             mutableIntStateOf(0)
                         }
-                        val engineState by produceState<EngineLoadState>(
-                            initialValue = app.peekChatEngine(active)
-                                ?.let { EngineLoadState.Ready(it) }
-                                ?: EngineLoadState.Loading,
-                            key1 = Triple(active.origin, active.userId, active.sessionToken),
-                            key2 = engineInitAttempt,
-                            // Reload by itself once the server is classified as non-keyring.
-                            key3 = active.keyringClassified,
-                        ) {
-                            val cached = app.peekChatEngine(active)
-                            if (cached != null) {
-                                value = EngineLoadState.Ready(cached)
-                            } else {
-                                value = EngineLoadState.Loading
-                                value = try {
-                                    EngineLoadState.Ready(
-                                        withContext(Dispatchers.IO) { app.chatEngineFor(active) },
-                                    )
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (err: Exception) {
-                                    EngineLoadState.Failed(err.message)
+                        fun opened(): EngineLoadState.Ready? {
+                            val engine = app.peekChatEngine(active) ?: return null
+                            return app.peekCallManager(active)?.let { EngineLoadState.Ready(engine, it) }
+                        }
+                        // key: another session starts from nothing. Kept, the value would still be the last one's for a moment.
+                        val engineState by key(active.origin, active.userId, active.sessionToken) {
+                            produceState<EngineLoadState>(
+                                initialValue = opened() ?: EngineLoadState.Loading,
+                                key1 = engineInitAttempt,
+                                // Reload by itself once the server is classified as non-keyring.
+                                key2 = active.keyringClassified,
+                            ) {
+                                val cached = opened()
+                                if (cached != null) {
+                                    value = cached
+                                } else {
+                                    value = EngineLoadState.Loading
+                                    value = try {
+                                        val engine = withContext(Dispatchers.IO) { app.chatEngineFor(active) }
+                                        // Here and not while the screen is drawn: a pause in between is a message, not a crash.
+                                        EngineLoadState.Ready(engine, app.callManagerFor(active, engine))
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (err: Exception) {
+                                        EngineLoadState.Failed(err.message)
+                                    }
                                 }
                             }
                         }
@@ -842,9 +857,7 @@ class MainActivity : ComponentActivity() {
 
                             is EngineLoadState.Ready -> {
                         val chatEngine = state.engine
-                        val callManager = remember(active.origin, active.userId, active.sessionToken, chatEngine) {
-                            app.callManagerFor(active, chatEngine)
-                        }
+                        val callManager = state.callManager
                         val activeEpoch = sessionSnap.accessEpoch
                         val activeCall by callManager.activeCall.collectAsState()
                         val activeCallsByRoom by callManager.activeCallsByRoom.collectAsState()
@@ -969,7 +982,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        if (callAddressNoticeFor == noticeKey(active)) CallAddressNotice(active)
+                        if (callAddressNoticeFor == noticeKey(active, activeEpoch)) CallAddressNotice(active)
                         val lostCall by callManager.lostCall.collectAsState()
                         val rooms = remember(lostCall, chatEngine) {
                             if (lostCall == null) emptyList() else runCatching { chatEngine.cachedRooms() }.getOrDefault(emptyList())
@@ -989,7 +1002,7 @@ class MainActivity : ComponentActivity() {
                                     TextButton(
                                         onClick = {
                                             callManager.clearLostCall()
-                                            requestStartCall(lost.roomId, lost.video)
+                                            requestStartCall(lost.roomId, lost.video, protectIp = lost.protectIp)
                                         },
                                     ) { Text(stringResource(R.string.call_lost_join_again)) }
                                 },
@@ -1116,6 +1129,7 @@ class MainActivity : ComponentActivity() {
                                     (keyringState as KeyringUiState.Locked).reason
                                 else -> null
                             }
+                            val signOutScope = rememberCoroutineScope()
                             val executeSignOut: () -> Unit = {
                                 showOrdinarySignOutDialog = false
                                 showLosesKeysDialog = false
@@ -1126,23 +1140,7 @@ class MainActivity : ComponentActivity() {
                                 app.messageNotifier.showUnreadSummary(0)
                                 app.signInController.signOut()
                             }
-                            if (showLosesKeysDialog) {
-                                AlertDialog(
-                                    onDismissRequest = { showLosesKeysDialog = false },
-                                    title = { Text(stringResource(R.string.sign_out_loses_keys_title)) },
-                                    text = { Text(stringResource(R.string.sign_out_loses_keys_body)) },
-                                    confirmButton = {
-                                        TextButton(onClick = executeSignOut) {
-                                            Text(stringResource(R.string.action_sign_out))
-                                        }
-                                    },
-                                    dismissButton = {
-                                        TextButton(onClick = { showLosesKeysDialog = false }) {
-                                            Text(stringResource(R.string.action_cancel))
-                                        }
-                                    },
-                                )
-                            }
+                            if (showLosesKeysDialog) LosesKeysDialog(onSignOut = executeSignOut, onDismiss = { showLosesKeysDialog = false })
                             if (showOrdinarySignOutDialog) {
                                 AlertDialog(
                                     onDismissRequest = { showOrdinarySignOutDialog = false },
@@ -1188,7 +1186,9 @@ class MainActivity : ComponentActivity() {
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = {
                                     if (active.hostedKeyring) {
-                                        if (app.signOutLosesKeys(active)) showLosesKeysDialog = true else executeSignOut()
+                                        signOutScope.launch {
+                                            if (app.signOutLosesKeys(active)) showLosesKeysDialog = true else executeSignOut()
+                                        }
                                     } else {
                                         showOrdinarySignOutDialog = true
                                     }
@@ -1366,7 +1366,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun closeEndedCallAddressNotice() {
-        if (callAddressNoticeFor != null && callPermissionSlot.current?.cancelled != false) closeCallAddressNotice()
+        if (callAddressNoticeFor == null) return
+        val call = callPermissionSlot.current
+        if (call == null || call.cancelled || call.ringId?.let { !isRingAnswerCurrent(it) } == true) closeCallAddressNotice()
     }
 
     /** Frees the slot and returns the call that waited for the notice, unless its ring has ended. */
@@ -1402,7 +1404,7 @@ class MainActivity : ComponentActivity() {
                 TextButton(
                     onClick = {
                         (application as KyMessagesApp).preferencesStore.rememberCallAddressTold(account.origin, account.userId)
-                        closeCallAddressNotice()?.let { requestStartCall(it.roomId, it.video, it.ringId) }
+                        closeCallAddressNotice()?.let { requestStartCall(it.roomId, it.video, it.ringId, it.protectIp) }
                     },
                 ) { Text(stringResource(R.string.call_join_active)) }
             },
@@ -1412,13 +1414,23 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun requestStartCall(roomId: String, video: Boolean, ringId: String? = null) {
+    private fun requestStartCall(roomId: String, video: Boolean, ringId: String? = null, protectIp: Boolean = false) {
         val app = application as KyMessagesApp
-        val account = app.sessionOwner.current().account ?: return
+        if (ringId != null && !isRingAnswerCurrent(ringId)) return
+        val snap = app.sessionOwner.current()
+        val account = snap.account
+        if (account == null) {
+            ringId?.let(::declineAnsweredRing)
+            return
+        }
+        val key = noticeKey(account, snap.accessEpoch)
         if (!app.preferencesStore.callAddressTold(account.origin, account.userId)) {
             // The slot keeps the call, so a competing ring cannot take this notice's answer.
-            val call = org.kysecurity.messages.core.ring.PendingCallPermission(roomId = roomId, video = video, ringId = ringId)
-            if (callPermissionSlot.tryAcquire(call)) callAddressNoticeFor = noticeKey(account)
+            val call = org.kysecurity.messages.core.ring.PendingCallPermission(
+                roomId, video, ringId, account = key, protectIp = protectIp,
+            )
+            if (callPermissionSlot.tryAcquire(call)) callAddressNoticeFor = key
+            closeEndedCallAddressNotice() // it may have ended just now
             return
         }
         val needed = ArrayList<String>()
@@ -1441,6 +1453,8 @@ class MainActivity : ComponentActivity() {
                         roomId = roomId,
                         video = video,
                         ringId = ringId,
+                        account = key,
+                        protectIp = protectIp,
                     ),
                 )
             ) {
@@ -1454,7 +1468,7 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        startCallWithPermissions(roomId, video, ringId)
+        startCallWithPermissions(roomId, video, ringId, protectIp)
     }
 
     /** Null, with the reason on screen, when the session was paused or ended meanwhile. */
@@ -1473,14 +1487,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startCallWithPermissions(roomId: String, video: Boolean, ringId: String? = null) {
+    private fun startCallWithPermissions(roomId: String, video: Boolean, ringId: String?, protectIp: Boolean) {
         val app = application as KyMessagesApp
         if (ringId != null && !app.ringController.isRingAnswerStillCurrent(ringId)) {
             return
         }
         val snap = app.sessionOwner.current()
-        val active = snap.account ?: return
-        if (!snap.isActive) return
+        val active = snap.account
+        if (active == null || !snap.isActive) {
+            ringId?.let(::declineAnsweredRing)
+            return
+        }
         val startEpoch = snap.accessEpoch
         showCallScreen = true
         lifecycleScope.launch {
@@ -1495,6 +1512,7 @@ class MainActivity : ComponentActivity() {
             mgr.startOrJoinCall(
                 roomId = roomId,
                 video = video,
+                protectIp = protectIp,
                 ringId = ringId,
                 isRingStillCurrent = ringId?.let { rid -> { app.ringController.isRingAnswerStillCurrent(rid) } },
                 onRingJoinSettled = { settledRingId, joined ->
@@ -1668,8 +1686,22 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_CALL_VIDEO = "pending_call_video"
         const val STATE_PENDING_CALL_RING_ID = "pending_call_ring_id"
         const val STATE_PENDING_CALL_CANCELLED = "pending_call_cancelled"
+        const val STATE_PENDING_CALL_ACCOUNT = "pending_call_account"
+        const val STATE_PENDING_CALL_PROTECT_IP = "pending_call_protect_ip"
         const val STATE_CALL_ADDRESS_NOTICE = "call_address_notice"
         const val STATE_PENDING_ENABLE_VIDEO = "pending_enable_video"
         const val FOREGROUND_REFRESH_INTERVAL_MS = 10_000L
     }
+}
+
+/** Asked before a sign-out that may delete keys no backup has. */
+@Composable
+private fun LosesKeysDialog(onSignOut: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.sign_out_loses_keys_title)) },
+        text = { Text(stringResource(R.string.sign_out_loses_keys_body)) },
+        confirmButton = { TextButton(onClick = onSignOut) { Text(stringResource(R.string.action_sign_out)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
+    )
 }

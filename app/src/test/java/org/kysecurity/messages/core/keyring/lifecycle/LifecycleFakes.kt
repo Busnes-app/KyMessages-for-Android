@@ -268,6 +268,10 @@ internal open class FakeApp : HostedAppPort {
     val publishStates = mutableListOf<KeyringUiState?>()
     var unpublishCount = 0
     var verifyCalls = 0
+
+    /** What each verification was told: whether the user started its sign-in after the phone was taken off. */
+    val verifiedAgain = mutableListOf<Boolean>()
+    var takenOff = false
     var verifyGate: CompletableDeferred<Unit>? = null
     /** Per-call gates, used before [verifyGate]. */
     val verifyGates = ArrayDeque<CompletableDeferred<Unit>>()
@@ -327,7 +331,10 @@ internal open class FakeApp : HostedAppPort {
         clears++
     }
 
-    override suspend fun verify(session: HostedSession, scope: KeyringSubkeyScope, subkey: ByteArray, fence: WriteFence): VerifyOutcome {
+    override fun isTakenOffDeviceList(session: HostedSession): Boolean = takenOff
+
+    override suspend fun verify(session: HostedSession, scope: KeyringSubkeyScope, subkey: ByteArray, fence: WriteFence, again: Boolean): VerifyOutcome {
+        verifiedAgain += again
         verifyCalls++
         lastFence = fence
         fences += fence

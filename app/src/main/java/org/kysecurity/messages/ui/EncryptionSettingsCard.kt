@@ -56,10 +56,12 @@ import org.kysecurity.messages.core.crypto.CryptoEngine
 import org.kysecurity.messages.core.crypto.IdentityNotFoundException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.IdentityStatusSnapshot
+import org.kysecurity.messages.core.crypto.NotVerifiedException
 import org.kysecurity.messages.core.crypto.QrVerificationJoin
 import org.kysecurity.messages.core.crypto.QrVerificationOffer
 import org.kysecurity.messages.core.crypto.QrVerificationPeer
 import org.kysecurity.messages.core.crypto.RestoreResult
+import org.kysecurity.messages.core.crypto.VerificationCheckFailedException
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringUiState
 import org.kysecurity.messages.storage.StoredAccount
@@ -118,15 +120,17 @@ fun EncryptionSettingsCard(
         checkFailed = answer == null
     }
 
+    /** Right after an action was refused because this device isn't verified, or may not be: show what holds now. */
+    suspend fun checkAfter(e: Exception) {
+        if (e is NotVerifiedException || e is VerificationCheckFailedException) check()
+    }
+
     fun refresh() {
         busy = true
         error = null
         scope.launch {
             try {
                 check()
-                if (crypto.backupFull.value) {
-                    withContext(Dispatchers.IO) { runCatching { crypto.flushBackup(retryRefused = true) } }
-                }
             } finally {
                 busy = false
             }
@@ -134,6 +138,12 @@ fun EncryptionSettingsCard(
     }
 
     LaunchedEffect(crypto, pendingRecoveryKey) { refresh() }
+    // Beside the status, which doesn't wait for it.
+    LaunchedEffect(crypto) {
+        withContext(Dispatchers.IO) {
+            if (crypto.backupFull.value) runCatching { crypto.flushBackup(retryRefused = true) }
+        }
+    }
 
     LaunchedEffect(scannedQrText) {
         if (!scannedQrText.isNullOrBlank()) {
@@ -164,7 +174,9 @@ fun EncryptionSettingsCard(
 
             val snap = status
             if (snap != null) {
-                val label = when (snap.state) {
+                val label = if (snap.putBack) {
+                    stringResource(if (account?.hostedKeyring == true) R.string.e2ee_put_back else R.string.e2ee_put_back_sign_in)
+                } else when (snap.state) {
                     IdentityState.NO_IDENTITY -> stringResource(R.string.e2ee_state_none)
                     IdentityState.UNVERIFIED -> stringResource(R.string.e2ee_state_unverified)
                     IdentityState.VERIFIED -> stringResource(R.string.e2ee_state_verified)
@@ -176,7 +188,7 @@ fun EncryptionSettingsCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                snap.formattedFingerprint?.let { fp ->
+                snap.formattedFingerprint?.takeUnless { snap.putBack }?.let { fp ->
                     Text(
                         text = fp,
                         style = MaterialTheme.typography.bodySmall,
@@ -290,7 +302,13 @@ fun EncryptionSettingsCard(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME))
+                        Text(
+                            if (snap.putBack) {
+                                stringResource(R.string.e2ee_put_back_button)
+                            } else {
+                                stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME)
+                            },
+                        )
                     }
                 }
 
@@ -359,7 +377,7 @@ fun EncryptionSettingsCard(
                 }
             }
 
-            when (snap?.state) {
+            when (snap?.takeUnless { it.putBack }?.state) {
                 IdentityState.NO_IDENTITY -> if (!isHostedKeyring) {
                     var askFirstUse by remember { mutableStateOf(false) }
                     fun setUp() {
@@ -524,6 +542,7 @@ fun EncryptionSettingsCard(
                                         onStartQrOffer()
                                     } catch (e: Exception) {
                                         error = e.message ?: "Could not start verification."
+                                        checkAfter(e)
                                     } finally {
                                         busy = false
                                     }
@@ -612,6 +631,7 @@ fun EncryptionSettingsCard(
                                             message = "Verification approved."
                                         } catch (e: Exception) {
                                             error = e.message ?: "Could not approve verification."
+                                            checkAfter(e)
                                         } finally {
                                             busy = false
                                         }
@@ -690,6 +710,7 @@ fun EncryptionSettingsCard(
                                             check()
                                         } catch (e: Exception) {
                                             error = e.message ?: "Could not accept identity change."
+                                            checkAfter(e)
                                         } finally {
                                             busy = false
                                         }

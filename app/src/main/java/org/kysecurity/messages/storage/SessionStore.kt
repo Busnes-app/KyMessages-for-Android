@@ -427,6 +427,11 @@ class SessionStore(
 }
 
 /** Non-secret UI preferences (theme choice and foldable navigation rail placement). */
+internal fun callAddressKey(origin: String, userId: String): String {
+    val account = MessageDigest.getInstance("SHA-256").digest("$origin\n$userId".toByteArray())
+    return "call_address_told_" + account.joinToString("") { "%02x".format(it) }
+}
+
 class PreferencesStore(context: Context) {
     private val prefs = context.getSharedPreferences("kymessages_ui_prefs", Context.MODE_PRIVATE)
 
@@ -456,11 +461,6 @@ class PreferencesStore(context: Context) {
 
     fun rememberCallAddressTold(origin: String, userId: String) {
         prefs.edit().putBoolean(callAddressKey(origin, userId), true).apply()
-    }
-
-    private fun callAddressKey(origin: String, userId: String): String {
-        val account = MessageDigest.getInstance("SHA-256").digest("$origin\n$userId".toByteArray())
-        return "call_address_told_" + account.joinToString("") { "%02x".format(it) }
     }
 
     /** D1 opt-in: require device lock (biometric/credential) when unwrapping cached keyring subkey. */

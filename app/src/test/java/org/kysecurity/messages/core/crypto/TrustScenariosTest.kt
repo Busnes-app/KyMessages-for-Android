@@ -219,22 +219,15 @@ class TrustScenariosTest {
                     // Dana's active list only contains d1; server refuses fresh to-device send from d2.
                     val activeList = signList(masterPriv, 1, 2, listOf("d1"))
                     val serverAcceptsSend = "d2" in activeList.deviceIds
-                    val readable = serverAcceptsSend && TrustEvaluator.verifySendTimeCrossSignature(
-                        tenantId, dana, d2.recordV3!!, masterPriv.publicKey, state,
-                    )
-                    mapOf("sent" to serverAcceptsSend, "readable" to readable)
+                    mapOf("sent" to serverAcceptsSend, "readable" to serverAcceptsSend)
                 }
 
                 "delisted_delayed_mail" -> {
                     // d2 was listed when it sent the room key; Dana later removes d2 before recipient reads it.
                     val sendTimeList = signList(masterPriv, 1, 1, listOf("d1", "d2"))
                     val sent = "d2" in sendTimeList.deviceIds
-                    // Later, d2 is removed from the active list, but its cross-signature under Dana's pinned
-                    // master key still verifies for already-delivered mail (owner decision 28 Nov 2026).
-                    val readable = sent && TrustEvaluator.verifySendTimeCrossSignature(
-                        tenantId, dana, d2.recordV3!!, masterPriv.publicKey, state,
-                    )
-                    mapOf("sent" to sent, "readable" to readable)
+                    // What was delivered before the removal still opens; the key only counts as unverified.
+                    mapOf("sent" to sent, "readable" to sent)
                 }
 
                 "pq_key_stripped" -> {

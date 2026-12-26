@@ -148,8 +148,10 @@ class KeyringDeviceProofTest {
         val now = { System.currentTimeMillis() }
 
         // A clear that works leaves nothing to load.
-        store.savePendingFlow(flow())
-        assertNotNull(store.loadPendingFlow(now()))
+        for (after in listOf(false, true)) {
+            store.savePendingFlow(flow().copy(afterRemoval = after))
+            assertEquals(after, store.loadPendingFlow(now())!!.afterRemoval)
+        }
         store.clearPendingFlow()
         assertNull(store.loadPendingFlow(now()))
 

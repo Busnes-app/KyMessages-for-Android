@@ -6,6 +6,10 @@ data class PendingCallPermission(
     val video: Boolean,
     val ringId: String?,
     val cancelled: Boolean = false,
+    /** Whose call it is. The answer never starts one for another account. */
+    val account: String? = null,
+    /** Hide IP was on in the call this one goes on with. */
+    val protectIp: Boolean = false,
 )
 
 /**

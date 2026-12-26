@@ -7,7 +7,8 @@ package org.kysecurity.messages.core.crypto
  * All key-query batches for a lookup are collected before anything is decided or committed:
  * 1. Each user's master key must self-verify and stay identical across every batch.
  * 2. Device lists enforce monotonic high-water marks per `(tenant, user, fingerprint, version)`
- *    with rollback and same-epoch fork detection.
+ *    with rollback and same-epoch fork detection. While the server shows an older list or none for
+ *    somebody else, the newest list this device has seen goes on counting.
  * 3. Devices are trusted only when listed on their user's final signed list, self-signed
  *    (`kymessages.device.v1`), and cross-signed by the final master key (`v3` with X-Wing key,
  *    or `v2` only if never seen with an X-Wing key).
@@ -51,11 +52,47 @@ data class KeyQueryBatch(
     val botDevices: Map<String, BotDeviceListRecord> = emptyMap(),
 )
 
+/**
+ * The newest signed list seen. [deviceIds] and [signature] are that list itself, null for a mark that was
+ * written before lists were kept; [removed] are the devices that earlier lists had and it no longer has.
+ */
 data class ListHighWaterMark(
     val epoch: Long,
     val digest: String,
     val forked: Boolean = false,
-)
+    val deviceIds: List<String>? = null,
+    val signature: String = "",
+    val removed: List<String> = emptyList(),
+) {
+    companion object {
+        /** Above this distance in epochs, IDs missing in the newer list say nothing about a removal, except this device's own. */
+        private const val LIST_JUMP = 1_000L
+        private const val REMOVED_MAX = 200
+
+        /** [mark] after [list], whose signature the caller has checked, was seen. [own] are this device's IDs, for its user's list. */
+        fun after(mark: ListHighWaterMark?, list: SignedDeviceList, own: Set<String> = emptySet()): ListHighWaterMark {
+            val digest = E2eeId.deviceListDigest(list.deviceIds)
+            return when {
+                mark == null -> ListHighWaterMark(list.epoch, digest, deviceIds = list.deviceIds, signature = list.signature)
+                list.epoch < mark.epoch -> mark
+                list.epoch == mark.epoch && digest != mark.digest -> mark.copy(forked = true)
+                list.epoch == mark.epoch ->
+                    if (mark.deviceIds == null) mark.copy(deviceIds = list.deviceIds, signature = list.signature) else mark
+                else -> {
+                    val near = list.epoch - mark.epoch < LIST_JUMP
+                    val gone = mark.deviceIds.orEmpty().filter { it !in list.deviceIds && (near || it in own) }
+                    ListHighWaterMark(
+                        epoch = list.epoch,
+                        digest = digest,
+                        deviceIds = list.deviceIds,
+                        signature = list.signature,
+                        removed = (mark.removed + gone).distinct().takeLast(REMOVED_MAX),
+                    )
+                }
+            }
+        }
+    }
+}
 
 data class PendingIdentityChange(
     val userId: String,
@@ -125,12 +162,15 @@ object TrustEvaluator {
     /**
      * Evaluates one or more [KeyQueryBatch]es belonging to [expectedTenantId] in a single
      * stage-then-commit pass. Call [TrustEvaluation.commitTo] only if the caller accepts the result.
+     * [selfUserId] is this device's user: their own list has to be the current one. [selfDevices] are this device's IDs.
      */
     fun evaluate(
         expectedTenantId: String,
         recipientUserIds: List<String>,
         batches: List<KeyQueryBatch>,
         state: TrustState,
+        selfUserId: String? = null,
+        selfDevices: Set<String> = emptySet(),
     ): TrustEvaluation {
         require(batches.all { it.tenantId == expectedTenantId }) {
             "Key query tenant mismatch (expected $expectedTenantId)"
@@ -228,20 +268,15 @@ object TrustEvaluator {
             // Verify every validly signed list and advance the high-water mark to the newest epoch.
             var bestValid: SignedDeviceList? = null
             var bad = false
+            var invalid = false
             for ((ver, list) in observed) {
                 if (ver != masterRec.version) continue
                 if (!verifyDeviceList(expectedTenantId, uid, masterRec.version, list, pub)) {
+                    invalid = true
                     continue
                 }
-                val digest = E2eeId.deviceListDigest(list.deviceIds)
-                if (mark == null) {
-                    mark = ListHighWaterMark(list.epoch, digest, forked = false)
-                } else if (list.epoch > mark.epoch) {
-                    mark = ListHighWaterMark(list.epoch, digest, forked = false)
-                } else if (list.epoch == mark.epoch && digest != mark.digest) {
-                    mark = mark.copy(forked = true)
-                    bad = true
-                }
+                if (mark?.epoch == list.epoch && mark.digest != E2eeId.deviceListDigest(list.deviceIds)) bad = true
+                mark = ListHighWaterMark.after(mark, list, if (uid == selfUserId) selfDevices else emptySet())
                 if (bestValid == null || list.epoch > bestValid.epoch) {
                     bestValid = list
                 }
@@ -250,11 +285,18 @@ object TrustEvaluator {
             if (mark != null) {
                 stagedListMarks[markKey] = mark
             }
-            if (bad || mark == null || mark.forked || bestValid == null || bestValid.epoch < mark.epoch) {
+            val ids = when {
+                bad || mark == null || mark.forked -> null
+                bestValid != null && bestValid.epoch == mark.epoch -> bestValid.deviceIds
+                // The server shows an older list, or none. A list that isn't signed is neither.
+                uid == selfUserId || (bestValid == null && invalid) -> null
+                else -> mark.deviceIds
+            }
+            if (ids == null) {
                 blocked += uid
                 continue
             }
-            finalDeviceIdsByUser[uid] = bestValid.deviceIds.toSet()
+            finalDeviceIdsByUser[uid] = ids.filterTo(LinkedHashSet()) { it !in mark!!.removed }
         }
 
         // 4. Collect trusted targets for every requested recipient (humans and bots).
@@ -304,54 +346,6 @@ object TrustEvaluator {
             newBotListMarks = stagedBotListMarks,
             newPqKeys = stagedPqKeys,
         )
-    }
-
-    /**
-     * Verifies a delayed room-key sender (e.g. a device that sent mail while listed and later signed out)
-     * using its send-time master cross-signature under the sender's final pinned master key.
-     */
-    fun verifySendTimeCrossSignature(
-        tenantId: String,
-        senderUserId: String,
-        device: DeviceKeyRecord,
-        masterPub: HybridSig.PublicKey,
-        state: TrustState,
-    ): Boolean {
-        if (!Vodozemac.verifyEd25519(
-                device.ed25519,
-                deviceSelfSignedString(senderUserId, device.deviceId, device.curve25519, device.ed25519),
-                device.signature,
-            )
-        ) {
-            return false
-        }
-        if (device.masterSignature.isEmpty()) return false
-        val sig = try {
-            E2eeId.decodeBase64(device.masterSignature)
-        } catch (_: Exception) {
-            return false
-        }
-        val pinnedPq = state.pqKey(senderUserId, device.deviceId)
-        return if (device.xwingKey.isNotEmpty()) {
-            if (pinnedPq != null && pinnedPq != device.xwingKey) return false
-            val xw = try {
-                XWing.parsePublicKey(E2eeId.decodeBase64(device.xwingKey))
-            } catch (_: Exception) {
-                return false
-            }
-            masterPub.verify(
-                E2eeId.DOMAIN_DEVICE_V3,
-                E2eeId.deviceMessageV3(tenantId, senderUserId, device.deviceId, device.curve25519, device.ed25519, xw.bytes),
-                sig,
-            )
-        } else {
-            if (pinnedPq != null) return false
-            masterPub.verify(
-                E2eeId.DOMAIN_DEVICE,
-                E2eeId.deviceMessage(tenantId, senderUserId, device.deviceId, device.curve25519, device.ed25519),
-                sig,
-            )
-        }
     }
 
     private fun verifyHumanDevice(
@@ -491,6 +485,10 @@ object TrustEvaluator {
         return out
     }
 
+    /** The fingerprint of [rec] if it is validly self-signed for [userId]; null otherwise. */
+    internal fun masterFingerprint(tenantId: String, userId: String, rec: MasterKeyRecord): String? =
+        parseAndVerifyMaster(tenantId, userId, rec)?.let(E2eeId::fingerprintHex)
+
     private fun parseAndVerifyMaster(tenantId: String, userId: String, rec: MasterKeyRecord): HybridSig.PublicKey? =
         try {
             val pub = HybridSig.parsePublicKey(E2eeId.decodeBase64(rec.masterKey))
@@ -500,7 +498,7 @@ object TrustEvaluator {
             null
         }
 
-    private fun verifyDeviceList(
+    internal fun verifyDeviceList(
         tenantId: String,
         userId: String,
         version: Long,

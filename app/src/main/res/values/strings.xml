@@ -66,6 +66,8 @@
     <string name="verify_keys_action">Verify keys</string>
     <string name="verify_keys_title">Verify keys</string>
     <string name="verify_keys_loading">Checking keys…</string>
+    <string name="verify_keys_not_checked">The keys could not be checked just now, so none is shown as verified.</string>
+    <string name="verify_keys_contact_not_checked">%1$s\'s key could not be checked, so it is not shown as verified.</string>
     <string name="verify_keys_nobody">Nobody else is in this chat.</string>
     <string name="verify_keys_none_yet">No key to compare yet. %1$s needs encryption set up, and this device must be verified.</string>
     <string name="verify_keys_verified">You verified %1$s\'s key.</string>
@@ -117,13 +119,17 @@
     <string name="demo_attachment_disabled">Attachments are disabled in demo mode.</string>
     <string name="e2ee_state_moved">Your encryption identity changed on another device</string>
     <string name="e2ee_first_use_title">Is this your first time using Chat?</string>
+    <string name="e2ee_first_use_account">You\'re signing in as %1$s.</string>
     <string name="e2ee_first_use_body">If it is, Chat will create the key that keeps your messages private.\n\nIf you\'ve used Chat before, don\'t set it up again: a new key can\'t open your earlier messages.</string>
     <string name="e2ee_first_use_setup">Yes, set up Chat</string>
     <string name="e2ee_first_use_used_before">No, I\'ve used it before</string>
     <string name="e2ee_state_missing">The server no longer lists this account\'s encryption key. Nothing was changed on this device. Try again later, or ask your administrator.</string>
+    <string name="e2ee_put_back">This phone has your newest encryption keys, and the server needs them back. Confirm it\'s you to go on.</string>
+    <string name="e2ee_put_back_button">Confirm it\'s you</string>
+    <string name="e2ee_put_back_sign_in">This phone has your newest encryption keys, and the server needs them back. Sign out and sign in again to go on.</string>
     <string name="e2ee_state_checking">Checking this device…</string>
     <string name="e2ee_state_unknown">Whether this device is still verified could not be checked just now. Nothing was changed.</string>
-    <string name="backup_full_banner">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If this app\'s data is cleared, you may not be able to read them again.</string>
+    <string name="backup_full_banner">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If this session is ended from another device or by an administrator, or this app\'s data is cleared, you may not be able to read them again.</string>
     <string name="backup_full_banner_hosted">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If you sign out here, this session ends or this app\'s data is cleared, you may not be able to read them again.</string>
     <string name="sign_out_loses_keys_title">Sign out anyway?</string>
     <string name="sign_out_loses_keys_body">Some messages may only be readable on this device, because their keys are not in your key backup. If you sign out, you may not be able to read them again.</string>

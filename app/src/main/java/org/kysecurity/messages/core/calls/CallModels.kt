@@ -9,10 +9,8 @@ enum class CallMode(val wireValue: String) {
     ;
 
     companion object {
-        fun fromWire(value: String?): CallMode = when (value) {
-            SFU_LIVEKIT.wireValue -> SFU_LIVEKIT
-            else -> P2P_MESH
-        }
+        /** Null for a mode this app doesn't know, which must never be taken for direct links. */
+        fun fromWire(value: String?): CallMode? = entries.firstOrNull { it.wireValue == value }
     }
 }
 
@@ -155,6 +153,9 @@ sealed interface CallWireEvent {
     data class CallSignalEvent(val roomId: String, val signal: CallSignal) : CallWireEvent
     data class CallMigrateEvent(val roomId: String, val migrate: CallMigratePayload) : CallWireEvent
     data object AuthRevoked : CallWireEvent
+
+    /** The server can't serve this session for now and has ended its calls. The session stays. */
+    data object Unavailable : CallWireEvent
     data class RoomClosed(val roomId: String) : CallWireEvent
 }
 
@@ -263,7 +264,7 @@ internal object CallJsonParser {
             callId = obj.optString("call_id", ""),
             roomId = obj.optString("room_id", "").ifBlank { fallbackRoomId },
             active = active && !ended,
-            mode = CallMode.fromWire(obj.optString("mode", "p2p_mesh")),
+            mode = CallMode.fromWire(obj.optString("mode")) ?: CallMode.P2P_MESH, // moves nobody: only join and migrate do
             epoch = obj.optInt("epoch", 0),
             sfuSticky = obj.optBoolean("sfu_sticky", false),
             sfuAvailable = obj.optBoolean("sfu_available", false),
@@ -280,7 +281,8 @@ internal object CallJsonParser {
             callId = obj.optString("call_id", ""),
             roomId = obj.optString("room_id", ""),
             peerId = peerId,
-            mode = CallMode.fromWire(obj.optString("mode", "p2p_mesh")),
+            mode = CallMode.fromWire(obj.optString("mode"))
+                ?: throw CallApiException(502, null, "Server returned an invalid call join payload."),
             epoch = obj.optInt("epoch", 0),
             sfuSticky = obj.optBoolean("sfu_sticky", false),
             iceServers = parseIceServers(obj.optJSONArray("ice_servers")),
@@ -293,12 +295,13 @@ internal object CallJsonParser {
         )
     }
 
-    fun parseMigratePayload(obj: JSONObject, fallbackRoomId: String = ""): CallMigratePayload =
-        CallMigratePayload(
+    /** Null without a known target: every server names it, and direct links are nobody's fallback. */
+    fun parseMigratePayload(obj: JSONObject, fallbackRoomId: String = ""): CallMigratePayload? {
+        return CallMigratePayload(
             callId = obj.optString("call_id", ""),
             roomId = obj.optString("room_id", "").ifBlank { fallbackRoomId },
             epoch = obj.optInt("epoch", 0),
-            targetMode = CallMode.fromWire(obj.optString("target_mode", "p2p_mesh")),
+            targetMode = CallMode.fromWire(obj.optString("target_mode")) ?: return null,
             reason = obj.optString("reason", ""),
             livekitUrl = obj.optString("livekit_url", "").takeIf { it.isNotBlank() && !obj.isNull("livekit_url") },
             livekitToken = obj.optString("livekit_token", "").takeIf { it.isNotBlank() && !obj.isNull("livekit_token") },
@@ -306,6 +309,7 @@ internal object CallJsonParser {
             iceServers = parseIceServers(obj.optJSONArray("ice_servers")),
             peers = parsePeers(obj.optJSONArray("peers")),
         )
+    }
 
     fun parseCallSignal(obj: JSONObject, fallbackRoomId: String = ""): CallSignal? {
         val kind = CallSignalKind.fromWire(obj.optString("kind", "")) ?: return null

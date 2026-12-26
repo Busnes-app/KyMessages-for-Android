@@ -13,6 +13,7 @@ import org.kysecurity.messages.core.crypto.IdentityNotFoundException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
 import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
+import org.kysecurity.messages.core.crypto.NotVerifiedException
 import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
 import org.kysecurity.messages.core.keyring.KeyringProtocol
@@ -178,12 +179,14 @@ object ChatKeyringCrypto {
      * Derives Chat's `master` and `backup` wrap secrets from [subkey] and verifies, restores or
      * provisions the identity, zeroing both secrets. Spec D2: a verified local identity is still
      * checked against the server's keyring envelope, and a legacy one is never overwritten.
-     * [usedBefore] asks the person before a first identity is made; after a yes, nothing is.
+     * [usedBefore] asks the person before a first identity is made; after a yes, nothing is. A device that
+     * was taken off the user's list stays off and unverified, unless this sign-in verifies it [again].
      */
     fun unlockOrProvision(
         crypto: CryptoEngine,
         scope: KeyringSubkeyScope,
         subkey: ByteArray,
+        again: Boolean = false,
         usedBefore: () -> Boolean,
     ): Int {
         val secrets = KeyringProtocol.deriveChatWrapSecrets(
@@ -194,6 +197,7 @@ object ChatKeyringCrypto {
         )
         try {
             val status = crypto.identityStatus()
+            if (status.putBack) throw KeyServerStepUpException("The server needs this phone's encryption keys back. Confirm it's you to go on.")
             return when (status.state) {
                 IdentityState.VERIFIED -> {
                     crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
@@ -209,9 +213,12 @@ object ChatKeyringCrypto {
                 IdentityState.IDENTITY_MISSING -> throw IdentityMissingException()
                 IdentityState.UNVERIFIED, IdentityState.IDENTITY_MOVED -> {
                     if (status.holdsIdentity) crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
-                    crypto.publishKeys()
                     try {
-                        crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup).restoredSessions
+                        crypto.publishKeys()
+                        crypto.restoreWithKeyring(masterSecret = secrets.master, backupSecret = secrets.backup, again = again).restoredSessions
+                    } catch (_: NotVerifiedException) {
+                        // Taken off the list: what it has stays readable, and Settings offers to verify it again.
+                        0
                     } catch (e: IdentityMismatchException) {
                         // The device list or pin set the server shows is not usable. What this device holds stays
                         // readable; it shows as not verified, and every send makes the same check and refuses.
@@ -231,6 +238,7 @@ object ChatKeyringCrypto {
         open: () -> CryptoEngine,
         scope: KeyringSubkeyScope,
         subkey: ByteArray,
+        again: Boolean = false,
         usedBefore: () -> Boolean,
     ): VerifyOutcome {
         val crypto = try {
@@ -240,7 +248,7 @@ object ChatKeyringCrypto {
         }
         fence.onClose { crypto.close() }
         return try {
-            VerifyOutcome.Verified(unlockOrProvision(crypto, scope, subkey, usedBefore))
+            VerifyOutcome.Verified(unlockOrProvision(crypto, scope, subkey, again, usedBefore))
         } catch (_: LegacyKeyIdentityException) {
             VerifyOutcome.LegacyKey
         } catch (_: KeyServerStepUpException) {

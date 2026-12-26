@@ -226,9 +226,19 @@ interface HostedAppPort {
     /**
      * Verifies, restores or provisions the app's E2EE identity from [subkey] in an isolated
      * context. Every local write goes through [fence]; the context is closed and its key
-     * material zeroed when this returns or when [fence] closes, whichever comes first.
+     * material zeroed when this returns or when [fence] closes, whichever comes first. [again]: the user
+     * started this sign-in after [isTakenOffDeviceList] was true, so it verifies this device again.
      */
-    suspend fun verify(session: HostedSession, scope: KeyringSubkeyScope, subkey: ByteArray, fence: WriteFence): VerifyOutcome
+    suspend fun verify(
+        session: HostedSession,
+        scope: KeyringSubkeyScope,
+        subkey: ByteArray,
+        fence: WriteFence,
+        again: Boolean,
+    ): VerifyOutcome
+
+    /** Whether this device was taken off [session]'s user's list of devices and waits to be verified again. */
+    fun isTakenOffDeviceList(session: HostedSession): Boolean = false
 
     /**
      * Opens the app's stores and builds its engine, invisible to the app until the lifecycle's

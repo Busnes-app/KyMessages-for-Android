@@ -194,7 +194,9 @@ class CallSessionCoordinator(
      * The call server, our seat or every direct link is gone for good, so the call is over; [video]
      * says whether the camera was on, [why] is the text to show. Media is already stopped.
      */
-    private val onLost: ((video: Boolean, why: String) -> Unit)? = null,
+    private val onLost: ((video: Boolean, protectIp: Boolean, why: String) -> Unit)? = null,
+    /** The server can't serve the session for now and has ended the person's calls. */
+    private val onUnavailable: (() -> Unit)? = null,
     private val directLimits: DirectCallLimits = DirectCallLimits(),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val stallLimits: StallLimits = StallLimits(),
@@ -304,7 +306,6 @@ class CallSessionCoordinator(
         val epoch: Int,
         val roomId: String,
         val callId: String,
-        val wasProtectIp: Boolean,
         val requiredPeers: Set<String>,
         val job: Job,
     )
@@ -312,11 +313,21 @@ class CallSessionCoordinator(
     private var protectIp = false
     private var protectIpPending = false
     private var protectIpTimerJob: Job? = null
+
+    // While the user hides their address or asked for it, no direct link is opened. relayOnly: the
+    // call was asked for or already ran that way, so without a call server it ends. Otherwise the
+    // links it had before the request stay, and after a request that failed the skipped ones open.
+    private var relayOnly = false
+    private var directSkipped = false
+    private var stepDownRefused = false
     private var nextStepDownToken = 0L
     private var pendingP2PStepDown: PendingP2PStepDown? = null
 
     private var iceServers: List<CallIceServer> = emptyList()
     private val peersMeta = LinkedHashMap<String, CallPeer>()
+
+    // Signals of people the roster doesn't name yet: whether they are guests decides what happens.
+    private val unnamedSignals = LinkedHashMap<String, ArrayDeque<CallSignal>>()
 
     // Hosted: how many people a direct call takes with video (0: no limit), and whether a call
     // server could take over. While our camera waits for that move, waitingVideo is its time limit.
@@ -351,6 +362,12 @@ class CallSessionCoordinator(
     private var roomSocket: CallSignalTransport? = null
     private var mediaReady = false
     private var disposed = false
+
+    /** The server answered that we have no seat: leaving could end the person's call elsewhere. */
+    @Volatile
+    var seatRefused = false
+        private set
+
     // Test hook invoked inside reconcileP2PLinks right before acquiring mediaToggleMutex.
     internal var onBeforeReconcileMediaLock: (suspend () -> Unit)? = null
     // Test hook invoked inside connectSfuForCurrentCall right after snapshotting media flags.
@@ -461,6 +478,7 @@ class CallSessionCoordinator(
                 mediaStateVersion++
                 protectIp = initialMedia.protectIp && effectiveMode == CallMode.SFU_LIVEKIT
                 protectIpPending = initialMedia.protectIp && effectiveMode != CallMode.SFU_LIVEKIT
+                relayOnly = initialMedia.protectIp
                 startedAtMs = clockMs()
                 mediaReady = true
             }
@@ -514,6 +532,13 @@ class CallSessionCoordinator(
                     is CallWireEvent.AuthRevoked, is CallWireEvent.RoomClosed -> {
                         abortImmediately()
                         teardownScope.launch {
+                            dispose()
+                            onEnded()
+                        }
+                    }
+                    is CallWireEvent.Unavailable -> {
+                        abortImmediately()
+                        onUnavailable?.invoke() ?: teardownScope.launch {
                             dispose()
                             onEnded()
                         }
@@ -608,12 +633,19 @@ class CallSessionCoordinator(
             }
             acceptedRejoin = true
             val effectiveMode = if (hasRelayAccess) CallMode.SFU_LIVEKIT else CallMode.P2P_MESH
-            if (!sameP2PSeat && !hasRelayAccess) {
+            // What the user agreed to counted for the old call only, so nothing of it goes on into another
+            // one; an unencrypted connection to the call server goes on only with that agreement.
+            val (sameCall, mayKeepRelay) = stateLock.withLock {
+                val same = resp.callId == callId
+                same to (same && prevRelay != null && (prevRelay.c || mayDropE2EELocked()))
+            }
+            if (!sameCall || (prevRelay != null && !mayKeepRelay) || (!sameP2PSeat && !hasRelayAccess)) {
                 closeAllLinks()
                 disconnectSfuInternal()
                 if (stateLock.withLock { disposed }) return
             }
             stateLock.withLock {
+                heldRelay = null // the answer decides; [relayOrHold] asks again
                 callId = resp.callId
                 myPeerId = resp.peerId.ifBlank { localUserId }
                 epoch = resp.epoch
@@ -625,6 +657,8 @@ class CallSessionCoordinator(
                 val wantedProtect = protectIp || protectIpPending
                 if (hasRelayAccess) {
                     protectIp = wantedProtect
+                    relayOnly = wantedProtect
+                    stepDownRefused = false
                     protectIpPending = false
                 } else {
                     protectIp = false
@@ -635,9 +669,12 @@ class CallSessionCoordinator(
             clearProtectIpTimer()
             syncPeersMeta(resp.peers)
             stateLock.withLock { callKeys }?.resyncAfterReconnect()
+            // Before any link: a new one would start with the camera on.
+            if (stateLock.withLock { videoRefusedLocked(resp, asked = v) }) stopVideo()
             if (hasRelayAccess) {
                 val targetEpoch = resp.epoch
                 val keepExistingRelay = prevRelay != null &&
+                    mayKeepRelay &&
                     media.isSfuConnected() &&
                     prevRelay.a == (lkUrl to lkToken) &&
                     stateLock.withLock { relayE2EE == sfuE2EELocked() }
@@ -654,7 +691,7 @@ class CallSessionCoordinator(
                             url = lkUrl,
                             token = lkToken,
                             targetEpoch = targetEpoch,
-                            preserveExistingOnFailure = prevRelay != null,
+                            preserveExistingOnFailure = mayKeepRelay,
                         )
                     }
                     if (!stateLock.withLock { disposed } && media.isSfuConnected()) {
@@ -668,7 +705,6 @@ class CallSessionCoordinator(
                 reconcileP2PLinks()
                 if (sameP2PSeat) resendUnanswered(resp.peers)
             }
-            if (stateLock.withLock { videoRefusedLocked(resp, asked = v) }) stopVideo()
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 if (acceptedRejoin || !prevP2P) {
@@ -679,10 +715,15 @@ class CallSessionCoordinator(
                 }
             }
             throw ce
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
             clearProtectIpTimer()
+            if ((e as? CallApiException)?.statusCode in SEAT_REFUSED) {
+                seatRefused = true
+                lost(DirectCallTexts.CALL_LOST)
+                return
+            }
             if (waited) sendMediaUpdate()
-            if (prevRelay != null && media.isSfuConnected()) {
+            if (prevRelay != null && media.isSfuConnected() && !stateLock.withLock { stepDownRefused }) {
                 // Keep the already-healthy SFU relay live when the signalling refresh fails transiently.
                 stateLock.withLock {
                     mode = CallMode.SFU_LIVEKIT
@@ -694,7 +735,7 @@ class CallSessionCoordinator(
                     protectIpPending = false
                     notice = "Signalling reconnected, but relay refresh failed — keeping current connection."
                 }
-            } else if (!acceptedRejoin && prevP2P) {
+            } else if (!acceptedRejoin && prevP2P && !stateLock.withLock { relayOnly }) {
                 // Keep the already-working P2P seat and links live when the signalling refresh
                 // fails before a replacement join response is accepted.
                 val revertProtectIp = stateLock.withLock {
@@ -704,6 +745,7 @@ class CallSessionCoordinator(
                     wasPending
                 }
                 if (revertProtectIp) sendMediaUpdate()
+                openSkippedLinksLocked()
             } else {
                 lost(DirectCallTexts.CALL_LOST)
             }
@@ -862,6 +904,8 @@ class CallSessionCoordinator(
             }
             val ok = !disposed &&
                 signal.callId == callId &&
+                signal.roomId == roomId &&
+                (signal.toPeerId.isEmpty() || signal.toPeerId == myPeerId) &&
                 !isSelf
             Data5(ok, mode == CallMode.P2P_MESH || pendingP2PStepDown != null, roomId, callId, callKeys)
         }
@@ -878,6 +922,7 @@ class CallSessionCoordinator(
             return
         }
         if (signal.kind == CallSignalKind.ASKING) return // only a guest waits for it
+        if (stateLock.withLock { holdUnnamedLocked(signal) || skipDirectLocked(signal.fromPeerId) }) return
 
         val (allowed, framed, newlyHeld) = stateLock.withLock {
             val peer = peersMeta[signal.fromPeerId]
@@ -906,6 +951,74 @@ class CallSessionCoordinator(
         } catch (_: Throwable) {
             // Contain malformed peer SDP / ICE errors so a peer cannot crash the client process.
         }
+    }
+
+    /** Keeps a signal whose sender the roster doesn't name yet. Only so many of them. */
+    private fun holdUnnamedLocked(signal: CallSignal): Boolean {
+        val from = signal.fromPeerId
+        if (crypto == null || from in peersMeta) return false
+        if (from !in unnamedSignals && unnamedSignals.size >= MAX_UNNAMED_SENDERS) {
+            unnamedSignals.remove(unnamedSignals.keys.first())
+        }
+        val held = unnamedSignals.getOrPut(from) { ArrayDeque() }
+        if (held.size < MAX_UNNAMED_SIGNALS) held.addLast(signal)
+        return true
+    }
+
+    /** Handles, in their order, the signals of everybody the roster names by now. */
+    private suspend fun applyNamedSignals() {
+        while (true) {
+            val held = stateLock.withLock {
+                if (disposed || (mode != CallMode.P2P_MESH && pendingP2PStepDown == null)) return
+                val named = unnamedSignals.keys.firstOrNull { it in peersMeta } ?: return
+                unnamedSignals.remove(named).orEmpty()
+            }
+            for (signal in held) applySignal(signal)
+        }
+    }
+
+    private fun hidesIpLocked() = protectIp || protectIpPending
+
+    /** Whether no direct link may be opened to [peerId], because the user hides their address. */
+    private fun skipDirectLocked(peerId: String): Boolean {
+        if (!hidesIpLocked() || peerId in directLinks.peers()) return false
+        directSkipped = true
+        return true
+    }
+
+    /** The user no longer hides their address: opens the links that were left out. Holds [transitionMutex]. */
+    private suspend fun openSkippedLinksLocked() {
+        val missing = stateLock.withLock {
+            if (disposed || !directSkipped || hidesIpLocked() || mode != CallMode.P2P_MESH || !mediaReady) return
+            directSkipped = false
+            peersMeta.keys - myPeerId - directLinks.peers()
+        }
+        reconcileP2PLinks(forceOfferPeerIds = missing)
+        if (!stateLock.withLock { disposed }) emit()
+    }
+
+    /**
+     * The server moves the call to direct links while the user hides their address: we stay on the
+     * call server and say so again. If the call doesn't come back in time, it ends here.
+     */
+    private suspend fun refuseStepDownLocked() {
+        val staged = stateLock.withLock { pendingP2PStepDown != null || migrating }
+        cancelPendingP2PStepDown(closeP2P = true)
+        val waiting = stateLock.withLock {
+            migrating = false
+            migrationReason = ""
+            stepDownRefused.also { stepDownRefused = true }
+        }
+        if (staged) reapplyCurrentMediaState()
+        sendMediaUpdate()
+        if (!waiting) {
+            clearProtectIpTimer()
+            protectIpTimerJob = scope.launch {
+                delay(protectIpTimeoutMs)
+                if (stateLock.withLock { stepDownRefused && hidesIpLocked() }) lost(DirectCallTexts.CALL_LOST)
+            }
+        }
+        if (!stateLock.withLock { disposed }) emit()
     }
 
     private fun preValidateAndRevokeOnMigrate(mig: CallMigratePayload) {
@@ -1001,7 +1114,6 @@ class CallSessionCoordinator(
         rId: String,
         cId: String,
         stepDownEpoch: Int,
-        wasProtectIp: Boolean,
         requiredPeers: Set<String>,
     ): Job? {
         val prevJob = stateLock.withLock {
@@ -1012,12 +1124,12 @@ class CallSessionCoordinator(
         prevJob?.cancel()
         if (stateLock.withLock { disposed }) return null
         if (requiredPeers.isEmpty()) {
-            completeP2PStepDownLocked(rId, cId, stepDownEpoch, wasProtectIp)
+            completeP2PStepDownLocked(rId, cId, stepDownEpoch)
             return null
         }
         val token = stateLock.withLock { ++nextStepDownToken }
         val stepDownJob = scope.launch {
-            awaitAndFinishP2PStepDown(token, rId, cId, stepDownEpoch, wasProtectIp, requiredPeers)
+            awaitAndFinishP2PStepDown(token, rId, cId, stepDownEpoch, requiredPeers)
         }
         val keepJob = stateLock.withLock {
             if (disposed || callId != cId || mode != CallMode.SFU_LIVEKIT) {
@@ -1028,7 +1140,6 @@ class CallSessionCoordinator(
                     epoch = stepDownEpoch,
                     roomId = rId,
                     callId = cId,
-                    wasProtectIp = wasProtectIp,
                     requiredPeers = requiredPeers,
                     job = stepDownJob,
                 )
@@ -1039,6 +1150,7 @@ class CallSessionCoordinator(
             stepDownJob.cancel()
             return null
         }
+        applyNamedSignals()
         return stepDownJob
     }
 
@@ -1046,6 +1158,10 @@ class CallSessionCoordinator(
         active: PendingP2PStepDown,
         forceOfferPeerIds: Set<String> = emptySet(),
     ): Job? {
+        if (stateLock.withLock { hidesIpLocked() }) {
+            refuseStepDownLocked()
+            return null
+        }
         val updatedRequired = try {
             reconcileP2PLinks(forceOfferPeerIds = forceOfferPeerIds, staged = true)
         } catch (ce: CancellationException) {
@@ -1078,7 +1194,6 @@ class CallSessionCoordinator(
                 rId = active.roomId,
                 cId = active.callId,
                 stepDownEpoch = active.epoch,
-                wasProtectIp = active.wasProtectIp,
                 requiredPeers = updatedRequired,
             )
         } else {
@@ -1176,6 +1291,8 @@ class CallSessionCoordinator(
                         protectIp = true
                         protectIpPending = false
                     }
+                    relayOnly = protectIp
+                    stepDownRefused = false
                     notice = ""
                 }
                 closeAllLinks()
@@ -1217,6 +1334,11 @@ class CallSessionCoordinator(
                 } else {
                     disconnectSfuInternal()
                 }
+                // The user hides their address, and this was the only other way.
+                if (stateLock.withLock { stepDownRefused || (relayOnly && protectIpPending) }) {
+                    lost(DirectCallTexts.CALL_LOST)
+                    return null
+                }
                 videoStaysOff()
                 val revertProtectIp = stateLock.withLock {
                     val wasPending = protectIpPending
@@ -1227,7 +1349,10 @@ class CallSessionCoordinator(
                     notice = "Relay handoff failed: ${e.message ?: "could not connect"}"
                     wasPending
                 }
-                if (revertProtectIp) sendMediaUpdate()
+                if (revertProtectIp) {
+                    sendMediaUpdate()
+                    openSkippedLinksLocked()
+                }
             } finally {
                 stateLock.withLock {
                     migrating = false
@@ -1239,15 +1364,17 @@ class CallSessionCoordinator(
         }
 
         if (mig.targetMode == CallMode.P2P_MESH) {
-            val (wasP2P, wasProtectIp, rId, cId) = stateLock.withLock {
-                heldRelay = null
+            // This one names only the person who is ready now; the others are still here. It moves nobody.
+            val peerReady = mig.reason == PEER_READY
+            if (peerReady && stateLock.withLock { mode != CallMode.P2P_MESH && pendingP2PStepDown == null }) return null
+            val (wasP2P, hidesIp, rId, cId) = stateLock.withLock {
                 epoch = mig.epoch
                 val p2p = mode == CallMode.P2P_MESH
-                val prot = protectIp || protectIpPending
-                Data4(p2p, prot, roomId, callId)
+                // The server is back at direct links, which we never left. Otherwise the question about
+                // the call server stays until [completeP2PStepDownLocked] has really taken them.
+                if (p2p && !peerReady) heldRelay = null
+                Data4(p2p, hidesIpLocked(), roomId, callId)
             }
-            // This one names only the person who is ready now; the others are still here.
-            val peerReady = mig.reason == PEER_READY
             if (mig.peers.isNotEmpty() && !peerReady) {
                 syncPeersMeta(mig.peers)
             }
@@ -1258,6 +1385,10 @@ class CallSessionCoordinator(
                     reconcileP2PLinks()
                 }
                 if (!stateLock.withLock { disposed }) emit()
+                return null
+            }
+            if (hidesIp) {
+                refuseStepDownLocked()
                 return null
             }
             val existingSameEpoch = stateLock.withLock {
@@ -1320,7 +1451,7 @@ class CallSessionCoordinator(
                 }
                 return null
             }
-            return launchP2PStepDownWaiterLocked(rId, cId, mig.epoch, wasProtectIp, requiredPeers)
+            return launchP2PStepDownWaiterLocked(rId, cId, mig.epoch, requiredPeers)
         }
         return null
     }
@@ -1330,7 +1461,6 @@ class CallSessionCoordinator(
         rId: String,
         cId: String,
         stepDownEpoch: Int,
-        wasProtectIp: Boolean,
         requiredPeers: Set<String>,
     ) {
         val connected = try {
@@ -1355,6 +1485,11 @@ class CallSessionCoordinator(
                     cur
                 }
             } ?: return@withLock
+            if (stateLock.withLock { hidesIpLocked() }) {
+                stateLock.withLock { pendingP2PStepDown = null } // this job itself, which goes on
+                refuseStepDownLocked()
+                return@withLock
+            }
             if (connected) {
                 val liveRequired = stateLock.withLock { currentRequiredP2PPeersLocked() }
                 if (liveRequired != active.requiredPeers) {
@@ -1364,7 +1499,7 @@ class CallSessionCoordinator(
                 // Revalidate live ICE connectivity for every required peer right before cutover so
                 // a peer that dropped while another was still connecting cannot leave broken P2P.
                 if (media.areP2PPeersConnected(active.requiredPeers)) {
-                    completeP2PStepDownLocked(rId, cId, stepDownEpoch, wasProtectIp)
+                    completeP2PStepDownLocked(rId, cId, stepDownEpoch)
                     return@withLock
                 }
             }
@@ -1391,21 +1526,22 @@ class CallSessionCoordinator(
         rId: String,
         cId: String,
         stepDownEpoch: Int,
-        wasProtectIp: Boolean,
     ) {
         disconnectSfuInternal()
         if (stateLock.withLock { disposed }) return
-        stateLock.withLock {
+        val hidden = stateLock.withLock {
+            if (hidesIpLocked()) return@withLock true // asked for while we disconnected
             mode = CallMode.P2P_MESH
+            heldRelay = null
             appliedSfuEpoch = 0
-            protectIp = false
-            protectIpPending = false
             pendingP2PStepDown = null
             migrating = false
             migrationReason = ""
-            if (wasProtectIp) {
-                notice = "Switched to direct connection — IP protection is off"
-            }
+            false
+        }
+        if (hidden) {
+            lost(DirectCallTexts.CALL_LOST)
+            return
         }
         // Promote staged P2P links to active now that SFU has disconnected and released the camera,
         // then apply the latest desired local audio/video state under mediaToggleMutex.
@@ -1744,15 +1880,15 @@ class CallSessionCoordinator(
 
     /** Ends the call here for good and says why. */
     private fun lost(why: String) {
-        val video = stateLock.withLock {
+        val (video, hideIp) = stateLock.withLock {
             if (disposed) return
             disposed = true
-            videoEnabled
+            videoEnabled to (hidesIpLocked() || relayOnly)
         }
         abortImmediately()
         val tell = onLost
         if (tell != null) {
-            tell(video, why)
+            tell(video, hideIp, why)
         } else {
             teardownScope.launch {
                 dispose()
@@ -1774,14 +1910,15 @@ class CallSessionCoordinator(
     suspend fun toggleProtectIp() = runBoundToCoordinator {
         val (enable, alreadyOnSfu) = stateLock.withLock {
             if (disposed || !sfuAvailable) return@runBoundToCoordinator
-            val currentlyWanted = protectIp || protectIpPending
-            if (currentlyWanted) {
+            if (hidesIpLocked()) {
                 protectIp = false
                 protectIpPending = false
+                relayOnly = false
                 false to (mode == CallMode.SFU_LIVEKIT)
             } else if (mode == CallMode.SFU_LIVEKIT) {
                 protectIp = true
                 protectIpPending = false
+                relayOnly = true
                 true to true
             } else {
                 protectIp = false
@@ -1795,12 +1932,26 @@ class CallSessionCoordinator(
             scheduleProtectIpTimeout()
         }
         emit()
+        if (enable && !alreadyOnSfu) return@runBoundToCoordinator
+        transitionMutex.withRelayCheck {
+            if (enable) {
+                if (stateLock.withLock { hidesIpLocked() && pendingP2PStepDown != null }) refuseStepDownLocked()
+            } else if (stateLock.withLock { !hidesIpLocked() && stepDownRefused.also { stepDownRefused = false } }) {
+                rejoin?.let { recoverRoomLocked(it) } // the others went on without the call server
+            } else {
+                openSkippedLinksLocked()
+            }
+        }
     }
 
     private fun scheduleProtectIpTimeout() {
         clearProtectIpTimer()
         protectIpTimerJob = scope.launch {
-            delay(protectIpTimeoutMs)
+            if (stateLock.withLock { !relayOnly || sfuAvailable }) delay(protectIpTimeoutMs)
+            if (stateLock.withLock { relayOnly && protectIpPending && mode != CallMode.SFU_LIVEKIT }) {
+                lost(DirectCallTexts.CALL_LOST)
+                return@launch
+            }
             val timedOut = stateLock.withLock {
                 if (!disposed && protectIpPending && mode != CallMode.SFU_LIVEKIT) {
                     protectIpPending = false
@@ -1813,6 +1964,8 @@ class CallSessionCoordinator(
             if (timedOut) {
                 sendMediaUpdate()
                 emit()
+                // On its own: a move that starts now stops this timer.
+                scope.launch { transitionMutex.withRelayCheck { openSkippedLinksLocked() } }
             }
         }
     }
@@ -1826,6 +1979,7 @@ class CallSessionCoordinator(
             disposed = true
             heldRelay = null
             heldGuests.clear()
+            unnamedSignals.clear()
             waitingVideo = null
             val sd = pendingP2PStepDown?.job
             pendingP2PStepDown = null
@@ -2165,6 +2319,7 @@ class CallSessionCoordinator(
             for (p in peersMeta.values) {
                 if (isSelfPeer(p)) continue
                 val pid = p.peerKey
+                if (skipDirectLocked(pid)) continue
                 if (crypto != null && !p.isGuest) {
                     framed += pid
                 } else if (mayDropE2EELocked()) {
@@ -2204,6 +2359,7 @@ class CallSessionCoordinator(
             )
         }
         if (!staged) checkDepartures()
+        applyNamedSignals()
         return framedIds + unencIds
     }
 
@@ -2438,6 +2594,13 @@ class CallSessionCoordinator(
             buildSnapshotLocked()
         }
         onChange(snap)
+    }
+
+    private companion object {
+        /** Answers to a rejoin that say we have no seat, unlike an outage. */
+        val SEAT_REFUSED = setOf(401, 403, 404, 409, 410)
+        const val MAX_UNNAMED_SENDERS = 8
+        const val MAX_UNNAMED_SIGNALS = 64
     }
 
     private data class Data4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)

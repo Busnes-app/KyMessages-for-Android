@@ -379,8 +379,11 @@ class SignInController(
             val currentSnap = sessionOwner.snapshot.value
             if (nextAccess == AccessState.SIGNING_OUT && currentSnap.sessionId == effective.sessionId) {
                 sessionOwner.publishSigningOut(effective.sessionId, effective)
-            } else if (currentSnap.sessionId == effective.sessionId && currentSnap.access == nextAccess) {
-                // Token/profile update for the same live session: keep accessEpoch unchanged!
+            } else if (currentSnap.sessionId == effective.sessionId && currentSnap.access == nextAccess &&
+                currentSnap.account?.hostedKeyring == true
+            ) {
+                // Token/profile update for the same live session: keep accessEpoch unchanged! A session handed
+                // over by this controller gets a new one, so no answer asked for before still counts here.
                 sessionOwner.updateAccountInPlace(effective.sessionId) { effective }
             } else if (nextAccess == AccessState.PAUSED && currentSnap.sessionId == effective.sessionId) {
                 sessionOwner.publishPaused(effective.sessionId, effective)
@@ -1119,7 +1122,8 @@ class SignInController(
         val latest = synchronized(stateLock) { (id == ordinaryConfirmId).also { if (it) ordinaryConfirmJob = null } }
         if (!sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return
         val live = sessionOwner.snapshot.value.account ?: return
-        if (!sameSession(live, account)) return
+        // The keyring lifecycle asks again for a session handed over to it, and removes it completely.
+        if (!sameSession(live, account) || live.hostedKeyring) return
         if (status == SessionCheckStatus.REVOKED && confirmsRevocation(live, confirmPath)) {
             wipeRevokedOrdinaryAccount(sessionId, startAccessEpoch, live)
             return
@@ -1168,7 +1172,7 @@ class SignInController(
         attempt: Int = 0,
     ) {
         // Reject stale adoption if the session was signed out or replaced while `/api/settings` was in flight,
-        // or if another try has handed it over already, which can leave the epoch as it is.
+        // or if another try has handed it over already.
         val stillCurrent: () -> Boolean = {
             !retired && HandOverRefusal(sessionId, startEpoch, "").appliesTo(sessionOwner.snapshot.value)
         }
@@ -1407,7 +1411,9 @@ class SignInController(
     private fun closeForRemoval(sessionId: String, startAccessEpoch: Long): Long? = persistUnlessRetired(null) {
         val snap = sessionOwner.snapshot.value
         val live = snap.account
-        if (live == null || !sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) return@persistUnlessRetired null
+        if (live == null || live.hostedKeyring || !sessionOwner.isRequestEpochCurrent(sessionId, startAccessEpoch)) {
+            return@persistUnlessRetired null
+        }
         // Refused only in a state no answer opens again (signing out, wiping, a storage error).
         sessionOwner.publishPaused(sessionId, live, snap.pausePersistPending)?.accessEpoch ?: startAccessEpoch
     }
@@ -1467,7 +1473,10 @@ class SignInController(
                     clearWipePersistPending = clearWipePersistPending,
                     destroySessionKey = destroySessionKey,
                     discardSessionWithoutKey = discardSessionWithoutKey,
-                    stillWanted = { !retired },
+                    stillWanted = {
+                        // Handed over while this waited for the lock: the keyring lifecycle removes it then.
+                        !retired && sessionOwner.snapshot.value.let { it.sessionId != sessionId || it.account?.hostedKeyring != true }
+                    },
                 )
                 if (erased && sessionOwner.snapshot.value.account == null) onEndedAccountErased()
             } finally {

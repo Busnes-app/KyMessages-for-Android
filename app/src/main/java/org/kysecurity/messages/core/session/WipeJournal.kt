@@ -328,6 +328,15 @@ object WipeJournalExecutor {
         return setOfNotNull(origin, canonical, KeyringOriginPolicy.withDefaultPort(canonical))
     }
 
+    /** Every (origin, namespace) whose stores a wipe erases. A sign-out asks about exactly these. */
+    fun storesToWipeFor(
+        origin: String,
+        storageNamespace: String,
+        hostedKeyring: Boolean,
+        keepOrdinaryStores: Boolean = false,
+    ): List<Pair<String, String>> = namespacesToWipeFor(storageNamespace, hostedKeyring, keepOrdinaryStores)
+        .flatMap { ns -> originsToWipeFor(origin).map { it to ns } }
+
     /**
      * Returns `true` if the saved session is not [sessionId] but uses the ordinary stores that a
      * hosted wipe of [wiped] would delete together with its own.
