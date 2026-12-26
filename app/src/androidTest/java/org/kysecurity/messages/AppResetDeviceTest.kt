@@ -22,6 +22,7 @@ import org.junit.runner.RunWith
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.session.AccessState
 import org.kysecurity.messages.core.session.AppReset
+import org.kysecurity.messages.core.session.LocalRemoval
 import org.kysecurity.messages.storage.AndroidChatStorage
 import org.kysecurity.messages.storage.AndroidCryptoStorage
 import org.kysecurity.messages.storage.AuthMode
@@ -36,6 +37,7 @@ class AppResetDeviceTest {
     private val origin = "https://chat.example.test"
     private val asked = AtomicInteger()
     private val marker = File(app.filesDir, AppReset.FILENAME)
+    private val stores = LocalRemoval.STORE_DIRS.associate { File(app.filesDir, it) to File(app.filesDir, "$it.aside") }
     private var before: (Context) -> Boolean = PhoneReset.clear
 
     @Before
@@ -43,6 +45,10 @@ class AppResetDeviceTest {
         assertNull("these tests need a phone without an account", app.signInController.account.value)
         before = PhoneReset.clear
         PhoneReset.clear = { asked.incrementAndGet(); false }
+        // What other tests, or an account signed out on this phone, left behind: back in place afterwards.
+        stores.forEach { (dir, aside) -> if (dir.exists()) assertTrue(dir.renameTo(aside)) }
+        stores.keys.forEach { it.mkdirs() }
+        PendingLogoutStore(app).saveAll(emptyList())
     }
 
     @After
@@ -52,7 +58,15 @@ class AppResetDeviceTest {
         AndroidCryptoStorage(app, origin, "u-reset").clear()
         AndroidChatStorage(app, origin, "u-reset").clear()
         PendingLogoutStore(app).saveAll(emptyList())
+        stores.forEach { (dir, aside) ->
+            if (aside.exists()) {
+                dir.deleteRecursively()
+                aside.renameTo(dir)
+            }
+        }
     }
+
+    private fun storeFiles() = stores.keys.flatMap { dir -> dir.walk().filter { it.isFile }.map { it.name } }
 
     private fun recordAndFinish() {
         app.appReset.record()
@@ -74,6 +88,7 @@ class AppResetDeviceTest {
         assertTrue(AppReset.hasAccountFiles(app.filesDir))
         assertTrue(AndroidCryptoStorage.wipeVerified(app, origin, "u-reset"))
         assertTrue(AndroidChatStorage.wipeVerified(app, origin, "u-reset"))
+        assertEquals(emptyList<String>(), storeFiles())
         assertFalse(AppReset.hasAccountFiles(app.filesDir))
         recordAndFinish()
         assertEquals(1, asked.get())

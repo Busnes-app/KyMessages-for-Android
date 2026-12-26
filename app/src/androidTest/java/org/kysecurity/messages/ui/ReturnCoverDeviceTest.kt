@@ -13,7 +13,6 @@ import androidx.compose.runtime.remember
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -41,7 +40,13 @@ class ReturnCoverDeviceTest {
                     AlertDialog(onDismissRequest = {}, title = { Text("members") }, confirmButton = {})
                 }
             }
-            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+            // Compose opens the dialog's window with a later frame.
+            for (i in 1..100) {
+                var open = false
+                scenario.onActivity { open = dialogs(it).isNotEmpty() }
+                if (open) break
+                Thread.sleep(100)
+            }
             scenario.onActivity { activity ->
                 assertTrue("the dialog is open", dialogs(activity).isNotEmpty())
                 cover.put()
