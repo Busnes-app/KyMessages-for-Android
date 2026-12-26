@@ -2452,8 +2452,12 @@ class KeyringLifecycle(
     private fun otherEndpoint(endpoint: ConfirmEndpoint): ConfirmEndpoint =
         if (endpoint == ConfirmEndpoint.SUITE_APPS) ConfirmEndpoint.ME else ConfirmEndpoint.SUITE_APPS
 
-    /** The account on this phone has to sign out first: its messages and drafts would go with the sign-in. */
-    private fun isAnotherAccount(next: HostedSession): Boolean = session?.let { !sameAccount(it, next) } == true
+    /**
+     * The account on this phone has to sign out first: its messages and drafts would go with the sign-in.
+     * Not one whose removal is final but unfinished: the sign-in finishes that first.
+     */
+    private fun isAnotherAccount(next: HostedSession): Boolean =
+        applied != Severity.REVOKED && session?.let { !sameAccount(it, next) } == true
 
     private fun anotherAccountLocked(origin: String) =
         locked(ANOTHER_ACCOUNT_REASON, origin).copy(errorCode = ANOTHER_ACCOUNT_ERROR_CODE)
