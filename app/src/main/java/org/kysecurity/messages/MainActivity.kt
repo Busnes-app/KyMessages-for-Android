@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -85,6 +85,7 @@ import org.kysecurity.messages.keyring.AndroidAppLinkPreflight
 import org.kysecurity.messages.keyring.CustomTabsBrowserResolver
 import org.kysecurity.messages.notifications.UnreadPollScheduler
 import org.kysecurity.messages.storage.AuthMode
+import org.kysecurity.messages.ui.AppDialog
 import org.kysecurity.messages.ui.AppShell
 import org.kysecurity.messages.ui.CallScreen
 import org.kysecurity.messages.ui.FirstUseDialog
@@ -358,7 +359,7 @@ class MainActivity : ComponentActivity() {
         var requireDeviceLockForKeyring by mutableStateOf(app.preferencesStore.requireDeviceLockForKeyring())
 
         setContent {
-            KyMessagesTheme(selection = themeSelection) {
+            CompositionLocalProvider(org.kysecurity.messages.ui.LocalReturnCover provides returnCover) { KyMessagesTheme(selection = themeSelection) {
                 val sessionSnap by app.sessionOwner.snapshot.collectAsState()
                 val active = app.signInController.account.collectAsState().value
                 // Whatever ends an account, its open screens end with it and never open for the next one.
@@ -706,7 +707,7 @@ class MainActivity : ComponentActivity() {
                             }
                             if (showLosesKeysDialog) LosesKeysDialog(onSignOut = signOutFromLock, onDismiss = { showLosesKeysDialog = false })
                             if (showPausedSignOutDialog) {
-                                AlertDialog(
+                                AppDialog(
                                     onDismissRequest = { showPausedSignOutDialog = false },
                                     title = { Text(stringResource(R.string.ordinary_sign_out_dialog_title)) },
                                     text = { Text(stringResource(R.string.ordinary_sign_out_dialog_body)) },
@@ -1038,7 +1039,7 @@ class MainActivity : ComponentActivity() {
                         // A room that is closed, or that they are no longer in, has no call to go back to.
                         val roomIsOver = lostRoom?.closed ?: rooms.isNotEmpty()
                         lostCall?.takeIf { !returnCover.isUp && activeCall == null && !roomIsOver }?.let { lost ->
-                            AlertDialog(
+                            AppDialog(
                                 onDismissRequest = { callManager.clearLostCall() },
                                 title = { Text(stringResource(R.string.call_lost_title)) },
                                 text = {
@@ -1189,7 +1190,7 @@ class MainActivity : ComponentActivity() {
                             }
                             if (showLosesKeysDialog) LosesKeysDialog(onSignOut = executeSignOut, onDismiss = { showLosesKeysDialog = false })
                             if (showOrdinarySignOutDialog) {
-                                AlertDialog(
+                                AppDialog(
                                     onDismissRequest = { showOrdinarySignOutDialog = false },
                                     title = { Text(stringResource(R.string.ordinary_sign_out_dialog_title)) },
                                     text = { Text(stringResource(R.string.ordinary_sign_out_dialog_body)) },
@@ -1314,7 +1315,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-            }
+            } }
         }
     }
 
@@ -1444,7 +1445,7 @@ class MainActivity : ComponentActivity() {
             }
             manager.sfuAvailable.collect { value = it }
         }
-        AlertDialog(
+        AppDialog(
             onDismissRequest = cancel,
             title = { Text(stringResource(R.string.call_first_title)) },
             text = {
@@ -1749,7 +1750,7 @@ class MainActivity : ComponentActivity() {
 /** Asked before a sign-out that may delete keys no backup has. */
 @Composable
 private fun LosesKeysDialog(onSignOut: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
+    AppDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sign_out_loses_keys_title)) },
         text = { Text(stringResource(R.string.sign_out_loses_keys_body)) },

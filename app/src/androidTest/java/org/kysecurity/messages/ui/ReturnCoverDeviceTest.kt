@@ -5,10 +5,11 @@ import android.view.View
 import android.view.inspector.WindowInspector
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -37,7 +38,7 @@ class ReturnCoverDeviceTest {
                 activity.setContent {
                     val number by remember { mutableIntStateOf(++made) }
                     Column { Text("chat $number") }
-                    AlertDialog(onDismissRequest = {}, title = { Text("members") }, confirmButton = {})
+                    AppDialog(onDismissRequest = {}, title = { Text("members") }, confirmButton = {})
                 }
             }
             // Compose opens the dialog's window with a later frame.
@@ -64,6 +65,37 @@ class ReturnCoverDeviceTest {
                 assertTrue(dialogs(activity).any { it.isShown })
                 assertEquals("nothing was made again", 1, made)
             }
+        }
+    }
+
+    @Test
+    fun aDialogThatComesUnderTheCoverWaitsUntilItIsLifted() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var cover: ReturnCover
+            val due = mutableStateOf(false)
+            scenario.onActivity { activity ->
+                cover = ReturnCover(activity)
+                activity.setContent {
+                    CompositionLocalProvider(LocalReturnCover provides cover) {
+                        Column { Text("chat") }
+                        if (due.value) AppDialog(onDismissRequest = {}, title = { Text("new key") }, confirmButton = {})
+                    }
+                }
+                cover.put()
+                due.value = true
+            }
+            repeat(10) {
+                Thread.sleep(100)
+                scenario.onActivity { assertTrue("no window above the cover", dialogs(it).isEmpty()) }
+            }
+            scenario.onActivity { cover.lift() }
+            var open = false
+            for (i in 1..100) {
+                scenario.onActivity { activity -> open = dialogs(activity).any { it.isShown } }
+                if (open) break
+                Thread.sleep(100)
+            }
+            assertTrue("it opens afterwards", open)
         }
     }
 }
