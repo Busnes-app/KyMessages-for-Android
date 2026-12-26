@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -47,6 +48,9 @@ class NativePushRegistrar(
 
     @Volatile
     private var pendingUpEndpoint: Triple<String, String, String>? = null
+
+    @Volatile
+    private var lastUnregister: Job? = null
 
     fun loadCache(): NativePushRegistrationCache? {
         val sessHash = prefs.getString(KEY_SESSION_HASH, null) ?: return null
@@ -204,7 +208,7 @@ class NativePushRegistrar(
             pendingUpEndpoint = null
         }
         clearLocalRegistrationCache()
-        scope.launch {
+        lastUnregister = scope.launch {
             opMutex.withLock {
                 if (account != null && account.authMode != AuthMode.DEMO && account.sessionToken.isNotBlank()) {
                     runCatching { ringApi.deleteNativePush(account.origin, account.sessionToken, account.pin) }
@@ -217,6 +221,11 @@ class NativePushRegistrar(
                 }
             }
         }
+    }
+
+    /** Suspends until the last [unregisterAndClear] is done. */
+    suspend fun awaitUnregistered() {
+        lastUnregister?.join()
     }
 
     private fun registerIfNeeded(

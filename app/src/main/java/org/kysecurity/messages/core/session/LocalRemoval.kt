@@ -49,7 +49,7 @@ class LocalRemoval(
             return files().isEmpty() && keys().isEmpty()
         }
 
-        private val STORE_DIRS = setOf("chat", "e2ee")
+        internal val STORE_DIRS = setOf("chat", "e2ee")
 
         // With their `.new`, `.bak`, `.tmp` and set-aside `.corrupt.<ts>` files.
         private val ACCOUNT_FILES = setOf("kymessages_session.sealed", WipeJournal.FILENAME)

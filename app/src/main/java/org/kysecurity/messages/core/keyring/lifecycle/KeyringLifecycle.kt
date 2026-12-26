@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.messages.core.keyring.AllowedBrowser
 import org.kysecurity.messages.core.keyring.AppLinkPreflightResult
 import org.kysecurity.messages.core.keyring.BrowserSelection
@@ -154,6 +155,19 @@ class KeyringLifecycle(
         if (ringSnapshot.first?.verified.within(CONFIRM_LIMIT_MS)) return true
         if (closeOverduePosted.compareAndSet(false, true)) post(Event.CloseOverdue)
         return false
+    }
+
+    /** Whether a hosted session is held whose last confirmation is old enough to ask again. */
+    fun isCheckDue(): Boolean = ringSnapshot.first?.let { !it.verified.within(CONFIRM_EVERY_MS) } ?: false
+
+    /**
+     * Asks the server if that is due and waits for the answer to be acted on, [SCREEN_WAIT_MS] at
+     * most: without an answer the session stays open until [CONFIRM_LIMIT_MS]. A pause or an ended
+     * session that was noted has left [KeyringUiState.Ready] by then, so its own screen is shown.
+     */
+    suspend fun awaitDueCheck() {
+        checkWhenDue()
+        withTimeoutOrNull(SCREEN_WAIT_MS) { awaitChecks() }
     }
 
     /** One [Event.CloseOverdue] waits; screens and notifications may read many times before it is handled. */
@@ -2624,6 +2638,9 @@ class KeyringLifecycle(
 
         /** How often it is renewed while the app is in use. */
         const val CONFIRM_EVERY_MS = 15 * 60 * 1000L
+
+        /** The longest a screen waits for a due answer before it shows what is still open. */
+        const val SCREEN_WAIT_MS = 3_000L
 
         /** An open screen closes at most this long after the limit. */
         const val CLOCK_READ_EVERY_MS = 30_000L

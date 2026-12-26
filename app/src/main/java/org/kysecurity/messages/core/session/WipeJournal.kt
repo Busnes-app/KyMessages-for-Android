@@ -120,6 +120,8 @@ class WipeJournal(
     private val file: File,
     private val syncDir: (File) -> Unit = ::defaultSyncDir,
     private val writeAtomically: (File, ByteArray, (File) -> Unit) -> Boolean = ::defaultWriteAtomically,
+    /** Runs before the wipe of an account whose access has ended is recorded, so before anything is deleted. */
+    private val beforeAccessEnded: () -> Unit = {},
 ) {
     @Synchronized
     fun loadResult(): WipeJournalLoadResult {
@@ -168,6 +170,7 @@ class WipeJournal(
 
     @Synchronized
     fun recordIntended(entry: WipeJournalEntry): Boolean {
+        if (entry.reason == REASON_ACCESS_ENDED) beforeAccessEnded()
         val loaded = loadResult() as? WipeJournalLoadResult.Loaded ?: return false
         val intended = entry.copy(storageNamespace = entry.storageNamespace.trim(), stage = WipeStage.INTENDED)
         val updated = loaded.entries.filterNot { it.sessionId == intended.sessionId } + intended

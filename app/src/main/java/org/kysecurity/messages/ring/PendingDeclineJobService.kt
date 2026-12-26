@@ -32,7 +32,7 @@ class PendingDeclineJobService : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         val app = applicationContext as? KyMessagesApp ?: return false
         val snap = app.sessionOwner.snapshot.value
-        if (!snap.isActive) {
+        if (app.appReset.owed || !snap.isActive) {
             cancel(this)
             return false
         }

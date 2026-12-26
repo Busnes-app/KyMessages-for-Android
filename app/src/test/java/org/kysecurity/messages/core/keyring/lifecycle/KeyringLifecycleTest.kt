@@ -2027,6 +2027,73 @@ class KeyringLifecycleTest {
         assertEquals(opened, app.publishCount)
     }
 
+    /** An open session whose last confirmation is just old enough to ask again. */
+    private suspend fun TestScope.dueSession(): KeyringLifecycle {
+        vault.seed()
+        app.store += "drafts"
+        val lc = lifecycle(restored = Fx.session("tok-0").copy(verified = Fx.at(nowMs)))
+        lc.unlock()
+        advanceUntilIdle()
+        assertFalse("confirmed a moment ago", lc.isCheckDue())
+        nowMs += KeyringLifecycle.CONFIRM_EVERY_MS
+        assertTrue(lc.isCheckDue())
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        return lc
+    }
+
+    @Test
+    fun aScreenWaitsForTheAnswerThatIsDue() = runSuspended {
+        val lc = dueSession()
+        val asking = CompletableDeferred<Unit>()
+        server.profileGate = asking
+        val screen = launch { lc.awaitDueCheck() }
+        advanceTimeBy(KeyringLifecycle.SCREEN_WAIT_MS - 1)
+        assertTrue("still asking", screen.isActive)
+        asking.complete(Unit)
+        runCurrent()
+        assertTrue(screen.isCompleted)
+        assertFalse(lc.isCheckDue())
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun withoutAnAnswerAScreenWaitsThreeSecondsAndTheSessionStaysOpen() = runSuspended {
+        val lc = dueSession()
+        server.profileGate = CompletableDeferred() // never answers
+        val screen = launch { lc.awaitDueCheck() }
+        advanceTimeBy(KeyringLifecycle.SCREEN_WAIT_MS - 1)
+        assertTrue(screen.isActive)
+        advanceTimeBy(2)
+        assertTrue(screen.isCompleted)
+        assertEquals("inside the limit the phone works offline", KeyringUiState.Ready(2), lc.state.value)
+        assertTrue("the next return asks again", lc.isCheckDue())
+        assertTrue("drafts" in app.store)
+    }
+
+    @Test
+    fun whenTheWaitEndsARefusalHasAlreadyClosedTheSession() {
+        for (body in listOf(
+            401 to """{"code":"session_revoked","error":"Session revoked"}""",
+            401 to """{"code":"session_expired","error":"Session expired"}""",
+            403 to """{"code":"org_not_active","error":"Organization is suspended or inactive"}""",
+        )) {
+            runSuspended {
+                val lc = dueSession()
+                server.profileError = refusal(body.first, body.second)
+                // Only one endpoint has said so; the other one never answers.
+                server.checkGate = CompletableDeferred()
+                val screen = launch { lc.awaitDueCheck() }
+                advanceTimeBy(KeyringLifecycle.SCREEN_WAIT_MS + 1)
+                assertTrue(body.second, screen.isCompleted)
+                assertTrue(body.second, lc.state.value is KeyringUiState.Locked)
+                assertTrue("one answer deletes nothing", app.wipedStores.isEmpty())
+                server.profileError = null
+                server.checkGate = null
+                app.unpublish()
+            }
+        }
+    }
+
     @Test
     fun rejectionForASupersededSessionIsIgnored() = runTest {
         server.check = SessionCheck.REVOKED

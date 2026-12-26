@@ -247,6 +247,7 @@
     <string name="server_mode_changed_notice">Your server now uses %1$s sign-in.</string>
     <string name="server_mode_changed_action">Sign in</string>
     <string name="signin_account_ended">This phone no longer has access to your account. The messages, encryption keys and drafts of that account were deleted from this phone.</string>
+    <string name="reset_after_access_ended">The app is being reset and closes now. You can open it again afterwards.</string>
     <string name="storage_recovery_title">Local storage needs attention</string>
     <string name="storage_recovery_retry">Retry</string>
     <string name="storage_recovery_sign_in_again">Sign in again</string>
