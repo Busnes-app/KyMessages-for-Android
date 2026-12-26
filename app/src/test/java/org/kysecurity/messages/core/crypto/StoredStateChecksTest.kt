@@ -21,7 +21,6 @@ class StoredStateChecksTest {
         var master: (GetMasterResponse) -> GetMasterResponse = { it }
         var query: (KeyQueryBatch) -> KeyQueryBatch = { it }
         var pinsAnswer: ((Long) -> Long)? = null
-        var masterPuts = 0
         var deviceSignings = 0
 
         val sharing = mutableListOf<String>()
@@ -50,18 +49,6 @@ class StoredStateChecksTest {
         override fun putPins(version: Long, expectedCounter: Long, sealed: String, signature: String): Long {
             val counter = real.putPins(version, expectedCounter, sealed, signature)
             return pinsAnswer?.invoke(counter) ?: counter
-        }
-        override fun putMaster(
-            expectedVersion: Long,
-            masterKey: String,
-            selfSignature: String,
-            backupPublicKey: String,
-            backupSignature: String,
-            wrappedMasterKey: String,
-            wrappedBackupKey: String,
-        ): Long {
-            masterPuts++
-            return real.putMaster(expectedVersion, masterKey, selfSignature, backupPublicKey, backupSignature, wrappedMasterKey, wrappedBackupKey)
         }
     }
 
@@ -173,6 +160,7 @@ class StoredStateChecksTest {
         unlock(alice)
         assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
         val before = aliceStorage.load().localIdentity
+        val published = server.masterFor("usr_alice")
         aliceServer.master = { it.copy(master = null) }
 
         assertEquals(IdentityState.IDENTITY_MISSING, alice.identityStatus().state)
@@ -181,7 +169,7 @@ class StoredStateChecksTest {
         // An organization the server names differently is no reason either.
         aliceServer.master = { GetMasterResponse("tenant_other", null) }
         assertThrows(IdentityMissingException::class.java) { unlock(alice) }
-        assertEquals(1, aliceServer.masterPuts)
+        assertEquals("only the kept identity was offered", published, server.masterFor("usr_alice"))
         assertEquals(before, aliceStorage.load().localIdentity)
 
         aliceServer.master = { it }
@@ -237,6 +225,7 @@ class StoredStateChecksTest {
             aliceServer.master = { r -> r.copy(master = r.master!!.let { it.copy(deviceList = change(it.deviceList!!)) }) }
             aliceServer.query = { b -> b.copy(masterKeys = b.masterKeys.mapValues { (_, m) -> m.copy(deviceList = m.deviceList?.let(change)) }) }
         }
+        server.refuseKept = true
         list { it.copy(deviceIds = (it.deviceIds + "zz_other").sorted()) }
         assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
         list { null }
@@ -356,6 +345,7 @@ class StoredStateChecksTest {
         alice.receiveToDevice()
         bob.setupIdentity()
         alice.send("sees the newer list")
+        server.refuseKept = true
         server.setMasterFor("usr_alice", server.masterFor("usr_alice")!!.copy(deviceList = old.deviceList))
 
         assertEquals(IdentityState.UNVERIFIED, alice.identityStatus().state)
@@ -392,6 +382,7 @@ class StoredStateChecksTest {
         setUpBoth()
         alice.send("pins bob")
         val good = server.masterFor("usr_alice")!!
+        server.refuseKept = true
         for ((name, bad) in listOf(
             "older" to good.copy(pinsCounter = 0L, pinsSealed = ""),
             "missing" to good.copy(pinsSealed = ""),
@@ -420,7 +411,7 @@ class StoredStateChecksTest {
 
         serve { it.copy(deviceList = signedList(real.epoch + 1, real.deviceIds)) }
         assertWorksAgain("a higher number")
-        assertEquals(ListHighWaterMark(real.epoch + 1, E2eeId.deviceListDigest(real.deviceIds)), mark())
+        assertEquals(ListHighWaterMark(real.epoch + 1, E2eeId.deviceListDigest(real.deviceIds), deviceIds = real.deviceIds, signature = server.masterFor("usr_alice")!!.deviceList!!.signature), mark())
 
         // Sending finds and keeps a fork just the same.
         serve { it.copy(deviceList = signedList(real.epoch + 1, other.deviceIds)) }
@@ -442,6 +433,7 @@ class StoredStateChecksTest {
         val updated = CryptoEngine.open("usr_alice", aliceServer, aliceStorage)
         unlock(updated)
         assertEquals(marks, aliceStorage.load().let { it.trustState.listMarks.toMap() to it.pinsMarks.toMap() })
+        server.refuseKept = true
         serve { it.copy(pinsCounter = 0L, pinsSealed = "") }
         assertEquals(IdentityState.UNVERIFIED, updated.identityStatus().state)
         serve { good }
@@ -454,6 +446,7 @@ class StoredStateChecksTest {
         val real = server.masterFor("usr_alice")!!.deviceList!!
         serve { it.copy(deviceList = signedList(real.epoch + 1, real.deviceIds)) }
         alice.identityStatus()
+        server.refuseKept = true
         serve { it.copy(deviceList = real) }
         edit { it.pendingEnlistment = true }
         assertEquals(0, unlock(CryptoEngine.open("usr_alice", aliceServer, aliceStorage, publish = false)))
@@ -477,6 +470,7 @@ class StoredStateChecksTest {
         assertTrue(bobKey().run { verified && checked })
         assertEquals(emptyList<ContactKey>(), alice.contactKeys(listOf("usr_alice", "usr_carol")))
 
+        server.refuseKept = true
         val offline = java.io.IOException("offline")
         fun assertNotChecked(name: String) = assertThrows(name, ContactKeysNotCheckedException::class.java) { alice.contactKeys(members) }.message
         val texts = mutableSetOf<String?>()
@@ -574,6 +568,7 @@ class StoredStateChecksTest {
         val second = server.masterFor("usr_alice")!!
         val held = aliceStorage.load().localIdentity
 
+        server.askForSignIn = true
         serve { first }
         assertEquals(IdentityState.IDENTITY_MOVED, alice.identityStatus().state)
         assertThrows(NewerIdentityException::class.java) { alice.restoreWithRecoveryKey(firstKey) }

@@ -1,6 +1,7 @@
 package org.kysecurity.messages.core.crypto
 
 import com.sun.net.httpserver.HttpServer
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -9,12 +10,14 @@ import org.kysecurity.messages.core.Tls
 import java.net.InetSocketAddress
 
 class HttpKeyServerClientTest {
+    private var asked = ""
+
     private fun claim(status: Int, body: String) = ask("claim", status, body) { it.claimKeys(listOf("u" to "d")) }
 
     private fun <T> ask(path: String, status: Int, body: String, request: (HttpKeyServerClient) -> T): Result<T> {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/api/v1/keys/$path") { ex ->
-            ex.requestBody.readBytes()
+            asked = ex.requestBody.readBytes().decodeToString()
             val bytes = body.toByteArray()
             ex.sendResponseHeaders(status, bytes.size.toLong().takeIf { it > 0 } ?: -1)
             ex.responseBody.use { it.write(bytes) }
@@ -26,6 +29,20 @@ class HttpKeyServerClientTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    @Test
+    fun whatTheServerGetsBackIsMarkedAsKept() {
+        ask("devices/list", 200, """{"epoch":7}""") { it.putKeptDeviceList(2L, 7L, listOf("a", "b"), "sig") }.getOrThrow()
+        val list = JSONObject(asked)
+        assertEquals(setOf("version", "expected_epoch", "epoch", "device_ids", "signature", "kept"), list.keys().asSequence().toSet())
+        assertEquals(listOf(2L, 0L, 7L), listOf("version", "expected_epoch", "epoch").map(list::getLong))
+        assertTrue(list.getBoolean("kept"))
+
+        ask("pins", 200, """{"counter":9}""") { it.putKeptPins(2L, 4L, 9L, "sealed", "sig") }.getOrThrow()
+        val pins = JSONObject(asked)
+        assertEquals(setOf("version", "expected_counter", "counter", "sealed", "signature"), pins.keys().asSequence().toSet())
+        assertEquals(listOf(2L, 4L, 9L), listOf("version", "expected_counter", "counter").map(pins::getLong))
     }
 
     @Test

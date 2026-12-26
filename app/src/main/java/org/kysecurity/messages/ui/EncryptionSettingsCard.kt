@@ -174,7 +174,9 @@ fun EncryptionSettingsCard(
 
             val snap = status
             if (snap != null) {
-                val label = when (snap.state) {
+                val label = if (snap.putBack) {
+                    stringResource(if (account?.hostedKeyring == true) R.string.e2ee_put_back else R.string.e2ee_put_back_sign_in)
+                } else when (snap.state) {
                     IdentityState.NO_IDENTITY -> stringResource(R.string.e2ee_state_none)
                     IdentityState.UNVERIFIED -> stringResource(R.string.e2ee_state_unverified)
                     IdentityState.VERIFIED -> stringResource(R.string.e2ee_state_verified)
@@ -186,7 +188,7 @@ fun EncryptionSettingsCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                snap.formattedFingerprint?.let { fp ->
+                snap.formattedFingerprint?.takeUnless { snap.putBack }?.let { fp ->
                     Text(
                         text = fp,
                         style = MaterialTheme.typography.bodySmall,
@@ -300,7 +302,13 @@ fun EncryptionSettingsCard(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME))
+                        Text(
+                            if (snap.putBack) {
+                                stringResource(R.string.e2ee_put_back_button)
+                            } else {
+                                stringResource(R.string.keyring_unlock_button, BuildConfig.ACCOUNT_BRAND_NAME)
+                            },
+                        )
                     }
                 }
 
@@ -369,7 +377,7 @@ fun EncryptionSettingsCard(
                 }
             }
 
-            when (snap?.state) {
+            when (snap?.takeUnless { it.putBack }?.state) {
                 IdentityState.NO_IDENTITY -> if (!isHostedKeyring) {
                     var askFirstUse by remember { mutableStateOf(false) }
                     fun setUp() {

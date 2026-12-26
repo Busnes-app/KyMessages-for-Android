@@ -3,7 +3,9 @@ package org.kysecurity.messages.core.crypto
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -13,6 +15,7 @@ import org.kysecurity.messages.core.Tls
 import java.io.File
 import java.net.ServerSocket
 import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 
 /**
  * End-to-end integration test against a real `KyMessages-Native` server binary when
@@ -168,6 +171,113 @@ class RealKyMessagesServerCryptoTest {
             proc.destroyForcibly()
             proc.waitFor()
             dataDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * The server goes back to a backup from before the identity was made, with the server's own
+     * `invalidate-grants` step, and the app gives it back everything it had since.
+     */
+    @Test
+    fun aRestoredRealServerGetsBackTheIdentityListAndRoomKeys() {
+        val binPath = System.getenv("KYMESSAGES_SERVER_BIN")?.takeIf { it.isNotBlank() }
+        assumeTrue("Set KYMESSAGES_SERVER_BIN to run real KyMessages-Native server interop test", binPath != null)
+        val port = ServerSocket(0).use { it.localPort }
+        val origin = "http://127.0.0.1:$port"
+        val data = Files.createTempDirectory("kymessages-restore-test").toFile()
+        val backup = Files.createTempDirectory("kymessages-restore-copy").toFile()
+        val authApi = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+        val first = "TestAdminPassword-2026!"
+        val second = "RotatedAdminPassword-2026!"
+        var proc: Process? = null
+
+        fun command(vararg args: String) = ProcessBuilder(binPath, *args).redirectErrorStream(true).apply {
+            environment().putAll(
+                mapOf(
+                    "KY_HOST" to "127.0.0.1", "KY_PORT" to port.toString(), "KY_APP_URL" to origin, "KY_ENV" to "development",
+                    "KY_DATA_DIR" to data.absolutePath, "KY_ADMIN_PASSWORD" to first, "KY_PUSH_ENABLED" to "false",
+                    // Never touch production push relays from throwaway test servers.
+                    "PUSH_RELAY_URL" to "", "APNS_RELAY_URL" to "",
+                ),
+            )
+        }
+        fun start() {
+            proc = command().redirectOutput(File("/dev/null")).start().also { waitForServer(authApi, origin, it) }
+        }
+        fun stop() {
+            proc?.destroy()
+            assertTrue("the server stops", proc?.waitFor(30, TimeUnit.SECONDS) != false)
+        }
+        // With the file modes: the server refuses a key file that others can read.
+        fun copy(from: File, to: File) {
+            to.deleteRecursively()
+            assertEquals(0, ProcessBuilder("cp", "-Rp", from.absolutePath, to.absolutePath).start().waitFor())
+        }
+        fun signIn(password: String) = (authApi.loginWithPassword(origin, "admin", password.toCharArray()) as LoginOutcome.Authenticated).session
+        try {
+            start()
+            val (code, answer) = authApi.sendAuthenticatedJson(
+                origin = origin,
+                path = "/api/auth/change-password",
+                method = "POST",
+                sessionToken = signIn(first).sessionToken,
+                body = JSONObject().put("current_password", first).put("new_password", second).toString(),
+            )
+            assertTrue("$code: $answer", code in 200..299)
+            stop()
+            copy(data, backup)
+
+            start()
+            val before = signIn(second)
+            val user = before.user.id
+            val phone = InMemoryCryptoStorage()
+            val tablet = InMemoryCryptoStorage()
+            val oldApi = HttpKeyServerClient(authApi, origin, before.sessionToken, before.pin)
+            val dev1 = CryptoEngine.open(user, oldApi, phone)
+            val setup = dev1.setupIdentity()
+            CryptoEngine.open(user, oldApi, tablet).restoreWithRecoveryKey(setup.recoveryKey)
+            assertEquals(IdentityState.VERIFIED, dev1.identityStatus().state)
+            val body = dev1.encryptRoomMessage("rm_before", listOf(user), RoomMessageInner("rm_before", "text", "before"))
+            assertTrue(dev1.flushBackup() >= 1)
+            val had = oldApi.getMaster()
+            stop()
+
+            copy(backup, data)
+            val step = command("invalidate-grants").start()
+            val said = step.inputStream.bufferedReader().readText()
+            assertEquals(said, 0, step.waitFor())
+
+            start()
+            val after = signIn(second)
+            val api = HttpKeyServerClient(authApi, origin, after.sessionToken, after.pin)
+            assertNull(api.getMaster().master)
+            assertNotEquals(had.restore, api.getMaster().restore)
+            // The server doesn't know this phone any more either: it gets new device keys at once.
+            val again = CryptoEngine.open(user, api, phone)
+            assertTrue(again.reregisteredNoticePending())
+            assertEquals(IdentityState.VERIFIED, again.identityStatus().state)
+            again.flushBackup()
+            val got = api.getMaster().master!!
+            assertEquals(had.master!!.masterKey to had.master!!.version, got.masterKey to got.version)
+            assertEquals((had.master!!.deviceList!!.deviceIds + again.deviceId).sorted(), got.deviceList!!.deviceIds)
+
+            // A new device gets the old message back with the recovery key from before.
+            val dev3 = CryptoEngine.open(user, api, InMemoryCryptoStorage())
+            assertEquals(setup.fingerprintHex, dev3.restoreWithRecoveryKey(setup.recoveryKey).fingerprintHex)
+            val read = dev3.decryptRoomMessage(SealedRoomMessage("msg_before", "rm_before", user, body))
+            assertEquals("before", (read as DecryptedMessageResult.Decrypted).inner.body)
+
+            // So does the tablet, and both sides go on writing to each other.
+            val tabletAgain = CryptoEngine.open(user, api, tablet)
+            assertEquals(IdentityState.VERIFIED, tabletAgain.identityStatus().state)
+            val next = again.encryptRoomMessage("rm_before", listOf(user), RoomMessageInner("rm_before", "text", "after"))
+            tabletAgain.receiveToDevice()
+            val nextRead = tabletAgain.decryptRoomMessage(SealedRoomMessage("msg_after", "rm_before", user, next))
+            assertTrue("$nextRead", nextRead is DecryptedMessageResult.Decrypted && nextRead.authenticated)
+        } finally {
+            proc?.destroyForcibly()?.waitFor()
+            data.deleteRecursively()
+            backup.deleteRecursively()
         }
     }
 

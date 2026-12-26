@@ -46,6 +46,42 @@ class CryptoEngineInteropTest {
         private val mailboxes = LinkedHashMap<String, MutableList<InboundToDeviceMessage>>()
         private val pairings = LinkedHashMap<String, StoredPairing>()
 
+        /** The number of the last restore from a backup, 0 for none. */
+        var restore = 0L
+
+        /** Whether a new identity is taken only after a fresh sign-in. */
+        var askForSignIn = false
+        var refuseKept = false
+        var keptPuts = 0
+        var backupPageSize = Int.MAX_VALUE
+        val backupReads = ArrayList<String>()
+
+        /** Remembers what is stored now; the answer puts the server back to it, as a restore from a backup does. */
+        fun backUp(): () -> Unit {
+            val devicesThen = devices.mapValues { (_, l) -> l.mapValues { it.value.copy(otks = ArrayDeque(it.value.otks)) } }
+            val mastersThen = masters.toMap()
+            val backupsThen = backups.mapValues { it.value.toMap() }
+            return {
+                devices.clear()
+                devicesThen.forEach { (u, l) -> devices[u] = LinkedHashMap(l) }
+                masters.clear()
+                masters += mastersThen
+                backups.clear()
+                backupsThen.forEach { (u, b) -> backups[u] = LinkedHashMap(b) }
+                reservations.clear()
+                mailboxes.clear()
+                restore++
+            }
+        }
+
+        fun loseMaster(userId: String) {
+            masters.remove(userId)
+        }
+
+        fun dropBackedUp(userId: String, room: String) {
+            backups[userId]?.values?.removeAll { it.roomId == room }
+        }
+
         val observedToDeviceTypes = ArrayList<String>()
         var failSignDeviceCount = 0
         var failDeleteDeviceCount = 0
@@ -212,7 +248,7 @@ class CryptoEngineInteropTest {
                 devices[userId]?.remove(deviceId)
             }
 
-            override fun getMaster(): GetMasterResponse = GetMasterResponse(tenantId, masters[userId])
+            override fun getMaster(): GetMasterResponse = GetMasterResponse(tenantId, masters[userId], restore)
 
             override fun putMaster(
                 expectedVersion: Long,
@@ -223,6 +259,7 @@ class CryptoEngineInteropTest {
                 wrappedMasterKey: String,
                 wrappedBackupKey: String,
             ): Long {
+                if (askForSignIn) throw KeyServerStepUpException("Confirm it's you")
                 val cur = masters[userId]?.version ?: 0L
                 if (cur != expectedVersion) throw KeyServerConflictException("Version conflict")
                 val nextVer = cur + 1L
@@ -263,6 +300,30 @@ class CryptoEngineInteropTest {
                 ) { "Invalid pins-write signature" }
                 masters[userId] = m.copy(pinsCounter = next, pinsSealed = sealed)
                 return next
+            }
+
+            override fun putKeptPins(version: Long, expectedCounter: Long, counter: Long, sealed: String, signature: String): Long {
+                keptPuts++
+                if (refuseKept) throw AuthApiException(400, "refused")
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                if (m.version != version || m.pinsCounter != expectedCounter || counter <= expectedCounter) {
+                    throw KeyServerConflictException("Pins conflict")
+                }
+                val message = E2eeId.pinsWriteMessage(tenantId, userId, version, counter, E2eeId.decodeBase64(sealed))
+                require(HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey)).verify(E2eeId.DOMAIN_PINS_WRITE, message, E2eeId.decodeBase64(signature)))
+                masters[userId] = m.copy(pinsCounter = counter, pinsSealed = sealed)
+                return counter
+            }
+
+            override fun putKeptDeviceList(version: Long, epoch: Long, deviceIds: List<String>, signature: String): Long {
+                keptPuts++
+                if (refuseKept) throw AuthApiException(400, "refused")
+                val m = masters[userId] ?: throw KeyServerConflictException("No master")
+                if (m.version != version || epoch <= (m.deviceList?.epoch ?: 0L)) throw KeyServerConflictException("List conflict")
+                val message = E2eeId.deviceListMessage(tenantId, userId, version, epoch, deviceIds)
+                require(HybridSig.parsePublicKey(E2eeId.decodeBase64(m.masterKey)).verify(E2eeId.DOMAIN_DEVICE_LIST, message, E2eeId.decodeBase64(signature)))
+                masters[userId] = m.copy(deviceList = SignedDeviceList(epoch, deviceIds, signature))
+                return epoch
             }
 
             override fun signDevice(deviceId: String, version: Long, signature: String, xwingKey: String?) {
@@ -349,8 +410,11 @@ class CryptoEngineInteropTest {
                 afterSession: String,
             ): BackupPageResponse {
                 val m = masters[userId] ?: throw KeyServerConflictException("No master")
-                val entries = backups[userId]?.values?.toList().orEmpty()
-                return BackupPageResponse(version, m.backupGeneration, entries, more = false)
+                backupReads += afterRoom
+                val order = compareBy<BackupEntryPayload>({ it.roomId }, { it.senderKey }, { it.sessionId })
+                val after = BackupEntryPayload(afterRoom, afterSender, afterSession, 0L, "")
+                val rest = backups[userId]?.values.orEmpty().filter { order.compare(it, after) > 0 }.sortedWith(order)
+                return BackupPageResponse(version, m.backupGeneration, rest.take(backupPageSize), more = rest.size > backupPageSize)
             }
 
             override fun putBackup(
@@ -858,6 +922,8 @@ class CryptoEngineInteropTest {
     @Test
     fun recoveryRejectsRolledBackPinsCounter() {
         val server = FakeKeyServer()
+        // The server refuses the newer set, too.
+        server.refuseKept = true
         val aliceStorage = InMemoryCryptoStorage()
         val alice1 = CryptoEngine.open("usr_alice", server.clientFor("usr_alice"), aliceStorage)
         val bob = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage())
@@ -913,6 +979,8 @@ class CryptoEngineInteropTest {
         assertFalse(markEpoch3.forked)
 
         // Malicious server serves the older validly-signed epoch 2 list (containing removed Alice2) during recovery.
+        // and doesn't take the newer one back.
+        server.refuseKept = true
         server.setMasterFor("usr_alice", olderMasterEpoch2)
         try {
             alice1.restoreWithRecoveryKey(setup.recoveryKey)

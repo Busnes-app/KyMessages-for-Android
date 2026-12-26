@@ -194,6 +194,7 @@ object ChatKeyringCrypto {
         )
         try {
             val status = crypto.identityStatus()
+            if (status.putBack) throw KeyServerStepUpException("The server needs this phone's encryption keys back. Confirm it's you to go on.")
             return when (status.state) {
                 IdentityState.VERIFIED -> {
                     crypto.verifyKeyringEnvelope(masterSecret = secrets.master, backupSecret = secrets.backup)
