@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -68,6 +69,7 @@ import org.kysecurity.messages.storage.AuthMode
 import org.kysecurity.messages.storage.KeyringSubkeyStore
 import org.kysecurity.messages.storage.StoredAccount
 import org.kysecurity.messages.notifications.UnreadPollScheduler
+import org.kysecurity.messages.notifications.UpdatedReceiver
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
@@ -351,13 +353,22 @@ class KeyringLockGateInstrumentedTest {
 
             // Background unread poll must also stay fail-closed while locked.
             // It only asks whether the account still has access, and stays scheduled for that.
-            UnreadPollScheduler.schedule(app)
+            // An update has it scheduled again; no other intent does.
+            val jobs = app.getSystemService(JobScheduler::class.java)
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            UnreadPollScheduler.cancel(app)
+            instrumentation.runOnMainSync { UpdatedReceiver().onReceive(app, Intent("other")) }
+            assertNull(jobs.getPendingJob(UnreadPollScheduler.JOB_ID))
+            instrumentation.runOnMainSync {
+                UpdatedReceiver().onReceive(app, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
+            }
+            assertNotNull(jobs.getPendingJob(UnreadPollScheduler.JOB_ID))
             val asked = meHits.get()
             val pollDone = CompletableDeferred<Unit>()
             app.launchBackgroundUnreadPoll { pollDone.complete(Unit) }
             runBlocking { withTimeout(10_000) { pollDone.await() } }
             assertTrue("the account's access is checked while locked", meHits.get() > asked)
-            assertNotNull(app.getSystemService(JobScheduler::class.java).getPendingJob(UnreadPollScheduler.JOB_ID))
+            assertNotNull(jobs.getPendingJob(UnreadPollScheduler.JOB_ID))
             assertNull("Background poll must NOT construct ChatEngine while locked", app.peekChatEngine(account))
 
             // Give any errant LaunchedEffect a short settle window before asserting zero network traffic.

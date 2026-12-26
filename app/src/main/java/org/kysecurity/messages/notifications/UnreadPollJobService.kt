@@ -67,7 +67,10 @@ class UnreadPollJobService : JobService() {
     }
 }
 
-/** Starts the app after an update nobody opens. Its own start then has [UnreadPollScheduler] wait again. */
+/** Has the check scheduled again after an update, also when nobody opens the app. */
 class UpdatedReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) = Unit
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        (context.applicationContext as? KyMessagesApp)?.keepUnreadPoll()
+    }
 }
