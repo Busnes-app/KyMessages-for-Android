@@ -363,8 +363,8 @@ class AfterServerRestoreTest {
         assertReads(phone, "and more", bob.send("and more"))
     }
 
-    private fun takeOffTheList(id: String) = master().deviceList!!.let { list ->
-        serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, list.epoch + 1, list.deviceIds - id)) }
+    private fun takeOffTheList(id: String, step: Long = 1) = master().deviceList!!.let { list ->
+        serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, list.epoch + step, list.deviceIds - id)) }
     }
 
     @Test
@@ -435,11 +435,28 @@ class AfterServerRestoreTest {
     }
 
     @Test
+    fun aListFarAheadTakesThisPhoneOffButTellsNothingAboutOtherDevices() {
+        alice.setupIdentity()
+        val first = master().deviceList!!
+        val start = aliceStorage.load()
+        for (step in listOf(999L, 1_000L, 100_000L)) {
+            aliceStorage.save(start)
+            serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, first.epoch + 1, (first.deviceIds + "zz_tablet").sorted())) }
+            val phone = restart()
+            assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+            serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, first.epoch + 1 + step, listOf("zz_laptop"))) }
+            assertEquals(IdentityState.UNVERIFIED, phone.identityStatus().state)
+            val removed = stored().trustState.listMarks.values.single().removed.toSet()
+            assertEquals(setOfNotNull(phone.deviceId, "zz_tablet".takeIf { step < 1_000L }), removed)
+        }
+    }
+
+    @Test
     fun aPhoneTakenOffWhoseRowIsGoneTooDoesNotListItsNewId() {
         val recovery = alice.setupIdentity().recoveryKey
-        for (knewIt in listOf(true, false)) {
+        for ((knewIt, step) in listOf(true to 1L, false to 1L, true to 50_000L, false to 50_000L)) {
             val old = stored().deviceId
-            takeOffTheList(old)
+            takeOffTheList(old, step)
             if (knewIt) alice.identityStatus()
             server.forgetDevice("usr_alice", old)
             val shown = master()
@@ -528,22 +545,24 @@ class AfterServerRestoreTest {
             ChatKeyringCrypto.unlockOrProvision(engine, scope, ByteArray(32) { 7 }, again) { false }
         unlock(alice, false)
         assertEquals(IdentityState.VERIFIED, alice.identityStatus().state)
-        val off = alice.deviceId
-        takeOffTheList(off)
-        val shown = master()
-        repeat(2) {
-            // First without knowing it yet, then with.
+        for (step in listOf(1L, 50_000L)) {
+            val off = stored().deviceId
+            takeOffTheList(off, step)
+            val shown = master()
+            repeat(2) {
+                // First without knowing it yet, then with.
+                unlock(restart(), again = false)
+                assertEquals(shown, master())
+                assertEquals(off to off, stored().run { deviceId to takenOff })
+            }
+            val phone = restart()
+            unlock(phone, again = true)
+            assertNotEquals(off, phone.deviceId)
+            assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
+            master().deviceList!!.deviceIds.let { assertTrue(phone.deviceId in it && off !in it) }
             unlock(restart(), again = false)
-            assertEquals(shown, master())
-            assertEquals(off to off, stored().run { deviceId to takenOff })
+            assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
         }
-        val phone = restart()
-        unlock(phone, again = true)
-        assertNotEquals(off, phone.deviceId)
-        assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
-        master().deviceList!!.deviceIds.let { assertTrue(phone.deviceId in it && off !in it) }
-        unlock(restart(), again = false)
-        assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)
     }
 
     @Test

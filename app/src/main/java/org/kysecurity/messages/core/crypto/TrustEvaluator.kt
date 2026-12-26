@@ -65,12 +65,12 @@ data class ListHighWaterMark(
     val removed: List<String> = emptyList(),
 ) {
     companion object {
-        /** Above this distance in epochs, ids missing in the newer list say nothing about a removal. */
+        /** Above this distance in epochs, IDs missing in the newer list say nothing about a removal, except this device's own. */
         private const val LIST_JUMP = 1_000L
         private const val REMOVED_MAX = 200
 
-        /** [mark] after [list], whose signature the caller has checked, was seen. */
-        fun after(mark: ListHighWaterMark?, list: SignedDeviceList): ListHighWaterMark {
+        /** [mark] after [list], whose signature the caller has checked, was seen. [own] are this device's IDs, for its user's list. */
+        fun after(mark: ListHighWaterMark?, list: SignedDeviceList, own: Set<String> = emptySet()): ListHighWaterMark {
             val digest = E2eeId.deviceListDigest(list.deviceIds)
             return when {
                 mark == null -> ListHighWaterMark(list.epoch, digest, deviceIds = list.deviceIds, signature = list.signature)
@@ -79,8 +79,8 @@ data class ListHighWaterMark(
                 list.epoch == mark.epoch ->
                     if (mark.deviceIds == null) mark.copy(deviceIds = list.deviceIds, signature = list.signature) else mark
                 else -> {
-                    val gone = mark.deviceIds.orEmpty().takeIf { list.epoch - mark.epoch < LIST_JUMP }.orEmpty()
-                        .filter { it !in list.deviceIds }
+                    val near = list.epoch - mark.epoch < LIST_JUMP
+                    val gone = mark.deviceIds.orEmpty().filter { it !in list.deviceIds && (near || it in own) }
                     ListHighWaterMark(
                         epoch = list.epoch,
                         digest = digest,
@@ -162,7 +162,7 @@ object TrustEvaluator {
     /**
      * Evaluates one or more [KeyQueryBatch]es belonging to [expectedTenantId] in a single
      * stage-then-commit pass. Call [TrustEvaluation.commitTo] only if the caller accepts the result.
-     * [selfUserId] is this device's user: their own list has to be the current one.
+     * [selfUserId] is this device's user: their own list has to be the current one. [selfDevices] are this device's IDs.
      */
     fun evaluate(
         expectedTenantId: String,
@@ -170,6 +170,7 @@ object TrustEvaluator {
         batches: List<KeyQueryBatch>,
         state: TrustState,
         selfUserId: String? = null,
+        selfDevices: Set<String> = emptySet(),
     ): TrustEvaluation {
         require(batches.all { it.tenantId == expectedTenantId }) {
             "Key query tenant mismatch (expected $expectedTenantId)"
@@ -275,7 +276,7 @@ object TrustEvaluator {
                     continue
                 }
                 if (mark?.epoch == list.epoch && mark.digest != E2eeId.deviceListDigest(list.deviceIds)) bad = true
-                mark = ListHighWaterMark.after(mark, list)
+                mark = ListHighWaterMark.after(mark, list, if (uid == selfUserId) selfDevices else emptySet())
                 if (bestValid == null || list.epoch > bestValid.epoch) {
                     bestValid = list
                 }

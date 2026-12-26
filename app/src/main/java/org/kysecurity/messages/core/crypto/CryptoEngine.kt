@@ -510,7 +510,7 @@ class CryptoEngine private constructor(
             val stored = readSnapshotLocked()
             val list = master.deviceList
             if (list == null || verifyOwnDeviceList(local, masterPub, list)) {
-                val (mark, refusal) = judgeOwnDeviceList(stored.trustState.listMarks[listMarkKey(local)], list)
+                val (mark, refusal) = judgeOwnDeviceList(stored, local, list)
                 if (mark != null) raiseMarks(listMarks = mapOf(listMarkKey(local) to mark))
                 if (refusal != null) return false
             }
@@ -529,7 +529,7 @@ class CryptoEngine private constructor(
             masterSeed.fill(0)
         }
         val batches = queryWithOwnKeysSigned(loadMutableSnapshotLocked(), local, listOf(userId))
-        val evaluation = evaluate(batches.first().tenantId, listOf(userId), batches, readSnapshotLocked().trustState)
+        val evaluation = evaluate(batches.first().tenantId, listOf(userId), batches, readSnapshotLocked())
         val trusted = isTrustedSelf(evaluation)
         raiseMarks(
             listMarks = evaluation.newListMarks,
@@ -596,8 +596,8 @@ class CryptoEngine private constructor(
     }
 
     /** [TrustEvaluator.evaluate] as this device. */
-    private fun evaluate(tenantId: String, ids: List<String>, batches: List<KeyQueryBatch>, state: TrustState): TrustEvaluation =
-        TrustEvaluator.evaluate(tenantId, ids, batches, state, selfUserId = userId)
+    private fun evaluate(tenantId: String, ids: List<String>, batches: List<KeyQueryBatch>, snap: CryptoSnapshot): TrustEvaluation =
+        TrustEvaluator.evaluate(tenantId, ids, batches, snap.trustState, selfUserId = userId, selfDevices = ownIds(snap))
 
     /**
      * [queryInBatches], once more if the server showed an older list of this user's own devices than this
@@ -620,7 +620,7 @@ class CryptoEngine private constructor(
      */
     private fun queryWithOwnKeysSigned(snap: CryptoSnapshot, local: LocalMasterIdentity, ids: List<String>): List<KeyQueryBatch> {
         val batches = queryWithOwnList(snap, local, ids)
-        val evaluation = evaluate(batches.first().tenantId, ids, batches, snap.trustState)
+        val evaluation = evaluate(batches.first().tenantId, ids, batches, snap)
         if (isTrustedSelf(evaluation)) {
             noteSignedAgain(snap, "")
             return batches
@@ -1590,7 +1590,7 @@ class CryptoEngine private constructor(
             if (ids.isEmpty()) return@withLock emptyList()
             val batches = queryInBatches(ids)
             if (batches.first().tenantId != local.tenantId) throw ContactKeysNotCheckedException()
-            val evaluation = evaluate(local.tenantId, ids, batches, snap.trustState)
+            val evaluation = evaluate(local.tenantId, ids, batches, snap)
             snap.trustState.listMarks.putAll(evaluation.newListMarks)
             snap.trustState.pendingChanges.putAll(evaluation.newPendingChanges)
             saveSnapshotLocked(snap)
@@ -1672,6 +1672,9 @@ class CryptoEngine private constructor(
                 E2eeId.decodeBase64(master.selfSignature),
             )
 
+    /** The ID of this device and those it had before, while it doesn't know what became of them. */
+    private fun ownIds(snap: CryptoSnapshot): Set<String> = snap.formerDevices.toSet() + snap.deviceId
+
     private fun listMarkKey(local: LocalMasterIdentity) = "${local.tenantId}\n$userId\n${local.fingerprintHex}\n${local.version}"
 
     private fun pinsMarkKey(local: LocalMasterIdentity) = "${local.tenantId}\n${local.fingerprintHex}\n${local.version}"
@@ -1681,11 +1684,16 @@ class CryptoEngine private constructor(
      * epoch stay a fork, whichever comes next, until a signed list at a higher epoch: the rule of
      * [TrustEvaluator] and of Chat web.
      */
-    private fun judgeOwnDeviceList(existing: ListHighWaterMark?, list: SignedDeviceList?): Pair<ListHighWaterMark?, String?> {
+    private fun judgeOwnDeviceList(
+        snap: CryptoSnapshot,
+        local: LocalMasterIdentity,
+        list: SignedDeviceList?,
+    ): Pair<ListHighWaterMark?, String?> {
+        val existing = snap.trustState.listMarks[listMarkKey(local)]
         if (list == null) {
             return existing to if (existing == null) null else "The server omitted a previously observed signed device list."
         }
-        val mark = ListHighWaterMark.after(existing, list)
+        val mark = ListHighWaterMark.after(existing, list, ownIds(snap))
         val refusal = when {
             list.epoch < mark.epoch -> "The server returned an older device list epoch (${list.epoch} < ${mark.epoch})."
             existing != null && existing.forked && mark.forked -> "A device list fork was previously detected for this identity."
@@ -1701,7 +1709,7 @@ class CryptoEngine private constructor(
         list: SignedDeviceList?,
     ) {
         val existing = snap.trustState.listMarks[listMarkKey(local)]
-        val (mark, refusal) = judgeOwnDeviceList(existing, list)
+        val (mark, refusal) = judgeOwnDeviceList(snap, local, list)
         if (mark != null) snap.trustState.listMarks[listMarkKey(local)] = mark
         if (refusal != null) {
             if (mark != existing) saveSnapshotLocked(snap)
@@ -2014,7 +2022,7 @@ class CryptoEngine private constructor(
         if (shown != null && shown.epoch > (mark?.epoch ?: 0L) &&
             verifyOwnDeviceList(local, HybridSig.parsePublicKey(E2eeId.decodeBase64(local.masterKeyBase64)), shown)
         ) {
-            mark = ListHighWaterMark.after(mark, shown)
+            mark = ListHighWaterMark.after(mark, shown, ownIds(snap))
         }
         if (mark == null || mark.forked) return null
         val unheard = snap.enlisting
@@ -2167,7 +2175,11 @@ class CryptoEngine private constructor(
                     )
                 }
                 snap.trustState.listMarks[markKey] =
-                    ListHighWaterMark.after(snap.trustState.listMarks[markKey], SignedDeviceList(grant.epoch, nextIds, signature))
+                    ListHighWaterMark.after(
+                        snap.trustState.listMarks[markKey],
+                        SignedDeviceList(grant.epoch, nextIds, signature),
+                        ownIds(snap),
+                    )
                 noteListed(snap, local)
                 return true
             } catch (_: KeyServerConflictException) {
@@ -2420,7 +2432,7 @@ class CryptoEngine private constructor(
         val masterPriv = E2eeId.masterFromSeed(masterSeed)
         fun judge(sights: Map<String, String>): TrustEvaluation {
             snap.localIdentity = local.copy(pinsCounter = syncPinsLocked(snap, local, masterSeed, masterPriv, sights))
-            val evaluation = evaluate(batches.first().tenantId, ids, batches, snap.trustState)
+            val evaluation = evaluate(batches.first().tenantId, ids, batches, snap)
             if (!isTrustedSelf(evaluation)) {
                 snap.trustState.listMarks.putAll(evaluation.newListMarks)
                 snap.trustState.pendingChanges.putAll(evaluation.newPendingChanges)
@@ -2566,7 +2578,7 @@ class CryptoEngine private constructor(
                 val batches = if (local != null && senderUsers.isNotEmpty()) queryWithOwnList(snap, local, senderUsers) else emptyList()
                 val tenantId = batches.firstOrNull()?.tenantId ?: local?.tenantId.orEmpty()
                 val eval = if (local != null && batches.isNotEmpty()) {
-                    val staged = evaluate(tenantId, senderUsers, batches, snap.trustState)
+                    val staged = evaluate(tenantId, senderUsers, batches, snap)
                     val contactSights = staged.newMasterPins.filterKeys { it != userId }
                     val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
                     val masterPriv = E2eeId.masterFromSeed(masterSeed)
@@ -2578,7 +2590,7 @@ class CryptoEngine private constructor(
                         sights = contactSights,
                     )
                     snap.localIdentity = local.copy(pinsCounter = syncedCounter)
-                    evaluate(tenantId, senderUsers, batches, snap.trustState).also {
+                    evaluate(tenantId, senderUsers, batches, snap).also {
                         it.commitTo(snap.trustState)
                     }
                 } else {
@@ -2847,7 +2859,7 @@ class CryptoEngine private constructor(
             val ids = listOf(fromUserId)
             val batches = queryWithOwnList(snap, local, ids)
             val tenantId = batches.first().tenantId
-            val staged = evaluate(tenantId, ids, batches, snap.trustState)
+            val staged = evaluate(tenantId, ids, batches, snap)
             val contactSights = staged.newMasterPins.filterKeys { it != userId }
             val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
             val masterPriv = E2eeId.masterFromSeed(masterSeed)
@@ -2859,7 +2871,7 @@ class CryptoEngine private constructor(
                 sights = contactSights,
             )
             snap.localIdentity = local.copy(pinsCounter = syncedCounter)
-            val evaluation = evaluate(tenantId, ids, batches, snap.trustState)
+            val evaluation = evaluate(tenantId, ids, batches, snap)
             evaluation.commitTo(snap.trustState)
             val sender = evaluation.trustedTargets.firstOrNull { t ->
                 t.userId == fromUserId &&
