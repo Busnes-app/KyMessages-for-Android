@@ -370,6 +370,10 @@ class ChatEngine(
     private fun isBehind(m: CachedMessage): Boolean = m.state != DecryptState.DELETED && !m.lost &&
         (m.errorReason == MessageVersion.OLDER || !MessageVersion.mayShow(crypto.shownVersion(m.roomId, m.senderId, m.id), m.version))
 
+    /** Whether this version from the server is known to go before [held], the readable one on this phone. */
+    private fun CachedMessage.isOlderThan(held: CachedMessage): Boolean =
+        errorReason == MessageVersion.OLDER || (state == DecryptState.DECRYPTED && !replaces(held))
+
     /** [m] as it may be shown: the version record and the text are stored one after the other, so a text can be behind. */
     private fun withoutOlderText(m: CachedMessage): CachedMessage = if (isOlder(m)) {
         m.copy(body = "", replyToId = null, state = DecryptState.FAILED, errorReason = MessageVersion.OLDER, filesJson = null, plainIds = null)
@@ -1010,7 +1014,7 @@ class ChatEngine(
         if (local.isEmpty()) return SearchHits(emptyList(), incomplete)
         val states = chatApi.messageStates(local.associate { it.message.id to it.roomId })
         val valid = OnDeviceSearch.pruneWithServerStates(local, states).filterNot { isOlder(it.message) }
-        val validIds = valid.map { it.message.id }.toSet()
+        val validIds = valid.map { it.message.id }.toMutableSet()
         val stateById = states.associateBy { it.id }
         val stale = local.filter { it.message.id !in validIds }
         if (stale.isNotEmpty()) {
@@ -1028,7 +1032,10 @@ class ChatEngine(
                     // Retain edited messages in the timeline by refetching instead of deleting them.
                     val wire = runCatching { chatApi.getMessage(hit.roomId, hit.message.id) }.getOrNull()
                     if (wire != null && wire.roomId == hit.roomId && wire.id == hit.message.id) {
-                        refreshed[hit.roomId to hit.message.id] = openWireMessage(hit.roomId, wire)
+                        val opened = openWireMessage(hit.roomId, wire)
+                        refreshed[hit.roomId to hit.message.id] = opened
+                        // After a restore the server can have an older text than this phone: the chat keeps the newer one, so it is found.
+                        if (!isOlder(hit.message) && opened.isOlderThan(hit.message)) validIds += hit.message.id
                     }
                 }
             }
@@ -1071,7 +1078,7 @@ class ChatEngine(
                 if (changed) notifyCacheListeners()
             }
         }
-        return SearchHits(valid, incomplete)
+        return SearchHits(local.filter { it.message.id in validIds }, incomplete)
     }
 
     /**

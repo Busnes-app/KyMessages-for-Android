@@ -1593,7 +1593,21 @@ class ChatEngineTest {
         w.chatApi.lostIds += w.sent.id
         assertTrue(w.synced().lost)
         list += older
+        // The search finds what the chat shows, before and after the mark is gone, and not the server's older words.
+        fun found(words: String) = w.engine.searchOnDevice(words, 10).map { it.message.body }
+        assertEquals(listOf("newest words"), found("newest"))
         repeat(3) { assertEquals(newest, w.synced()) }
+        repeat(2) { assertEquals(listOf("newest words"), found("newest")) }
+        assertEquals(emptyList<String>(), found("edited on the web"))
+        // A text that is itself older than the one already shown is not found, also when the server has no newer one.
+        val behind = w.reopened { it.copy(body = "words in between", version = MessageVersion.ORIGINAL) }
+        assertEquals(emptyList<SearchHit>(), behind.searchOnDevice("between", 10).toList())
+        w.reopened { newest }
+        // Once somebody writes newer words, the old ones aren't found any more.
+        w.tamper { it.copy(editedAtMs = newest.editedAtMs!! + 60_000L) }
+        w.edit("latest words", w.original())
+        assertEquals(emptyList<String>(), found("newest"))
+        assertEquals(listOf("latest words"), found("latest"))
     }
 
     @Test
@@ -1624,6 +1638,8 @@ class ChatEngineTest {
         val reads = w.chatApi.messageReads
         repeat(3) { assertEquals("newest words", engine.syncRoom(w.room.id).single().body) }
         assertEquals(reads, w.chatApi.messageReads)
+        repeat(2) { assertEquals("newest words", engine.searchOnDevice("newest", 10).single().message.body) }
+        assertEquals(emptyList<SearchHit>(), engine.searchOnDevice("older", 10).toList())
     }
 
     @Test
