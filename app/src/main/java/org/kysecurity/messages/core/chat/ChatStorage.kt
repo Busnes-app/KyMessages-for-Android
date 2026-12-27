@@ -53,6 +53,8 @@ data class CachedMessage(
     val serverAttachmentNames: Map<String, String> = emptyMap(),
     /** Which version of the message [body] is; the original for one opened by an earlier version of the app. */
     val version: MessageVersion = MessageVersion.ORIGINAL,
+    /** The server lost the message when it was restored from a backup; this copy stays ([MessageFreshness.lost]). */
+    val lost: Boolean = false,
 ) {
     /** Whether the sender was checked, or the key came from this user's own backup. */
     val proven: Boolean get() = authenticated || restoredFromBackup
@@ -78,6 +80,7 @@ data class CachedMessage(
         serverAttachmentIds = emptyList(),
         serverAttachmentNames = emptyMap(),
         version = MessageVersion.ORIGINAL,
+        lost = false,
     )
 
     /** The files that can be downloaded: those the message names and the server lists. */
@@ -293,6 +296,7 @@ class ChatSnapshot(
             .put("server_att_names", JSONObject(m.serverAttachmentNames))
             .put("revision", m.version.revision)
             .put("revision_hash", m.version.hash)
+            .put("lost", m.lost)
 
         fun parseRoomMessages(roomId: String, rawArray: String): MutableMap<String, CachedMessage> {
             val arr = JSONArray(rawArray)
@@ -339,6 +343,7 @@ class ChatSnapshot(
                     serverAttachmentNames = m.optJSONObject("server_att_names")
                         ?.let { o -> o.keys().asSequence().associateWith(o::getString) }.orEmpty(),
                     version = MessageVersion(m.optLong("revision", 0L), m.optString("revision_hash", "")),
+                    lost = m.optBoolean("lost", false),
                 )
                 // An earlier version kept file names and IDs of deleted messages.
                 map[id] = if (state == DecryptState.DELETED) stored.tombstone() else stored

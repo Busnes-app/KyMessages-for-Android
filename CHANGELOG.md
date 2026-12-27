@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Once a newer version of an edited message was shown on this device, an older one is not shown in its place, in chats and in search.
+- After the server was restored from a backup, messages that it no longer has stay on this phone, with a note, instead of showing as deleted. A message is only shown as deleted when the server says that it was.
 - Search says so when some edited messages aren't loaded yet and results may be missing.
 - An edit is saved only over the version it was made from. If the message was edited elsewhere in the meantime, the app loads that version instead of overwriting it.
 - After an attachment is saved, the short notice says so without the file's name.

@@ -7,6 +7,7 @@ import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.calls.CallJsonParser
 import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.crypto.AttachmentCipher
+import java.io.IOException
 import java.net.URLEncoder
 
 data class DirectoryUser(
@@ -75,7 +76,12 @@ data class MessageFreshness(
     val roomId: String,
     val editedAtMs: Long?,
     val deleted: Boolean,
-)
+    /** A restore of the server from a backup lost the message; nobody deleted it. */
+    val lost: Boolean = false,
+) {
+    /** Whether [m] is the version the server has. The server says 0 here for a message that was never edited. */
+    fun isSameEditAs(m: CachedMessage): Boolean = (editedAtMs ?: 0L) == (m.editedAtMs ?: 0L)
+}
 
 data class BootstrapPayload(
     val rooms: List<RoomSummary>,
@@ -111,7 +117,8 @@ interface ChatServerClient {
     fun addReaction(roomId: String, messageId: String, emoji: String)
     fun removeReaction(roomId: String, messageId: String, emoji: String)
     fun markRead(roomId: String, lastReadSeq: Long)
-    fun messageStates(ids: List<String>): List<MessageFreshness>
+    /** What the server says of the messages in [roomByMessageId]; one it doesn't know, or not for this person, is left out. */
+    fun messageStates(roomByMessageId: Map<String, String>): List<MessageFreshness>
     fun uploadEncryptedAttachment(roomId: String, ciphertext: ByteArray): String
     fun downloadAttachment(attachmentId: String, maxBytes: Int = AttachmentCipher.MAX_CIPHERTEXT_BYTES): ByteArray
 }
@@ -286,23 +293,27 @@ class HttpChatServerClient(
         callExpectOk("POST", "/api/v1/rooms/${enc(roomId)}/read", body)
     }
 
-    override fun messageStates(ids: List<String>): List<MessageFreshness> {
-        if (ids.isEmpty()) return emptyList()
+    override fun messageStates(roomByMessageId: Map<String, String>): List<MessageFreshness> {
         val out = ArrayList<MessageFreshness>()
-        for (chunk in ids.distinct().chunked(50)) {
-            val body = JSONObject().put("ids", JSONArray(chunk)).toString()
+        for (chunk in roomByMessageId.toList().chunked(50)) {
+            val body = JSONObject()
+                .put("ids", JSONArray(chunk.map { it.first }))
+                .put("room_ids", JSONArray(chunk.map { it.second }))
+                .toString()
             val json = callObject("POST", "/api/v1/messages/state", body)
-            val arr = json.optJSONArray("messages") ?: continue
+            val arr = json.optJSONArray("messages") ?: throw IOException("The server's answer about the messages can't be read.")
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val id = item.optString("id", "")
                 if (id.isEmpty()) continue
                 val edited = parseTimestampMs(item.opt("edited_at"))
+                val deleted = item.optBoolean("deleted", false) || !item.isNull("deleted_at")
                 out += MessageFreshness(
                     id = id,
                     roomId = item.optString("room_id", ""),
                     editedAtMs = edited,
-                    deleted = item.optBoolean("deleted", false) || !item.isNull("deleted_at"),
+                    deleted = deleted,
+                    lost = !deleted && item.optBoolean("lost", false),
                 )
             }
         }

@@ -3,6 +3,7 @@ package org.kysecurity.messages.core.chat
 import com.sun.net.httpserver.HttpServer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.Tls
@@ -42,6 +43,53 @@ class HttpChatServerClientTest {
         assertEquals(setOf("encoding", "body", "expected_edited_at"), json.keys().asSequence().toSet())
         assertEquals(0L, json.getLong("expected_edited_at"))
         assertEquals(1_700_000_000_123L, JSONObject(editRequest("sealed", 1_700_000_000_123L)).getLong("expected_edited_at"))
+    }
+
+    @Test
+    fun aStateNamesTheRoomsAndTellsLostFromDeleted() {
+        val seen = ArrayList<JSONObject>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/messages/state") { ex ->
+            seen += JSONObject(ex.requestBody.readBytes().toString(Charsets.UTF_8))
+            val reply = """{"messages":[
+                {"id":"m1","room_id":"rm_1","deleted":false,"edited_at":0,"lost":true},
+                {"id":"m2","room_id":"rm_2","deleted":true,"edited_at":0,"lost":true},
+                {"id":"m3","room_id":"rm_2","deleted":false,"edited_at":0}]}""".toByteArray()
+            ex.sendResponseHeaders(200, reply.size.toLong())
+            ex.responseBody.use { it.write(reply) }
+        }
+        server.start()
+        val states = try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            HttpChatServerClient(api, "http://127.0.0.1:${server.address.port}", "token")
+                .messageStates((1..51).associate { "m$it" to if (it == 1) "rm_1" else "rm_2" })
+        } finally {
+            server.stop(0)
+        }
+        // At most 50 at a time, and a room for each one.
+        assertEquals(listOf(50, 1), seen.map { it.getJSONArray("ids").length() })
+        assertEquals(listOf(50, 1), seen.map { it.getJSONArray("room_ids").length() })
+        assertEquals(listOf("rm_1", "rm_2"), (0..1).map { seen[0].getJSONArray("room_ids").getString(it) })
+        assertEquals("m51" to "rm_2", seen[1].getJSONArray("ids").getString(0) to seen[1].getJSONArray("room_ids").getString(0))
+        assertEquals(listOf(true, false, false), states.take(3).map { it.lost })
+        assertEquals(listOf(false, true, false), states.take(3).map { it.deleted })
+    }
+
+    @Test
+    fun anAnswerWithoutMessagesIsNotAnEmptyOne() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/messages/state") { ex ->
+            ex.sendResponseHeaders(200, 2)
+            ex.responseBody.use { it.write("{}".toByteArray()) }
+        }
+        server.start()
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val client = HttpChatServerClient(api, "http://127.0.0.1:${server.address.port}", "token")
+            assertThrows(java.io.IOException::class.java) { client.messageStates(mapOf("m1" to "rm_1")) }
+        } finally {
+            server.stop(0)
+        }
     }
 
     @Test

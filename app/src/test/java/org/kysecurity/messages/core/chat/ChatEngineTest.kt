@@ -36,6 +36,7 @@ import org.kysecurity.messages.core.crypto.ServerMasterIdentity
 import org.kysecurity.messages.core.crypto.RoomMessageInner
 import org.kysecurity.messages.core.crypto.SealedRoomMessage
 import org.kysecurity.messages.core.crypto.SignedDeviceList
+import org.kysecurity.messages.core.crypto.VodozemacGroupSession
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -353,12 +354,16 @@ class ChatEngineTest {
             }
         }
 
-        override fun messageStates(ids: List<String>): List<MessageFreshness> {
+        /** Messages that a restore of the server lost. */
+        val lostIds = HashSet<String>()
+
+        override fun messageStates(roomByMessageId: Map<String, String>): List<MessageFreshness> {
             val all = messagesByRoom.values.flatten().associateBy { it.id }
-            return ids.mapNotNull { id ->
+            return roomByMessageId.mapNotNull { (id, roomId) ->
                 all[id]?.let { m ->
-                    MessageFreshness(id = m.id, roomId = m.roomId, editedAtMs = m.editedAtMs, deleted = m.deleted)
-                }
+                    // As the real server does: 0 for a message that was never edited.
+                    MessageFreshness(id = m.id, roomId = m.roomId, editedAtMs = m.editedAtMs ?: 0L, deleted = m.deleted)
+                } ?: MessageFreshness(id, roomId, editedAtMs = 0L, deleted = false, lost = true).takeIf { id in lostIds }
             }
         }
 
@@ -824,7 +829,8 @@ class ChatEngineTest {
 
     /** What the web client seals for a message and for its edit, in this account's own room. */
     private class WebEdit(withOriginal: Boolean = true) {
-        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        private val cryptoStorage = InMemoryCryptoStorage()
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), cryptoStorage).also { it.setupIdentity() }
         val chatApi = FakeChatServer()
         val room = chatApi.createChannel("web-edit")
         val storage = InMemoryChatStorage()
@@ -854,6 +860,21 @@ class ChatEngineTest {
             listOf("usr_alice"),
             RoomMessageInner(room.id, "edit", body, messageId = sent.id, originalJson = original, revision = edits++),
         )
+
+        /** An edit that doesn't say which version it is, as earlier apps sealed them. */
+        fun editUnnumbered(body: String) {
+            val envelope = JSONObject(seal(body, original()))
+            val snap = cryptoStorage.load()
+            val out = snap.outboundSessions.getValue(room.id)
+            val inner = JSONObject().put("room_id", room.id).put("type", "edit").put("body", body)
+                .put("message_id", sent.id).put("original", JSONObject(original()))
+            VodozemacGroupSession.fromPickle(out.pickle, cryptoStorage.pickleKey()).use {
+                envelope.put("ciphertext", it.encrypt(inner.toString()))
+                snap.outboundSessions[room.id] = out.copy(pickle = it.pickle(cryptoStorage.pickleKey()))
+            }
+            cryptoStorage.save(snap)
+            chatApi.editMessage(room.id, sent.id, envelope.toString(), chatApi.getMessage(room.id, sent.id).editedAtMs ?: 0L)
+        }
 
         /** The server's copy of the message, changed. */
         fun tamper(change: (WireMessage) -> WireMessage) {
@@ -1520,6 +1541,241 @@ class ChatEngineTest {
     }
 
     @Test
+    fun aMessageLostInARestoreOfTheServerStays() {
+        val w = WebEdit()
+        val before = w.synced()
+        val other = w.engine.sendTextMessage(w.room.id, "left out of the answer")
+        val list = w.chatApi.messagesByRoom.getValue(w.room.id)
+        val kept = list.single { it.id == w.sent.id }
+        // The restored server has neither message. It says of one that it was lost, of the other nothing, and goes on at a much higher number.
+        list.clear()
+        w.chatApi.lostIds += w.sent.id
+        val high = 1_800_000_000_000L
+        list += kept.copy(
+            id = "msg_after",
+            seq = high,
+            editedAtMs = null,
+            originalBody = null,
+            attachmentIds = emptyList(),
+            body = w.crypto.encryptRoomMessage(w.room.id, listOf("usr_alice"), RoomMessageInner(w.room.id, "text", "after the restore")),
+        )
+
+        val synced = w.engine.syncRoom(w.room.id).associateBy { it.id }
+        assertEquals(before.copy(lost = true), synced[w.sent.id])
+        assertEquals("left out of the answer" to false, synced.getValue(other.id).let { it.body to it.lost })
+        assertEquals("after the restore", synced.getValue("msg_after").body)
+        val reads = w.chatApi.messageReads
+        w.synced()
+        assertEquals("the lost one isn't asked for", reads, w.chatApi.messageReads)
+
+        // The mark is stored, and search still finds the message.
+        val reopened = w.reopened()
+        assertTrue(reopened.cachedMessages(w.room.id).single { it.id == w.sent.id }.lost)
+        val hits = reopened.searchOnDevice("web", 10)
+        assertEquals("edited on the web", hits.single().message.body)
+        assertFalse(hits.incomplete)
+
+        // A restore from a newer backup has it again.
+        list.add(0, kept)
+        assertEquals(before, w.synced())
+    }
+
+    @Test
+    fun aMessageThatComesBackInAnOlderVersionIsNoLongerLost() {
+        val w = WebEdit()
+        w.synced()
+        val older = w.chatApi.getMessage(w.room.id, w.sent.id)
+        w.edit("newest words", w.original())
+        val newest = w.synced()
+        assertEquals("newest words", newest.body)
+        val list = w.chatApi.messagesByRoom.getValue(w.room.id)
+        list.clear()
+        w.chatApi.lostIds += w.sent.id
+        assertTrue(w.synced().lost)
+        list += older
+        // The search finds what the chat shows, before and after the mark is gone, and not the server's older words.
+        fun found(words: String) = w.engine.searchOnDevice(words, 10).map { it.message.body }
+        assertEquals(listOf("newest words"), found("newest"))
+        repeat(3) { assertEquals(newest, w.synced()) }
+        repeat(2) { assertEquals(listOf("newest words"), found("newest")) }
+        assertEquals(emptyList<String>(), found("edited on the web"))
+        // A text that is itself older than the one already shown is not found, also when the server has no newer one.
+        val behind = w.reopened { it.copy(body = "words in between", version = MessageVersion.ORIGINAL) }
+        assertEquals(emptyList<SearchHit>(), behind.searchOnDevice("between", 10).toList())
+        w.reopened { newest }
+        // Once somebody writes newer words, the old ones aren't found any more.
+        w.tamper { it.copy(editedAtMs = newest.editedAtMs!! + 60_000L) }
+        w.edit("latest words", w.original())
+        assertEquals(emptyList<String>(), found("newest"))
+        assertEquals(listOf("latest words"), found("latest"))
+    }
+
+    @Test
+    fun aMessageThatComesBackWithoutItsFilesIsNoLongerLost() {
+        val w = WebEdit()
+        w.editUnnumbered("older words")
+        val older = w.chatApi.getMessage(w.room.id, w.sent.id)
+        w.editUnnumbered("newest words")
+        w.tamper { it.copy(originalBody = null) }
+        val list = w.chatApi.messagesByRoom.getValue(w.room.id)
+        var now = 1_000_000L
+        val engine = ChatEngine("usr_alice", w.chatApi, w.crypto, w.storage, clockMs = { now })
+        fun synced() = engine.syncRoom(w.room.id).single().also { now += ChatEngine.FILES_REFETCH_MS }
+        val newest = synced()
+        assertEquals("newest words", newest.body)
+        assertEquals(MessageVersion.ORIGINAL, newest.version)
+        assertTrue(newest.filesIncomplete())
+        list.clear()
+        w.chatApi.lostIds += w.sent.id
+        assertTrue(synced().lost)
+        list += older
+        synced().let {
+            assertFalse(it.lost)
+            assertEquals("newest words", it.body)
+        }
+        // The server's older text is looked at once and the files are asked for once, not at every sync.
+        repeat(2) { assertEquals("newest words", engine.syncRoom(w.room.id).single().body) }
+        val reads = w.chatApi.messageReads
+        repeat(3) { assertEquals("newest words", engine.syncRoom(w.room.id).single().body) }
+        assertEquals(reads, w.chatApi.messageReads)
+        repeat(2) { assertEquals("newest words", engine.searchOnDevice("newest", 10).single().message.body) }
+        assertEquals(emptyList<SearchHit>(), engine.searchOnDevice("older", 10).toList())
+    }
+
+    @Test
+    fun aMessageThatWasNeverEditedIsNotLoadedAgain() {
+        val w = WebEdit()
+        val engine = ChatEngine("usr_alice", w.chatApi, w.crypto, InMemoryChatStorage())
+        val plain = engine.sendTextMessage(w.room.id, "never edited")
+        engine.syncRoom(w.room.id)
+        val reads = w.chatApi.messageReads
+        repeat(3) { assertTrue(engine.syncRoom(w.room.id).any { it.id == plain.id }) }
+        assertEquals(1, engine.searchOnDevice("never edited", 10).size)
+        assertEquals(reads, w.chatApi.messageReads)
+    }
+
+    /** Every answer that can still be on its way when the room list comes without the room. */
+    @Test
+    fun anAnswerForARoomThatIsGoneIsNotKept() {
+        val calls = linkedMapOf<String, (ChatEngine, String, String) -> Unit>(
+            "sync" to { e, room, _ -> assertEquals(RoomSyncPage(emptyList(), hasMore = false), e.syncRoomPage(room)) },
+            "older page" to { e, room, _ -> assertEquals(RoomSyncPage(emptyList(), hasMore = false), e.loadOlderMessages(room, beforeSeq = 99L)) },
+            "send" to { e, room, _ -> e.sendTextMessage(room, "words") },
+            "send a file" to { e, room, _ -> e.sendEncryptedAttachment(room, "a.txt", "text/plain", "x".toByteArray()) },
+            "edit" to { e, room, id -> e.editMessage(room, id, "changed words") },
+            "search" to { e, _, _ -> e.searchOnDevice("secret", 10) },
+        )
+        for ((name, call) in calls) {
+            val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage()).also { it.setupIdentity() }
+            lateinit var engine: ChatEngine
+            var leaveAt: String? = null
+            val chatApi = object : FakeChatServer() {
+                private fun <T> answer(kind: String, value: T): T {
+                    if (leaveAt == kind) {
+                        leaveAt = null
+                        val left = LinkedHashMap(rooms)
+                        rooms.clear()
+                        engine.syncBootstrap()
+                        rooms.putAll(left)
+                    }
+                    return value
+                }
+                override fun listMessages(roomId: String, beforeSeq: Long, afterSeq: Long, limit: Int) =
+                    answer("list", super.listMessages(roomId, beforeSeq, afterSeq, limit))
+                override fun getMessage(roomId: String, messageId: String) = answer("get", super.getMessage(roomId, messageId))
+                override fun sendMessage(
+                    roomId: String,
+                    ciphertextEnvelope: String,
+                    replyToId: String?,
+                    idempotencyKey: String?,
+                    attachmentIds: List<String>,
+                ) = answer("send", super.sendMessage(roomId, ciphertextEnvelope, replyToId, idempotencyKey, attachmentIds))
+                override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String, expectedEditedAt: Long) =
+                    answer("edit", super.editMessage(roomId, messageId, ciphertextEnvelope, expectedEditedAt))
+            }
+            val room = chatApi.createChannel("left")
+            val storage = InMemoryChatStorage()
+            engine = ChatEngine("usr_alice", chatApi, crypto, storage)
+            engine.syncBootstrap()
+            val sent = engine.sendTextMessage(room.id, "secret words")
+            engine.syncRoom(room.id)
+            if (name == "search") {
+                // Edited elsewhere, so that the search loads it again.
+                ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage()).editMessage(room.id, sent.id, "secret words 2")
+            }
+            // Something new for the answers to bring.
+            ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage()).sendTextMessage(room.id, "newer words")
+            leaveAt = when (name) {
+                "sync", "older page" -> "list"
+                "send", "send a file" -> "send"
+                "edit" -> "edit"
+                else -> "get"
+            }
+            call(engine, room.id, sent.id)
+            assertNull("$name: the room list came meanwhile", leaveAt)
+            val kept = storage.load()
+            assertTrue(name, kept.messagesByRoom[room.id].isNullOrEmpty())
+            assertNull(name, kept.syncedSeqByRoom[room.id])
+            assertNull(name, kept.oldestSyncedSeqByRoom[room.id])
+            assertTrue(name, engine.cachedMessages(room.id).isEmpty())
+            // Back in the room, everything is there again.
+            engine.syncBootstrap()
+            assertTrue(name, engine.syncRoom(room.id).any { it.id == sent.id })
+        }
+    }
+
+    @Test
+    fun theFilesOfALostMessageAreNotAskedFor() {
+        val w = WebEdit()
+        w.tamper { it.copy(originalBody = null) }
+        assertTrue(w.synced().filesIncomplete())
+        w.chatApi.messagesByRoom.getValue(w.room.id).clear()
+        w.chatApi.lostIds += w.sent.id
+        var now = 1_000_000L
+        val engine = w.reopened({ now })
+        val reads = w.chatApi.messageReads
+        repeat(3) {
+            assertTrue(engine.syncRoom(w.room.id).single().lost)
+            now += ChatEngine.FILES_REFETCH_MS
+        }
+        assertEquals(reads, w.chatApi.messageReads)
+    }
+
+    @Test
+    fun aLostMessageWhoseNewestTextIsMissingIsNotAskedForInASearch() {
+        val w = WebEdit()
+        w.synced()
+        w.chatApi.messagesByRoom.getValue(w.room.id).clear()
+        w.chatApi.lostIds += w.sent.id
+        val engine = w.reopened { it.copy(body = "older words", version = MessageVersion.ORIGINAL) }
+        assertEquals(MessageVersion.OLDER, engine.syncRoom(w.room.id).single().errorReason)
+        val reads = w.chatApi.messageReads
+        assertFalse(engine.searchOnDevice("older", 10).incomplete)
+        assertEquals(reads, w.chatApi.messageReads)
+    }
+
+    @Test
+    fun aLostMessageCanStillBeDeletedOnThisPhone() {
+        val w = WebEdit()
+        w.synced()
+        var status = 404
+        val api = object : ChatServerClient by w.chatApi {
+            override fun deleteMessage(roomId: String, messageId: String) = throw AuthApiException(status, "No")
+        }
+        val engine = ChatEngine("usr_alice", api, w.crypto, w.storage)
+        fun delete() = runCatching { engine.deleteMessage(w.room.id, w.sent.id) }.isSuccess
+        assertFalse("only a lost one", delete())
+        w.chatApi.messagesByRoom.getValue(w.room.id).clear()
+        w.chatApi.lostIds += w.sent.id
+        engine.syncRoom(w.room.id)
+        status = 503
+        assertFalse("only when the server has no such message", delete())
+        status = 404
+        assertTrue(delete())
+        assertEquals(DecryptState.DELETED, engine.syncRoom(w.room.id).single().state)
+    }
+
+    @Test
     fun aDamagedAnswerDoesNotEndTheReading() {
         val w = WebEdit()
         w.synced()
@@ -1976,9 +2232,9 @@ class ChatEngineTest {
         crypto.setupIdentity()
         val stateBatches = ArrayList<List<String>>()
         val chatApi = object : FakeChatServer() {
-            override fun messageStates(ids: List<String>): List<MessageFreshness> {
-                stateBatches += ids
-                return super.messageStates(ids)
+            override fun messageStates(roomByMessageId: Map<String, String>): List<MessageFreshness> {
+                stateBatches += roomByMessageId.keys.toList()
+                return super.messageStates(roomByMessageId)
             }
         }
         val room = chatApi.createChannel("large-history")
@@ -2363,10 +2619,10 @@ class ChatEngineTest {
         val writer = ChatEngine("usr_alice", baseApi, crypto, InMemoryChatStorage())
 
         val deletedMsg = writer.sendTextMessage(room.id, "deleted secret needle")
-        val purgedMsg = writer.sendTextMessage(room.id, "purged secret needle")
+        val omittedMsg = writer.sendTextMessage(room.id, "omitted secret needle")
         val keptMsg = writer.sendTextMessage(room.id, "kept latest message")
 
-        // Seed reader with seq 1..3 cached, then test both deleted and purged pruning against a
+        // Seed reader with seq 1..3 cached, then test both deleted and omitted messages against a
         // stale concurrent fetch that captured pre-deletion wire payloads before pruning finished.
         val staleLoadEntered = CountDownLatch(1)
         val allowStaleLoadCommit = CountDownLatch(1)
@@ -2393,15 +2649,15 @@ class ChatEngineTest {
 
         val pool = Executors.newSingleThreadExecutor()
         try {
-            // Start an explicit older-page fetch that captures seq 1..2 BEFORE deletion/purge.
+            // Start an explicit older-page fetch that captures seq 1..2 BEFORE the deletion.
             val staleFuture = pool.submit<RoomSyncPage> {
                 reader.loadOlderMessages(room.id, limit = 10, beforeSeq = keptMsg.seq)
             }
             assertTrue(staleLoadEntered.await(5, TimeUnit.SECONDS))
 
-            // Server now marks deletedMsg deleted and hard-purges purgedMsg from messageStates.
+            // Server now marks deletedMsg deleted and says nothing of omittedMsg any more.
             baseApi.deleteMessage(room.id, deletedMsg.id)
-            baseApi.messagesByRoom[room.id]?.removeIf { it.id == purgedMsg.id }
+            baseApi.messagesByRoom[room.id]?.removeIf { it.id == omittedMsg.id }
 
             // Search pruning runs while the stale fetch is paused before committing its cache write.
             assertTrue(reader.searchOnDevice("secret needle").isEmpty())
@@ -2413,11 +2669,8 @@ class ChatEngineTest {
             val byId = reader.cachedMessages(room.id).associateBy { it.id }
             assertEquals(DecryptState.DELETED, byId.getValue(deletedMsg.id).state)
             assertEquals("", byId.getValue(deletedMsg.id).body)
-            val purgedEntry = byId[purgedMsg.id]
-            if (purgedEntry != null) {
-                assertEquals(DecryptState.DELETED, purgedEntry.state)
-                assertEquals("", purgedEntry.body)
-            }
+            // Search doesn't show it, but nobody said that it was deleted.
+            assertEquals("omitted secret needle", byId.getValue(omittedMsg.id).body)
             assertEquals(DecryptState.DECRYPTED, byId.getValue(keptMsg.id).state)
             assertTrue(reader.searchOnDevice("secret needle").isEmpty())
         } finally {

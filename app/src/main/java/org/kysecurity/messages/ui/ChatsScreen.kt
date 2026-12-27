@@ -1002,7 +1002,8 @@ private fun MessageBubble(
                     Text("${att.name} (${att.blob.plaintextSize} B)")
                 }
             }
-            val notes = files.missing.map { stringResource(R.string.chat_file_missing, it.name) } +
+            val notes = listOfNotNull(stringResource(R.string.chat_message_lost).takeIf { message.lost }) +
+                files.missing.map { stringResource(R.string.chat_file_missing, it.name) } +
                 files.plain.map { stringResource(R.string.chat_file_not_encrypted, it) } +
                 listOfNotNull(
                     files.unreadable?.let { reason ->
