@@ -54,9 +54,7 @@ object OnDeviceSearch {
             if (st.deleted) return@filter false
             if (st.roomId.isNotEmpty() && st.roomId != hit.roomId) return@filter false
             if (st.lost) return@filter true
-            val cachedEdit = hit.message.editedAtMs ?: 0L
-            val serverEdit = st.editedAtMs ?: 0L
-            cachedEdit == serverEdit
+            st.isSameEditAs(hit.message)
         }
     }
 }

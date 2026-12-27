@@ -64,7 +64,7 @@ class ChatEngine(
     private val roomMutationVersion = AtomicLong(0L)
     private val filesRefetchedAt = ConcurrentHashMap<String, Long>()
 
-    /** The `edited_at` of the server's version that didn't open when it was loaded again ([NOT_LOADED]: none came), and when that was. */
+    /** The `edited_at` of the server's version that didn't open or was older when it was loaded again ([NOT_LOADED]: none came), and when that was. */
     private val askedAt = ConcurrentHashMap<String, Pair<Long, Long>>()
     private val localRoomCreations = ConcurrentHashMap<String, Long>()
     private val bootstrapGeneration = AtomicLong(0L)
@@ -261,6 +261,14 @@ class ChatEngine(
             )
         }
     }
+
+    /** Whether the server's room list no longer has [roomId]. Before this engine's first list nothing was taken off. */
+    private fun isRoomGoneLocked(snap: ChatSnapshot, roomId: String): Boolean =
+        lastCommittedBootstrapGen > 0 && roomId !in snap.rooms
+
+    /** The kept messages of [roomId], or null when the room is gone: an answer that comes in after that isn't kept. */
+    private fun roomMessagesLocked(snap: ChatSnapshot, roomId: String): MutableMap<String, CachedMessage>? =
+        if (isRoomGoneLocked(snap, roomId)) null else snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
 
     override fun isRoomUnreadable(roomId: String): Boolean = runCatching {
         withCacheRead { snap -> roomId in snap.unreadableRoomIds }
@@ -468,7 +476,7 @@ class ChatEngine(
                         madeFrom[cached.id] = cached
                     } else if (fresh.lost) {
                         continue
-                    } else if ((fresh.editedAtMs != null && fresh.editedAtMs != cached.editedAtMs) || isBehind(cached)) {
+                    } else if (!fresh.isSameEditAs(cached) || isBehind(cached)) {
                         if (askedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
                         reload(cached)?.let { updates[cached.id] = it.keepingFilesOf(cached) }
                     }
@@ -490,10 +498,11 @@ class ChatEngine(
             }
         }
 
-        // Ask again for messages whose files were withheld or didn't open, a few at a time.
+        // Ask again for messages whose files were withheld or didn't open, a few at a time. Not while the mark of a lost one
+        // changes: that goes by itself.
         existingCached.sortedByDescending { it.seq }
             .map { it to (updates[it.id] ?: it) }
-            .filter { (_, current) -> !current.lost && current.filesIncomplete() && filesRefetchDue(current) }
+            .filter { (cached, current) -> !cached.lost && !current.lost && current.filesIncomplete() && filesRefetchDue(current) }
             .take(MAX_FILES_REFETCH_PER_SYNC)
             .forEach { (cached, current) ->
                 refetchFiles(current)?.let {
@@ -507,6 +516,9 @@ class ChatEngine(
         val writeResult = withConditionalCacheWrite(
             dirtyRoomIds = if (updates.isNotEmpty()) setOf(roomId) else emptySet(),
         ) { snap ->
+            if (isRoomGoneLocked(snap, roomId)) {
+                return@withConditionalCacheWrite SyncWriteResult(emptyList(), hasMore = false, roomSummary = null, syncedSeq = 0L) to false
+            }
             var dirty = false
             val existingMap = snap.messagesByRoom[roomId]
             val map = if (updates.isNotEmpty()) {
@@ -630,7 +642,7 @@ class ChatEngine(
         return ReadAckResult.ACKNOWLEDGED
     }
 
-    /** Whether the server's version of [m], edited at [editedAtMs] if known, was asked for a moment ago and didn't open. */
+    /** Whether the server's version of [m], edited at [editedAtMs] if known, was asked for a moment ago and wasn't taken. */
     private fun askedJustNow(m: CachedMessage, editedAtMs: Long? = null): Boolean {
         val (edited, at) = askedAt[deletedKey(m.roomId, m.id)] ?: return false
         return (editedAtMs == null || editedAtMs == edited) && clockMs() - at in 0 until FILES_REFETCH_MS
@@ -643,7 +655,8 @@ class ChatEngine(
     private fun openReloaded(m: CachedMessage, wire: WireMessage): CachedMessage? {
         if (wire.roomId != m.roomId || wire.id != m.id) return null
         val opened = openWireMessage(m.roomId, wire)
-        if (opened.state != DecryptState.DECRYPTED) {
+        // Neither one that doesn't open nor one that this copy goes before is asked for at every sync.
+        if (opened.state != DecryptState.DECRYPTED || (m.state == DecryptState.DECRYPTED && !opened.replaces(m))) {
             askedAt[deletedKey(m.roomId, m.id)] = (wire.editedAtMs ?: 0L) to clockMs()
         }
         return opened
@@ -695,10 +708,11 @@ class ChatEngine(
             val matched = page.messages.filter { it.roomId == roomId }
             val decrypted = matched.map { it.id to openWireMessage(roomId, it) }
             val oldestFetched = matched.minOfOrNull { it.seq }
-            val (merged, synced) = withCacheWrite(
+            withConditionalCacheWrite(
                 dirtyRoomIds = if (decrypted.isNotEmpty()) setOf(roomId) else emptySet(),
             ) { snap ->
-                val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
+                val map = roomMessagesLocked(snap, roomId)
+                    ?: return@withConditionalCacheWrite RoomSyncPage(emptyList(), hasMore = false) to false
                 for ((id, cached) in decrypted) {
                     applyCachedUpdate(roomId, map, id, cached)
                 }
@@ -713,9 +727,8 @@ class ChatEngine(
                     }
                 }
                 snap.hasMoreByRoom[roomId] = page.hasMore
-                map.values.sortedBy { it.seq } to (snap.syncedSeqByRoom[roomId] ?: 0L)
-            }
-            RoomSyncPage(messages = merged.map(::withoutOlderText), hasMore = page.hasMore, syncedSeq = synced)
+                RoomSyncPage(map.values.sortedBy { it.seq }, page.hasMore, snap.syncedSeqByRoom[roomId] ?: 0L) to true
+            }.let { it.copy(messages = it.messages.map(::withoutOlderText)) }
         }
 
     fun sendTextMessage(
@@ -748,8 +761,8 @@ class ChatEngine(
         }
         val cached = openWireMessage(roomId, wire)
         withConditionalCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
-            val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
-            Unit to applyCachedUpdate(roomId, map, wire.id, cached)
+            val map = roomMessagesLocked(snap, roomId)
+            Unit to (map != null && applyCachedUpdate(roomId, map, wire.id, cached))
         }
         keyBackup.ask()
         return cached
@@ -799,8 +812,8 @@ class ChatEngine(
         }
         val cached = openWireMessage(roomId, wire)
         withConditionalCacheWrite(dirtyRoomIds = setOf(roomId)) { snap ->
-            val map = snap.messagesByRoom.getOrPut(roomId) { LinkedHashMap() }
-            Unit to applyCachedUpdate(roomId, map, wire.id, cached)
+            val map = roomMessagesLocked(snap, roomId)
+            Unit to (map != null && applyCachedUpdate(roomId, map, wire.id, cached))
         }
         keyBackup.ask()
         return cached
@@ -870,10 +883,10 @@ class ChatEngine(
 
     /** Stores [opened] unless the cache holds better, and returns what the message reads now. */
     private fun keepOpened(opened: CachedMessage): CachedMessage =
-        withCacheWrite(dirtyRoomIds = setOf(opened.roomId)) { snap ->
-            val map = snap.messagesByRoom.getOrPut(opened.roomId) { LinkedHashMap() }
-            applyCachedUpdate(opened.roomId, map, opened.id, opened)
-            map[opened.id] ?: opened
+        withConditionalCacheWrite(dirtyRoomIds = setOf(opened.roomId)) { snap ->
+            val map = roomMessagesLocked(snap, opened.roomId) ?: return@withConditionalCacheWrite opened to false
+            val changed = applyCachedUpdate(opened.roomId, map, opened.id, opened)
+            (map[opened.id] ?: opened) to changed
         }
 
     /** [CryptoEngine.encryptRoomMessage], saying in plain words when nobody else could read the message. */
@@ -1011,7 +1024,7 @@ class ChatEngine(
                     tombstoned += hit
                 } else if (fresh.roomId.isNotEmpty() && fresh.roomId != hit.roomId) {
                     removed += hit
-                } else if (fresh.editedAtMs != null && fresh.editedAtMs != hit.message.editedAtMs) {
+                } else if (!fresh.lost && !fresh.isSameEditAs(hit.message)) {
                     // Retain edited messages in the timeline by refetching instead of deleting them.
                     val wire = runCatching { chatApi.getMessage(hit.roomId, hit.message.id) }.getOrNull()
                     if (wire != null && wire.roomId == hit.roomId && wire.id == hit.message.id) {
@@ -1045,7 +1058,7 @@ class ChatEngine(
                         }
                     }
                     for ((key, updated) in refreshed) {
-                        val map = snap.messagesByRoom.getOrPut(key.first) { LinkedHashMap() }
+                        val map = roomMessagesLocked(snap, key.first) ?: continue
                         if (applyCachedUpdate(key.first, map, key.second, updated)) {
                             dirtyRooms += key.first
                         }

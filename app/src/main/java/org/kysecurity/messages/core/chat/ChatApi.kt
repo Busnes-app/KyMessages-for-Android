@@ -78,7 +78,10 @@ data class MessageFreshness(
     val deleted: Boolean,
     /** A restore of the server from a backup lost the message; nobody deleted it. */
     val lost: Boolean = false,
-)
+) {
+    /** Whether [m] is the version the server has. The server says 0 here for a message that was never edited. */
+    fun isSameEditAs(m: CachedMessage): Boolean = (editedAtMs ?: 0L) == (m.editedAtMs ?: 0L)
+}
 
 data class BootstrapPayload(
     val rooms: List<RoomSummary>,
