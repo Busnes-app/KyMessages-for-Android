@@ -64,8 +64,8 @@ class ChatEngine(
     private val roomMutationVersion = AtomicLong(0L)
     private val filesRefetchedAt = ConcurrentHashMap<String, Long>()
 
-    /** The `edited_at` at which the server's version was refused as an older one: that one isn't loaded again. */
-    private val olderAt = ConcurrentHashMap<String, Long>()
+    /** The `edited_at` at which the server's version was refused as an older one, and when that was. */
+    private val olderAt = ConcurrentHashMap<String, Pair<Long, Long>>()
     private val localRoomCreations = ConcurrentHashMap<String, Long>()
     private val bootstrapGeneration = AtomicLong(0L)
     private var lastCommittedBootstrapGen = 0L
@@ -457,15 +457,8 @@ class ChatEngine(
                         locallyDeletedMessages += deletedKey(roomId, cached.id)
                         updates[cached.id] = cached.tombstone()
                     } else if ((fresh.editedAtMs != null && fresh.editedAtMs != cached.editedAtMs) || isOlder(cached)) {
-                        if (olderAt[deletedKey(roomId, cached.id)] == (fresh.editedAtMs ?: 0L)) continue
-                        val refetched = runCatching { chatApi.getMessage(roomId, cached.id) }.getOrNull()
-                        if (refetched != null && refetched.roomId == roomId && refetched.id == cached.id) {
-                            val opened = openWireMessage(roomId, refetched)
-                            if (opened.errorReason == MessageVersion.OLDER) {
-                                olderAt[deletedKey(roomId, cached.id)] = refetched.editedAtMs ?: 0L
-                            }
-                            updates[cached.id] = opened.keepingFilesOf(cached)
-                        }
+                        if (refusedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
+                        reload(cached)?.let { updates[cached.id] = it.keepingFilesOf(cached) }
                     }
                 }
             }
@@ -625,6 +618,31 @@ class ChatEngine(
         return ReadAckResult.ACKNOWLEDGED
     }
 
+    /** Whether the server's version of [m], edited at [editedAtMs] if known, was refused as an older one a moment ago. */
+    private fun refusedJustNow(m: CachedMessage, editedAtMs: Long? = null): Boolean {
+        val (refused, at) = olderAt[deletedKey(m.roomId, m.id)] ?: return false
+        return (editedAtMs == null || editedAtMs == refused) && clockMs() - at in 0 until FILES_REFETCH_MS
+    }
+
+    /** The server's copy of [m] now, opened, or null when it can't be loaded. */
+    private fun reload(m: CachedMessage): CachedMessage? {
+        val wire = runCatching { chatApi.getMessage(m.roomId, m.id) }.getOrNull() ?: return null
+        if (wire.roomId != m.roomId || wire.id != m.id) return null
+        val opened = openWireMessage(m.roomId, wire)
+        if (opened.errorReason == MessageVersion.OLDER) {
+            olderAt[deletedKey(m.roomId, m.id)] = (wire.editedAtMs ?: 0L) to clockMs()
+        }
+        return opened
+    }
+
+    /** Reads stored texts again that are older than the version shown, so that a search looks at the newer words. */
+    private fun reloadOlderTexts() {
+        withCacheRead { snap -> snap.messagesByRoom.values.flatMap { it.values } }
+            .filter { isOlder(it) && !refusedJustNow(it) }
+            .take(MAX_OLDER_RELOADS_PER_SEARCH)
+            .forEach { m -> reload(m)?.let(::keepOpened) }
+    }
+
     /**
      * Fetches the next older page for [roomId] using `beforeSeq` from the oldest contiguous
      * fetched-page boundary (or an explicit [beforeSeq] override), decrypts, and merges into the
@@ -642,7 +660,7 @@ class ChatEngine(
                     val msgs = snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
                     msgs to (snap.syncedSeqByRoom[roomId] ?: 0L)
                 }
-                return@withLock RoomSyncPage(messages = existing, hasMore = false, syncedSeq = synced)
+                return@withLock RoomSyncPage(messages = existing.map(::withoutOlderText), hasMore = false, syncedSeq = synced)
             }
             receiveKeys()
             val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
@@ -669,7 +687,7 @@ class ChatEngine(
                 snap.hasMoreByRoom[roomId] = page.hasMore
                 map.values.sortedBy { it.seq } to (snap.syncedSeqByRoom[roomId] ?: 0L)
             }
-            RoomSyncPage(messages = merged, hasMore = page.hasMore, syncedSeq = synced)
+            RoomSyncPage(messages = merged.map(::withoutOlderText), hasMore = page.hasMore, syncedSeq = synced)
         }
 
     fun sendTextMessage(
@@ -811,7 +829,7 @@ class ChatEngine(
             chatApi.editMessage(roomId, messageId, envelope, existing.editedAtMs ?: 0L)
         } catch (e: AuthApiException) {
             if (e.statusCode != 409) throw e
-            val opened = loadAfterConflict(existing) ?: throw e
+            val opened = reload(existing)?.takeIf { it.senderId == existing.senderId } ?: throw e
             val now = keepOpened(opened)
             if (opened.state == DecryptState.DECRYPTED && opened.body == clean) return now
             throw EditConflictException(now, e)
@@ -829,13 +847,6 @@ class ChatEngine(
             applyCachedUpdate(opened.roomId, map, opened.id, opened)
             map[opened.id] ?: opened
         }
-
-    /** The message as the server has it now, or null when it can't be loaded. */
-    private fun loadAfterConflict(before: CachedMessage): CachedMessage? {
-        val wire = runCatching { chatApi.getMessage(before.roomId, before.id) }.getOrNull() ?: return null
-        if (wire.roomId != before.roomId || wire.id != before.id || wire.senderId != before.senderId) return null
-        return openWireMessage(before.roomId, wire)
-    }
 
     /** [CryptoEngine.encryptRoomMessage], saying in plain words when nobody else could read the message. */
     private fun encryptForRoom(roomId: String, members: List<String>, inner: RoomMessageInner): String = try {
@@ -946,6 +957,7 @@ class ChatEngine(
      * with `POST /api/v1/messages/state` so deleted, edited, or left-room messages never appear.
      */
     override fun searchOnDevice(query: String, limit: Int): List<SearchHit> {
+        reloadOlderTexts()
         val local = withCacheRead { snap -> OnDeviceSearch.searchLocal(snap, query, limit) }
         if (local.isEmpty()) return emptyList()
         val states = chatApi.messageStates(local.map { it.message.id })
@@ -963,7 +975,7 @@ class ChatEngine(
                     tombstoned += hit
                 } else if (fresh == null || (fresh.roomId.isNotEmpty() && fresh.roomId != hit.roomId)) {
                     removed += hit
-                } else if ((fresh.editedAtMs != null && fresh.editedAtMs != hit.message.editedAtMs) || isOlder(hit.message)) {
+                } else if (fresh.editedAtMs != null && fresh.editedAtMs != hit.message.editedAtMs) {
                     // Retain edited messages in the timeline by refetching instead of deleting them.
                     val wire = runCatching { chatApi.getMessage(hit.roomId, hit.message.id) }.getOrNull()
                     if (wire != null && wire.roomId == hit.roomId && wire.id == hit.message.id) {
@@ -1274,6 +1286,7 @@ class ChatEngine(
 
         /** How long a message whose files are still unavailable isn't asked for again. */
         internal const val FILES_REFETCH_MS = 5 * 60_000L
+        private const val MAX_OLDER_RELOADS_PER_SEARCH = 20
         private const val RECENT_RECONCILE_WINDOW = 50
 
         /**

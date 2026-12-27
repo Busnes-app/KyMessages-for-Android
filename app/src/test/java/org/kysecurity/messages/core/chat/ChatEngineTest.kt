@@ -1385,12 +1385,44 @@ class ChatEngineTest {
         val searching = w.reopened(change = stale)
         assertTrue(searching.searchOnDevice("older", 10).isEmpty())
         assertEquals("edited on the web", searching.searchOnDevice("edited", 10).single().message.body)
+        // Also when only the newer text has the word.
+        assertEquals("edited on the web", w.reopened(change = stale).searchOnDevice("web", 10).single().message.body)
+
+        w.chatApi.getMessage(w.room.id, w.sent.id).let { newest ->
+            w.tamper { it.copy(body = w.first) }
+            val paging = w.reopened(change = stale)
+            // The server has nothing newer: found neither.
+            assertTrue(paging.searchOnDevice("older", 10).isEmpty())
+            // The first page there is, and one before it.
+            for (cursor in listOf(1L, newest.seq + 1L)) {
+                val m = paging.loadOlderMessages(w.room.id, 20, cursor).messages.single()
+                assertEquals(MessageVersion.OLDER, m.errorReason)
+                assertEquals("", m.body)
+            }
+            w.tamper { newest }
+        }
 
         val syncing = w.reopened(change = stale)
         val again = syncing.syncRoom(w.room.id).single()
         assertEquals("edited on the web", again.body)
         assertEquals(synced.version, again.version)
         assertEquals("edited on the web", syncing.cachedMessages(w.room.id).single().body)
+    }
+
+    @Test
+    fun aRefusedVersionIsAskedForAgainLater() {
+        val w = WebEdit()
+        w.synced()
+        val newest = w.chatApi.getMessage(w.room.id, w.sent.id)
+        var now = 1_000_000L
+        val engine = w.reopened({ now }) { it.copy(body = "older words", version = MessageVersion.ORIGINAL) }
+        w.tamper { it.copy(body = w.first) }
+        assertEquals(MessageVersion.OLDER, engine.syncRoom(w.room.id).single().errorReason)
+        // The newest version comes with the same time.
+        w.tamper { newest }
+        assertEquals(MessageVersion.OLDER, engine.syncRoom(w.room.id).single().errorReason)
+        now += ChatEngine.FILES_REFETCH_MS
+        assertEquals("edited on the web", engine.syncRoom(w.room.id).single().body)
     }
 
     @Test
