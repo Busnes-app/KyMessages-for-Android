@@ -111,7 +111,7 @@
     <string name="chat_attachment_saved">File saved.</string>
     <string name="search_on_device_note">Searches decrypted messages locally on this device; queries never leave your phone.</string>
     <string name="search_query_label">Search messages</string>
-    <string name="search_incomplete">Some edited messages aren\'t loaded yet, so results may be missing. Search again to load more.</string>
+    <string name="search_incomplete">Some edited messages aren\'t loaded yet, so results may be missing. You can search again later.</string>
     <string name="search_no_results">No matching messages found.</string>
     <string name="e2ee_state_none">Encryption identity not set up yet</string>
     <string name="e2ee_state_unverified">This device is not verified yet</string>

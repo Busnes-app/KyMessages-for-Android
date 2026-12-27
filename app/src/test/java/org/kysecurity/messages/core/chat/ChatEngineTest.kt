@@ -1478,16 +1478,27 @@ class ChatEngineTest {
         w.synced()
         val ids = w.manyBehind()
         val gone = ids.dropLast(1).toSet()
+        var asked = 0
         val api = object : ChatServerClient by w.chatApi {
-            override fun getMessage(roomId: String, messageId: String): WireMessage =
-                if (messageId in gone) throw AuthApiException(404, "Not found") else w.chatApi.getMessage(roomId, messageId)
+            override fun getMessage(roomId: String, messageId: String): WireMessage {
+                asked++
+                return if (messageId in gone) throw AuthApiException(404, "Not found") else w.chatApi.getMessage(roomId, messageId)
+            }
         }
-        val engine = ChatEngine("usr_alice", api, w.crypto, w.storage)
+        var now = 1_000_000L
+        val engine = ChatEngine("usr_alice", api, w.crypto, w.storage, clockMs = { now })
         assertTrue(engine.searchOnDevice("newer 21", 10).incomplete)
         engine.searchOnDevice("newer 21", 10).let {
             assertEquals(ids.last(), it.single().message.id)
             assertTrue(it.incomplete)
         }
+        assertEquals(21, asked)
+        // Pressing search again asks for none of them until a while later.
+        assertTrue(engine.searchOnDevice("newer 21", 10).incomplete)
+        assertEquals(21, asked)
+        now += ChatEngine.FILES_REFETCH_MS
+        engine.searchOnDevice("newer 21", 10)
+        assertEquals(41, asked)
     }
 
     @Test
@@ -1506,6 +1517,70 @@ class ChatEngineTest {
         assertTrue(found.isEmpty())
         assertTrue(found.incomplete)
         assertEquals(1, asked)
+    }
+
+    @Test
+    fun aDamagedAnswerDoesNotEndTheReading() {
+        val w = WebEdit()
+        w.synced()
+        val newest = w.chatApi.getMessage(w.room.id, w.sent.id)
+        val later = newest.editedAtMs!! + 60_000L
+        val unknownKey = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage()).also { it.setupIdentity() }
+            .encryptRoomMessage(w.room.id, listOf("usr_alice"), RoomMessageInner(w.room.id, "edit", "?", messageId = w.sent.id, revision = 9L))
+        // The right version comes back with the time of the one that doesn't open, or with its own.
+        for (time in listOf(later, newest.editedAtMs)) {
+            for ((search, damaged) in listOf(false to "damaged", true to "damaged", false to unknownKey, true to unknownKey)) {
+                var now = 1_000_000L
+                w.tamper { newest }
+                val engine = w.reopened({ now }) {
+                    it.copy(body = "", state = DecryptState.FAILED, errorReason = MessageVersion.OLDER, version = MessageVersion.ORIGINAL, editedAtMs = 1L)
+                }
+                w.tamper { it.copy(body = damaged, editedAtMs = later) }
+                engine.syncRoom(w.room.id).single().let {
+                    assertEquals(if (damaged == unknownKey) DecryptState.WAITING_FOR_KEY else DecryptState.FAILED, it.state)
+                    assertEquals(later, it.editedAtMs)
+                }
+                w.tamper { newest.copy(editedAtMs = time) }
+                now += ChatEngine.FILES_REFETCH_MS
+                val text = if (search) {
+                    engine.searchOnDevice("web", 10).single().message.body
+                } else {
+                    engine.syncRoom(w.room.id).single().body
+                }
+                assertEquals("edited on the web", text)
+            }
+        }
+    }
+
+    @Test
+    fun aMessageServedInTheNameOfAnotherStillOpensInItsOwnPlace() {
+        val keys = CryptoEngineInteropTest.FakeKeyServer()
+        fun person(id: String) = CryptoEngine.open(id, keys.clientFor(id), InMemoryCryptoStorage()).also { it.setupIdentity() }
+        val alice = person("usr_alice")
+        val bob = person("usr_bob")
+        val chatApi = FakeChatServer()
+        val engine = ChatEngine("usr_alice", chatApi, alice, InMemoryChatStorage())
+        val room = chatApi.createChannel("both", memberIds = listOf("usr_bob"))
+        val sent = engine.sendTextMessage(room.id, "from alice")
+        val list = chatApi.messagesByRoom.getValue(room.id)
+        val hers = list.single()
+        val bobs = hers.copy(
+            id = "msg_bob",
+            seq = hers.seq + 1L,
+            senderId = "usr_bob",
+            senderName = "Bob",
+            body = bob.encryptRoomMessage(room.id, listOf("usr_alice", "usr_bob"), RoomMessageInner(room.id, "text", "from bob")),
+        )
+        // Bob's message in the place of Alice's, to a sync and to an older page.
+        list[0] = bobs.copy(id = hers.id, seq = hers.seq, editedAtMs = 1_800_000_000_000L)
+        engine.syncRoom(room.id)
+        engine.loadOlderMessages(room.id, limit = 50, beforeSeq = 100)
+        assertEquals("from alice", engine.cachedMessages(room.id).single().body)
+
+        list[0] = hers
+        list += bobs
+        val texts = engine.syncRoom(room.id).associate { it.id to it.body }
+        assertEquals(mapOf(sent.id to "from alice", "msg_bob" to "from bob"), texts)
     }
 
     @Test

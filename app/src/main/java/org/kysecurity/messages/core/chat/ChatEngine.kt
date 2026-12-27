@@ -64,11 +64,8 @@ class ChatEngine(
     private val roomMutationVersion = AtomicLong(0L)
     private val filesRefetchedAt = ConcurrentHashMap<String, Long>()
 
-    /** The `edited_at` at which the server's version was refused as an older one, and when that was. */
-    private val olderAt = ConcurrentHashMap<String, Pair<Long, Long>>()
-
-    /** When a search last read a message again; the ones that waited longest go first. */
-    private val searchReloadedAt = ConcurrentHashMap<String, Long>()
+    /** The `edited_at` of the server's version that didn't open when it was loaded again ([NOT_LOADED]: none came), and when that was. */
+    private val askedAt = ConcurrentHashMap<String, Pair<Long, Long>>()
     private val localRoomCreations = ConcurrentHashMap<String, Long>()
     private val bootstrapGeneration = AtomicLong(0L)
     private var lastCommittedBootstrapGen = 0L
@@ -361,8 +358,9 @@ class ChatEngine(
         m.state == DecryptState.DECRYPTED &&
             !MessageVersion.mayShow(crypto.shownVersion(m.roomId, m.senderId, m.id), m.version)
 
-    /** Whether the cache lacks the newest text of [m]: it holds an older one, or only that the server's was refused as older. */
-    private fun isBehind(m: CachedMessage): Boolean = m.errorReason == MessageVersion.OLDER || isOlder(m)
+    /** Whether the cache lacks the newest text of [m] that this device already showed: it holds an older one, or none that opens. */
+    private fun isBehind(m: CachedMessage): Boolean = m.state != DecryptState.DELETED &&
+        (m.errorReason == MessageVersion.OLDER || !MessageVersion.mayShow(crypto.shownVersion(m.roomId, m.senderId, m.id), m.version))
 
     /** [m] as it may be shown: the version record and the text are stored one after the other, so a text can be behind. */
     private fun withoutOlderText(m: CachedMessage): CachedMessage = if (isOlder(m)) {
@@ -463,7 +461,7 @@ class ChatEngine(
                         locallyDeletedMessages += deletedKey(roomId, cached.id)
                         updates[cached.id] = cached.tombstone()
                     } else if ((fresh.editedAtMs != null && fresh.editedAtMs != cached.editedAtMs) || isBehind(cached)) {
-                        if (refusedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
+                        if (askedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
                         reload(cached)?.let { updates[cached.id] = it.keepingFilesOf(cached) }
                     }
                 }
@@ -624,10 +622,10 @@ class ChatEngine(
         return ReadAckResult.ACKNOWLEDGED
     }
 
-    /** Whether the server's version of [m], edited at [editedAtMs] if known, was refused as an older one a moment ago. */
-    private fun refusedJustNow(m: CachedMessage, editedAtMs: Long? = null): Boolean {
-        val (refused, at) = olderAt[deletedKey(m.roomId, m.id)] ?: return false
-        return (editedAtMs == null || editedAtMs == refused) && clockMs() - at in 0 until FILES_REFETCH_MS
+    /** Whether the server's version of [m], edited at [editedAtMs] if known, was asked for a moment ago and didn't open. */
+    private fun askedJustNow(m: CachedMessage, editedAtMs: Long? = null): Boolean {
+        val (edited, at) = askedAt[deletedKey(m.roomId, m.id)] ?: return false
+        return (editedAtMs == null || editedAtMs == edited) && clockMs() - at in 0 until FILES_REFETCH_MS
     }
 
     /** The server's copy of [m] now, opened, or null when it can't be loaded. */
@@ -637,8 +635,8 @@ class ChatEngine(
     private fun openReloaded(m: CachedMessage, wire: WireMessage): CachedMessage? {
         if (wire.roomId != m.roomId || wire.id != m.id) return null
         val opened = openWireMessage(m.roomId, wire)
-        if (opened.errorReason == MessageVersion.OLDER) {
-            olderAt[deletedKey(m.roomId, m.id)] = (wire.editedAtMs ?: 0L) to clockMs()
+        if (opened.state != DecryptState.DECRYPTED) {
+            askedAt[deletedKey(m.roomId, m.id)] = (wire.editedAtMs ?: 0L) to clockMs()
         }
         return opened
     }
@@ -648,16 +646,14 @@ class ChatEngine(
      * Returns whether some are still to be read.
      */
     private fun reloadOlderTexts(): Boolean {
-        fun behind() = withCacheRead { snap -> snap.messagesByRoom.values.flatMap { it.values } }
-            .filter { isBehind(it) && !refusedJustNow(it) }
+        fun behind() = withCacheRead { snap -> snap.messagesByRoom.values.flatMap { it.values } }.filter(::isBehind)
         val first = behind()
         if (first.isEmpty()) return false
-        val next = first.sortedBy { searchReloadedAt[deletedKey(it.roomId, it.id)] ?: 0L }.take(MAX_OLDER_RELOADS_PER_SEARCH)
-        for (m in next) {
-            searchReloadedAt[deletedKey(m.roomId, m.id)] = clockMs()
+        for (m in first.filterNot { askedJustNow(it) }.take(MAX_OLDER_RELOADS_PER_SEARCH)) {
             val wire = try {
                 chatApi.getMessage(m.roomId, m.id)
             } catch (e: Exception) {
+                askedAt[deletedKey(m.roomId, m.id)] = NOT_LOADED to clockMs()
                 // Only this message can't be had. After anything else the others would fail, too.
                 if (e is AuthApiException && (e.statusCode == 403 || e.statusCode == 404)) continue
                 break
@@ -1110,9 +1106,8 @@ class ChatEngine(
             } else {
                 // A refused version, or one that is no longer encrypted, never replaces an opened one.
                 if (existing.state == DecryptState.DECRYPTED && incoming.errorReason in NEVER_REPLACES) return false
-                // The time of a refused version says nothing about the one that opens.
-                val existingEdited = existing.editedAtMs
-                    .takeUnless { existing.errorReason == MessageVersion.OLDER && incoming.state == DecryptState.DECRYPTED }
+                // The time of a version that never opened says nothing about the one that does.
+                val existingEdited = existing.editedAtMs.takeUnless { incoming.state == DecryptState.DECRYPTED }
                 val incomingEdited = incoming.editedAtMs
                 if (existingEdited != null && (incomingEdited == null || incomingEdited < existingEdited)) {
                     return false
@@ -1134,6 +1129,22 @@ class ChatEngine(
     private fun openWireMessage(expectedRoomId: String, w: WireMessage): CachedMessage {
         require(w.roomId == expectedRoomId) {
             "Server returned a message for room ${w.roomId}, expected $expectedRoomId."
+        }
+        // Refused before it is opened, so that it takes no ratchet index: applyCachedUpdate doesn't take it either.
+        val known = withCacheRead { snap -> snap.messagesByRoom[expectedRoomId]?.get(w.id)?.senderId }
+        if (!w.deleted && known != null && known != w.senderId) {
+            return CachedMessage(
+                id = w.id,
+                roomId = expectedRoomId,
+                seq = w.seq,
+                senderId = w.senderId,
+                senderName = w.senderName,
+                body = "",
+                createdAtMs = w.createdAtMs,
+                editedAtMs = w.editedAtMs,
+                state = DecryptState.FAILED,
+                errorReason = "This message names another sender.",
+            )
         }
         if (w.deleted) {
             return CachedMessage(
@@ -1260,7 +1271,8 @@ class ChatEngine(
     private fun openRank(m: CachedMessage): Int = when (m.state) {
         DecryptState.DECRYPTED -> 2
         DecryptState.WAITING_FOR_KEY -> 1
-        else -> 0
+        // Its key was there, so it says more than that one is missing.
+        else -> if (m.errorReason == MessageVersion.OLDER) 1 else 0
     }
 
     /** This message with the files [earlier] had already opened, when it names the same ones and can't show them itself. */
@@ -1314,6 +1326,9 @@ class ChatEngine(
         /** How long a message whose files are still unavailable isn't asked for again. */
         internal const val FILES_REFETCH_MS = 5 * 60_000L
         private const val MAX_OLDER_RELOADS_PER_SEARCH = 20
+
+        /** In [askedAt]: the server's version couldn't be loaded. No message has this time, so a sync asks all the same. */
+        private const val NOT_LOADED = -1L
         private const val RECENT_RECONCILE_WINDOW = 50
 
         /**
