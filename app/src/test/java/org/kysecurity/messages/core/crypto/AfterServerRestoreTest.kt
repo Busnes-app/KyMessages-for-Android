@@ -421,6 +421,53 @@ class AfterServerRestoreTest {
     }
 
     @Test
+    fun aPhoneThatIsOffBacksUpNothingForANewGenerationUntilItIsVerifiedAgain() {
+        val recovery = alice.setupIdentity().recoveryKey
+        bob.setupIdentity()
+        alice.send("first")
+        assertEquals(1, alice.flushBackup())
+        server.clientFor("usr_alice").deleteBackup(1L)
+        alice.send("second", "rm_2")
+        takeOffTheList(alice.deviceId)
+        assertEquals(0, alice.flushBackup())
+        assertEquals(stored().deviceId, stored().takenOff)
+        assertEquals(0L, stored().localIdentity!!.backupGeneration)
+        assertEquals(0, server.backedUp("usr_alice"))
+        assertTrue(stored().hasKeysOnlyHere)
+
+        // Verified again, it has the whole history to back up, not only what was still waiting.
+        alice.restoreWithRecoveryKey(recovery)
+        assertEquals(1L, stored().localIdentity!!.backupGeneration)
+        assertEquals(2, alice.flushBackup())
+        assertEquals(2, server.backedUp("usr_alice"))
+    }
+
+    @Test
+    fun anIdentityAskedForAgainWhileItIsTakenOverIsCheckedAgain() {
+        val recovery = alice.setupIdentity().recoveryKey
+        val restore = server.backUp()
+        open("usr_alice", InMemoryCryptoStorage()).restoreWithRecoveryKey(recovery)
+        alice.identityStatus()
+        restore()
+        val client = server.clientFor("usr_alice")
+        var asked = 0
+        val phone = CryptoEngine.open(
+            "usr_alice",
+            object : KeyServerClient by client {
+                override fun getMaster() = client.getMaster().let { r ->
+                    if (++asked == 1) r else r.copy(master = r.master!!.copy(backupSignature = r.master!!.selfSignature))
+                }
+            },
+            aliceStorage,
+            clockMs = { now },
+        )
+        val before = stored().toJsonString()
+        assertThrows(IdentityMismatchException::class.java) { phone.restoreWithRecoveryKey(recovery) }
+        assertTrue("it was asked for again", asked > 1)
+        assertEquals(before, stored().toJsonString())
+    }
+
+    @Test
     fun onlyAListTheUserSignedTakesThisPhoneOff() {
         alice.setupIdentity()
         bob.setupIdentity()

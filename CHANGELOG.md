@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- After your key backup was deleted on another device, this phone fills the new one only once it has checked that the server shows your own signed identity and backup key and that the phone is still on your device list. If it can't check that, it keeps the keys and tries again later.
 - Once a newer version of an edited message was shown on this device, an older one is not shown in its place, in chats and in search.
 - After the server was restored from a backup, messages that it no longer has stay on this phone, with a note, instead of showing as deleted. A message is only shown as deleted when the server says that it was.
 - Search says so when some edited messages aren't loaded yet and results may be missing.
