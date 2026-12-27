@@ -220,6 +220,64 @@ class FullBackupTest {
     }
 
     @Test
+    fun aNewGenerationIsUsedOnlyWithTheUsersSignatures() {
+        val alice = open()
+        alice.setupIdentity()
+        alice.send("rm_1")
+        assertEquals(1, alice.flushBackup())
+        server.clientFor("usr_alice").deleteBackup(1L)
+        alice.send("rm_2")
+        val signed = server.masterFor("usr_alice")!!
+        CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), InMemoryCryptoStorage()).setupIdentity()
+        val other = server.masterFor("usr_bob")!!
+        val before = storage.load().toJsonString()
+        mapOf(
+            "no backup key signature" to signed.copy(backupSignature = ""),
+            "somebody else's backup key signature" to signed.copy(backupSignature = other.backupSignature),
+            "the signature of the identity on the backup key" to signed.copy(backupSignature = signed.selfSignature),
+            "somebody else's backup key" to signed.copy(backupPublicKey = other.backupPublicKey, backupSignature = other.backupSignature),
+            "no identity signature" to signed.copy(selfSignature = ""),
+            "somebody else's identity signature" to signed.copy(selfSignature = other.selfSignature),
+        ).forEach { (name, shown) ->
+            server.setMasterFor("usr_alice", shown)
+            assertThrows(name, IdentityMismatchException::class.java) { alice.flushBackup() }
+            assertEquals(name, before, storage.load().toJsonString())
+            assertEquals(name, 0, server.backedUp("usr_alice"))
+        }
+
+        // The next try with the right answer uploads the whole history.
+        server.setMasterFor("usr_alice", signed)
+        assertEquals(2, alice.flushBackup())
+        assertEquals(1L, storage.load().localIdentity!!.backupGeneration)
+        assertEquals(2, server.backedUp("usr_alice"))
+    }
+
+    @Test
+    fun withoutAnAnswerAboutTheNewGenerationEverythingStaysForTheNextTry() {
+        var offline = false
+        val client = server.clientFor("usr_alice")
+        val alice = CryptoEngine.open(
+            "usr_alice",
+            object : KeyServerClient by client {
+                override fun getMaster() = if (offline) throw IOException("offline") else client.getMaster()
+            },
+            storage,
+        )
+        alice.setupIdentity()
+        alice.send("rm_1")
+        assertEquals(1, alice.flushBackup())
+        client.deleteBackup(1L)
+        alice.send("rm_2")
+        val before = storage.load().toJsonString()
+        offline = true
+        assertThrows(IOException::class.java) { alice.flushBackup() }
+        assertEquals(before, storage.load().toJsonString())
+        offline = false
+        assertEquals(2, alice.flushBackup())
+        assertEquals(2, server.backedUp("usr_alice"))
+    }
+
+    @Test
     fun refusedKeysCountAsOfferedOnlyOnceTheServerAnswered() {
         val alice = open()
         alice.setupIdentity()

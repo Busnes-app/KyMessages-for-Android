@@ -1456,7 +1456,7 @@ class CryptoEngine private constructor(
         val masterPub = masterPriv.publicKey
         val fp = identity.fingerprintHex
         val remoteMaster = ownMaster(snap, identity, remote).master
-        if (remoteMaster == null || !isPublished(identity, masterPub, remoteMaster)) {
+        if (remoteMaster == null || !isPublished(identity, masterPub, remoteMaster) || !isBackupKeyOf(identity, masterPub, remoteMaster)) {
             throw IdentityMismatchException("The server's identity changed meanwhile. Try again.")
         }
         forgetTrustWithoutIdentity(snap)
@@ -1483,7 +1483,9 @@ class CryptoEngine private constructor(
         keepRecord(snap, tenantId, record(tenantId, shown))
         startAfterRestore(snap, remote.restore)
         snap.trustState.pinnedMasters[userId] = fp
-        if (previousLocal == null || previousLocal.version != local.version || previousLocal.fingerprintHex != fp) {
+        if (previousLocal == null || previousLocal.version != local.version || previousLocal.fingerprintHex != fp ||
+            previousLocal.backupGeneration != local.backupGeneration
+        ) {
             requeueVerifiedHistoryForBackup(snap)
         }
 
@@ -2400,12 +2402,18 @@ class CryptoEngine private constructor(
         saveSnapshotLocked(snap)
     }
 
-    /** After a conflict: a deletion of the backup starts a new generation, and then everything has to go up again. */
+    /**
+     * After a conflict: a deletion of the backup starts a new generation, and then everything has to go up
+     * again. The generation counts only from an answer whose identity and backup key this user signed; until
+     * then the present one and the queue stay. The device list in the same answer counts too: nothing goes
+     * up from a device that was taken off it, nor while it isn't the newest one this device has seen.
+     */
     private fun queueForNewGeneration(local: LocalMasterIdentity) {
         val remote = server.getMaster()
         val master = remote.master
-        if (master == null || remote.tenantId != local.tenantId || master.version != local.version ||
-            master.masterKey != local.masterKeyBase64 || master.backupPublicKey != local.backupPublicKeyBase64
+        val masterPub = HybridSig.parsePublicKey(E2eeId.decodeBase64(local.masterKeyBase64))
+        if (master == null || remote.tenantId != local.tenantId ||
+            !isPublished(local, masterPub, master) || !isBackupKeyOf(local, masterPub, master)
         ) {
             throw IdentityMismatchException("The identity on the server is another one.")
         }
@@ -2413,6 +2421,17 @@ class CryptoEngine private constructor(
         lock.withLock {
             val snap = loadMutableSnapshotLocked()
             if (!isStill(local, snap.localIdentity)) throw IdentityMismatchException("The identity changed during the key backup.")
+            if (isOff(snap, local, master.deviceList)) {
+                takenOffId(snap, local, master.deviceList)?.let { noteTakenOff(snap, it) }
+                return
+            }
+            // Before the next try, the server gets back a newer list that this device keeps.
+            identityCheckedAtMs = null
+            val list = master.deviceList
+            if (list != null && !verifyOwnDeviceList(local, masterPub, list)) {
+                throw IdentityMismatchException("Existing device list signature or encoding is invalid.")
+            }
+            observeOwnDeviceList(snap, local, list)
             snap.localIdentity = snap.localIdentity?.copy(backupGeneration = master.backupGeneration)
             requeueVerifiedHistoryForBackup(snap)
             saveSnapshotLocked(snap)
