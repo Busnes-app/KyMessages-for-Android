@@ -62,7 +62,7 @@ class AndroidChatStorageDurabilityTest {
                 idempotencyKey: String?,
                 attachmentIds: List<String>,
             ): WireMessage = throw UnsupportedOperationException()
-            override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage =
+            override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String, expectedEditedAt: Long): WireMessage =
                 throw UnsupportedOperationException()
             override fun deleteMessage(roomId: String, messageId: String) = Unit
             override fun addReaction(roomId: String, messageId: String, emoji: String) = Unit

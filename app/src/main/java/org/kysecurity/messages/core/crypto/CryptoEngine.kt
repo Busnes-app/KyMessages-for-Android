@@ -151,6 +151,8 @@ data class RoomMessageInner(
     val filesJson: String? = null,
     /** On an edit: what the edited message was sent with (`core.chat.Provenance`). */
     val originalJson: String? = null,
+    /** On an edit: its number ([MessageVersion]). To seal one, the number of the version it was made from. */
+    val revision: Long = 0L,
 )
 
 data class SealedRoomMessage(
@@ -165,6 +167,7 @@ sealed interface DecryptedMessageResult {
         val inner: RoomMessageInner,
         val authenticated: Boolean,
         val restoredFromBackup: Boolean,
+        val version: MessageVersion = MessageVersion.ORIGINAL,
     ) : DecryptedMessageResult
 
     data class WaitingForKey(val sessionId: String) : DecryptedMessageResult
@@ -2464,6 +2467,11 @@ class CryptoEngine private constructor(
     ): String = lock.withLock {
         val snap = loadMutableSnapshotLocked()
         val local = snap.localIdentity ?: throw NotVerifiedException()
+        val revision = if (inner.type == "edit") {
+            MessageVersion.next(shownVersion(roomId, userId, inner.messageId.orEmpty()), inner.revision)
+        } else {
+            null
+        }
 
         val allIds = (memberUserIds + userId).distinct()
         val batches = queryWithOwnKeysSigned(snap, local, allIds)
@@ -2536,6 +2544,7 @@ class CryptoEngine private constructor(
                     inner.ref?.let { put("ref", it) }
                     inner.filesJson?.let { put("files", JSONArray(it)) }
                     inner.originalJson?.let { put("original", JSONObject(it)) }
+                    revision?.let { put("revision", it) }
                 }
                 .toString()
 
@@ -2631,14 +2640,24 @@ class CryptoEngine private constructor(
         return arrived
     }
 
+    /** The newest version of a message shown on this device, or null. Never waits for the network. */
+    fun shownVersion(roomId: String, senderId: String, messageId: String): MessageVersion? = withStorageLock {
+        if (closed.get()) null else storage.shownVersion(MessageVersion.keyOf(roomId, senderId, messageId))
+    }
+
     /**
-     * Opens a stored `e2ee_room_v1` message. [refuse] names why the content can't be this message,
-     * and is asked before the content's ratchet index is recorded for it, so a substitute never
-     * takes that index.
+     * Opens a stored `e2ee_room_v1` message. A version older than one shown before is refused
+     * ([MessageVersion.OLDER]). [whole] checks the rest of what the message holds: one it refuses is
+     * damaged. Only a version that passes everything takes its ratchet index and counts as shown, both
+     * in one step.
+     *
+     * [refuse] is only for the first envelope kept with an edited message, which is no version to show:
+     * it names why the content can't be that envelope, before the ratchet index is recorded.
      */
     fun decryptRoomMessage(
         message: SealedRoomMessage,
-        refuse: (RoomMessageInner) -> String? = { null },
+        refuse: ((RoomMessageInner) -> String?)? = null,
+        whole: (RoomMessageInner) -> Boolean = { true },
     ): DecryptedMessageResult = lock.withLock {
         val snap = readSnapshotLocked()
         val env = try {
@@ -2698,6 +2717,12 @@ class CryptoEngine private constructor(
         if (innerType == "edit" && editTarget != message.id) {
             return DecryptedMessageResult.Failed("This edit belongs to another message.")
         }
+        val revision = if (!innerObj.has("revision")) {
+            0L
+        } else {
+            MessageVersion.revisionIn(innerObj.opt("revision")).takeIf { innerType == "edit" }
+                ?: return DecryptedMessageResult.Failed("This message is damaged.")
+        }
         val inner = RoomMessageInner(
             roomId = innerRoomId,
             type = innerType,
@@ -2707,30 +2732,48 @@ class CryptoEngine private constructor(
             ref = innerObj.optString("ref", "").takeIf { it.isNotEmpty() },
             filesJson = innerObj.optJSONArray("files")?.toString(),
             originalJson = innerObj.opt("original")?.toString(),
+            revision = revision,
         )
-        refuse(inner)?.let { return DecryptedMessageResult.Failed(it) }
+        refuse?.invoke(inner)?.let { return DecryptedMessageResult.Failed(it) }
 
         val seenSlot = "$senderKey\n$sessionId\n${decrypted.messageIndex}"
-        val replayDetected = withStorageLock {
+        val version = try {
+            MessageVersion.of(revision, ciphertext)
+        } catch (_: IllegalArgumentException) {
+            return DecryptedMessageResult.Failed("This message is damaged.")
+        }
+        val versionKey = MessageVersion.keyOf(message.roomId, message.senderId, message.id)
+        // A checked sender, or this user's own backup.
+        val proven = via.verified || via.fromBackup
+        fun refusalLocked(): String? {
             if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
-            val existingOwner = storage.seenOwner(seenSlot) ?: snap.seenIndices[seenSlot]
-            if (existingOwner != null && existingOwner != message.id) {
-                true
-            } else {
-                if (existingOwner == null) {
-                    storage.recordSeenOwner(seenSlot, message.id)
-                }
-                false
+            val owner = storage.seenOwner(seenSlot) ?: snap.seenIndices[seenSlot]
+            return when {
+                owner != null && owner != message.id -> "This message is a replay of another message."
+                refuse == null && !MessageVersion.mayShow(storage.shownVersion(versionKey), version) -> MessageVersion.OLDER
+                else -> null
             }
         }
-        if (replayDetected) {
-            return DecryptedMessageResult.Failed("This message is a replay of another message.")
-        }
+        withStorageLock { refusalLocked() }?.let { return DecryptedMessageResult.Failed(it) }
+        // Not under the storage lock: it may open the message's first envelope.
+        if (refuse == null && !whole(inner)) return DecryptedMessageResult.Failed("This message is damaged.")
+        withStorageLock {
+            refusalLocked() ?: run {
+                if (refuse != null) {
+                    storage.recordShown(seenSlot, message.id)
+                } else {
+                    val kept = MessageVersion.keptAfter(storage.shownVersion(versionKey), version, proven)
+                    storage.recordShown(seenSlot, message.id, versionKey, kept)
+                }
+                null
+            }
+        }?.let { return DecryptedMessageResult.Failed(it) }
 
         DecryptedMessageResult.Decrypted(
             inner = inner,
             authenticated = via.verified && !via.fromBackup,
             restoredFromBackup = via.fromBackup,
+            version = version,
         )
     }
 

@@ -70,6 +70,39 @@ class SealedReplayJournalTest {
     }
 
     @Test
+    fun keepsTheNewestVersionOfAMessageBesideItsIndex() {
+        val dir = Files.createTempDirectory("replay-journal-test").toFile()
+        try {
+            val file = File(dir, "seen.log")
+            val (seal, open) = testCodec(ByteArray(32) { (it + 3).toByte() })
+            fun reopened() = SealedReplayJournal(file, seal, open)
+            val key = MessageVersion.keyOf("rm_1", "usr_a", "m1")
+            fun v(n: Long, hash: String = "aa") = MessageVersion(n, hash)
+            // Lines of an earlier version of the app have no version.
+            SealedReplayJournal(file, seal, open).record("s\nsess\n0", "m1")
+            assertNull(reopened().versionOf(key))
+            reopened().record("s\nsess\n1", "m1", key, v(2))
+            // A known index still brings its newer version, and an older one changes nothing.
+            reopened().record("s\nsess\n0", "m1", key, v(3))
+            val lines = file.readLines().size
+            reopened().apply {
+                record("s\nsess\n1", "m1", key, v(2))
+                record("s\nsess\n0", "m1", key, v(3))
+                assertEquals(v(3), versionOf(key))
+            }
+            assertEquals(lines, file.readLines().size)
+            reopened().record("s\nsess\n2", "m1", key, v(1))
+            assertEquals("m1", reopened().ownerOf("s\nsess\n2"))
+            assertEquals(v(3), reopened().versionOf(key))
+            reopened().record("s\nsess\n3", "m1", key, v(3, "bb"))
+            assertEquals(v(3, "bb"), reopened().versionOf(key))
+            assertNull(reopened().versionOf(MessageVersion.keyOf("rm_1", "usr_b", "m1")))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun repairsCorruptedTrailingTerminatedLineBeforeAppending() {
         val dir = Files.createTempDirectory("replay-journal-test").toFile()
         try {

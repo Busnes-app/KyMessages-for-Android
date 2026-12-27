@@ -23,7 +23,8 @@ class CryptoEngineKeyringParityTest {
         override fun load(): CryptoSnapshot = snap
         override fun save(snapshot: CryptoSnapshot) { snap = snapshot }
         override fun seenOwner(slot: String): String? = seen[slot]
-        override fun recordSeenOwner(slot: String, messageId: String) { seen[slot] = messageId }
+        override fun shownVersion(key: String): MessageVersion? = null
+        override fun recordShown(slot: String, messageId: String, key: String?, version: MessageVersion?) { seen[slot] = messageId }
         override fun clear() {
             snap = CryptoSnapshot()
             seen.clear()

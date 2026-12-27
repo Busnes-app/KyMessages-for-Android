@@ -595,7 +595,12 @@ interface CryptoStorage {
     fun load(): CryptoSnapshot
     fun save(snapshot: CryptoSnapshot)
     fun seenOwner(slot: String): String?
-    fun recordSeenOwner(slot: String, messageId: String)
+
+    /** The newest version shown of a message ([MessageVersion.keyOf]), or null. */
+    fun shownVersion(key: String): MessageVersion?
+
+    /** Records who [slot] belongs to and, in the same step, the newest [version] shown under [key]. */
+    fun recordShown(slot: String, messageId: String, key: String? = null, version: MessageVersion? = null)
     fun clear()
 }
 
@@ -605,6 +610,7 @@ class InMemoryCryptoStorage(
 ) : CryptoStorage {
     private var serialized: String? = null
     private val seen = LinkedHashMap<String, String>()
+    private val versions = HashMap<String, MessageVersion>()
     var loadCount: Int = 0
         private set
     var saveCount: Int = 0
@@ -624,15 +630,17 @@ class InMemoryCryptoStorage(
 
     override fun seenOwner(slot: String): String? = seen[slot]
 
-    override fun recordSeenOwner(slot: String, messageId: String) {
-        if (slot !in seen) {
-            seen[slot] = messageId
-        }
+    override fun shownVersion(key: String): MessageVersion? = versions[key]
+
+    override fun recordShown(slot: String, messageId: String, key: String?, version: MessageVersion?) {
+        seen.putIfAbsent(slot, messageId)
+        if (key != null && version != null) versions[key] = version
     }
 
     override fun clear() {
         serialized = null
         seen.clear()
+        versions.clear()
     }
 
     companion object {

@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.kysecurity.messages.core.crypto.AttachmentCipher
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
+import org.kysecurity.messages.core.crypto.MessageVersion
 import java.io.IOException
 
 /**
@@ -50,7 +51,19 @@ data class CachedMessage(
     /** Uploads from before encrypted files that the message vouches for ([MessageFiles.plainIds]). */
     val plainIds: List<String>? = null,
     val serverAttachmentNames: Map<String, String> = emptyMap(),
+    /** Which version of the message [body] is; the original for one opened by an earlier version of the app. */
+    val version: MessageVersion = MessageVersion.ORIGINAL,
 ) {
+    /** Whether the sender was checked, or the key came from this user's own backup. */
+    val proven: Boolean get() = authenticated || restoredFromBackup
+
+    /** Whether this opened copy takes the place of [held], an opened copy of the same message (`replaces` on the web). */
+    fun replaces(held: CachedMessage): Boolean = when {
+        proven != held.proven -> proven
+        version != held.version -> MessageVersion.mayShow(held.version, version)
+        else -> (editedAtMs ?: 0L) >= (held.editedAtMs ?: 0L)
+    }
+
     /** What stays of the message once it is deleted. */
     fun tombstone(): CachedMessage = copy(
         body = "",
@@ -64,6 +77,7 @@ data class CachedMessage(
         plainIds = null,
         serverAttachmentIds = emptyList(),
         serverAttachmentNames = emptyMap(),
+        version = MessageVersion.ORIGINAL,
     )
 
     /** The files that can be downloaded: those the message names and the server lists. */
@@ -277,6 +291,8 @@ class ChatSnapshot(
             .put("raw_original", m.rawOriginal ?: JSONObject.NULL)
             .put("plain_ids", m.plainIds?.let { JSONArray(it) } ?: JSONObject.NULL)
             .put("server_att_names", JSONObject(m.serverAttachmentNames))
+            .put("revision", m.version.revision)
+            .put("revision_hash", m.version.hash)
 
         fun parseRoomMessages(roomId: String, rawArray: String): MutableMap<String, CachedMessage> {
             val arr = JSONArray(rawArray)
@@ -322,6 +338,7 @@ class ChatSnapshot(
                     plainIds = m.optJSONArray("plain_ids")?.let { a -> (0 until a.length()).map(a::getString) },
                     serverAttachmentNames = m.optJSONObject("server_att_names")
                         ?.let { o -> o.keys().asSequence().associateWith(o::getString) }.orEmpty(),
+                    version = MessageVersion(m.optLong("revision", 0L), m.optString("revision_hash", "")),
                 )
                 // An earlier version kept file names and IDs of deleted messages.
                 map[id] = if (state == DecryptState.DELETED) stored.tombstone() else stored

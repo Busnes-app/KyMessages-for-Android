@@ -1620,7 +1620,6 @@ class MainActivity : ComponentActivity() {
         )
         // Undispatched, so that a cancellation can't come before the document is looked after.
         val job = lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            var name = ""
             val result = runCatching {
                 document.keepOnlyIfSaved(Dispatchers.IO) {
                     if (active == null) return@keepOnlyIfSaved false
@@ -1629,7 +1628,6 @@ class MainActivity : ComponentActivity() {
                         val descriptor = known
                             ?: attachmentId?.takeIf { it.isNotBlank() }?.let { engine.findAttachmentDescriptor(it) }
                             ?: return@withContext false
-                        name = descriptor.name
                         val plaintext = engine.downloadAndDecryptAttachment(descriptor)
                         try {
                             if (!app.sessionOwner.isActive(startEpoch)) {
@@ -1652,11 +1650,11 @@ class MainActivity : ComponentActivity() {
             val err = result.exceptionOrNull()
             if (err is CancellationException) return@launch
             if (result.getOrNull() == true) {
-                Toast.makeText(this@MainActivity, getString(R.string.chat_attachment_saved, name), Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, getString(R.string.chat_attachment_saved), Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(
                     this@MainActivity,
-                    err?.message ?: getString(R.string.chat_attachment_download_failed),
+                    getString(R.string.chat_attachment_download_failed),
                     Toast.LENGTH_LONG,
                 ).show()
             }

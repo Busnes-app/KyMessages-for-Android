@@ -9,6 +9,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.crypto.BackupEntryPayload
 import org.kysecurity.messages.core.crypto.BackupPageResponse
 import org.kysecurity.messages.core.crypto.BackupPutResponse
@@ -25,6 +26,7 @@ import org.kysecurity.messages.core.crypto.KeyServerClient
 import org.kysecurity.messages.core.crypto.KeyUploadRequest
 import org.kysecurity.messages.core.crypto.KeyUploadResponse
 import org.kysecurity.messages.core.crypto.MasterKeyRecord
+import org.kysecurity.messages.core.crypto.MessageVersion
 import org.kysecurity.messages.core.crypto.OutboundToDeviceMessage
 import org.kysecurity.messages.core.crypto.PairingConsumeResponse
 import org.kysecurity.messages.core.crypto.PairingStartResponse
@@ -188,6 +190,7 @@ class ChatEngineTest {
     }
 
     private open class FakeChatServer : ChatServerClient {
+        var messageReads = 0
         val rooms = LinkedHashMap<String, RoomSummary>()
         val roomMembers = LinkedHashMap<String, List<String>>()
         val messagesByRoom = LinkedHashMap<String, MutableList<WireMessage>>()
@@ -268,8 +271,10 @@ class ChatEngineTest {
             return MessagePage(messages = page, hasMore = hasMore)
         }
 
-        override fun getMessage(roomId: String, messageId: String): WireMessage =
-            messagesByRoom[roomId].orEmpty().single { it.id == messageId }
+        override fun getMessage(roomId: String, messageId: String): WireMessage {
+            messageReads++
+            return messagesByRoom[roomId].orEmpty().single { it.id == messageId }
+        }
 
         override fun sendMessage(
             roomId: String,
@@ -302,9 +307,12 @@ class ChatEngineTest {
             return msg
         }
 
-        override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage {
+        override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String, expectedEditedAt: Long): WireMessage {
             val list = messagesByRoom.getValue(roomId)
             val idx = list.indexOfFirst { it.id == messageId }
+            if (expectedEditedAt != (list[idx].editedAtMs ?: 0L)) {
+                throw AuthApiException(409, "The message was edited meanwhile; reload it")
+            }
             val updated = list[idx].copy(
                 body = ciphertextEnvelope,
                 // As the server: only a never edited message with attachments keeps its first envelope.
@@ -835,14 +843,16 @@ class ChatEngineTest {
 
         fun original() = """{"kind":"e5","ref":"${ref()}","files":1}"""
 
+        private var edits = 0L
+
         fun edit(body: String, original: String?) {
-            chatApi.editMessage(room.id, sent.id, seal(body, original))
+            chatApi.editMessage(room.id, sent.id, seal(body, original), chatApi.getMessage(room.id, sent.id).editedAtMs ?: 0L)
         }
 
         fun seal(body: String, original: String?) = crypto.encryptRoomMessage(
             room.id,
             listOf("usr_alice"),
-            RoomMessageInner(room.id, "edit", body, messageId = sent.id, originalJson = original),
+            RoomMessageInner(room.id, "edit", body, messageId = sent.id, originalJson = original, revision = edits++),
         )
 
         /** The server's copy of the message, changed. */
@@ -1100,7 +1110,7 @@ class ChatEngineTest {
         // The app's own edit refuses such an answer, before it is sealed and after it was sent.
         val answering = object : ChatServerClient by chatApi {
             var edits = 0
-            override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String) = foreign.also { edits++ }
+            override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String, expectedEditedAt: Long) = foreign.also { edits++ }
         }
         val editor = ChatEngine("usr_alice", answering, alice, storage)
         assertThrows(IllegalStateException::class.java) { editor.editMessage(room.id, sent.id, "mine") }
@@ -1238,6 +1248,200 @@ class ChatEngineTest {
         }
         engine.syncRoom(both.id)
         assertEquals("The encryption keys of Bob, Dora changed. Check them in Settings before you send.", refusal(both))
+    }
+
+    /** `opens` of `edit_versions.json`: whole messages, opened one after the other on one device. */
+    @Test
+    fun messagesOpenAsTheSharedVectorsSay() {
+        val vectors = JSONObject(
+            requireNotNull(javaClass.getResourceAsStream("/edits/edit_versions.json")).use { it.readBytes().toString(Charsets.UTF_8) },
+        ).getJSONArray("opens")
+        assertEquals(2, vectors.length())
+        for (i in 0 until vectors.length()) {
+            val vector = vectors.getJSONObject(i)
+            val w = WebEdit()
+            val template = w.chatApi.getMessage(w.room.id, w.sent.id)
+            val list = w.chatApi.messagesByRoom.getValue(w.room.id)
+            // One uploaded file for each message that has one.
+            val files = HashMap<String, CachedMessage>()
+            fun fileOf(id: String) = files.getOrPut(id) {
+                w.engine.sendEncryptedAttachment(w.room.id, "$id.pdf", "application/pdf", id.toByteArray(), "")
+            }
+            val shapes = vector.getJSONObject("envelopes")
+            val sealed = shapes.keys().asSequence().associateWith { name ->
+                val e = shapes.getJSONObject(name)
+                val edit = e.getString("type") == "edit"
+                val inner = RoomMessageInner(
+                    w.room.id, e.getString("type"), name,
+                    messageId = e.optString("message").ifEmpty { null },
+                    ref = e.optString("ref").ifEmpty { null },
+                    filesJson = if (edit) null else if (e.getInt("files") == 0) "[]" else fileOf(name.take(2)).filesJson,
+                    originalJson = e.optJSONObject("original")?.toString(),
+                    // Sealed one past the version it was made from.
+                    revision = if (edit) e.getLong("revision") - 1 else 0L,
+                )
+                w.crypto.encryptRoomMessage(w.room.id, listOf("usr_alice"), inner)
+            }
+            val steps = vector.getJSONArray("steps")
+            for (n in 0 until steps.length()) {
+                val step = steps.getJSONObject(n)
+                val where = "${vector.getString("name")}, step $n"
+                val name = step.getString("envelope")
+                list.clear()
+                list += template.copy(
+                    id = step.getString("message"),
+                    body = sealed.getValue(name),
+                    originalBody = if (step.isNull("first")) null else sealed.getValue(step.getString("first")),
+                    editedAtMs = if (shapes.getJSONObject(name).getString("type") == "edit") 1_700_000_100_000L + n else null,
+                    attachmentIds = files[step.getString("message")]?.serverAttachmentIds.orEmpty(),
+                )
+                // Without a stored copy, so that only the version record and the indexes count.
+                val m = ChatEngine("usr_alice", w.chatApi, w.crypto, InMemoryChatStorage()).syncRoom(w.room.id).single()
+                when (step.getString("result")) {
+                    "shown" -> assertEquals(where, DecryptState.DECRYPTED to name, m.state to m.body)
+                    "older" -> assertEquals(where, DecryptState.FAILED to MessageVersion.OLDER, m.state to m.errorReason)
+                    "replay" -> assertEquals(where, DecryptState.FAILED to "This message is a replay of another message.", m.state to m.errorReason)
+                    else -> fail(where)
+                }
+                when (step.optString("files")) {
+                    "available" -> assertEquals(where, 1 to null, m.attachments().size to m.filesNote)
+                    "not available" -> assertTrue(where, m.attachments().isEmpty() && m.filesNote != null)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun anOlderVersionNeverTakesThePlaceOfANewerOne() {
+        val w = WebEdit()
+        val firstEdit = w.chatApi.getMessage(w.room.id, w.sent.id).body
+        w.edit("edited twice", w.original())
+        val secondEdit = w.chatApi.getMessage(w.room.id, w.sent.id).body
+        val newest = w.synced()
+        assertEquals("edited twice", newest.body)
+        assertEquals(2L, newest.version.revision)
+
+        for ((n, older) in listOf(firstEdit, w.first).withIndex()) {
+            w.tamper { it.copy(body = older, editedAtMs = 1_800_000_000_000L + n) }
+            assertEquals("edited twice", w.synced().body)
+            val reads = w.chatApi.messageReads
+            assertEquals("edited twice", w.synced().body)
+            assertEquals("a refused version isn't loaded again", reads, w.chatApi.messageReads)
+            assertEquals("edited twice", w.reopened().cachedMessages(w.room.id).single().body)
+            // Also on a device that lost its stored messages, but not its keys.
+            val m = ChatEngine("usr_alice", w.chatApi, w.crypto, InMemoryChatStorage()).syncRoom(w.room.id).single()
+            assertEquals(MessageVersion.OLDER, m.errorReason)
+            assertEquals("", m.body)
+        }
+        w.tamper { it.copy(body = secondEdit) }
+        assertEquals(
+            "edited twice",
+            ChatEngine("usr_alice", w.chatApi, w.crypto, InMemoryChatStorage()).syncRoom(w.room.id).single().body,
+        )
+    }
+
+    @Test
+    fun aDamagedVersionLeavesNothingBehind() {
+        val w = WebEdit()
+        assertEquals("edited on the web", w.synced().body)
+        val before = w.crypto.shownVersion(w.room.id, "usr_alice", w.sent.id)
+        val good = w.chatApi.getMessage(w.room.id, w.sent.id)
+        w.edit("damaged", """{"kind":"e5","ref":"short","files":1}""")
+        assertEquals("This message is damaged.", w.synced().errorReason)
+        assertEquals(before, w.crypto.shownVersion(w.room.id, "usr_alice", w.sent.id))
+        // The version before it can still be read.
+        w.tamper { good }
+        assertEquals("edited on the web", ChatEngine("usr_alice", w.chatApi, w.crypto, InMemoryChatStorage()).syncRoom(w.room.id).single().body)
+    }
+
+    @Test
+    fun aVersionThatWaitedForItsKeyCountsLikeAnyOther() {
+        val w = WebEdit()
+        val edit = w.chatApi.getMessage(w.room.id, w.sent.id)
+        val noKeys = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage(), publish = false)
+        assertEquals(DecryptState.WAITING_FOR_KEY, ChatEngine("usr_alice", w.chatApi, noKeys, w.storage).syncRoom(w.room.id).single().state)
+        // The key arrives, and a newer version was read before in another way.
+        w.edit("edited twice", w.original())
+        assertEquals(
+            "edited twice",
+            ChatEngine("usr_alice", w.chatApi, w.crypto, InMemoryChatStorage()).syncRoom(w.room.id).single().body,
+        )
+        w.tamper { edit }
+        val m = ChatEngine("usr_alice", w.chatApi, w.crypto, w.storage).syncRoom(w.room.id).single()
+        assertEquals(MessageVersion.OLDER, m.errorReason)
+        assertEquals("", m.body)
+    }
+
+    @Test
+    fun aStoredTextOlderThanTheVersionShownIsReadAgain() {
+        val w = WebEdit()
+        val synced = w.synced()
+        // As after a stop between the two stores, or stored by an earlier version of the app.
+        val stale = { it: CachedMessage -> it.copy(body = "older words", version = MessageVersion.ORIGINAL) }
+        val shown = w.reopened(change = stale).cachedMessages(w.room.id).single()
+        assertEquals(MessageVersion.OLDER, shown.errorReason)
+        assertEquals("", shown.body)
+
+        val searching = w.reopened(change = stale)
+        assertTrue(searching.searchOnDevice("older", 10).isEmpty())
+        assertEquals("edited on the web", searching.searchOnDevice("edited", 10).single().message.body)
+
+        val syncing = w.reopened(change = stale)
+        val again = syncing.syncRoom(w.room.id).single()
+        assertEquals("edited on the web", again.body)
+        assertEquals(synced.version, again.version)
+        assertEquals("edited on the web", syncing.cachedMessages(w.room.id).single().body)
+    }
+
+    @Test
+    fun aStoredNewerVersionStaysWhateverTimeTheServerNames() {
+        val w = WebEdit()
+        w.synced()
+        // Stored here before, but this device's record doesn't know it.
+        val engine = w.reopened { it.copy(body = "newer words", version = MessageVersion(5L, "00")) }
+        w.tamper { it.copy(editedAtMs = 1_800_000_000_000L) }
+        assertEquals("newer words", engine.syncRoom(w.room.id).single().body)
+        assertEquals("newer words", engine.cachedMessages(w.room.id).single().body)
+    }
+
+    @Test
+    fun anEditIsNumberedPastTheNewestVersionShown() {
+        val w = WebEdit()
+        w.edit("edited twice", w.original())
+        assertEquals(2L, w.synced().version.revision)
+        // Made from the first version, which has no number.
+        val sealed = w.crypto.encryptRoomMessage(
+            w.room.id,
+            listOf("usr_alice"),
+            RoomMessageInner(w.room.id, "edit", "edited again", messageId = w.sent.id, originalJson = w.original()),
+        )
+        w.tamper { it.copy(body = sealed, editedAtMs = 1_800_000_000_000L) }
+        val m = w.synced()
+        assertEquals("edited again", m.body)
+        assertEquals(3L, m.version.revision)
+    }
+
+    @Test
+    fun anEditNeverOverwritesOneMadeInTheMeantime() {
+        val w = WebEdit()
+        w.synced()
+        w.edit("theirs", w.original())
+        val theirs = w.chatApi.getMessage(w.room.id, w.sent.id)
+        val conflict = assertThrows(EditConflictException::class.java) { w.engine.editMessage(w.room.id, w.sent.id, "mine") }
+        assertEquals("theirs", conflict.current.body)
+        assertEquals("theirs", w.engine.cachedMessages(w.room.id).single().body)
+        assertEquals(theirs, w.chatApi.getMessage(w.room.id, w.sent.id))
+        // Now that it was read, the edit is made from it.
+        val mine = w.engine.editMessage(w.room.id, w.sent.id, "mine")
+        assertEquals("mine", mine.body)
+        assertEquals(3L, mine.version.revision)
+        assertEquals("spec.pdf", mine.attachments().single().name)
+
+        // The same words are already saved.
+        w.edit("same words", w.original())
+        val same = w.chatApi.getMessage(w.room.id, w.sent.id)
+        assertEquals("same words", w.engine.editMessage(w.room.id, w.sent.id, " same words ").body)
+        assertEquals(same, w.chatApi.getMessage(w.room.id, w.sent.id))
     }
 
     @Test
