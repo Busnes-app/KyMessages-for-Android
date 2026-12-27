@@ -1258,7 +1258,7 @@ jobs:
 
           verified_entries = set()
           for ln in lines:
-              m = re.match(r'^([a-zA-Z? ]{6})\s+\d+\s+[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\d{4}\s+(.+)$', ln)
+              m = re.match(r'^([a-zA-Z? ]{6})\s*\d+\s+[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\d{4}\s+(.+)$', ln)
               if not m:
                   continue
               flags, entry = m.group(1), m.group(2)
@@ -1291,6 +1291,7 @@ jobs:
               --v1-signing-enabled false \
               --v2-signing-enabled true \
               --v3-signing-enabled true \
+              --v4-signing-enabled false \
               --ks "${keystore}" \
               --ks-pass env:KY_RELEASE_STORE_PASSWORD \
               --ks-key-alias "${KY_RELEASE_KEY_ALIAS}" \
