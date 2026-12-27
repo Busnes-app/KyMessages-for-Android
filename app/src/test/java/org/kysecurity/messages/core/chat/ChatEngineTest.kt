@@ -870,6 +870,20 @@ class ChatEngineTest {
             storage.save(snap)
             return ChatEngine("usr_alice", chatApi, crypto, storage, clockMs = clock)
         }
+
+        /** Twenty-one more edited messages, "newer 1" and so on, of which the cache holds only older words. */
+        fun manyBehind(): List<String> {
+            val ids = (1..21).map { n ->
+                val id = engine.sendTextMessage(room.id, "older $n").id
+                engine.editMessage(room.id, id, "newer $n").id
+            }
+            val snap = storage.load()
+            snap.messagesByRoom.getValue(room.id).let { map ->
+                for (id in ids) map[id] = map.getValue(id).copy(body = "older words", version = MessageVersion.ORIGINAL)
+            }
+            storage.save(snap)
+            return ids
+        }
     }
 
     @Test
@@ -1423,6 +1437,75 @@ class ChatEngineTest {
         assertEquals(MessageVersion.OLDER, engine.syncRoom(w.room.id).single().errorReason)
         now += ChatEngine.FILES_REFETCH_MS
         assertEquals("edited on the web", engine.syncRoom(w.room.id).single().body)
+    }
+
+    @Test
+    fun aMessageKeptAsRefusedIsReadAgain() {
+        val w = WebEdit()
+        val newest = w.synced()
+        // Only the refusal is stored, with the same time as the newest version or a later one.
+        for (time in listOf(newest.editedAtMs!!, newest.editedAtMs!! + 60_000L)) {
+            val refused = { it: CachedMessage ->
+                it.copy(body = "", state = DecryptState.FAILED, errorReason = MessageVersion.OLDER, version = MessageVersion.ORIGINAL, editedAtMs = time)
+            }
+            assertEquals("edited on the web", w.reopened(change = refused).syncRoom(w.room.id).single().body)
+            val found = w.reopened(change = refused).searchOnDevice("web", 10)
+            assertEquals("edited on the web", found.single().message.body)
+            assertFalse(found.incomplete)
+        }
+    }
+
+    @Test
+    fun aSearchSaysWhenMessagesAreStillToBeRead() {
+        val w = WebEdit()
+        w.synced()
+        val ids = w.manyBehind()
+        val engine = ChatEngine("usr_alice", w.chatApi, w.crypto, w.storage)
+        // Twenty are read at a time; the last one has the word.
+        engine.searchOnDevice("newer 21", 10).let {
+            assertTrue(it.isEmpty())
+            assertTrue(it.incomplete)
+        }
+        engine.searchOnDevice("newer 21", 10).let {
+            assertEquals(ids.last(), it.single().message.id)
+            assertFalse(it.incomplete)
+        }
+    }
+
+    @Test
+    fun messagesThatCannotBeReadDoNotHoldUpTheOthersInASearch() {
+        val w = WebEdit()
+        w.synced()
+        val ids = w.manyBehind()
+        val gone = ids.dropLast(1).toSet()
+        val api = object : ChatServerClient by w.chatApi {
+            override fun getMessage(roomId: String, messageId: String): WireMessage =
+                if (messageId in gone) throw AuthApiException(404, "Not found") else w.chatApi.getMessage(roomId, messageId)
+        }
+        val engine = ChatEngine("usr_alice", api, w.crypto, w.storage)
+        assertTrue(engine.searchOnDevice("newer 21", 10).incomplete)
+        engine.searchOnDevice("newer 21", 10).let {
+            assertEquals(ids.last(), it.single().message.id)
+            assertTrue(it.incomplete)
+        }
+    }
+
+    @Test
+    fun aSearchWithoutAConnectionAsksOnlyOnce() {
+        val w = WebEdit()
+        w.synced()
+        w.manyBehind()
+        var asked = 0
+        val offline = object : ChatServerClient by w.chatApi {
+            override fun getMessage(roomId: String, messageId: String): WireMessage {
+                asked++
+                throw java.io.IOException("offline")
+            }
+        }
+        val found = ChatEngine("usr_alice", offline, w.crypto, w.storage).searchOnDevice("newer 21", 10)
+        assertTrue(found.isEmpty())
+        assertTrue(found.incomplete)
+        assertEquals(1, asked)
     }
 
     @Test

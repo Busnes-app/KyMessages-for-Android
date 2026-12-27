@@ -66,6 +66,9 @@ class ChatEngine(
 
     /** The `edited_at` at which the server's version was refused as an older one, and when that was. */
     private val olderAt = ConcurrentHashMap<String, Pair<Long, Long>>()
+
+    /** When a search last read a message again; the ones that waited longest go first. */
+    private val searchReloadedAt = ConcurrentHashMap<String, Long>()
     private val localRoomCreations = ConcurrentHashMap<String, Long>()
     private val bootstrapGeneration = AtomicLong(0L)
     private var lastCommittedBootstrapGen = 0L
@@ -358,6 +361,9 @@ class ChatEngine(
         m.state == DecryptState.DECRYPTED &&
             !MessageVersion.mayShow(crypto.shownVersion(m.roomId, m.senderId, m.id), m.version)
 
+    /** Whether the cache lacks the newest text of [m]: it holds an older one, or only that the server's was refused as older. */
+    private fun isBehind(m: CachedMessage): Boolean = m.errorReason == MessageVersion.OLDER || isOlder(m)
+
     /** [m] as it may be shown: the version record and the text are stored one after the other, so a text can be behind. */
     private fun withoutOlderText(m: CachedMessage): CachedMessage = if (isOlder(m)) {
         m.copy(body = "", replyToId = null, state = DecryptState.FAILED, errorReason = MessageVersion.OLDER, filesJson = null, plainIds = null)
@@ -456,7 +462,7 @@ class ChatEngine(
                     if (fresh == null || fresh.deleted || (fresh.roomId.isNotEmpty() && fresh.roomId != roomId)) {
                         locallyDeletedMessages += deletedKey(roomId, cached.id)
                         updates[cached.id] = cached.tombstone()
-                    } else if ((fresh.editedAtMs != null && fresh.editedAtMs != cached.editedAtMs) || isOlder(cached)) {
+                    } else if ((fresh.editedAtMs != null && fresh.editedAtMs != cached.editedAtMs) || isBehind(cached)) {
                         if (refusedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
                         reload(cached)?.let { updates[cached.id] = it.keepingFilesOf(cached) }
                     }
@@ -625,8 +631,10 @@ class ChatEngine(
     }
 
     /** The server's copy of [m] now, opened, or null when it can't be loaded. */
-    private fun reload(m: CachedMessage): CachedMessage? {
-        val wire = runCatching { chatApi.getMessage(m.roomId, m.id) }.getOrNull() ?: return null
+    private fun reload(m: CachedMessage): CachedMessage? =
+        runCatching { chatApi.getMessage(m.roomId, m.id) }.getOrNull()?.let { openReloaded(m, it) }
+
+    private fun openReloaded(m: CachedMessage, wire: WireMessage): CachedMessage? {
         if (wire.roomId != m.roomId || wire.id != m.id) return null
         val opened = openWireMessage(m.roomId, wire)
         if (opened.errorReason == MessageVersion.OLDER) {
@@ -635,12 +643,28 @@ class ChatEngine(
         return opened
     }
 
-    /** Reads stored texts again that are older than the version shown, so that a search looks at the newer words. */
-    private fun reloadOlderTexts() {
-        withCacheRead { snap -> snap.messagesByRoom.values.flatMap { it.values } }
-            .filter { isOlder(it) && !refusedJustNow(it) }
-            .take(MAX_OLDER_RELOADS_PER_SEARCH)
-            .forEach { m -> reload(m)?.let(::keepOpened) }
+    /**
+     * Reads messages again whose newest text the cache lacks, a few at a time, so that a search looks at the newer words.
+     * Returns whether some are still to be read.
+     */
+    private fun reloadOlderTexts(): Boolean {
+        fun behind() = withCacheRead { snap -> snap.messagesByRoom.values.flatMap { it.values } }
+            .filter { isBehind(it) && !refusedJustNow(it) }
+        val first = behind()
+        if (first.isEmpty()) return false
+        val next = first.sortedBy { searchReloadedAt[deletedKey(it.roomId, it.id)] ?: 0L }.take(MAX_OLDER_RELOADS_PER_SEARCH)
+        for (m in next) {
+            searchReloadedAt[deletedKey(m.roomId, m.id)] = clockMs()
+            val wire = try {
+                chatApi.getMessage(m.roomId, m.id)
+            } catch (e: Exception) {
+                // Only this message can't be had. After anything else the others would fail, too.
+                if (e is AuthApiException && (e.statusCode == 403 || e.statusCode == 404)) continue
+                break
+            }
+            openReloaded(m, wire)?.let(::keepOpened)
+        }
+        return behind().isNotEmpty()
     }
 
     /**
@@ -955,11 +979,12 @@ class ChatEngine(
     /**
      * Runs on-device search over cached decrypted messages and validates every candidate ID
      * with `POST /api/v1/messages/state` so deleted, edited, or left-room messages never appear.
+     * [SearchHits.incomplete] says that some messages couldn't be looked at yet.
      */
-    override fun searchOnDevice(query: String, limit: Int): List<SearchHit> {
-        reloadOlderTexts()
+    override fun searchOnDevice(query: String, limit: Int): SearchHits {
+        val incomplete = reloadOlderTexts()
         val local = withCacheRead { snap -> OnDeviceSearch.searchLocal(snap, query, limit) }
-        if (local.isEmpty()) return emptyList()
+        if (local.isEmpty()) return SearchHits(emptyList(), incomplete)
         val states = chatApi.messageStates(local.map { it.message.id })
         val valid = OnDeviceSearch.pruneWithServerStates(local, states).filterNot { isOlder(it.message) }
         val validIds = valid.map { it.message.id }.toSet()
@@ -1022,7 +1047,7 @@ class ChatEngine(
                 if (changed) notifyCacheListeners()
             }
         }
-        return valid
+        return SearchHits(valid, incomplete)
     }
 
     /**
@@ -1085,7 +1110,9 @@ class ChatEngine(
             } else {
                 // A refused version, or one that is no longer encrypted, never replaces an opened one.
                 if (existing.state == DecryptState.DECRYPTED && incoming.errorReason in NEVER_REPLACES) return false
+                // The time of a refused version says nothing about the one that opens.
                 val existingEdited = existing.editedAtMs
+                    .takeUnless { existing.errorReason == MessageVersion.OLDER && incoming.state == DecryptState.DECRYPTED }
                 val incomingEdited = incoming.editedAtMs
                 if (existingEdited != null && (incomingEdited == null || incomingEdited < existingEdited)) {
                     return false

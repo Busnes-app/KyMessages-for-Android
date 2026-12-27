@@ -376,8 +376,8 @@ class DemoChatSession(brandName: String) : ChatSession {
         if (changed) notifyListeners()
     }
 
-    override fun searchOnDevice(query: String, limit: Int): List<SearchHit> = synchronized(lock) {
-        OnDeviceSearch.searchLocal(snapshot, query, limit)
+    override fun searchOnDevice(query: String, limit: Int): SearchHits = synchronized(lock) {
+        SearchHits(OnDeviceSearch.searchLocal(snapshot, query, limit), incomplete = false)
     }
 
     fun startDemoCall(roomId: String, video: Boolean): CallSnapshot {

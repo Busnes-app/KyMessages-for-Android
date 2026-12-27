@@ -23,7 +23,7 @@ interface ChatSession {
     fun acknowledgeRoomReadUpToSynced(roomId: String, maxSeq: Long? = null): ReadAckResult
     fun loadOlderMessages(roomId: String, limit: Int = 50, beforeSeq: Long? = null): RoomSyncPage
     fun deleteMessage(roomId: String, messageId: String)
-    fun searchOnDevice(query: String, limit: Int = 50): List<SearchHit>
+    fun searchOnDevice(query: String, limit: Int = 50): SearchHits
 
     /** KM-2 H3: [roomId]'s other members, each with the key to compare (null: none pinned yet). */
     fun roomContactKeys(roomId: String): List<RoomContactKey>

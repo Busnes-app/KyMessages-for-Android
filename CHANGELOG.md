@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Once a newer version of an edited message was shown on this device, an older one is not shown in its place, in chats and in search.
+- Search says so when some edited messages aren't loaded yet and results may be missing.
 - An edit is saved only over the version it was made from. If the message was edited elsewhere in the meantime, the app loads that version instead of overwriting it.
 - After an attachment is saved, the short notice says so without the file's name.
 - When this phone no longer has access to your account, its open screens close and the sign-in screen says that its messages, keys and drafts were deleted from the phone, once that is finished.
