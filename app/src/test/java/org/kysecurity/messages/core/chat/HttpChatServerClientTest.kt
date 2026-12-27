@@ -3,6 +3,7 @@ package org.kysecurity.messages.core.chat
 import com.sun.net.httpserver.HttpServer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.Tls
@@ -72,6 +73,23 @@ class HttpChatServerClientTest {
         assertEquals("m51" to "rm_2", seen[1].getJSONArray("ids").getString(0) to seen[1].getJSONArray("room_ids").getString(0))
         assertEquals(listOf(true, false, false), states.take(3).map { it.lost })
         assertEquals(listOf(false, true, false), states.take(3).map { it.deleted })
+    }
+
+    @Test
+    fun anAnswerWithoutMessagesIsNotAnEmptyOne() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/messages/state") { ex ->
+            ex.sendResponseHeaders(200, 2)
+            ex.responseBody.use { it.write("{}".toByteArray()) }
+        }
+        server.start()
+        try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            val client = HttpChatServerClient(api, "http://127.0.0.1:${server.address.port}", "token")
+            assertThrows(java.io.IOException::class.java) { client.messageStates(mapOf("m1" to "rm_1")) }
+        } finally {
+            server.stop(0)
+        }
     }
 
     @Test

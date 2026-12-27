@@ -40,7 +40,7 @@ object OnDeviceSearch {
 
     /**
      * Filters local search hits against server-reported freshness (`POST /api/v1/messages/state`):
-     * removes any hit the server no longer returns (left room or purged), any deleted message,
+     * hides any hit the server no longer returns, any deleted message,
      * and any message whose `edited_at` changed since the local cache decrypted it. A message that a
      * restore of the server lost stays: this copy is the newest there is.
      */

@@ -1526,10 +1526,10 @@ class ChatEngineTest {
     fun aMessageLostInARestoreOfTheServerStays() {
         val w = WebEdit()
         val before = w.synced()
-        val other = w.engine.sendTextMessage(w.room.id, "deleted by its sender")
+        val other = w.engine.sendTextMessage(w.room.id, "left out of the answer")
         val list = w.chatApi.messagesByRoom.getValue(w.room.id)
         val kept = list.single { it.id == w.sent.id }
-        // The restored server has neither message. It says of one that it was lost, and goes on at a much higher number.
+        // The restored server has neither message. It says of one that it was lost, of the other nothing, and goes on at a much higher number.
         list.clear()
         w.chatApi.lostIds += w.sent.id
         val high = 1_800_000_000_000L
@@ -1544,7 +1544,7 @@ class ChatEngineTest {
 
         val synced = w.engine.syncRoom(w.room.id).associateBy { it.id }
         assertEquals(before.copy(lost = true), synced[w.sent.id])
-        assertEquals(DecryptState.DELETED, synced.getValue(other.id).state)
+        assertEquals("left out of the answer" to false, synced.getValue(other.id).let { it.body to it.lost })
         assertEquals("after the restore", synced.getValue("msg_after").body)
         val reads = w.chatApi.messageReads
         w.synced()
@@ -1560,6 +1560,39 @@ class ChatEngineTest {
         // A restore from a newer backup has it again.
         list.add(0, kept)
         assertEquals(before, w.synced())
+    }
+
+    @Test
+    fun aMessageThatComesBackInAnOlderVersionIsNoLongerLost() {
+        val w = WebEdit()
+        w.synced()
+        val older = w.chatApi.getMessage(w.room.id, w.sent.id)
+        w.edit("newest words", w.original())
+        val newest = w.synced()
+        assertEquals("newest words", newest.body)
+        val list = w.chatApi.messagesByRoom.getValue(w.room.id)
+        list.clear()
+        w.chatApi.lostIds += w.sent.id
+        assertTrue(w.synced().lost)
+        list += older
+        repeat(3) { assertEquals(newest, w.synced()) }
+    }
+
+    @Test
+    fun theFilesOfALostMessageAreNotAskedFor() {
+        val w = WebEdit()
+        w.tamper { it.copy(originalBody = null) }
+        assertTrue(w.synced().filesIncomplete())
+        w.chatApi.messagesByRoom.getValue(w.room.id).clear()
+        w.chatApi.lostIds += w.sent.id
+        var now = 1_000_000L
+        val engine = w.reopened({ now })
+        val reads = w.chatApi.messageReads
+        repeat(3) {
+            assertTrue(engine.syncRoom(w.room.id).single().lost)
+            now += ChatEngine.FILES_REFETCH_MS
+        }
+        assertEquals(reads, w.chatApi.messageReads)
     }
 
     @Test
@@ -2440,10 +2473,10 @@ class ChatEngineTest {
         val writer = ChatEngine("usr_alice", baseApi, crypto, InMemoryChatStorage())
 
         val deletedMsg = writer.sendTextMessage(room.id, "deleted secret needle")
-        val purgedMsg = writer.sendTextMessage(room.id, "purged secret needle")
+        val omittedMsg = writer.sendTextMessage(room.id, "omitted secret needle")
         val keptMsg = writer.sendTextMessage(room.id, "kept latest message")
 
-        // Seed reader with seq 1..3 cached, then test both deleted and purged pruning against a
+        // Seed reader with seq 1..3 cached, then test both deleted and omitted messages against a
         // stale concurrent fetch that captured pre-deletion wire payloads before pruning finished.
         val staleLoadEntered = CountDownLatch(1)
         val allowStaleLoadCommit = CountDownLatch(1)
@@ -2470,15 +2503,15 @@ class ChatEngineTest {
 
         val pool = Executors.newSingleThreadExecutor()
         try {
-            // Start an explicit older-page fetch that captures seq 1..2 BEFORE deletion/purge.
+            // Start an explicit older-page fetch that captures seq 1..2 BEFORE the deletion.
             val staleFuture = pool.submit<RoomSyncPage> {
                 reader.loadOlderMessages(room.id, limit = 10, beforeSeq = keptMsg.seq)
             }
             assertTrue(staleLoadEntered.await(5, TimeUnit.SECONDS))
 
-            // Server now marks deletedMsg deleted and hard-purges purgedMsg from messageStates.
+            // Server now marks deletedMsg deleted and says nothing of omittedMsg any more.
             baseApi.deleteMessage(room.id, deletedMsg.id)
-            baseApi.messagesByRoom[room.id]?.removeIf { it.id == purgedMsg.id }
+            baseApi.messagesByRoom[room.id]?.removeIf { it.id == omittedMsg.id }
 
             // Search pruning runs while the stale fetch is paused before committing its cache write.
             assertTrue(reader.searchOnDevice("secret needle").isEmpty())
@@ -2490,11 +2523,8 @@ class ChatEngineTest {
             val byId = reader.cachedMessages(room.id).associateBy { it.id }
             assertEquals(DecryptState.DELETED, byId.getValue(deletedMsg.id).state)
             assertEquals("", byId.getValue(deletedMsg.id).body)
-            val purgedEntry = byId[purgedMsg.id]
-            if (purgedEntry != null) {
-                assertEquals(DecryptState.DELETED, purgedEntry.state)
-                assertEquals("", purgedEntry.body)
-            }
+            // Search doesn't show it, but nobody said that it was deleted.
+            assertEquals("omitted secret needle", byId.getValue(omittedMsg.id).body)
             assertEquals(DecryptState.DECRYPTED, byId.getValue(keptMsg.id).state)
             assertTrue(reader.searchOnDevice("secret needle").isEmpty())
         } finally {

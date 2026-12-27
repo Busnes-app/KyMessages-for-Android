@@ -456,16 +456,18 @@ class ChatEngine(
             }
             if (stateFetchOk) {
                 for (cached in toReconcile) {
-                    val fresh = stateById[cached.id]
-                    if (fresh == null || fresh.deleted || (fresh.roomId.isNotEmpty() && fresh.roomId != roomId)) {
+                    // One that is left out wasn't named deleted: it goes with its room, or stays.
+                    val fresh = stateById[cached.id] ?: continue
+                    if (fresh.deleted || (fresh.roomId.isNotEmpty() && fresh.roomId != roomId)) {
                         locallyDeletedMessages += deletedKey(roomId, cached.id)
                         updates[cached.id] = cached.tombstone()
-                    } else if (fresh.lost || (cached.lost && fresh.editedAtMs == cached.editedAtMs)) {
-                        // Lost in a restore of the server, or back after another one: only the mark changes.
-                        if (fresh.lost != cached.lost) {
-                            updates[cached.id] = cached.copy(lost = fresh.lost)
-                            madeFrom[cached.id] = cached
-                        }
+                    } else if (fresh.lost != cached.lost) {
+                        // Lost in a restore of the server, or back after another one. The mark goes first and by itself:
+                        // the server's text may be older than this one. The next check compares the texts.
+                        updates[cached.id] = cached.copy(lost = fresh.lost)
+                        madeFrom[cached.id] = cached
+                    } else if (fresh.lost) {
+                        continue
                     } else if ((fresh.editedAtMs != null && fresh.editedAtMs != cached.editedAtMs) || isBehind(cached)) {
                         if (askedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
                         reload(cached)?.let { updates[cached.id] = it.keepingFilesOf(cached) }
@@ -491,7 +493,7 @@ class ChatEngine(
         // Ask again for messages whose files were withheld or didn't open, a few at a time.
         existingCached.sortedByDescending { it.seq }
             .map { it to (updates[it.id] ?: it) }
-            .filter { (_, current) -> current.filesIncomplete() && filesRefetchDue(current) }
+            .filter { (_, current) -> !current.lost && current.filesIncomplete() && filesRefetchDue(current) }
             .take(MAX_FILES_REFETCH_PER_SYNC)
             .forEach { (cached, current) ->
                 refetchFiles(current)?.let {
@@ -1003,10 +1005,11 @@ class ChatEngine(
             val tombstoned = ArrayList<SearchHit>()
             val removed = ArrayList<SearchHit>()
             for (hit in stale) {
-                val fresh = stateById[hit.message.id]
-                if (fresh != null && fresh.deleted && (fresh.roomId.isEmpty() || fresh.roomId == hit.roomId)) {
+                // One that is left out isn't found, but only its room takes it off the phone.
+                val fresh = stateById[hit.message.id] ?: continue
+                if (fresh.deleted && (fresh.roomId.isEmpty() || fresh.roomId == hit.roomId)) {
                     tombstoned += hit
-                } else if (fresh == null || (fresh.roomId.isNotEmpty() && fresh.roomId != hit.roomId)) {
+                } else if (fresh.roomId.isNotEmpty() && fresh.roomId != hit.roomId) {
                     removed += hit
                 } else if (fresh.editedAtMs != null && fresh.editedAtMs != hit.message.editedAtMs) {
                     // Retain edited messages in the timeline by refetching instead of deleting them.

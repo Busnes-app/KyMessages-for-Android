@@ -7,6 +7,7 @@ import org.kysecurity.messages.core.AuthApiException
 import org.kysecurity.messages.core.calls.CallJsonParser
 import org.kysecurity.messages.core.calls.CallState
 import org.kysecurity.messages.core.crypto.AttachmentCipher
+import java.io.IOException
 import java.net.URLEncoder
 
 data class DirectoryUser(
@@ -297,7 +298,7 @@ class HttpChatServerClient(
                 .put("room_ids", JSONArray(chunk.map { it.second }))
                 .toString()
             val json = callObject("POST", "/api/v1/messages/state", body)
-            val arr = json.optJSONArray("messages") ?: continue
+            val arr = json.optJSONArray("messages") ?: throw IOException("The server's answer about the messages can't be read.")
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val id = item.optString("id", "")
