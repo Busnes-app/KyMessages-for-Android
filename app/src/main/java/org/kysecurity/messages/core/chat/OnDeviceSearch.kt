@@ -6,6 +6,9 @@ data class SearchHit(
     val message: CachedMessage,
 )
 
+/** What a search found. [incomplete]: some messages' newest texts couldn't be looked at yet, so more may match. */
+class SearchHits(hits: List<SearchHit>, val incomplete: Boolean) : List<SearchHit> by hits
+
 /**
  * Pure on-device search over cached decrypted messages. Plaintext queries never leave the
  * device; candidate message IDs are validated against `POST /api/v1/messages/state` so

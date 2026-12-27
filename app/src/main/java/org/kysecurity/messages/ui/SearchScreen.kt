@@ -40,6 +40,7 @@ fun OnDeviceSearchScreen(
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    var incomplete by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -74,7 +75,9 @@ fun OnDeviceSearchScreen(
                 error = null
                 scope.launch {
                     try {
-                        hits = withContext(Dispatchers.IO) { chatEngine.searchOnDevice(q) }
+                        val found = withContext(Dispatchers.IO) { chatEngine.searchOnDevice(q) }
+                        hits = found
+                        incomplete = found.incomplete
                         searched = true
                     } catch (e: Exception) {
                         error = e.message ?: "Search failed."
@@ -101,6 +104,14 @@ fun OnDeviceSearchScreen(
                     modifier = Modifier.fillMaxWidth().padding(10.dp),
                 )
             }
+        }
+
+        if (searched && incomplete) {
+            Text(
+                text = stringResource(R.string.search_incomplete),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         if (searched && hits.isEmpty()) {

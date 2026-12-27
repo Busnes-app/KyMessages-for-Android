@@ -13,6 +13,7 @@ import org.kysecurity.messages.core.crypto.IdentityNotFoundException
 import org.kysecurity.messages.core.crypto.IdentityState
 import org.kysecurity.messages.core.crypto.KeyServerStepUpException
 import org.kysecurity.messages.core.crypto.LegacyKeyIdentityException
+import org.kysecurity.messages.core.crypto.MessageVersion
 import org.kysecurity.messages.core.crypto.NotVerifiedException
 import org.kysecurity.messages.core.keyring.KeyringBinding
 import org.kysecurity.messages.core.keyring.KeyringOriginPolicy
@@ -170,7 +171,9 @@ class FencedCryptoStorage(private val inner: CryptoStorage, private val fence: W
     override fun load(): CryptoSnapshot = fence.write { inner.load() }
     override fun save(snapshot: CryptoSnapshot) = fence.write { inner.save(snapshot) }
     override fun seenOwner(slot: String): String? = fence.write { inner.seenOwner(slot) }
-    override fun recordSeenOwner(slot: String, messageId: String) = fence.write { inner.recordSeenOwner(slot, messageId) }
+    override fun shownVersion(key: String): MessageVersion? = fence.write { inner.shownVersion(key) }
+    override fun recordShown(slot: String, messageId: String, key: String?, version: MessageVersion?) =
+        fence.write { inner.recordShown(slot, messageId, key, version) }
     override fun clear() = fence.write { inner.clear() }
 }
 

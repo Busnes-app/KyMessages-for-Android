@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Once a newer version of an edited message was shown on this device, an older one is not shown in its place, in chats and in search.
+- Search says so when some edited messages aren't loaded yet and results may be missing.
+- An edit is saved only over the version it was made from. If the message was edited elsewhere in the meantime, the app loads that version instead of overwriting it.
+- After an attachment is saved, the short notice says so without the file's name.
 - When this phone no longer has access to your account, its open screens close and the sign-in screen says that its messages, keys and drafts were deleted from the phone, once that is finished.
 - After that, if no other account has data in the app and it has used Krotri Account sign-in only with the built-in server, the whole app is reset and closes. You can open it again and sign in.
 - When you come back to the app after a while, chats show once the server has confirmed your access. Without a connection they show after three seconds, as long as the last confirmation is less than a day old. With a server of your own there is no such limit of a day.

@@ -59,6 +59,12 @@ data class WireMessage(
     val attachmentNames: Map<String, String> = emptyMap(),
 )
 
+internal fun editRequest(ciphertextEnvelope: String, expectedEditedAt: Long): String = JSONObject()
+    .put("encoding", "e2ee_room_v1")
+    .put("body", ciphertextEnvelope)
+    .put("expected_edited_at", expectedEditedAt)
+    .toString()
+
 data class MessagePage(
     val messages: List<WireMessage>,
     val hasMore: Boolean,
@@ -95,7 +101,12 @@ interface ChatServerClient {
         idempotencyKey: String? = null,
         attachmentIds: List<String> = emptyList(),
     ): WireMessage
-    fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage
+
+    /**
+     * [expectedEditedAt] is the `edited_at` of the version the edit was made from, 0 if it was never
+     * edited. The server answers 409 if the message was edited since.
+     */
+    fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String, expectedEditedAt: Long): WireMessage
     fun deleteMessage(roomId: String, messageId: String)
     fun addReaction(roomId: String, messageId: String, emoji: String)
     fun removeReaction(roomId: String, messageId: String, emoji: String)
@@ -252,11 +263,9 @@ class HttpChatServerClient(
         return parseMessage(json.optJSONObject("message") ?: json, roomId)
     }
 
-    override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage {
-        val body = JSONObject()
-            .put("encoding", "e2ee_room_v1")
-            .put("body", ciphertextEnvelope)
-        val json = callObject("PATCH", "/api/v1/rooms/${enc(roomId)}/messages/${enc(messageId)}", body.toString())
+    override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String, expectedEditedAt: Long): WireMessage {
+        val body = editRequest(ciphertextEnvelope, expectedEditedAt)
+        val json = callObject("PATCH", "/api/v1/rooms/${enc(roomId)}/messages/${enc(messageId)}", body)
         return parseMessage(json.optJSONObject("message") ?: json, roomId)
     }
 

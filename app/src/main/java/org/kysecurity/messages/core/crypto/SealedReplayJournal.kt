@@ -10,7 +10,8 @@ import java.util.Base64
 
 /**
  * Append-only AEAD-sealed journal storing `(seenSlot -> messageId)` replay-protection records,
- * one Base64-encoded ciphertext per `\n`-terminated ASCII line.
+ * one Base64-encoded ciphertext per `\n`-terminated ASCII line. A record may also carry the newest
+ * [MessageVersion] shown of a message, so that the index and the version are stored in one step.
  *
  * On first open, any incomplete or corrupted **trailing** record left by an interrupted write
  * is truncated back to the last valid record boundary and synced to disk before appending so
@@ -29,18 +30,38 @@ class SealedReplayJournal(
         }
     },
 ) {
-    private var cache: MutableMap<String, String>? = null
+    private class Loaded {
+        val owners = LinkedHashMap<String, String>()
+        val versions = HashMap<String, MessageVersion>()
+
+        fun add(r: Record) {
+            owners.putIfAbsent(r.slot, r.messageId)
+            if (r.key != null && r.version != null && MessageVersion.mayShow(versions[r.key], r.version)) {
+                versions[r.key] = r.version
+            }
+        }
+    }
+
+    private class Record(val slot: String, val messageId: String, val key: String?, val version: MessageVersion?)
+
+    private var cache: Loaded? = null
 
     @Synchronized
-    fun ownerOf(slot: String): String? = ensureLoadedLocked()[slot]
+    fun ownerOf(slot: String): String? = ensureLoadedLocked().owners[slot]
+
+    /** The newest version recorded under [key] ([MessageVersion.keyOf]). */
+    @Synchronized
+    fun versionOf(key: String): MessageVersion? = ensureLoadedLocked().versions[key]
 
     @Synchronized
-    fun record(slot: String, messageId: String) {
-        val map = ensureLoadedLocked()
-        if (slot in map) return
+    fun record(slot: String, messageId: String, key: String? = null, version: MessageVersion? = null) {
+        val loaded = ensureLoadedLocked()
+        val newVersion = version?.takeIf { key != null && it != loaded.versions[key] && MessageVersion.mayShow(loaded.versions[key], it) }
+        if (slot in loaded.owners && newVersion == null) return
         val linePlain = JSONObject()
             .put("s", slot)
             .put("m", messageId)
+            .apply { if (newVersion != null) put("k", key).put("n", newVersion.revision).put("h", newVersion.hash) }
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
         val encodedBytes = try {
@@ -74,7 +95,7 @@ class SealedReplayJournal(
             }
             throw e
         }
-        map[slot] = messageId
+        loaded.add(Record(slot, messageId, key, newVersion))
     }
 
     @Synchronized
@@ -83,9 +104,9 @@ class SealedReplayJournal(
         if (file.exists()) file.delete()
     }
 
-    private fun ensureLoadedLocked(): MutableMap<String, String> {
+    private fun ensureLoadedLocked(): Loaded {
         cache?.let { return it }
-        val map = LinkedHashMap<String, String>()
+        val loaded = Loaded()
         if (file.exists()) {
             val bytes = file.readBytes()
             var offset = 0
@@ -108,10 +129,7 @@ class SealedReplayJournal(
                     }
                     throw IOException("Corrupt replay-index journal record at byte offset $offset")
                 }
-                val (slot, msgId) = parsed
-                if (slot !in map) {
-                    map[slot] = msgId
-                }
+                loaded.add(parsed)
                 validEndOffset = (nl + 1).toLong()
                 offset = nl + 1
             }
@@ -122,11 +140,11 @@ class SealedReplayJournal(
                 }
             }
         }
-        cache = map
-        return map
+        cache = loaded
+        return loaded
     }
 
-    private fun parseRecordOrNull(line: String): Pair<String, String>? {
+    private fun parseRecordOrNull(line: String): Record? {
         if (line.isBlank()) return null
         return try {
             val sealed = Base64.getDecoder().decode(line)
@@ -135,7 +153,10 @@ class SealedReplayJournal(
                 val obj = JSONObject(String(plain, StandardCharsets.UTF_8))
                 val s = obj.optString("s", "")
                 val m = obj.optString("m", "")
-                if (s.isNotEmpty() && m.isNotEmpty()) s to m else null
+                if (s.isEmpty() || m.isEmpty()) return null
+                if (!obj.has("k")) return Record(s, m, null, null)
+                val revision = MessageVersion.revisionIn(obj.opt("n")) ?: return null
+                Record(s, m, obj.getString("k"), MessageVersion(revision, obj.getString("h")))
             } finally {
                 plain.fill(0)
             }

@@ -36,6 +36,15 @@ class HttpChatServerClientTest {
     }
 
     @Test
+    fun anEditNamesTheVersionItWasMadeFrom() {
+        // The JDK's HttpURLConnection has no PATCH, so only what is sent is checked here.
+        val json = JSONObject(editRequest("sealed", 0L))
+        assertEquals(setOf("encoding", "body", "expected_edited_at"), json.keys().asSequence().toSet())
+        assertEquals(0L, json.getLong("expected_edited_at"))
+        assertEquals(1_700_000_000_123L, JSONObject(editRequest("sealed", 1_700_000_000_123L)).getLong("expected_edited_at"))
+    }
+
+    @Test
     fun uploadsAreReadWithTheirNamesMadeSafe() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/api/v1/rooms/rm_1/messages/m1") { ex ->

@@ -5,6 +5,7 @@ import androidx.annotation.CheckResult
 import androidx.core.util.AtomicFile
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
+import org.kysecurity.messages.core.crypto.MessageVersion
 import org.kysecurity.messages.core.crypto.SealedReplayJournal
 import org.kysecurity.messages.core.session.AtomicFileOps
 import java.io.File
@@ -96,8 +97,11 @@ class AndroidCryptoStorage(
     override fun seenOwner(slot: String): String? = seenJournal.ownerOf(slot)
 
     @Synchronized
-    override fun recordSeenOwner(slot: String, messageId: String) {
-        seenJournal.record(slot, messageId)
+    override fun shownVersion(key: String): MessageVersion? = seenJournal.versionOf(key)
+
+    @Synchronized
+    override fun recordShown(slot: String, messageId: String, key: String?, version: MessageVersion?) {
+        seenJournal.record(slot, messageId, key, version)
     }
 
     @Synchronized

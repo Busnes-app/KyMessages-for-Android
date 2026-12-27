@@ -159,8 +159,8 @@ class RealKyMessagesServerChatTest {
         private val origin: String,
         private val token: String,
     ) : ChatServerClient by app {
-        override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String): WireMessage {
-            val body = JSONObject().put("encoding", "e2ee_room_v1").put("body", ciphertextEnvelope).toString()
+        override fun editMessage(roomId: String, messageId: String, ciphertextEnvelope: String, expectedEditedAt: Long): WireMessage {
+            val body = editRequest(ciphertextEnvelope, expectedEditedAt)
             val request = HttpRequest.newBuilder(URI("$origin/api/v1/rooms/$roomId/messages/$messageId"))
                 .method("PATCH", HttpRequest.BodyPublishers.ofString(body))
                 .header("Authorization", "Bearer $token")
