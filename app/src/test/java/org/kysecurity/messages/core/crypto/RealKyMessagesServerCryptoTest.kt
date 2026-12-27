@@ -12,6 +12,10 @@ import org.junit.Test
 import org.kysecurity.messages.core.AuthApi
 import org.kysecurity.messages.core.LoginOutcome
 import org.kysecurity.messages.core.Tls
+import org.kysecurity.messages.core.chat.ChatEngine
+import org.kysecurity.messages.core.chat.DecryptState
+import org.kysecurity.messages.core.chat.HttpChatServerClient
+import org.kysecurity.messages.core.chat.InMemoryChatStorage
 import java.io.File
 import java.net.ServerSocket
 import java.nio.file.Files
@@ -224,6 +228,7 @@ class RealKyMessagesServerCryptoTest {
                 body = JSONObject().put("current_password", first).put("new_password", second).toString(),
             )
             assertTrue("$code: $answer", code in 200..299)
+            val room = signIn(second).let { HttpChatServerClient(authApi, origin, it.sessionToken, it.pin) }.createChannel("kept").id
             stop()
             copy(data, backup)
 
@@ -240,6 +245,11 @@ class RealKyMessagesServerCryptoTest {
             val body = dev1.encryptRoomMessage("rm_before", listOf(user), RoomMessageInner("rm_before", "text", "before"))
             assertTrue(dev1.flushBackup() >= 1)
             val had = oldApi.getMaster()
+            val chats = InMemoryChatStorage()
+            val oldChat = ChatEngine(user, HttpChatServerClient(authApi, origin, before.sessionToken, before.pin), dev1, chats)
+            oldChat.syncBootstrap()
+            val sent = oldChat.sendTextMessage(room, "sent after the backup")
+            oldChat.syncRoom(room)
             stop()
 
             copy(backup, data)
@@ -260,6 +270,18 @@ class RealKyMessagesServerCryptoTest {
             val got = api.getMaster().master!!
             assertEquals(had.master!!.masterKey to had.master!!.version, got.masterKey to got.version)
             assertEquals((had.master!!.deviceList!!.deviceIds + again.deviceId).sorted(), got.deviceList!!.deviceIds)
+
+            // The message that the server lost stays on the phone, and the room goes on at a much higher number.
+            val chat = ChatEngine(user, HttpChatServerClient(authApi, origin, after.sessionToken, after.pin), again, chats)
+            chat.syncBootstrap()
+            val kept = chat.syncRoom(room).single()
+            assertEquals("sent after the backup" to true, kept.body to kept.lost)
+            assertEquals(sent.id, chat.searchOnDevice("backup", 10).single().message.id)
+            val later = chat.sendTextMessage(room, "sent after the restore")
+            assertTrue("${later.seq}", later.seq > Int.MAX_VALUE)
+            assertEquals(listOf(sent.id, later.id), chat.syncRoom(room).map { it.id })
+            chat.deleteMessage(room, sent.id)
+            assertEquals(DecryptState.DELETED, chat.cachedMessages(room).first().state)
 
             // A new device gets the old message back with the recovery key from before.
             val dev3 = CryptoEngine.open(user, api, InMemoryCryptoStorage())

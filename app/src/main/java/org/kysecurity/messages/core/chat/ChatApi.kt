@@ -75,6 +75,8 @@ data class MessageFreshness(
     val roomId: String,
     val editedAtMs: Long?,
     val deleted: Boolean,
+    /** A restore of the server from a backup lost the message; nobody deleted it. */
+    val lost: Boolean = false,
 )
 
 data class BootstrapPayload(
@@ -111,7 +113,8 @@ interface ChatServerClient {
     fun addReaction(roomId: String, messageId: String, emoji: String)
     fun removeReaction(roomId: String, messageId: String, emoji: String)
     fun markRead(roomId: String, lastReadSeq: Long)
-    fun messageStates(ids: List<String>): List<MessageFreshness>
+    /** What the server says of the messages in [roomByMessageId]; one it doesn't know, or not for this person, is left out. */
+    fun messageStates(roomByMessageId: Map<String, String>): List<MessageFreshness>
     fun uploadEncryptedAttachment(roomId: String, ciphertext: ByteArray): String
     fun downloadAttachment(attachmentId: String, maxBytes: Int = AttachmentCipher.MAX_CIPHERTEXT_BYTES): ByteArray
 }
@@ -286,11 +289,13 @@ class HttpChatServerClient(
         callExpectOk("POST", "/api/v1/rooms/${enc(roomId)}/read", body)
     }
 
-    override fun messageStates(ids: List<String>): List<MessageFreshness> {
-        if (ids.isEmpty()) return emptyList()
+    override fun messageStates(roomByMessageId: Map<String, String>): List<MessageFreshness> {
         val out = ArrayList<MessageFreshness>()
-        for (chunk in ids.distinct().chunked(50)) {
-            val body = JSONObject().put("ids", JSONArray(chunk)).toString()
+        for (chunk in roomByMessageId.toList().chunked(50)) {
+            val body = JSONObject()
+                .put("ids", JSONArray(chunk.map { it.first }))
+                .put("room_ids", JSONArray(chunk.map { it.second }))
+                .toString()
             val json = callObject("POST", "/api/v1/messages/state", body)
             val arr = json.optJSONArray("messages") ?: continue
             for (i in 0 until arr.length()) {
@@ -298,11 +303,13 @@ class HttpChatServerClient(
                 val id = item.optString("id", "")
                 if (id.isEmpty()) continue
                 val edited = parseTimestampMs(item.opt("edited_at"))
+                val deleted = item.optBoolean("deleted", false) || !item.isNull("deleted_at")
                 out += MessageFreshness(
                     id = id,
                     roomId = item.optString("room_id", ""),
                     editedAtMs = edited,
-                    deleted = item.optBoolean("deleted", false) || !item.isNull("deleted_at"),
+                    deleted = deleted,
+                    lost = !deleted && item.optBoolean("lost", false),
                 )
             }
         }

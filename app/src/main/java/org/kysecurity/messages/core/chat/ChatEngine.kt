@@ -359,7 +359,7 @@ class ChatEngine(
             !MessageVersion.mayShow(crypto.shownVersion(m.roomId, m.senderId, m.id), m.version)
 
     /** Whether the cache lacks the newest text of [m] that this device already showed: it holds an older one, or none that opens. */
-    private fun isBehind(m: CachedMessage): Boolean = m.state != DecryptState.DELETED &&
+    private fun isBehind(m: CachedMessage): Boolean = m.state != DecryptState.DELETED && !m.lost &&
         (m.errorReason == MessageVersion.OLDER || !MessageVersion.mayShow(crypto.shownVersion(m.roomId, m.senderId, m.id), m.version))
 
     /** [m] as it may be shown: the version record and the text are stored one after the other, so a text can be behind. */
@@ -445,7 +445,7 @@ class ChatEngine(
             val stateById = LinkedHashMap<String, MessageFreshness>()
             var stateFetchOk = true
             for (chunk in toReconcile.chunked(STATE_BATCH_SIZE)) {
-                val batch = runCatching { chatApi.messageStates(chunk.map { it.id }) }.getOrNull()
+                val batch = runCatching { chatApi.messageStates(chunk.associate { it.id to it.roomId }) }.getOrNull()
                 if (batch == null) {
                     stateFetchOk = false
                     break
@@ -460,6 +460,12 @@ class ChatEngine(
                     if (fresh == null || fresh.deleted || (fresh.roomId.isNotEmpty() && fresh.roomId != roomId)) {
                         locallyDeletedMessages += deletedKey(roomId, cached.id)
                         updates[cached.id] = cached.tombstone()
+                    } else if (fresh.lost || (cached.lost && fresh.editedAtMs == cached.editedAtMs)) {
+                        // Lost in a restore of the server, or back after another one: only the mark changes.
+                        if (fresh.lost != cached.lost) {
+                            updates[cached.id] = cached.copy(lost = fresh.lost)
+                            madeFrom[cached.id] = cached
+                        }
                     } else if ((fresh.editedAtMs != null && fresh.editedAtMs != cached.editedAtMs) || isBehind(cached)) {
                         if (askedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
                         reload(cached)?.let { updates[cached.id] = it.keepingFilesOf(cached) }
@@ -954,7 +960,13 @@ class ChatEngine(
     }
 
     override fun deleteMessage(roomId: String, messageId: String) {
-        chatApi.deleteMessage(roomId, messageId)
+        try {
+            chatApi.deleteMessage(roomId, messageId)
+        } catch (e: AuthApiException) {
+            // The server has nothing left to delete of a message it lost: only this copy goes.
+            val lost = withCacheRead { snap -> snap.messagesByRoom[roomId]?.get(messageId)?.lost == true }
+            if (e.statusCode != 404 || !lost) throw e
+        }
         locallyDeletedMessages += deletedKey(roomId, messageId)
         val changed = cacheLock.withLock {
             if (closed.get()) return@withLock false
@@ -981,7 +993,7 @@ class ChatEngine(
         val incomplete = reloadOlderTexts()
         val local = withCacheRead { snap -> OnDeviceSearch.searchLocal(snap, query, limit) }
         if (local.isEmpty()) return SearchHits(emptyList(), incomplete)
-        val states = chatApi.messageStates(local.map { it.message.id })
+        val states = chatApi.messageStates(local.associate { it.message.id to it.roomId })
         val valid = OnDeviceSearch.pruneWithServerStates(local, states).filterNot { isOlder(it.message) }
         val validIds = valid.map { it.message.id }.toSet()
         val stateById = states.associateBy { it.id }

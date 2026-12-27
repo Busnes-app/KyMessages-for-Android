@@ -93,6 +93,7 @@
     <string name="chat_load_older">Load older messages</string>
     <string name="chat_encrypted_verified">End-to-end encrypted and verified</string>
     <string name="chat_message_deleted">Message deleted</string>
+    <string name="chat_message_lost">The server no longer has this message since it was restored from a backup. This phone kept its copy.</string>
     <string name="chat_waiting_key">Waiting for decryption key…</string>
     <string name="chat_decrypt_failed">Could not decrypt message</string>
     <string name="chat_file_missing">%1$s: attachment unavailable</string>

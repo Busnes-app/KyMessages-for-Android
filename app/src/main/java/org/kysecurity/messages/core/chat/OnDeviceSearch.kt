@@ -41,7 +41,8 @@ object OnDeviceSearch {
     /**
      * Filters local search hits against server-reported freshness (`POST /api/v1/messages/state`):
      * removes any hit the server no longer returns (left room or purged), any deleted message,
-     * and any message whose `edited_at` changed since the local cache decrypted it.
+     * and any message whose `edited_at` changed since the local cache decrypted it. A message that a
+     * restore of the server lost stays: this copy is the newest there is.
      */
     fun pruneWithServerStates(
         candidates: List<SearchHit>,
@@ -52,6 +53,7 @@ object OnDeviceSearch {
             val st = byId[hit.message.id] ?: return@filter false
             if (st.deleted) return@filter false
             if (st.roomId.isNotEmpty() && st.roomId != hit.roomId) return@filter false
+            if (st.lost) return@filter true
             val cachedEdit = hit.message.editedAtMs ?: 0L
             val serverEdit = st.editedAtMs ?: 0L
             cachedEdit == serverEdit

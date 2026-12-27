@@ -68,7 +68,7 @@ class AndroidChatStorageDurabilityTest {
             override fun addReaction(roomId: String, messageId: String, emoji: String) = Unit
             override fun removeReaction(roomId: String, messageId: String, emoji: String) = Unit
             override fun markRead(roomId: String, lastReadSeq: Long) = Unit
-            override fun messageStates(ids: List<String>): List<MessageFreshness> = emptyList()
+            override fun messageStates(roomByMessageId: Map<String, String>): List<MessageFreshness> = emptyList()
             override fun uploadEncryptedAttachment(roomId: String, ciphertext: ByteArray): String =
                 throw UnsupportedOperationException()
             override fun downloadAttachment(attachmentId: String, maxBytes: Int): ByteArray =
