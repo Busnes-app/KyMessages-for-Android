@@ -2406,7 +2406,7 @@ class CryptoEngine private constructor(
      * After a conflict: a deletion of the backup starts a new generation, and then everything has to go up
      * again. The generation counts only from an answer whose identity and backup key this user signed; until
      * then the present one and the queue stay. The device list in the same answer counts too: nothing goes
-     * up from a device that is no longer on it.
+     * up from a device that was taken off it, nor while it isn't the newest one this device has seen.
      */
     private fun queueForNewGeneration(local: LocalMasterIdentity) {
         val remote = server.getMaster()
@@ -2425,6 +2425,13 @@ class CryptoEngine private constructor(
                 takenOffId(snap, local, master.deviceList)?.let { noteTakenOff(snap, it) }
                 return
             }
+            // Before the next try, the server gets back a newer list that this device keeps.
+            identityCheckedAtMs = null
+            val list = master.deviceList
+            if (list != null && !verifyOwnDeviceList(local, masterPub, list)) {
+                throw IdentityMismatchException("Existing device list signature or encoding is invalid.")
+            }
+            observeOwnDeviceList(snap, local, list)
             snap.localIdentity = snap.localIdentity?.copy(backupGeneration = master.backupGeneration)
             requeueVerifiedHistoryForBackup(snap)
             saveSnapshotLocked(snap)

@@ -443,6 +443,59 @@ class AfterServerRestoreTest {
     }
 
     @Test
+    fun aNewGenerationWaitsForTheNewestDeviceList() {
+        alice.setupIdentity()
+        bob.setupIdentity()
+        alice.send("first")
+        assertEquals(1, alice.flushBackup())
+        val list = master().deviceList!!
+        val next = signedList("usr_alice", aliceStorage, list.epoch + 1, list.deviceIds)
+        serve { it.copy(deviceList = next) }
+        alice.identityStatus()
+        server.clientFor("usr_alice").deleteBackup(1L)
+        alice.send("second", "rm_2")
+
+        fun refused(name: String, shown: SignedDeviceList?) {
+            serve { it.copy(deviceList = shown) }
+            // Within one try: the identity check before it would give the kept list back.
+            var first = true
+            server.onBackupPut = { _, _ ->
+                if (first) serve { it.copy(deviceList = shown) }
+                first = false
+                null
+            }
+            val before = stored()
+            assertThrows(name, IdentityMismatchException::class.java) { alice.flushBackup() }
+            server.onBackupPut = null
+            assertEquals(name, 0L, stored().localIdentity!!.backupGeneration)
+            assertEquals(name, before.backupQueue, stored().backupQueue)
+            assertEquals(name, 0, server.backedUp("usr_alice"))
+            assertNull(name, stored().takenOff)
+        }
+        refused("an older one", list)
+        refused("none", null)
+        refused("one that somebody else signed", signedList("usr_bob", bobStorage, next.epoch + 1, next.deviceIds))
+
+        // The next try gives the newest one back first, and then uploads the whole history.
+        serve { it.copy(deviceList = list) }
+        assertEquals(2, alice.flushBackup())
+        assertEquals(next, master().deviceList)
+
+        server.clientFor("usr_alice").deleteBackup(1L)
+        alice.send("third", "rm_3")
+        val without = (next.deviceIds - alice.deviceId + "zz_other").sorted()
+        serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, next.epoch, without)) }
+        repeat(2) {
+            assertThrows("two with one number", IdentityMismatchException::class.java) { alice.flushBackup() }
+            assertEquals(1L, stored().localIdentity!!.backupGeneration)
+            assertEquals(0, server.backedUp("usr_alice"))
+            assertNull(stored().takenOff)
+        }
+        serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, next.epoch + 1, next.deviceIds)) }
+        assertEquals(3, alice.flushBackup())
+    }
+
+    @Test
     fun anIdentityAskedForAgainWhileItIsTakenOverIsCheckedAgain() {
         val recovery = alice.setupIdentity().recoveryKey
         val restore = server.backUp()
