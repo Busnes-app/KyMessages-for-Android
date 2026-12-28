@@ -70,5 +70,29 @@ class SignedBundleTest(unittest.TestCase):
         self.assertIn("--v4-signing-enabled false", script)
 
 
+class TestBundleTest(unittest.TestCase):
+    """A run with bundle_only leaves nothing public behind."""
+
+    PUBLIC_STEPS = {
+        "Attest build provenance",
+        "Create tag, stage draft release, verify asset digests, and publish",
+    }
+
+    def test_only_the_public_steps_are_skipped(self):
+        lines = (ROOT / ".github/workflows/release.yml").read_text().splitlines()
+        skipped = {
+            lines[i - 1].strip().removeprefix("- name: ")
+            for i, line in enumerate(lines) if line.strip() == "if: ${{ !inputs.bundle_only }}"
+        }
+        self.assertEqual(skipped, self.PUBLIC_STEPS)
+        # Whatever writes to the repository or to the public record belongs to those steps.
+        step = None
+        for line in lines:
+            if line.startswith("      - "):
+                step = line.strip().removeprefix("- name: ")
+            if any(word in line for word in ("gh release create", "-X POST", "-X PATCH", "uses: actions/attest")):
+                self.assertIn(step, self.PUBLIC_STEPS, line)
+
+
 if __name__ == "__main__":
     unittest.main()
