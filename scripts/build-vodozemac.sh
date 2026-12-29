@@ -92,11 +92,20 @@ build_android() {
       export "$env_var=$cc"
       export "CC_${target//-/_}=$cc"
       export "AR_${target//-/_}=$prebuilt/llvm-ar"
+      export "${env_var%_LINKER}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
       cargo build --release --locked --target "$target"
     )
+    local lib="$CRATE/target/$target/release/libkymessages_crypto.so"
+    # Phones with 16 KB memory pages (and Google Play) need 16 KB segments, so a smaller one stops here.
+    local aligns
+    aligns="$("$prebuilt/llvm-readelf" -lW "$lib" | awk '$1 == "LOAD" { print $NF }' | sort -u)"
+    if [[ "$aligns" != "0x4000" ]]; then
+      echo "$abi segments are aligned to ${aligns:-nothing}, not 0x4000" >&2
+      exit 1
+    fi
     local dst="$ROOT/app/src/main/jniLibs/$abi"
     mkdir -p "$dst"
-    cp "$CRATE/target/$target/release/libkymessages_crypto.so" "$dst/libkymessages_crypto.so"
+    cp "$lib" "$dst/libkymessages_crypto.so"
   done
   echo "Built Android JNI libraries under $ROOT/app/src/main/jniLibs/"
 }

@@ -3,6 +3,7 @@ package org.kysecurity.messages.core.chat
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -112,6 +113,9 @@ class RealKyMessagesServerChatTest {
             assertEquals(3, timeline2.size)
             assertEquals("First encrypted message with needleword", timeline2[0].body)
             assertTrue(timeline2[0].authenticated)
+            // The name is the server's own field, so only a real answer shows that the app reads it.
+            assertTrue(timeline2[0].senderName.isNotBlank())
+            assertNotEquals(timeline2[0].senderId, timeline2[0].senderName)
             assertEquals(msg1.id, timeline2[1].replyToId)
             val attDesc2 = timeline2[2].attachments().single()
             assertEquals("quarterly-report.txt", attDesc2.name)
