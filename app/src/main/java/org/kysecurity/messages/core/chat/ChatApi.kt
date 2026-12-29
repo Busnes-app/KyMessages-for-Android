@@ -438,9 +438,7 @@ class HttpChatServerClient(
             roomId = m.optString("room_id", "").ifBlank { fallbackRoomId },
             seq = m.optLong("seq", 0L),
             senderId = m.optString("sender_id", ""),
-            senderName = m.optString("sender_display_name", "")
-                .ifBlank { m.optString("sender_username", "") }
-                .ifBlank { m.optString("sender_id", "") },
+            senderName = m.optString("sender_name", "").ifBlank { m.optString("sender_id", "") },
             encoding = m.optString("encoding", ""),
             body = m.optString("body", ""),
             replyToId = m.optString("reply_to_id", "").takeIf { it.isNotBlank() && !m.isNull("reply_to_id") },

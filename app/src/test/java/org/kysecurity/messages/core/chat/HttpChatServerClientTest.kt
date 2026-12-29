@@ -76,6 +76,28 @@ class HttpChatServerClientTest {
     }
 
     @Test
+    fun aMessageCarriesTheNameTheServerSends() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/rooms/rm_1/messages") { ex ->
+            // KyMessages-Native's store.Message; sender_name is left out when it is empty.
+            val reply = """{"messages":[
+                {"id":"m1","tenant_id":"t","room_id":"rm_1","seq":1,"sender_id":"u_1","sender_name":"Ana Lima","encoding":"e2ee_room_v1","body":"x","created_at":1700000000000},
+                {"id":"m2","tenant_id":"t","room_id":"rm_1","seq":2,"sender_id":"u_2","encoding":"e2ee_room_v1","body":"x","created_at":1700000000001}
+                ]}""".toByteArray()
+            ex.sendResponseHeaders(200, reply.size.toLong())
+            ex.responseBody.use { it.write(reply) }
+        }
+        server.start()
+        val page = try {
+            val api = AuthApi(tls = Tls { _, _ -> }, allowLoopbackHttp = true)
+            HttpChatServerClient(api, "http://127.0.0.1:${server.address.port}", "token").listMessages("rm_1")
+        } finally {
+            server.stop(0)
+        }
+        assertEquals(listOf("Ana Lima", "u_2"), page.messages.map { it.senderName })
+    }
+
+    @Test
     fun anAnswerWithoutMessagesIsNotAnEmptyOne() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/api/v1/messages/state") { ex ->

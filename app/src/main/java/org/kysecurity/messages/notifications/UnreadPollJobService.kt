@@ -67,7 +67,10 @@ class UnreadPollJobService : JobService() {
     }
 }
 
-/** Has the check scheduled again after an update, also when nobody opens the app. */
+/**
+ * Has the check scheduled again after an update, also when nobody opens the app. Not exported, and only the
+ * system can send MY_PACKAGE_REPLACED.
+ */
 class UpdatedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
