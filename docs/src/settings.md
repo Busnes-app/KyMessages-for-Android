@@ -8,7 +8,7 @@ Access **Settings** from the account footer icon button. Account, Phones & apps,
 - **Phones & apps:** manage linked devices and pairing flows.
 - **Encryption & device verification:** view device verification status and manage E2EE key backup.
 - **Appearance:** choose from the `ky-ui` color pairs in light, dark, or system mode. On wide screens and foldables (`>= 600dp`), the navigation rail defaults to the right side and can be switched between Left and Right here.
-- **About:** displays the app brand, build flavor, and display version (`0.1.0`).
+- **About:** displays the app brand, build flavor, and display version (`0.1.1`).
 
 ## Sign-out
 

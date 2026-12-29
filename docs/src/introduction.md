@@ -17,7 +17,7 @@ All four variants share the application ID `org.kysecurity.messages` and target 
 
 ## Pre-release status
 
-KyMessages for Android is pre-release software (`0.1.0`, `versionCode = 1`). See [Versions and releases](releases.md) for development snapshot identification and release requirements.
+KyMessages for Android is pre-release software (`0.1.1`, `versionCode = 2`). See [Versions and releases](releases.md) for development snapshot identification and release requirements.
 
 ## Where to go next
 

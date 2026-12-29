@@ -1,6 +1,6 @@
 # Security Policy
 
-KyMessages for Android is pre-release software (`0.1.0`, `versionCode = 1`). There are no supported production releases yet; security fixes target current `main`. No independent external security audit is claimed.
+KyMessages for Android is pre-release software (`0.1.1`, `versionCode = 2`). There are no supported production releases yet; security fixes target current `main`. No independent external security audit is claimed.
 
 ## Reporting a Vulnerability
 
