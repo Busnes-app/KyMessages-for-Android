@@ -1,6 +1,6 @@
 # Versions and releases
 
-KyMessages for Android has no published user release yet. Its current development version is `0.1.0`, with Android `versionCode = 1`. Identify any development source snapshot by its full Git commit ID as well as its display version.
+KyMessages for Android has no published user release yet. Its current development version is `0.1.1`, with Android `versionCode = 2`. Identify any development source snapshot by its full Git commit ID as well as its display version.
 
 The human-written [CHANGELOG.md](https://github.com/Busnes-app/KyMessages-for-Android/blob/main/CHANGELOG.md) records changes in the current development series. The Android **Settings → About** screen displays the installed version.
 

@@ -112,8 +112,8 @@ android {
         applicationId = "org.kysecurity.messages"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         testInstrumentationRunner = "org.kysecurity.messages.KyMessagesTestRunner"
         // FLAG_SECURE is unconditional unless the debug type below overrides this.
         buildConfigField("boolean", "ALLOW_SCREENSHOTS", "false")
