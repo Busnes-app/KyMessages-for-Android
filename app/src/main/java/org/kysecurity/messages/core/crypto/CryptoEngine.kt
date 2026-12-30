@@ -258,7 +258,7 @@ class CryptoEngine private constructor(
 
     private fun readSnapshotLocked(): CryptoSnapshot = withStorageLock {
         if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
-        cachedSnapshot ?: storage.load().also { cachedSnapshot = it }
+        cachedSnapshot?.takeIf(storage::isCurrent) ?: storage.load().also { cachedSnapshot = it }
     }
 
     private fun loadMutableSnapshotLocked(): CryptoSnapshot = withStorageLock {

@@ -31,6 +31,7 @@ class CryptoEngineKeyPartsTest {
 
         override fun load() = store.load()
         override fun save(snapshot: CryptoSnapshot) = store.save(snapshot)
+        override fun isCurrent(snapshot: CryptoSnapshot) = store.isCurrent(snapshot)
         override fun clear() {
             store.clear()
             rest.clear()
@@ -92,5 +93,20 @@ class CryptoEngineKeyPartsTest {
         assertEquals("sending on", 0, keyPartsOpened)
         again.read("room_1", envelopes[1])
         assertEquals("reading one message", 1, keyPartsOpened)
+    }
+
+    @Test
+    fun anEngineSeesWhatAnotherOneSavedAndNeverUndoesIt() {
+        bob().setupIdentity()
+        val alice = alice()
+        val first = bob()
+        first.contactKeys(listOf("usr_alice"))
+        val second = bob()
+        val fingerprint = second.contactKeys(listOf("usr_alice")).single().theirFingerprint
+        second.markContactVerified("usr_alice", fingerprint, true)
+        assertTrue(first.contactKeys(listOf("usr_alice")).single().verified)
+        val envelope = alice.send("room")
+        assertEquals(1, second.receiveToDevice().size)
+        assertTrue(first.read("room", envelope) is DecryptedMessageResult.Decrypted)
     }
 }

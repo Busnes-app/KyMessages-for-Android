@@ -21,6 +21,7 @@ internal interface StoreFiles {
     /** Writes a new file and syncs it. */
     fun create(file: File, bytes: ByteArray)
 
+    /** Throws if what was created or moved beside [of] may not be on disk. */
     fun syncDir(of: File)
 
     fun move(from: File, to: File)
@@ -33,7 +34,7 @@ internal interface StoreFiles {
             it.fd.sync()
         }
 
-        override fun syncDir(of: File) = AtomicFileOps.syncParentDir(of)
+        override fun syncDir(of: File) = AtomicFileOps.syncParentDirOrThrow(of)
 
         override fun move(from: File, to: File) = AtomicFileOps.moveReplacing(from, to)
 
@@ -51,6 +52,9 @@ internal interface StoreFiles {
  * each part. A save writes the changed parts under new names, then replaces the root in one step, and only
  * then deletes the parts it replaced. So whenever it stops, the root and the parts it names belong together:
  * all of the old state or all of the new one. A part that isn't exactly the one the root names is refused.
+ *
+ * A room key's file follows from a digest over the key and a random [Generation.salt], so nobody outside
+ * can choose keys that all end up in one file.
  *
  * Earlier versions kept everything in the root file. [load] moves such a file over: it stays as it is until
  * the new root and its parts have been read back and compared. An earlier version can't open the new root.
@@ -99,6 +103,7 @@ internal class PartedCryptoStore(
     /** What one root names. Never changes; a save makes the next one. */
     private inner class Generation(
         val rootDigest: String,
+        val salt: String,
         val parts: Map<Int, Ref>,
         val lists: Ref?,
         val kept: Kept,
@@ -109,6 +114,8 @@ internal class PartedCryptoStore(
 
         fun read(bucket: Int): Bucket = synchronized(lock) {
             val ref = parts[bucket] ?: return NOTHING
+            // A later save, or something else, may have taken the file away.
+            if (partFile(ref.name).length() != ref.length) throw damaged(ref)
             kept[ref.name] ?: readBucket(ref).also { kept[ref.name] = it }
         }
     }
@@ -120,7 +127,7 @@ internal class PartedCryptoStore(
     ) : RoomKeyBuckets {
         override val size get() = BUCKETS
 
-        override fun bucketOf(key: String) = bucketFor(key)
+        override fun bucketOf(key: String) = bucketFor(generation.salt, key)
 
         override fun isEmpty(bucket: Int) = (generation.parts[bucket]?.let(count) ?: 0) == 0
 
@@ -128,19 +135,17 @@ internal class PartedCryptoStore(
     }
 
     /** A root that is sealed but not in place yet, and what it names. */
-    private class Written(val sealed: ByteArray, val parts: Map<Int, Ref>, val lists: Ref?)
+    private class Written(val sealed: ByteArray, val salt: String, val parts: Map<Int, Ref>, val lists: Ref?)
 
-    /** What the root in place names, so that a save doesn't have to open it. */
-    private class InPlace(val rootDigest: String, val names: Set<String>)
+    /** [current]: digest of the root in place, "" without one. Null: it may not be on disk yet, so nothing may rely on it. */
+    private class Shared(var current: String? = null)
 
     private val root = File(dir, "$prefix$ROOT")
     private val next = File(dir, "$prefix$ROOT.tmp")
-    private val lock = LOCKS.getOrPut(root.absolutePath) { Any() }
+    private val lock = STORES.getOrPut(root.absolutePath) { Shared() }
     private val rootAad = "org.kysecurity.messages/e2ee-state/v2/$scope".toByteArray()
     private val firstRootAad = "org.kysecurity.messages/e2ee-state/v1/$scope".toByteArray()
     private val random = SecureRandom()
-
-    private var inPlace = InPlace("", emptySet())
 
     /** There may be files that no root names, from a save or a move that stopped. */
     private var leftovers = true
@@ -151,81 +156,72 @@ internal class PartedCryptoStore(
             // The root is written first and deleted last, so something else took it away.
             if (partNames().isNotEmpty()) throw CryptoStoreDamagedException("The key store has parts but no root.")
             if (leftovers) sweep(emptySet())
-            return snapshotOf(JSONObject(), Generation("", emptyMap(), null, Kept()))
+            return snapshotOf(JSONObject(), Generation("", newSalt(), emptyMap(), null, Kept()))
         }
         val (state, generation) = if (isParted(sealed)) openRoot(sealed) else moveOver(sealed)
         for (ref in generation.parts.values + listOfNotNull(generation.lists)) {
             if (partFile(ref.name).length() != ref.length) throw damaged(ref)
         }
         val snapshot = snapshotOf(state, generation)
-        inPlace = InPlace(generation.rootDigest, generation.names)
         if (leftovers) sweep(generation.names)
         snapshot
     }
 
-    /**
-     * Stores [snapshot] as it is, also if something else was saved since it was read, but not if that
-     * replaced room keys [snapshot] left in the store: it doesn't hold those any more.
-     */
+    /** Whether [snapshot] still is what the store holds, but for its own changes. */
+    fun isCurrent(snapshot: CryptoSnapshot): Boolean = synchronized(lock) {
+        generationOf(snapshot.inboundSessions as? RoomKeyMap)?.rootDigest == (lock.current ?: return false)
+    }
+
+    /** Stores [snapshot], but not if anything else was saved since it was read: that would be undone. */
     fun save(snapshot: CryptoSnapshot): Unit = synchronized(lock) {
         val before = readRoot()
         // Only load() compares what it moved over.
         if (before != null && !isParted(before)) throw IOException("The key store has to be read before it is written.")
-        val onDisk = before?.let(::digest).orEmpty()
         val inbound = snapshot.inboundSessions as? RoomKeyMap
         val covers = snapshot.backupCovers as? RoomKeyMap
         val base = generationOf(inbound)?.takeIf { generationOf(covers) === it }
-        val present = when {
-            before == null -> emptySet()
-            inPlace.rootDigest == onDisk -> inPlace.names
-            else -> openRoot(before).second.names
-        }
-        if (base != null && base.parts.values.any { it.name !in present }) {
-            throw IOException("The room keys have changed since they were read.")
-        }
-        val hadLeftovers = leftovers
+        if (base?.rootDigest.orEmpty() != lock.current) throw IOException("The key store has changed since it was read.")
+        val swept = !leftovers
         leftovers = true
         val kept = base?.kept ?: Kept()
-        val written = write(snapshot, base, kept, present, first = before == null)
+        val written = write(snapshot, base, kept, first = before == null)
         commit(written.sealed)
-        val saved = Generation(digest(written.sealed), written.parts, written.lists, kept)
-        inPlace = InPlace(saved.rootDigest, saved.names)
-        if (base == null) {
-            // Parts may be there that this state never knew.
-            sweep(saved.names)
-            return
-        }
+        val saved = Generation(digest(written.sealed), written.salt, written.parts, written.lists, kept)
         inbound?.saved(saved.inbound)
         covers?.saved(saved.covers)
-        val replaced = present - saved.names
-        for (name in replaced) {
-            kept.remove(name)
-            files.delete(partFile(name))
+        val replaced = base?.names.orEmpty() - saved.names
+        replaced.forEach(kept::remove)
+        if (swept) {
+            for (name in replaced) files.delete(partFile(name))
+            leftovers = replaced.any { partFile(it).exists() }
+        } else {
+            // Also what earlier saves left that stopped.
+            sweep(saved.names)
         }
-        leftovers = hadLeftovers || replaced.any { partFile(it).exists() }
     }
 
     /** Deletes the store. Throws if a part is still there; the store is then empty, not broken. */
     fun clear(): Unit = synchronized(lock) {
         leftovers = true
         // Without the Keystore key there is nothing to seal with, and nothing to open either.
-        if (partNames().isNotEmpty()) runCatching { commit(sealRoot(CryptoSnapshot().stateJson(), emptyMap(), null)) }
+        if (partNames().isNotEmpty()) runCatching { commit(sealRoot(CryptoSnapshot().stateJson(), newSalt(), emptyMap(), null)) }
         sweep(emptySet())
         if (leftovers) throw IOException("Could not delete the whole key store.")
         files.delete(root)
+        lock.current = null
     }
 
     /**
-     * Writes what [snapshot] changed since [base], or all of it, and seals the root to go with it. [present]
-     * are the parts of the root in place; [first]: there is none yet.
+     * Writes what [snapshot] changed since [base], or all of it, and seals the root to go with it.
+     * [first]: there is no root yet.
      */
     private fun write(
         snapshot: CryptoSnapshot,
         base: Generation?,
         kept: Kept,
-        present: Set<String>,
         first: Boolean,
     ): Written {
+        val salt = base?.salt ?: newSalt()
         val changed = LinkedHashMap<Int, Bucket>()
         if (base != null) {
             val inbound = snapshot.inboundSessions as RoomKeyMap
@@ -234,18 +230,18 @@ internal class PartedCryptoStore(
                 changed[bucket] = Bucket(inbound.current(bucket), covers.current(bucket))
             }
         } else {
-            val inbound = byBucket(snapshot.inboundSessions)
-            val covers = byBucket(snapshot.backupCovers)
+            val inbound = byBucket(salt, snapshot.inboundSessions)
+            val covers = byBucket(salt, snapshot.backupCovers)
             for (bucket in inbound.keys + covers.keys) {
                 changed[bucket] = Bucket(inbound[bucket].orEmpty(), covers[bucket].orEmpty())
             }
         }
         val lists = if (snapshot.hasLists) snapshot.listsJson().toString().toByteArray() else null
         val listsContent = lists?.let(::digest).orEmpty()
-        val sameLists = base?.lists?.takeIf { it.content == listsContent && it.name in present }
+        val sameLists = base?.lists?.takeIf { it.content == listsContent }
         val newParts = changed.values.any { it.size > 0 } || lists != null && sameLists == null
         // Parts without a root are a store that lost it, so the root comes first.
-        if (first && newParts) commit(sealRoot(CryptoSnapshot().stateJson(), emptyMap(), null))
+        if (first && newParts) commit(sealRoot(CryptoSnapshot().stateJson(), salt, emptyMap(), null))
 
         val parts = LinkedHashMap(base?.parts.orEmpty())
         for ((number, bucket) in changed) {
@@ -263,7 +259,7 @@ internal class PartedCryptoStore(
         val listsRef = if (lists == null) null else sameLists ?: writePart("lists", lists, content = listsContent)
         // A part has to be there before a root names it.
         if (newParts) files.syncDir(root)
-        return Written(sealRoot(snapshot.stateJson(), parts, listsRef), parts, listsRef)
+        return Written(sealRoot(snapshot.stateJson(), salt, parts, listsRef), salt, parts, listsRef)
     }
 
     private fun writePart(kind: String, plain: ByteArray, inbound: Int = 0, covers: Int = 0, content: String = ""): Ref {
@@ -277,10 +273,10 @@ internal class PartedCryptoStore(
         return Ref(name, sealed.size.toLong(), digest(sealed), inbound, covers, content)
     }
 
-    private fun sealRoot(state: JSONObject, parts: Map<Int, Ref>, lists: Ref?): ByteArray {
+    private fun sealRoot(state: JSONObject, salt: String, parts: Map<Int, Ref>, lists: Ref?): ByteArray {
         val named = JSONArray()
         for ((bucket, ref) in parts) named.put(encode(ref).put("bucket", bucket))
-        val plain = JSONObject().put("state", state).put("parts", named)
+        val plain = JSONObject().put("state", state).put("salt", salt).put("parts", named)
             .apply { if (lists != null) put("lists", encode(lists)) }
             .toString().toByteArray()
         try {
@@ -293,15 +289,27 @@ internal class PartedCryptoStore(
     /** From here on the store is what [sealed] says. */
     private fun commit(sealed: ByteArray) {
         files.create(next, sealed)
+        replaceRoot(digest(sealed))
+    }
+
+    private fun replaceRoot(digest: String) {
+        lock.current = null
         files.move(next, root)
         files.syncDir(root)
+        lock.current = digest
     }
 
     private fun readRoot(): ByteArray? {
         // A `.bak` of an older version is the state before a write that stopped.
         val backup = File("${root.path}.bak")
-        if (backup.exists()) files.move(backup, root)
-        return if (root.exists()) root.readBytes() else null
+        if (backup.exists()) {
+            lock.current = null
+            files.move(backup, root)
+        }
+        if (lock.current == null) files.syncDir(root)
+        val sealed = if (root.exists()) root.readBytes() else null
+        lock.current = sealed?.let(::digest).orEmpty()
+        return sealed
     }
 
     private fun openRoot(sealed: ByteArray): Pair<JSONObject, Generation> {
@@ -314,7 +322,7 @@ internal class PartedCryptoStore(
         val named = json.getJSONArray("parts")
         val parts = LinkedHashMap<Int, Ref>()
         for (i in 0 until named.length()) named.getJSONObject(i).let { parts[it.getInt("bucket")] = decode(it) }
-        val generation = Generation(digest(sealed), parts, json.optJSONObject("lists")?.let(::decode), Kept())
+        val generation = Generation(digest(sealed), json.getString("salt"), parts, json.optJSONObject("lists")?.let(::decode), Kept())
         return json.getJSONObject("state") to generation
     }
 
@@ -329,22 +337,21 @@ internal class PartedCryptoStore(
         }
         sweep(emptySet())
         leftovers = true
-        files.create(next, write(old, null, Kept(), emptySet(), first = false).sealed)
+        files.create(next, write(old, null, Kept(), first = false).sealed)
         val (state, generation) = openRoot(next.readBytes())
         if (!isSame(old, snapshotOf(state, generation))) throw IOException("The key store could not be moved over.")
-        files.move(next, root)
-        files.syncDir(root)
+        replaceRoot(generation.rootDigest)
         return state to generation
     }
 
     private fun isSame(old: CryptoSnapshot, new: CryptoSnapshot): Boolean =
-        isSame(old.stateJson(), new.stateJson()) &&
-            isSame(old.listsJson(), new.listsJson()) &&
-            isSame(old.inboundSessions, new.inboundSessions) &&
-            isSame(old.backupCovers, new.backupCovers)
+        isSameJson(old.stateJson(), new.stateJson()) &&
+            isSameJson(old.listsJson(), new.listsJson()) &&
+            holdsSameKeys(old.inboundSessions, new.inboundSessions) &&
+            holdsSameKeys(old.backupCovers, new.backupCovers)
 
     /** Walks [new] once, a bucket at a time. */
-    private fun isSame(old: Map<String, InboundRoomSession>, new: Map<String, InboundRoomSession>): Boolean {
+    private fun holdsSameKeys(old: Map<String, InboundRoomSession>, new: Map<String, InboundRoomSession>): Boolean {
         var found = 0
         for ((key, record) in new) {
             if (old[key] != record) return false
@@ -353,11 +360,11 @@ internal class PartedCryptoStore(
         return found == old.size
     }
 
-    private fun isSame(a: Any?, b: Any?): Boolean = when {
+    private fun isSameJson(a: Any?, b: Any?): Boolean = when {
         a is JSONObject && b is JSONObject ->
-            a.length() == b.length() && a.keys().asSequence().all { b.has(it) && isSame(a.get(it), b.get(it)) }
+            a.length() == b.length() && a.keys().asSequence().all { b.has(it) && isSameJson(a.get(it), b.get(it)) }
         a is JSONArray && b is JSONArray ->
-            a.length() == b.length() && (0 until a.length()).all { isSame(a.get(it), b.get(it)) }
+            a.length() == b.length() && (0 until a.length()).all { isSameJson(a.get(it), b.get(it)) }
         else -> a == b
     }
 
@@ -410,15 +417,17 @@ internal class PartedCryptoStore(
         return all.filter { it.startsWith("$prefix$PART") }.mapTo(HashSet()) { it.removePrefix("$prefix$PART") }
     }
 
+    private fun newSalt() = hex(ByteArray(16).also(random::nextBytes))
+
     private fun partFile(name: String) = File(dir, "$prefix$PART$name")
 
     private fun partAad(name: String) = "org.kysecurity.messages/e2ee-part/v1/$scope/$name".toByteArray()
 
     private fun generationOf(map: RoomKeyMap?): Generation? = (map?.stored as? View)?.generation
 
-    private fun byBucket(keys: Map<String, InboundRoomSession>): Map<Int, Map<String, InboundRoomSession>> {
+    private fun byBucket(salt: String, keys: Map<String, InboundRoomSession>): Map<Int, Map<String, InboundRoomSession>> {
         val buckets = HashMap<Int, LinkedHashMap<String, InboundRoomSession>>()
-        for ((key, record) in keys) buckets.getOrPut(bucketFor(key)) { LinkedHashMap() }[key] = record
+        for ((key, record) in keys) buckets.getOrPut(bucketFor(salt, key)) { LinkedHashMap() }[key] = record
         return buckets
     }
 
@@ -450,15 +459,16 @@ internal class PartedCryptoStore(
         private val STRAYS = listOf(".tmp", ".new")
         private val NOTHING = Bucket(emptyMap(), emptyMap())
 
-        /** One lock per store, whichever instance uses it. */
-        private val LOCKS = ConcurrentHashMap<String, Any>()
+        /** One per store, whichever instance uses it; also its lock. */
+        private val STORES = ConcurrentHashMap<String, Shared>()
 
         private fun named(parts: Map<Int, Ref>, lists: Ref?) =
             (parts.values + listOfNotNull(lists)).mapTo(HashSet()) { it.name }
 
         private fun isParted(sealed: ByteArray) = sealed.firstOrNull() == PARTED
 
-        private fun bucketFor(key: String): Int = key.hashCode().let { (it xor (it ushr 16)) and (BUCKETS - 1) }
+        private fun bucketFor(salt: String, key: String): Int =
+            MessageDigest.getInstance("SHA-256").digest("$salt\n$key".toByteArray())[0].toInt() and (BUCKETS - 1)
 
         private fun digest(bytes: ByteArray) = hex(MessageDigest.getInstance("SHA-256").digest(bytes))
 

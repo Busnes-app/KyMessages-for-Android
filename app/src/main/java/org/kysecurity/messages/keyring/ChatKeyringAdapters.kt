@@ -170,6 +170,7 @@ class FencedCryptoStorage(private val inner: CryptoStorage, private val fence: W
     override fun pickleKey(): ByteArray = fence.write { inner.pickleKey() }
     override fun load(): CryptoSnapshot = fence.write { inner.load() }
     override fun save(snapshot: CryptoSnapshot) = fence.write { inner.save(snapshot) }
+    override fun isCurrent(snapshot: CryptoSnapshot): Boolean = fence.write { inner.isCurrent(snapshot) }
     override fun seenOwner(slot: String): String? = fence.write { inner.seenOwner(slot) }
     override fun shownVersion(key: String): MessageVersion? = fence.write { inner.shownVersion(key) }
     override fun recordShown(slot: String, messageId: String, key: String?, version: MessageVersion?) =

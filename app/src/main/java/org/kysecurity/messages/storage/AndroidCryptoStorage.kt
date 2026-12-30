@@ -29,7 +29,7 @@ class AndroidCryptoStorage(
     userId: String,
     storageNamespace: String = "",
 ) : CryptoStorage {
-    private val dir = File(context.applicationContext.filesDir, "e2ee").apply { mkdirs() }
+    private val dir = File(context.applicationContext.filesDir, "e2ee").apply { if (mkdirs()) AtomicFileOps.syncParentDir(this) }
     private val accountHash = accountHash(origin, userId)
     private val filePrefix = filePrefix(origin, userId, storageNamespace)
     private val stateFile = File(dir, "$filePrefix${PartedCryptoStore.ROOT}")
@@ -73,6 +73,9 @@ class AndroidCryptoStorage(
     @Synchronized
     override fun save(snapshot: CryptoSnapshot) =
         markKeysOnlyHere(onlyHereFile, snapshot.hasKeysOnlyHere) { store.save(snapshot) }
+
+    @Synchronized
+    override fun isCurrent(snapshot: CryptoSnapshot): Boolean = store.isCurrent(snapshot)
 
     @Synchronized
     override fun seenOwner(slot: String): String? = seenJournal.ownerOf(slot)

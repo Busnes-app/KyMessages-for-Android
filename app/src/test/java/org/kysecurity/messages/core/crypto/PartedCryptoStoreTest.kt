@@ -2,6 +2,8 @@ package org.kysecurity.messages.core.crypto
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -367,30 +369,108 @@ class PartedCryptoStoreTest {
     }
 
     @Test
-    fun aStateReadBeforeASaveThatLeftItsKeysAloneIsStoredWhole() {
+    fun aStateReadBeforeAnotherSaveIsNotWritten() {
         store().save(example())
-        for (sameInstance in listOf(true, false)) {
+        val changes = listOf<(CryptoSnapshot) -> Unit>(
+            { it.outboundSessions.clear() },
+            { it.pinsMarks["u"] = 9 },
+            { it.inboundSessions[keyOf(1)] = session(1, 1) },
+        )
+        for (change in changes) for (sameInstance in listOf(true, false)) {
             val store = store()
-            val earlier = store.load().apply { inboundSessions[keyOf(1)] = session(1, 1) }
-            val expected = contentOf(earlier)
-            (if (sameInstance) store else store()).let { it.save(it.load().apply { deviceId = "between"; backupQueue += "one more" }) }
-            store.save(earlier)
+            val earlier = store.load().apply { deviceId = "earlier" }
+            assertTrue(store.isCurrent(earlier))
+            val between = if (sameInstance) store else store()
+            val newer = between.load().also(change).also { it.deviceId += "+" }
+            val expected = contentOf(newer)
+            between.save(newer)
+            assertTrue(between.isCurrent(newer))
+            assertFalse(store.isCurrent(earlier))
+            for (writer in listOf(store, store())) assertThrows(IOException::class.java) { writer.save(earlier) }
+            assertThrows(IOException::class.java) { store.save(example()) }
             assertEquals(expected, contentOf(store().load()))
             assertNoLeftovers(dir)
         }
+        val earlier = store().load()
+        store().clear()
+        assertThrows(IOException::class.java) { store().save(earlier) }
+        assertEquals(emptyList<File>(), dir.listFiles().orEmpty().toList())
     }
 
     @Test
-    fun aStateReadBeforeASaveThatReplacedItsKeysIsNotWritten() {
+    fun aKeyThatWasReadIsNotGivenOutOnceItsPartIsGone() {
         store().save(example())
-        val store = store()
-        val earlier = store.load().apply { deviceId = "earlier" }
-        store.save(store.load().apply { inboundSessions[keyOf(1)] = session(1, 1) })
-        assertThrows(IOException::class.java) { store.save(earlier) }
-        assertThrows(IOException::class.java) { store().save(earlier) }
-        val now = store().load()
-        assertEquals("dev-0", now.deviceId)
-        assertEquals(session(1, 1), now.inboundSessions[keyOf(1)])
+        val snapshot = store().load()
+        assertEquals(session(1), snapshot.inboundSessions[keyOf(1)])
+        parts().forEach { it.delete() }
+        assertRefused { snapshot.inboundSessions[keyOf(1)] }
+        assertRefused { snapshot.inboundSessions.containsKey(keyOf(1)) }
+    }
+
+    /** Neither a save nor a later read may rely on a root that may be gone after a power cut. */
+    @Test
+    fun aRootThatMayNotBeOnDiskIsSyncedBeforeAnythingReliesOnIt() {
+        store().save(example())
+        var refuse = false
+        var synced = 0
+        val files = object : StoreFiles by StoreFiles.Disk {
+            override fun syncDir(of: File) {
+                if (refuse) throw IOException("no sync")
+                synced++
+            }
+        }
+        val store = store(files)
+        // Changes no part, so the only sync is the one after the root was replaced.
+        val changed = store.load().apply { deviceId = "changed" }
+        refuse = true
+        assertThrows(IOException::class.java) { store.save(changed) }
+        assertFalse(store.isCurrent(changed))
+        assertThrows(IOException::class.java) { store.load() }
+        assertThrows(IOException::class.java) { store(files).load() }
+        refuse = false
+        synced = 0
+        val now = store(files).load()
+        assertEquals("changed", now.deviceId)
+        assertEquals(1, synced)
+        store.load()
+        assertEquals("once is enough", 1, synced)
+        assertEquals(contentOf(example())[1], contentOf(now)[1])
+    }
+
+    @Test
+    fun aFolderThatCannotBeSyncedIsNotTakenForSynced() {
+        assertThrows(IOException::class.java) { StoreFiles.Disk.syncDir(File(dir, "missing/file")) }
+        StoreFiles.Disk.syncDir(File(dir, "file"))
+    }
+
+    @Test
+    fun whatFailedSavesLeftGoesWithTheNextOne() {
+        store().save(example())
+        var refuse = false
+        val store = store(object : StoreFiles by StoreFiles.Disk {
+            override fun move(from: File, to: File) = if (refuse) throw IOException("full") else StoreFiles.Disk.move(from, to)
+        })
+        val snapshot = store.load().apply { inboundSessions[keyOf(1)] = session(1, 1) }
+        val before = parts().size
+        refuse = true
+        repeat(3) { assertThrows(IOException::class.java) { store.save(snapshot) } }
+        assertEquals(before + 3, parts().size)
+        refuse = false
+        store.save(snapshot)
+        assertNoLeftovers(dir)
+        assertEquals(session(1, 1), store().load().inboundSessions[keyOf(1)])
+    }
+
+    @Test
+    fun whichPartAKeyIsInDiffersFromStoreToStore() {
+        fun together(name: String): Set<Set<String>> {
+            val at = File(tmp.root, name).apply { mkdirs() }
+            store(at = at).save(example(60))
+            val stored = store(at = at).load().inboundSessions
+            assertEquals(contentOf(example(60)), contentOf(store(at = at).load()))
+            return stored.keys.groupBy((stored as RoomKeyMap).stored::bucketOf).values.map { it.toSet() }.toSet()
+        }
+        assertNotEquals(together("one"), together("two"))
     }
 
     @Test

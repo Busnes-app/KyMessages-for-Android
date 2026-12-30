@@ -1,8 +1,10 @@
 package org.kysecurity.messages.core.crypto
 
+import java.io.IOException
+import java.lang.ref.WeakReference
+import java.security.SecureRandom
 import org.json.JSONArray
 import org.json.JSONObject
-import java.security.SecureRandom
 
 /**
  * A device's keys as first seen. [vouched]: its user's identity signed them. A pin without it is from
@@ -611,7 +613,12 @@ class CryptoSnapshot(
 interface CryptoStorage {
     fun pickleKey(): ByteArray
     fun load(): CryptoSnapshot
+
+    /** Throws, and stores nothing, if anything else was saved since [snapshot] was read. */
     fun save(snapshot: CryptoSnapshot)
+
+    /** Whether nothing else was saved since [snapshot] was read or saved. */
+    fun isCurrent(snapshot: CryptoSnapshot): Boolean
     fun seenOwner(slot: String): String?
 
     /** The newest version shown of a message ([MessageVersion.keyOf]), or null. */
@@ -627,6 +634,9 @@ class InMemoryCryptoStorage(
     private val key: ByteArray = ByteArray(32).also { DEFAULT_RANDOM.nextBytes(it) },
 ) : CryptoStorage {
     private var serialized: String? = null
+
+    /** The snapshots nothing was saved after. */
+    private val current = mutableListOf<WeakReference<CryptoSnapshot>>()
     private val seen = LinkedHashMap<String, String>()
     private val versions = HashMap<String, MessageVersion>()
     var loadCount: Int = 0
@@ -638,13 +648,23 @@ class InMemoryCryptoStorage(
 
     override fun load(): CryptoSnapshot {
         loadCount++
-        return serialized?.let(CryptoSnapshot::fromJsonString) ?: CryptoSnapshot()
+        return (serialized?.let(CryptoSnapshot::fromJsonString) ?: CryptoSnapshot()).also { current += WeakReference(it) }
     }
 
     override fun save(snapshot: CryptoSnapshot) {
+        if (serialized != null && !isCurrent(snapshot)) throw IOException("The key store has changed since it was read.")
+        replace(snapshot)
+    }
+
+    /** Puts [snapshot] in place of whatever is stored, as a test does that goes back to an earlier state. */
+    fun replace(snapshot: CryptoSnapshot) {
         serialized = snapshot.toJsonString()
+        current.clear()
+        current += WeakReference(snapshot)
         saveCount++
     }
+
+    override fun isCurrent(snapshot: CryptoSnapshot) = current.any { it.get() === snapshot }
 
     override fun seenOwner(slot: String): String? = seen[slot]
 
@@ -657,6 +677,7 @@ class InMemoryCryptoStorage(
 
     override fun clear() {
         serialized = null
+        current.clear()
         seen.clear()
         versions.clear()
     }

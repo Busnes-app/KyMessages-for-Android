@@ -21,15 +21,14 @@ internal class RoomKeyMap(stored: RoomKeyBuckets) : AbstractMutableMap<String, I
     var stored = stored
         private set
 
-    /** The new value of each key that differs from the store; null for one that was removed. */
-    val changes = LinkedHashMap<String, InboundRoomSession?>()
+    /** By bucket, the new value of each key that differs from the store; null for one that was removed. */
+    private val changes = HashMap<Int, LinkedHashMap<String, InboundRoomSession?>>()
 
-    fun changedBuckets(): Set<Int> = changes.keys.mapTo(HashSet(), stored::bucketOf)
+    fun changedBuckets(): Set<Int> = changes.keys.toSet()
 
     /** The keys of [bucket] as they are now. */
     fun current(bucket: Int): Map<String, InboundRoomSession> {
-        val mine = if (changes.isEmpty()) emptyMap() else changes.filterKeys { stored.bucketOf(it) == bucket }
-        if (mine.isEmpty()) return stored.read(bucket)
+        val mine = changes[bucket] ?: return stored.read(bucket)
         val merged = LinkedHashMap(stored.read(bucket))
         for ((key, record) in mine) if (record == null) merged.remove(key) else merged[key] = record
         return merged
@@ -42,8 +41,8 @@ internal class RoomKeyMap(stored: RoomKeyBuckets) : AbstractMutableMap<String, I
     }
 
     override fun get(key: String): InboundRoomSession? {
-        if (key in changes) return changes[key]
         val bucket = stored.bucketOf(key)
+        changes[bucket]?.let { if (key in it) return it[key] }
         return if (stored.isEmpty(bucket)) null else stored.read(bucket)[key]
     }
 
@@ -51,14 +50,18 @@ internal class RoomKeyMap(stored: RoomKeyBuckets) : AbstractMutableMap<String, I
 
     override fun put(key: String, value: InboundRoomSession): InboundRoomSession? {
         val old = get(key)
-        if (old != value) changes[key] = value
+        if (old != value) change(key, value)
         return old
     }
 
     override fun remove(key: String): InboundRoomSession? {
         val old = get(key)
-        if (old != null) changes[key] = null
+        if (old != null) change(key, null)
         return old
+    }
+
+    private fun change(key: String, value: InboundRoomSession?) {
+        changes.getOrPut(stored.bucketOf(key)) { LinkedHashMap() }[key] = value
     }
 
     override fun isEmpty(): Boolean = !entries.iterator().hasNext()
@@ -106,7 +109,7 @@ internal class RoomKeyMap(stored: RoomKeyBuckets) : AbstractMutableMap<String, I
         }
 
         override fun remove() {
-            changes[checkNotNull(last)] = null
+            change(checkNotNull(last), null)
             last = null
         }
     }
