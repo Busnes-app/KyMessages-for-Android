@@ -760,7 +760,7 @@ private fun RoomConversationScreen(
                                 composerDraft.copy(
                                     replyToId = msg.id,
                                     replyToSenderName = SenderIdentityFormat
-                                        .format(msg.senderId, msg.senderName)
+                                        .format(msg)
                                         .inlineLabel(),
                                     pendingRef = null,
                                 ),
@@ -962,7 +962,7 @@ private fun MessageBubble(
 
             if (parentMessage != null) {
                 val parentSender = SenderIdentityFormat
-                    .format(parentMessage.senderId, parentMessage.senderName)
+                    .format(parentMessage)
                     .inlineLabel()
                 Surface(
                     color = MaterialTheme.colorScheme.background.copy(alpha = 0.5f),

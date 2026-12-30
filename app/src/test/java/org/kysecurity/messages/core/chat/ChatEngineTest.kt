@@ -2840,17 +2840,18 @@ class ChatEngineTest {
 
     @Test
     fun senderIdentityFormatBindsVerifiedIdAndKeepsServerDisplayNameSecondary() {
-        val spoofed = SenderIdentityFormat.format(senderId = "usr_mallory", senderName = "Alice")
+        val example = CachedMessage("m", "rm", 1, senderId = "", senderName = "", body = "")
+        val spoofed = SenderIdentityFormat.format(example.copy(senderId = "usr_mallory", senderName = "Alice"))
         assertEquals("usr_mallory", spoofed.verifiedId)
         assertEquals("Alice", spoofed.unverifiedDisplayName)
         assertEquals("usr_mallory (Alice)", spoofed.inlineLabel())
 
-        val identical = SenderIdentityFormat.format(senderId = "usr_alice", senderName = "usr_alice")
+        val identical = SenderIdentityFormat.format(example.copy(senderId = "usr_alice", senderName = "usr_alice"))
         assertEquals("usr_alice", identical.verifiedId)
         assertNull(identical.unverifiedDisplayName)
         assertEquals("usr_alice", identical.inlineLabel())
 
-        val blank = SenderIdentityFormat.format(senderId = "usr_bob", senderName = "   ")
+        val blank = SenderIdentityFormat.format(example.copy(senderId = "usr_bob", senderName = "   "))
         assertEquals("usr_bob", blank.verifiedId)
         assertNull(blank.unverifiedDisplayName)
         assertEquals("usr_bob", blank.inlineLabel())

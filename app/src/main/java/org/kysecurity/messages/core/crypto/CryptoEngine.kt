@@ -2432,7 +2432,7 @@ class CryptoEngine private constructor(
             when {
                 rec == null -> gone += key
                 !belongsInBackup(rec, rooms) -> if (key in snap.backupRefused) otherRooms += key
-                rec.senderUser != userId && !rec.senderChecked -> if (rec.roomId !in unknown) unchecked[key] = rec.roomId
+                !rec.senderChecked -> if (rec.roomId !in unknown) unchecked[key] = rec.roomId
                 unchecked.isNotEmpty() -> Unit
                 else -> try {
                     items += backupItem(key, rec)

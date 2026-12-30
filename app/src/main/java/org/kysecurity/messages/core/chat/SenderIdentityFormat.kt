@@ -29,7 +29,7 @@ object SenderIdentityFormat {
     fun format(m: CachedMessage): FormattedSender =
         if (m.nameFromDirectory) FormattedSender(m.senderName.trim().ifEmpty { UNKNOWN_SENDER }, null) else format(m.senderId, m.senderName)
 
-    fun format(senderId: String, senderName: String): FormattedSender {
+    private fun format(senderId: String, senderName: String): FormattedSender {
         val verified = senderId.trim()
         val unverified = senderName.trim().takeIf { it.isNotEmpty() && it != verified }
         return FormattedSender(verifiedId = verified, unverifiedDisplayName = unverified)

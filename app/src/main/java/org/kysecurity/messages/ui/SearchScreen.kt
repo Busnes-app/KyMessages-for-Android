@@ -131,7 +131,7 @@ fun OnDeviceSearchScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         val hitSender = SenderIdentityFormat
-                            .format(hit.message.senderId, hit.message.senderName)
+                            .format(hit.message)
                             .inlineLabel()
                         Text(
                             text = "${hit.roomName} · $hitSender",

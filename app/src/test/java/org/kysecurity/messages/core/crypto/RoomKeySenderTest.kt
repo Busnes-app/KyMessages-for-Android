@@ -287,6 +287,30 @@ class RoomKeySenderTest {
     }
 
     @Test
+    fun aKeyOfThisPersonFromAnEarlierVersionIsCheckedToo() {
+        val m = bob.send("mine")
+        fun asBefore() = bob.edit { snap ->
+            for ((k, v) in snap.inboundSessions.toList()) snap.inboundSessions[k] = v.copy(outside = null)
+            snap.backupQueue += snap.inboundSessions.keys
+        }
+        asBefore()
+        assertEquals("usr_bob", bob.held().single().senderUser)
+        server.brokenRooms += ROOM
+        assertThrows(RoomMembersUnknownException::class.java) { bob.engine.flushBackup() }
+        server.brokenRooms.clear()
+        now += 5_000
+        members("usr_alice")
+        assertEquals("not after leaving", 0, bob.engine.flushBackup())
+        assertEquals(0, backedUp())
+        assertNull(bob.held().single().outside)
+        assertEquals("mine", bob.read(m))
+
+        members("usr_alice", "usr_bob")
+        assertEquals(1, bob.engine.flushBackup())
+        assertEquals(false, bob.held().single().outside)
+    }
+
+    @Test
     fun aNewIdentityBacksUpNoKeyFromOutside() {
         members("usr_alice", "usr_bob")
         val m = alice.send("before leaving")
