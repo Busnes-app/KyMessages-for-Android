@@ -200,6 +200,18 @@ internal class PartedCryptoStore(
         }
     }
 
+    /** Stores [change] without the other changes in [snapshot], which then goes on from there. */
+    fun saveBeside(snapshot: CryptoSnapshot, change: (CryptoSnapshot) -> Unit): Unit = synchronized(lock) {
+        readRoot()
+        if (!isCurrent(snapshot)) throw IOException("The key store has changed since it was read.")
+        val stored = load()
+        change(stored)
+        save(stored)
+        change(snapshot)
+        (snapshot.inboundSessions as RoomKeyMap).follow((stored.inboundSessions as RoomKeyMap).stored)
+        (snapshot.backupCovers as RoomKeyMap).follow((stored.backupCovers as RoomKeyMap).stored)
+    }
+
     /** Deletes the store. Throws if a part is still there; the store is then empty, not broken. */
     fun clear(): Unit = synchronized(lock) {
         leftovers = true

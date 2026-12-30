@@ -31,6 +31,7 @@ class CryptoEngineKeyPartsTest {
 
         override fun load() = store.load()
         override fun save(snapshot: CryptoSnapshot) = store.save(snapshot)
+        override fun saveBeside(snapshot: CryptoSnapshot, change: (CryptoSnapshot) -> Unit) = store.saveBeside(snapshot, change)
         override fun isCurrent(snapshot: CryptoSnapshot) = store.isCurrent(snapshot)
         override fun clear() {
             store.clear()
@@ -97,9 +98,10 @@ class CryptoEngineKeyPartsTest {
 
     @Test
     fun anEngineSeesWhatAnotherOneSavedAndNeverUndoesIt() {
-        bob().setupIdentity()
+        CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), Parted(rest)).setupIdentity()
         val alice = alice()
         val first = bob()
+        first.send("hello")
         first.contactKeys(listOf("usr_alice"))
         val second = bob()
         val fingerprint = second.contactKeys(listOf("usr_alice")).single().theirFingerprint
