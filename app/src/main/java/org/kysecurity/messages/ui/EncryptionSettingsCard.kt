@@ -717,6 +717,8 @@ fun EncryptionSettingsCard(
                                                     change.candidateFingerprint,
                                                 )
                                             }
+                                            // Keys that came before the answer may go into the key backup now.
+                                            scope.launch(Dispatchers.IO) { runCatching { crypto.flushBackup() } }
                                             message = "Accepted updated identity for ${change.userId}."
                                             check()
                                         } catch (e: Exception) {

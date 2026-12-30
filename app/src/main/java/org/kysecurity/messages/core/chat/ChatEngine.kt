@@ -57,6 +57,8 @@ class ChatEngine(
     private val cacheLock: ReentrantLock = ReentrantLock(),
     private val clockMs: () -> Long = System::currentTimeMillis,
     backupPauseMs: (failures: Int) -> Long = KeyBackupJob::growingPause,
+    /** How long messages wait at most until the key backup has their new keys. */
+    private val keySaveMs: Long = 2_000L,
     /** On hosted, only end-to-end encrypted messages are taken ([isRefused]). */
     private val hosted: Boolean = false,
 ) : ChatSession {
@@ -87,11 +89,15 @@ class ChatEngine(
     var lastBootstrapSfuAvailable: Boolean = false
         private set
 
-    private val keyBackup = KeyBackupJob(backupPauseMs) { crypto.flushBackup() }
+    private val keyBackup = KeyBackupJob(backupPauseMs, hurry = { crypto.hasUnsavedKeys }) { crypto.flushBackup() }
 
     /** Only for keys that wait on the server because the members of their room couldn't be loaded. */
     private val keyReceipt = KeyBackupJob(backupPauseMs) {
-        crypto.receiveToDevice()
+        try {
+            crypto.receiveToDevice()
+        } finally {
+            keyBackup.ask()
+        }
         openWaiting()
     }
 
@@ -935,9 +941,15 @@ class ChatEngine(
             (map[opened.id] ?: opened) to changed
         }.let(::withKnownNameOnly)
 
-    /** [CryptoEngine.encryptRoomMessage], saying in plain words when nobody else could read the message. */
+    /**
+     * [CryptoEngine.encryptRoomMessage], saying in plain words when nobody else could read the message. The first
+     * message of a session is ready to send once its key is saved ([awaitKeysSaved]).
+     */
     private fun encryptForRoom(roomId: String, members: List<String>, inner: RoomMessageInner): String = try {
-        crypto.encryptRoomMessage(roomId, members, inner)
+        crypto.encryptRoomMessage(roomId, members, inner).also {
+            keyBackup.ask()
+            awaitKeysSaved(it)
+        }
     } catch (e: NoReachableDeviceException) {
         val dm = withCacheRead { snap -> snap.rooms[roomId]?.takeIf { it.kind == "dm" } }
         val name = dm?.name?.takeIf { it.isNotBlank() && it != dm.id }
@@ -1296,6 +1308,7 @@ class ChatEngine(
         }
         return when (dec) {
             is DecryptedMessageResult.Decrypted -> {
+                awaitKeysSaved(envelope, original)
                 val files = opened ?: return failed("This message is damaged.")
                 base.copy(
                     body = dec.inner.body,
@@ -1304,6 +1317,7 @@ class ChatEngine(
                     errorReason = null,
                     authenticated = dec.authenticated,
                     restoredFromBackup = dec.restoredFromBackup,
+                    restoredUnproven = dec.restoredFromBackup && !dec.proven,
                     rawEnvelope = null,
                     version = dec.version,
                 ).withFiles(files, original).keepingOpenedFilesOf(base)
@@ -1318,6 +1332,16 @@ class ChatEngine(
         }
     }
 
+    /**
+     * Holds back a message until the key backup has its new key, so that it can still be read after a restore. Not
+     * for long: without an answer the message shows, and the key goes up later. Never called under [cacheLock].
+     */
+    private fun awaitKeysSaved(vararg envelopes: String?) {
+        // Opening a message can itself make its key one for the backup.
+        if (crypto.hasUnsavedKeys) keyBackup.ask()
+        for (envelope in envelopes) if (envelope != null) crypto.awaitKeySaved(envelope, keySaveMs)
+    }
+
     private fun openOriginal(base: CachedMessage, prov: Provenance.E5, original: String?): DecryptedMessageResult? =
         original?.let { body ->
             crypto.decryptRoomMessage(
@@ -1329,7 +1353,9 @@ class ChatEngine(
     /** Tries the first envelope of an already opened edit again. */
     private fun retryFiles(cached: CachedMessage, original: String): CachedMessage? {
         val prov = Provenance.parse(cached.provenanceJson) as? Provenance.E5 ?: return null
-        return cached.withFiles(MessageFiles.fromOriginal(prov, openOriginal(cached, prov, original)), original)
+        val opened = openOriginal(cached, prov, original)
+        awaitKeysSaved(original)
+        return cached.withFiles(MessageFiles.fromOriginal(prov, opened), original)
     }
 
     private fun CachedMessage.withFiles(files: MessageFiles, original: String?) = copy(

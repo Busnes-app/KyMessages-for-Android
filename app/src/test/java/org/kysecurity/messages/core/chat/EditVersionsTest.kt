@@ -99,4 +99,15 @@ class EditVersionsTest {
         assertEquals(MessageVersion.ORIGINAL, m.tombstone().version)
         assertNull(m.tombstone().filesJson)
     }
+
+    @Test
+    fun aTextFromAKeyThatProvesNothingStaysUnprovenInTheCacheAndNeverReplacesAProvenOne() {
+        val old = copy(JSONObject("""{"revision":1,"hash":"ab","proven":true}"""), "old", 1, true)
+        val new = copy(JSONObject("""{"revision":9,"hash":"cd","proven":true}"""), "new", 2, true).copy(restoredUnproven = true)
+        val snap = ChatSnapshot().apply { messagesByRoom["rm_1"] = linkedMapOf("m1" to new) }
+        val back = ChatSnapshot.fromJsonString(snap.toJsonString()).messagesByRoom.getValue("rm_1").getValue("m1")
+        assertEquals(new, back)
+        assertEquals(listOf(true, false), listOf(old.proven, back.proven))
+        assertEquals(listOf(false, true), listOf(back.replaces(old), old.replaces(back)))
+    }
 }

@@ -122,6 +122,9 @@ class TrustState(
     fun pqKey(userId: String, deviceId: String): String? = pqKeys["$userId\n$deviceId"]
 }
 
+/** A person's accepted identity key, and every device their current signed list names. */
+data class SignedList(val master: HybridSig.PublicKey, val listed: Set<String>)
+
 data class TrustEvaluation(
     val trustedTargets: List<TrustedTarget>,
     val blockedUsers: Set<String>,
@@ -131,6 +134,8 @@ data class TrustEvaluation(
     val newBotOwners: Map<String, String>,
     val newBotListMarks: Map<String, ListHighWaterMark>,
     val newPqKeys: Map<String, String>,
+    /** By person, only where the server showed the newest list this device knows of. */
+    val signedLists: Map<String, SignedList> = emptyMap(),
 ) {
     fun commitTo(state: TrustState) {
         state.pinnedMasters.putAll(newMasterPins)
@@ -258,6 +263,7 @@ object TrustEvaluator {
 
         // 3. Evaluate final signed device list per human user (monotonic epoch, no rollback/fork).
         val finalDeviceIdsByUser = LinkedHashMap<String, Set<String>>()
+        val signedLists = LinkedHashMap<String, SignedList>()
         for ((uid, pair) in finalMaster) {
             val (masterRec, pub) = pair
             val fp = E2eeId.fingerprintHex(pub)
@@ -297,6 +303,8 @@ object TrustEvaluator {
                 continue
             }
             finalDeviceIdsByUser[uid] = ids.filterTo(LinkedHashSet()) { it !in mark!!.removed }
+            // As signed: a device that was taken off and is named again is on it.
+            if (bestValid != null && bestValid.epoch == mark!!.epoch) signedLists[uid] = SignedList(pub, bestValid.deviceIds.toSet())
         }
 
         // 4. Collect trusted targets for every requested recipient (humans and bots).
@@ -345,8 +353,13 @@ object TrustEvaluator {
             newBotOwners = stagedBotOwners,
             newBotListMarks = stagedBotListMarks,
             newPqKeys = stagedPqKeys,
+            signedLists = signedLists,
         )
     }
+
+    /** Whether the identity [master] signed [device], by the rules for a listed device but whether or not it is on the list. */
+    fun isSignedBy(master: HybridSig.PublicKey, tenantId: String, userId: String, device: DeviceKeyRecord, state: TrustState): Boolean =
+        verifyHumanDevice(tenantId, userId, device, master, state, stagedPqKeys = HashMap()) != null
 
     private fun verifyHumanDevice(
         tenantId: String,
