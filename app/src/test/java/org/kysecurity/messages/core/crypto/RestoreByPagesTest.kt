@@ -117,14 +117,16 @@ class RestoreByPagesTest {
                 var saves = 0
                 stopped = false
                 val dying = object : CryptoStorage by fresh {
-                    override fun save(snapshot: CryptoSnapshot) {
-                        if (++saves >= stop) {
-                            if (saves == stop && written) fresh.save(snapshot)
-                            stopped = true
-                            throw IOException("stopped")
-                        }
-                        fresh.save(snapshot)
+                    private fun orStop(write: () -> Unit) {
+                        if (++saves < stop) return write()
+                        if (saves == stop && written) write()
+                        stopped = true
+                        throw IOException("stopped")
                     }
+
+                    override fun save(snapshot: CryptoSnapshot) = orStop { fresh.save(snapshot) }
+                    override fun saveBeside(snapshot: CryptoSnapshot, change: (CryptoSnapshot) -> Unit) =
+                        orStop { fresh.saveBeside(snapshot, change) }
                 }
                 runCatching { open(storage = dying).restoreWithRecoveryKey(recovery) }
                 val later = open()
@@ -169,8 +171,8 @@ class RestoreByPagesTest {
 
     @Test
     fun aBackupThatKeepsChangingEndsTheRun() {
-        var generation = 100L
-        val changing = Pages { _, answer -> answer.copy(generation = generation++) }
+        var next = 100L
+        val changing = Pages { _, answer -> answer.copy(generation = next++) }
         val engine = open(changing)
         engine.restoreWithRecoveryKey(recovery)
         assertEquals(2, readsFrom().size)
