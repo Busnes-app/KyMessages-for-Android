@@ -492,8 +492,10 @@ class PartedCryptoStoreTest {
         val snapshot = store.load().apply { inboundSessions[keyOf(1)] = session(1, 1) }
         val before = parts().size
         refuse = true
-        repeat(3) { assertThrows(IOException::class.java) { store.save(snapshot) } }
-        assertEquals(before + 3, parts().size)
+        repeat(3) {
+            assertThrows(IOException::class.java) { store.save(snapshot) }
+            assertEquals("only what the last one left", before + 1, parts().size)
+        }
         refuse = false
         store.save(snapshot)
         assertNoLeftovers(dir)

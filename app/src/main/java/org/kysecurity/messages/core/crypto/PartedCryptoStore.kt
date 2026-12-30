@@ -179,6 +179,8 @@ internal class PartedCryptoStore(
         val covers = snapshot.backupCovers as? RoomKeyMap
         val base = generationOf(inbound)?.takeIf { generationOf(covers) === it }
         if (base?.rootDigest.orEmpty() != lock.current) throw IOException("The key store has changed since it was read.")
+        // What a save left that stopped goes before this one writes, or each try would leave more.
+        if (leftovers) sweep(base?.names.orEmpty())
         val swept = !leftovers
         leftovers = true
         val kept = base?.kept ?: Kept()
@@ -193,7 +195,7 @@ internal class PartedCryptoStore(
             for (name in replaced) files.delete(partFile(name))
             leftovers = replaced.any { partFile(it).exists() }
         } else {
-            // Also what earlier saves left that stopped.
+            // Something could not be deleted before.
             sweep(saved.names)
         }
     }
