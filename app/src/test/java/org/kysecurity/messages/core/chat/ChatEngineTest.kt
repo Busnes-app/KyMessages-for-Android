@@ -43,7 +43,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
 
 class ChatEngineTest {
 
@@ -830,7 +832,9 @@ class ChatEngineTest {
     /** What the web client seals for a message and for its edit, in this account's own room. */
     private class WebEdit(withOriginal: Boolean = true) {
         private val cryptoStorage = InMemoryCryptoStorage()
-        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), cryptoStorage).also { it.setupIdentity() }
+        private val cryptoLock = ReentrantLock()
+        val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), cryptoStorage, storageLock = cryptoLock)
+            .also { it.setupIdentity() }
         val chatApi = FakeChatServer()
         val room = chatApi.createChannel("web-edit")
         val storage = InMemoryChatStorage()
@@ -864,15 +868,18 @@ class ChatEngineTest {
         /** An edit that doesn't say which version it is, as earlier apps sealed them. */
         fun editUnnumbered(body: String) {
             val envelope = JSONObject(seal(body, original()))
-            val snap = cryptoStorage.load()
-            val out = snap.outboundSessions.getValue(room.id)
-            val inner = JSONObject().put("room_id", room.id).put("type", "edit").put("body", body)
-                .put("message_id", sent.id).put("original", JSONObject(original()))
-            VodozemacGroupSession.fromPickle(out.pickle, cryptoStorage.pickleKey()).use {
-                envelope.put("ciphertext", it.encrypt(inner.toString()))
-                snap.outboundSessions[room.id] = out.copy(pickle = it.pickle(cryptoStorage.pickleKey()))
+            // The backup runs beside this, so nothing else may save in between.
+            cryptoLock.withLock {
+                val snap = cryptoStorage.load()
+                val out = snap.outboundSessions.getValue(room.id)
+                val inner = JSONObject().put("room_id", room.id).put("type", "edit").put("body", body)
+                    .put("message_id", sent.id).put("original", JSONObject(original()))
+                VodozemacGroupSession.fromPickle(out.pickle, cryptoStorage.pickleKey()).use {
+                    envelope.put("ciphertext", it.encrypt(inner.toString()))
+                    snap.outboundSessions[room.id] = out.copy(pickle = it.pickle(cryptoStorage.pickleKey()))
+                }
+                cryptoStorage.save(snap)
             }
-            cryptoStorage.save(snap)
             chatApi.editMessage(room.id, sent.id, envelope.toString(), chatApi.getMessage(room.id, sent.id).editedAtMs ?: 0L)
         }
 
