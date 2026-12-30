@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- After a restore, messages from a device that has since signed out stay readable, under the same rules as in the web app.
+- Messages also stay readable after a restore when their sender has left the room, or when you accept their changed identity later.
+- The key of a new message is saved in your key backup before the message shows or is sent. If the server doesn't answer within two seconds, the message shows anyway and the key is saved later.
 - While your older messages are restored, the app says so, and that it can take a few minutes.
 - With Krotri Account sign-in, Chat shows only end-to-end encrypted messages. In place of any other message it says that it is not shown.
 - A message key that arrives is kept only for a chat you are in. It goes into your key backup once its sender is known to be a member of that chat. If the members can't be loaded, the key stays on the server and the app asks again by itself.

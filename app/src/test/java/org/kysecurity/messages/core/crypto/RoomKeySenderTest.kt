@@ -66,9 +66,10 @@ class RoomKeySenderTest {
     @Test
     fun aKeyFromOutsideTheRoomStaysOutOfTheBackupUntilItsSenderIsAMember() {
         members("usr_alice", "usr_bob")
-        val m = alice.send("before leaving")
+        alice.send("before leaving")
         members("usr_bob")
-        assertEquals("before leaving", bob.receiveAndRead(m))
+        // Not opened: a message that opens is another way in (HeldKeysTest).
+        bob.engine.receiveToDevice()
         bob.held().single().let { assertEquals(Triple(true, true, 0L), Triple(it.verified, it.outside, it.firstIndex)) }
         assertTrue(bob.isQueueEmpty())
 
@@ -111,10 +112,10 @@ class RoomKeySenderTest {
         val identity = server.masterFor(dave.id)!!
         fun Person.toBob(body: String) = SealedRoomMessage("msg_$body", ROOM, id, engine.encryptRoomMessage(ROOM, listOf("usr_bob"), RoomMessageInner(ROOM, "text", body)))
         members("usr_dave", "usr_bob")
-        val m = dave.toBob("before leaving")
+        dave.toBob("before leaving")
         server.loseMaster(dave.id)
         members("usr_bob")
-        assertEquals("before leaving", bob.receiveAndRead(m))
+        bob.engine.receiveToDevice()
         bob.held().single().let { assertEquals(false to true, it.verified to it.outside) }
         assertTrue(bob.isQueueEmpty())
         assertTrue("a sign-out has to warn", bob.storage.load().hasKeysOnlyHere)
@@ -350,7 +351,7 @@ class RoomKeySenderTest {
         members("usr_alice", "usr_bob")
         val m = alice.send("before leaving")
         members("usr_bob")
-        bob.receiveAndRead(m)
+        bob.engine.receiveToDevice()
         bob.engine.setupIdentity(reset = true)
         bob.engine.flushBackup()
         assertEquals(0, backedUp())

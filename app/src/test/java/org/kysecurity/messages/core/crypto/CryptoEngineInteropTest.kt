@@ -129,6 +129,14 @@ class CryptoEngineInteropTest {
             masters[userId] = master
         }
 
+        /** What waits for a device, to be changed or put in another order. */
+        fun mailFor(userId: String, deviceId: String): MutableList<InboundToDeviceMessage> =
+            mailboxes.getOrPut("$userId\n$deviceId") { ArrayList() }
+
+        fun dropBackup(userId: String) {
+            backups.remove(userId)
+        }
+
         fun mailboxSize(userId: String, deviceId: String): Int =
             mailboxes["$userId\n$deviceId"]?.size ?: 0
 

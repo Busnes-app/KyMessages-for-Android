@@ -42,15 +42,58 @@ data class InboundRoomSession(
      * out of the key backup. Null if nobody checked yet, as for a key kept by an earlier version.
      */
     val outside: Boolean? = null,
+    /**
+     * Whether the sender's identity signed the device this came from, but its signed list no longer names it:
+     * the device had signed out. Goes into the key backup and comes back out of it with this mark; its messages
+     * open, but their sender doesn't count as checked. Never together with [verified].
+     */
+    val vouched: Boolean = false,
+    /**
+     * Set while a change of the sender's identity waited for the user as the key came: which [HeldDevice] came with
+     * it. Only that one can make it [vouched] later.
+     */
+    val held: String? = null,
 ) {
     /** Whether the key backup may have this key. The only place that decides it; [senderChecked] comes first. */
-    val worthBackup: Boolean get() = verified && outside != true
+    val worthBackup: Boolean get() = (verified || vouched) && outside != true
+
+    /** How much is known about where the key came from: 3 a listed device, 2 the key backup, 1 [vouched], 0 nothing. */
+    val standing: Int get() = when {
+        vouched -> 1
+        fromBackup -> 2
+        verified -> 3
+        else -> 0
+    }
 
     /** Whether this key is on this device and never goes into the backup as it is. */
     val onlyHere: Boolean get() = !worthBackup && !fromBackup
 
     /** What this user's own backup gave back was in it already. */
     val senderChecked: Boolean get() = outside != null || fromBackup
+}
+
+/** What changes when a key arrives for a session: the one in charge, the one kept beside it, or nothing. */
+internal data class PlacedKey(val primary: InboundRoomSession? = null, val cover: InboundRoomSession? = null)
+
+/**
+ * Where the arriving key [r] of a session goes, beside the [known] one and its [cover]. The one with the higher
+ * [InboundRoomSession.standing] is in charge, and among equals the one that reaches further back. What only the
+ * other opens stays readable through the cover, which no key of lower standing takes over.
+ */
+internal fun placeKey(known: InboundRoomSession?, cover: InboundRoomSession?, r: InboundRoomSession): PlacedKey {
+    if (known == null) return PlacedKey(primary = r)
+    fun asCover(c: InboundRoomSession): InboundRoomSession? = c.takeIf {
+        cover == null || (
+            (c.firstIndex < cover.firstIndex || c.standing > cover.standing) &&
+                c.firstIndex <= cover.firstIndex && c.standing >= cover.standing
+            )
+    }
+    return when {
+        r.standing > known.standing -> PlacedKey(r, if (known.firstIndex < r.firstIndex) asCover(known) else null)
+        r.firstIndex >= known.firstIndex -> PlacedKey()
+        r.standing < known.standing -> PlacedKey(cover = asCover(r))
+        else -> PlacedKey(primary = r)
+    }
 }
 
 data class LocalMasterIdentity(
@@ -143,6 +186,21 @@ data class BackupRereading(
 )
 
 /**
+ * A device's keys with its owner's signature, as they came with mail while a change of the owner's identity waited
+ * for the user. Mail is gone once it is read, and only this shows later which identity the device was signed by.
+ * [sessions] are the inbound keys that came with it.
+ */
+data class HeldDevice(val userId: String, val keys: DeviceKeyRecord, val sessions: Set<String> = emptySet()) {
+    /** What [InboundRoomSession.held] names it by. A device signed by two identities has two. */
+    val id: String get() = keys.run {
+        E2eeId.hash("kymessages.held.v1", userId, deviceId, curve25519, ed25519, xwingKey, signature, masterSignature)
+    }
+
+    fun cameWith(key: InboundRoomSession): Boolean =
+        key.held == id && key.senderUser == userId && key.senderDevice == keys.deviceId && key.senderKey == keys.curve25519
+}
+
+/**
  * Atomic on-disk E2EE state for one `(origin, userId)` account.
  * Persisted encrypted at rest under Android Keystore AES-256-GCM; all vodozemac sessions
  * are additionally pickled with a random 32-byte [pickleKey].
@@ -174,6 +232,8 @@ class CryptoSnapshot(
     val backupRefused: MutableSet<String> = LinkedHashSet(),
     val seenIndices: MutableMap<String, String> = LinkedHashMap(),
     val devicePins: MutableMap<String, DevicePin> = LinkedHashMap(),
+    /** By [HeldDevice.id]. */
+    val heldDevices: MutableMap<String, HeldDevice> = LinkedHashMap(),
     val pinRecords: MutableMap<String, ContactPinRecord> = LinkedHashMap(),
     val pinsMarks: MutableMap<String, Long> = LinkedHashMap(),
     /** The sealed pin set that belongs to the counter in [pinsMarks], under the same key. */
@@ -297,6 +357,22 @@ class CryptoSnapshot(
                     put(k, JSONObject().put("c", p.curve25519).put("e", p.ed25519).put("v", p.vouched))
                 }
             },
+        )
+        if (heldDevices.isNotEmpty()) root.put(
+            "held_devices",
+            JSONArray(
+                heldDevices.values.map { h ->
+                    JSONObject()
+                        .put("user", h.userId)
+                        .put("device", h.keys.deviceId)
+                        .put("c", h.keys.curve25519)
+                        .put("e", h.keys.ed25519)
+                        .put("x", h.keys.xwingKey)
+                        .put("s", h.keys.signature)
+                        .put("m", h.keys.masterSignature)
+                        .put("sessions", JSONArray(h.sessions))
+                },
+            ),
         )
         root.put(
             "pin_records",
@@ -494,6 +570,24 @@ class CryptoSnapshot(
                     snap.devicePins[k] = DevicePin(p.optString("c", ""), p.optString("e", ""), p.optBoolean("v", false))
                 }
             }
+            root.optJSONArray("held_devices")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val h = arr.optJSONObject(i) ?: continue
+                    val held = HeldDevice(
+                        userId = h.optString("user", ""),
+                        keys = DeviceKeyRecord(
+                            deviceId = h.optString("device", ""),
+                            curve25519 = h.optString("c", ""),
+                            ed25519 = h.optString("e", ""),
+                            signature = h.optString("s", ""),
+                            masterSignature = h.optString("m", ""),
+                            xwingKey = h.optString("x", ""),
+                        ),
+                        sessions = strings(h.optJSONArray("sessions")).orEmpty().toSet(),
+                    )
+                    snap.heldDevices[held.id] = held
+                }
+            }
             root.optJSONObject("pin_records")?.let { obj ->
                 val keys = obj.keys()
                 while (keys.hasNext()) {
@@ -595,6 +689,8 @@ class CryptoSnapshot(
                             .put("verified", v.verified && v.outside != true)
                             .put("from_backup", v.fromBackup)
                             .apply {
+                                if (v.vouched) put("vouched", true)
+                                v.held?.let { put("held", it) }
                                 when (v.outside) {
                                     true -> put("outside", true).put("outside_verified", v.verified)
                                     false -> put("sender_in_room", true)
@@ -622,6 +718,8 @@ class CryptoSnapshot(
                     verified = v.optBoolean("verified", false) || (outside && v.optBoolean("outside_verified", false)),
                     fromBackup = v.optBoolean("from_backup", false),
                     outside = if (outside) true else false.takeIf { v.optBoolean("sender_in_room", false) },
+                    vouched = v.optBoolean("vouched", false),
+                    held = v.optString("held", "").takeIf { it.isNotEmpty() },
                 )
             }
         }

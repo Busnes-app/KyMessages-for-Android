@@ -24,6 +24,7 @@
 ## Message keys that arrive
 
 - The app keeps a message key only for a chat you are in.
+- The key of a new message goes into your key backup before the message shows. If the server doesn't answer within two seconds, the message shows and the key is saved later.
 - Your key backup takes a key once its sender is known to be a member of that chat. A key from somebody who has left still opens their messages on this device, but isn't put into the backup. Before you sign out, the app warns you that such keys are only on this device.
 - If the members of a chat can't be loaded, its keys stay on the server. The app asks again by itself, and the messages open then.
 

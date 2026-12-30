@@ -39,6 +39,8 @@ data class CachedMessage(
     val errorReason: String? = null,
     val authenticated: Boolean = false,
     val restoredFromBackup: Boolean = false,
+    /** Whether the backup the key came from didn't have it from a checked sender either. */
+    val restoredUnproven: Boolean = false,
     val filesJson: String? = null,
     val serverAttachmentIds: List<String> = emptyList(),
     val rawEnvelope: String? = null,
@@ -58,8 +60,8 @@ data class CachedMessage(
     /** Whether [senderName] is only what the directory calls the sender, or empty. Set on what is shown, never stored. */
     val nameFromDirectory: Boolean = false,
 ) {
-    /** Whether the sender was checked, or the key came from this user's own backup. */
-    val proven: Boolean get() = authenticated || restoredFromBackup
+    /** Whether the sender was checked, on this device or on the one whose backup the key came from. */
+    val proven: Boolean get() = authenticated || (restoredFromBackup && !restoredUnproven)
 
     /** Whether the message was not taken because it was not end-to-end encrypted (hosted only). */
     val refused: Boolean get() = state == DecryptState.FAILED && errorReason == ChatEngine.REFUSED
@@ -291,6 +293,7 @@ class ChatSnapshot(
             .put("error_reason", m.errorReason ?: JSONObject.NULL)
             .put("authenticated", m.authenticated)
             .put("restored", m.restoredFromBackup)
+            .apply { if (m.restoredUnproven) put("restored_unproven", true) }
             .put("files_json", m.filesJson ?: JSONObject.NULL)
             .put("server_att_ids", JSONArray(m.serverAttachmentIds))
             .put("raw_envelope", m.rawEnvelope ?: JSONObject.NULL)
@@ -338,6 +341,7 @@ class ChatSnapshot(
                     errorReason = if (m.isNull("error_reason")) null else m.optString("error_reason"),
                     authenticated = m.optBoolean("authenticated", false),
                     restoredFromBackup = m.optBoolean("restored", false),
+                    restoredUnproven = m.optBoolean("restored_unproven", false),
                     filesJson = if (m.isNull("files_json")) null else m.optString("files_json"),
                     serverAttachmentIds = attIds,
                     rawEnvelope = if (m.isNull("raw_envelope")) null else m.optString("raw_envelope"),
