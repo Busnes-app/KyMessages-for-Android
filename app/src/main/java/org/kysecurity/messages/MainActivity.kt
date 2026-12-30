@@ -984,6 +984,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         val backupFull by chatEngine.crypto.backupFull.collectAsState()
+                        val restoreUnfinished by chatEngine.crypto.restoreUnfinished.collectAsState()
                         var showDeviceReregisteredNotice by remember(chatEngine) {
                             mutableStateOf(false)
                         }
@@ -1292,6 +1293,7 @@ class MainActivity : ComponentActivity() {
                                 onRetrySyncConnection = { app.signInController.validateRestoredSession() },
                                 onReauthenticatePaused = executeSignOut,
                                 cacheRetrySignal = deviceUnlockedSeq,
+                                restoreUnfinishedBanner = if (restoreUnfinished) stringResource(R.string.restore_unfinished) else null,
                                 backupFullBanner = when {
                                     !backupFull -> null
                                     active.hostedKeyring -> stringResource(R.string.backup_full_banner_hosted)

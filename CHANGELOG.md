@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Message keys are stored in many small encrypted files instead of one, so saving and opening stay quick with a long history. The app moves them over by itself the first time it opens them. An earlier version of the app can't open them afterwards.
+- When you verify a new phone, your older messages' keys are stored as they arrive. If the connection breaks, the app keeps what it has, says that the restore isn't finished, and goes on by itself.
 - The sender's name shows with a message, below the ID that was checked. Before, only the ID showed.
 - The app's encryption library also loads on phones that use 16 KB memory pages.
 - After your key backup was deleted on another device, this phone fills the new one only once it has checked that the server shows your own signed identity and backup key and that the phone is still on your device list. If it can't check that, it keeps the keys and tries again later.

@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -125,6 +126,8 @@ fun EncryptionSettingsCard(
         if (e is NotVerifiedException || e is VerificationCheckFailedException) check()
     }
 
+    val restoreUnfinished by crypto.restoreUnfinished.collectAsState()
+
     fun refresh() {
         busy = true
         error = null
@@ -188,6 +191,13 @@ fun EncryptionSettingsCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
+                if (restoreUnfinished) {
+                    Text(
+                        text = stringResource(R.string.restore_unfinished),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 snap.formattedFingerprint?.takeUnless { snap.putBack }?.let { fp ->
                     Text(
                         text = fp,
@@ -432,7 +442,7 @@ fun EncryptionSettingsCard(
                                 try {
                                     val res = withContext(Dispatchers.IO) { crypto.restoreWithRecoveryKey(text) }
                                     recoveryInput = ""
-                                    message = "Device verified (${res.restoredSessions} sessions restored)."
+                                    message = verifiedMessage(res)
                                     check()
                                 } catch (e: Exception) {
                                     error = e.message ?: "Recovery failed."
@@ -500,7 +510,7 @@ fun EncryptionSettingsCard(
                                             message = "Waiting for your other device to confirm."
                                         } else {
                                             qrInput = ""
-                                            message = "Device verified (${res.restoredSessions} sessions restored)."
+                                            message = verifiedMessage(res)
                                             check()
                                         }
                                     } catch (e: Exception) {
@@ -751,3 +761,10 @@ private fun copySensitiveText(context: Context, label: String, text: String) {
     }
     cm.setPrimaryClip(clip)
 }
+
+internal fun verifiedMessage(result: RestoreResult): String =
+    if (result.finished) {
+        "Device verified (${result.restoredSessions} sessions restored)."
+    } else {
+        "Device verified. Restoring your older messages is not finished (${result.restoredSessions} sessions so far)."
+    }

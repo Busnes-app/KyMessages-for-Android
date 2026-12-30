@@ -215,6 +215,7 @@ internal class PartedCryptoStore(
     /** Deletes the store. Throws if a part is still there; the store is then empty, not broken. */
     fun clear(): Unit = synchronized(lock) {
         leftovers = true
+        takeBackupFile()
         // Without the Keystore key there is nothing to seal with, and nothing to open either.
         if (partNames().isNotEmpty()) runCatching { commit(sealRoot(CryptoSnapshot().stateJson(), newSalt(), emptyMap(), null)) }
         sweep(emptySet())
@@ -311,13 +312,16 @@ internal class PartedCryptoStore(
         lock.current = digest
     }
 
-    private fun readRoot(): ByteArray? {
-        // A `.bak` of an older version is the state before a write that stopped.
+    /** A `.bak` of an older version is the state before a write that stopped, and goes before the root. */
+    private fun takeBackupFile() {
         val backup = File("${root.path}.bak")
-        if (backup.exists()) {
-            lock.current = null
-            files.move(backup, root)
-        }
+        if (!backup.exists()) return
+        lock.current = null
+        files.move(backup, root)
+    }
+
+    private fun readRoot(): ByteArray? {
+        takeBackupFile()
         if (lock.current == null) files.syncDir(root)
         val sealed = if (root.exists()) root.readBytes() else null
         lock.current = sealed?.let(::digest).orEmpty()

@@ -89,6 +89,7 @@ fun AppShell(
     onReauthenticatePaused: () -> Unit = {},
     cacheRetrySignal: Long = 0L,
     backupFullBanner: String? = null,
+    restoreUnfinishedBanner: String? = null,
     deviceReregisteredBanner: String? = null,
     onDismissDeviceReregisteredBanner: () -> Unit = {},
 ) {
@@ -132,9 +133,7 @@ fun AppShell(
                                 onSignIn = onServerModeSignIn,
                             )
                         }
-                        if (!backupFullBanner.isNullOrBlank()) {
-                            BackupFullBanner(backupFullBanner)
-                        }
+                        for (message in listOfNotNull(restoreUnfinishedBanner, backupFullBanner)) BackupBanner(message)
                         if (!deviceReregisteredBanner.isNullOrBlank()) {
                             DeviceReregisteredBanner(
                                 message = deviceReregisteredBanner,
@@ -243,9 +242,7 @@ fun AppShell(
                             onSignIn = onServerModeSignIn,
                         )
                     }
-                    if (!backupFullBanner.isNullOrBlank()) {
-                        BackupFullBanner(backupFullBanner)
-                    }
+                    for (message in listOfNotNull(restoreUnfinishedBanner, backupFullBanner)) BackupBanner(message)
                     if (!deviceReregisteredBanner.isNullOrBlank()) {
                         DeviceReregisteredBanner(
                             message = deviceReregisteredBanner,
@@ -346,7 +343,7 @@ private fun ServerModeNoticeBanner(
 }
 
 @Composable
-private fun BackupFullBanner(message: String) {
+private fun BackupBanner(message: String) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         modifier = Modifier.fillMaxWidth(),

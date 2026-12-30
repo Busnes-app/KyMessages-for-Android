@@ -19,6 +19,7 @@
 
 - Open **Settings → Encryption & device verification** (`EncryptionSettingsCard`) to manage your device identity, post-quantum X-Wing key backup, and two-layer QR transfer (`kymessages.qr-transfer.v1`) when linking a new device.
 - Keep your recovery key or backup secret outside the server; the server only stores ciphertext it cannot decrypt.
+- A new device takes the backup over a few pages at a time and keeps each of them. If the connection breaks, the device stays verified, the app shows that older messages are not all restored yet, and it goes on by itself.
 
 ## After the server was restored from a backup
 

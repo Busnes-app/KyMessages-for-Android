@@ -34,6 +34,10 @@ internal class RoomKeyMap(stored: RoomKeyBuckets) : AbstractMutableMap<String, I
         return merged
     }
 
+    /** [items] in the order of the buckets their keys belong to, so going through them reads each bucket once. */
+    fun <T> byBucket(items: List<T>, key: (T) -> String): List<T> =
+        items.map { stored.bucketOf(key(it)) to it }.sortedBy { it.first }.map { it.second }
+
     /** After a save: [now] holds what this map holds. */
     fun saved(now: RoomKeyBuckets) {
         stored = now

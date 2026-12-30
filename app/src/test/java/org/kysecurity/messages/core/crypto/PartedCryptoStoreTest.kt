@@ -287,6 +287,24 @@ class PartedCryptoStoreTest {
     }
 
     @Test
+    fun aBackupFileOfAnEarlierVersionDoesNotComeBackAfterClearing() {
+        val backup = File(dir, "$NAME.state.sealed.bak")
+        for (withStore in listOf(false, true)) {
+            writeFirstFormat(example())
+            root.renameTo(backup)
+            val old = backup.readBytes()
+            if (withStore) {
+                backup.delete()
+                store().save(example())
+                backup.writeBytes(old)
+            }
+            store().clear()
+            assertEquals(emptyList<File>(), dir.listFiles().orEmpty().toList())
+            assertEquals(contentOf(CryptoSnapshot()), contentOf(store().load()))
+        }
+    }
+
+    @Test
     fun anEarlierVersionRefusesTheNewStore() {
         store().save(example())
         val aad = "org.kysecurity.messages/e2ee-state/v1/$NAME".toByteArray()
