@@ -287,6 +287,17 @@ class RoomKeySenderTest {
     }
 
     @Test
+    fun aKeyMadeOnThisDeviceGoesIntoTheBackupWithoutAQuestion() {
+        bob.send("mine")
+        assertEquals(false, bob.held().single().outside)
+        server.brokenRooms += ROOM
+        server.roomLookups.clear()
+        assertEquals(1, bob.engine.flushBackup())
+        assertEquals(1, backedUp())
+        assertTrue(server.roomLookups.isEmpty())
+    }
+
+    @Test
     fun aKeyOfThisPersonFromAnEarlierVersionIsCheckedToo() {
         val m = bob.send("mine")
         fun asBefore() = bob.edit { snap ->

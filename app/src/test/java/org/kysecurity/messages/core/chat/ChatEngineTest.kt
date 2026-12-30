@@ -1317,6 +1317,12 @@ class ChatEngineTest {
         }
         engine.syncRoom(both.id)
         assertEquals("The encryption keys of Bob, Dora changed. Check them in Settings before you send.", refusal(both))
+        // On hosted only the directory names anybody.
+        val hosted = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage(), hosted = true)
+        hosted.syncBootstrap()
+        hosted.syncRoom(both.id)
+        hosted.listDirectoryUsers()
+        assertEquals(unnamed, assertThrows(IllegalStateException::class.java) { hosted.sendTextMessage(both.id, "lost") }.message)
     }
 
     /** `opens` of `edit_versions.json`: whole messages, opened one after the other on one device. */

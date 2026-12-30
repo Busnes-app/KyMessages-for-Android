@@ -954,14 +954,14 @@ class ChatEngine(
         throw IllegalStateException(listOfNotNull(changed, unreachable).joinToString(" "), e)
     }
 
-    /** Names the people whose key changed when the app already has all their names. It never asks the server. */
+    /** Names the people whose key changed when the app already has all their names, on hosted only from the directory. It never asks the server. */
     private fun changedKeysText(userIds: List<String>): String {
         val directory = directoryNames
         val names = withCacheRead { snap ->
             userIds.map { id ->
                 directory[id]?.takeIf { it.isNotBlank() }
                     ?: snap.messagesByRoom.values.asSequence().flatMap { it.values }
-                        .filter { it.senderId == id && it.senderName.isNotBlank() && it.senderName != id && !isUnsigned(it) }
+                        .filter { !hosted && it.senderId == id && it.senderName.isNotBlank() && it.senderName != id }
                         .maxByOrNull { it.createdAtMs }?.senderName
             }
         }
