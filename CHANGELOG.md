@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- While your older messages are restored, the app says so, and that it can take a few minutes.
 - With Krotri Account sign-in, Chat shows only end-to-end encrypted messages. In place of any other message it says that it is not shown.
 - A message key that arrives is kept only for a chat you are in. It goes into your key backup once its sender is known to be a member of that chat. If the members can't be loaded, the key stays on the server and the app asks again by itself.
 - The question before a sign-out that would delete message keys also counts keys that never go into the backup, such as those from a device that isn't verified.

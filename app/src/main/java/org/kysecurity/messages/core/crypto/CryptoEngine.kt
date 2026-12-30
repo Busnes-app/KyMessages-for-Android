@@ -223,6 +223,10 @@ class CryptoEngine private constructor(
 
     /** True while this device has not yet read all of the key backup it takes over. [flushBackup] goes on with it. */
     val restoreUnfinished: StateFlow<Boolean> = _restoreUnfinished.asStateFlow()
+    private val _restoring = MutableStateFlow(false)
+
+    /** True while a restore that the person waits for takes in keys, not while [flushBackup] goes on with one. */
+    val restoring: StateFlow<Boolean> = _restoring.asStateFlow()
 
     /** One upload at a time. Taken before [lock], which is never held while the server is asked. */
     private val backupRun = ReentrantLock()
@@ -1539,7 +1543,11 @@ class CryptoEngine private constructor(
         }
 
         saveSnapshotLocked(snap)
-        val restored = rereadBackup().restored
+        val restored = try {
+            rereadBackup(onKeys = { _restoring.value = true }).restored
+        } finally {
+            _restoring.value = false
+        }
         return RestoreResult(
             fingerprintHex = fp,
             version = local.version,
@@ -2267,9 +2275,9 @@ class CryptoEngine private constructor(
 
     /**
      * Reads the key backup from where [CryptoSnapshot.backupRereading] says, and stores what it took over together
-     * with the place to go on from.
+     * with the place to go on from. [onKeys] runs after each page that has keys.
      */
-    private fun rereadBackup(): BackupReading {
+    private fun rereadBackup(onKeys: () -> Unit = {}): BackupReading {
         var restored = 0
         var startedAgain = false
         while (true) {
@@ -2284,7 +2292,7 @@ class CryptoEngine private constructor(
                 if (at.notBeforeMs - clockMs() in 1L..RESTORE_SPREAD_MS) return BackupReading(restored, null)
                 at to local
             }
-            val pages = readBackupPages(at)
+            val pages = readBackupPages(at, onKeys)
             val again = pages.next != null && pages.next.generation != at.generation
             if (again || pages.next == null || pages.sessions.isNotEmpty()) {
                 lock.withLock {
@@ -2311,7 +2319,7 @@ class CryptoEngine private constructor(
     }
 
     /** At most [PAGES_PER_SAVE] pages. A failure keeps the ones before it. */
-    private fun readBackupPages(at: BackupRereading): BackupPages {
+    private fun readBackupPages(at: BackupRereading, onKeys: () -> Unit): BackupPages {
         val sessions = ArrayList<BackupEntryPayload>()
         var next = at.copy(notBeforeMs = 0L)
         try {
@@ -2330,6 +2338,7 @@ class CryptoEngine private constructor(
                     end = here
                 }
                 sessions += page.sessions
+                if (page.sessions.isNotEmpty()) onKeys()
                 next = end
                 if (!page.more || page.sessions.isEmpty()) return BackupPages(sessions, null, null)
             }

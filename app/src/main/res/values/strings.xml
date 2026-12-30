@@ -132,6 +132,7 @@
     <string name="e2ee_put_back_sign_in">This phone has your newest encryption keys, and the server needs them back. Sign out and sign in again to go on.</string>
     <string name="e2ee_state_checking">Checking this device…</string>
     <string name="e2ee_state_unknown">Whether this device is still verified could not be checked just now. Nothing was changed.</string>
+    <string name="restore_running">Restoring your older messages. This can take a few minutes. Keep the app open.</string>
     <string name="restore_unfinished">Not all of your older messages are restored yet. Some can\'t be read until that is done. It goes on by itself while you are connected.</string>
     <string name="backup_full_banner">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If this session is ended from another device or by an administrator, or this app\'s data is cleared, you may not be able to read them again.</string>
     <string name="backup_full_banner_hosted">Your key backup is full. Newer messages can only be read where you already use this app or its web version, not on a new device or in a new browser. If you sign out here, this session ends or this app\'s data is cleared, you may not be able to read them again.</string>

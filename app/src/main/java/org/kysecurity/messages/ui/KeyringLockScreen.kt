@@ -56,6 +56,7 @@ fun KeyringLockScreen(
     gate: SessionShellGate,
     keyringState: KeyringUiState,
     hasCachedSubkey: Boolean,
+    restoring: Boolean = false,
     hasUnsentDrafts: Boolean = false,
     onRetryPausedConnection: () -> Unit = {},
     onRetrySignOut: () -> Unit = {},
@@ -192,7 +193,7 @@ fun KeyringLockScreen(
                         )
                         CircularProgressIndicator(modifier = Modifier.padding(vertical = 8.dp))
                         Text(
-                            text = stringResource(R.string.keyring_unlocking_body),
+                            text = stringResource(if (restoring) R.string.restore_running else R.string.keyring_unlocking_body),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,

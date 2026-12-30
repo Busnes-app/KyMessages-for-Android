@@ -13,13 +13,17 @@ import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -223,6 +227,13 @@ class KyMessagesApp : Application() {
 
     /** Shown by MainActivity over whatever screen is open. */
     val firstUseQuestion = FirstUseQuestion()
+
+    /** [CryptoEngine.restoring] of the newest hosted unlock or sign-in, which restores before the app opens its own engine. */
+    private val verifyRestoring = MutableStateFlow<Flow<Boolean>>(flowOf(false))
+
+    /** True while a hosted sign-in restores older messages' keys. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val signInRestoring: Flow<Boolean> = verifyRestoring.flatMapLatest { it }
 
     // Process-scoped, in-memory-only holder for a newly generated recovery key so screen rotation
     // or activity recreation does not discard it before the user confirms saving it. Never written
@@ -1658,7 +1669,7 @@ class KyMessagesApp : Application() {
                     publish = false,
                     storageLock = locks.cryptoLock,
                     beforeAcquireStorageLock = { locks.assertCanAcquireCryptoLock() },
-                )
+                ).also { verifyRestoring.value = it.restoring }
             },
             scope = scope,
             subkey = subkey,
