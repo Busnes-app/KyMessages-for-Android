@@ -175,8 +175,6 @@ internal class PartedCryptoStore(
     /** Stores [snapshot], but not if anything else was saved since it was read: that would be undone. */
     fun save(snapshot: CryptoSnapshot): Unit = synchronized(lock) {
         val before = readRoot()
-        // Only load() compares what it moved over.
-        if (before != null && !isParted(before)) throw IOException("The key store has to be read before it is written.")
         val inbound = snapshot.inboundSessions as? RoomKeyMap
         val covers = snapshot.backupCovers as? RoomKeyMap
         val base = generationOf(inbound)?.takeIf { generationOf(covers) === it }
