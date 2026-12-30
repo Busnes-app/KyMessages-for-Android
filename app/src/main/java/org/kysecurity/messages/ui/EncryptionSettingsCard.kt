@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -125,6 +126,8 @@ fun EncryptionSettingsCard(
         if (e is NotVerifiedException || e is VerificationCheckFailedException) check()
     }
 
+    val restoreUnfinished by crypto.restoreUnfinished.collectAsState()
+
     fun refresh() {
         busy = true
         error = null
@@ -188,6 +191,13 @@ fun EncryptionSettingsCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
+                if (restoreUnfinished) {
+                    Text(
+                        text = stringResource(R.string.restore_unfinished),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 snap.formattedFingerprint?.takeUnless { snap.putBack }?.let { fp ->
                     Text(
                         text = fp,

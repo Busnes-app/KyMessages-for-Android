@@ -217,6 +217,10 @@ class CryptoEngine private constructor(
 
     /** True while the full key backup holds back room keys that only this device has. */
     val backupFull: StateFlow<Boolean> = _backupFull.asStateFlow()
+    private val _restoreUnfinished = MutableStateFlow(initialSnapshot.backupRereading?.restoring == true)
+
+    /** True while this device has not yet read all of the key backup it takes over. [flushBackup] goes on with it. */
+    val restoreUnfinished: StateFlow<Boolean> = _restoreUnfinished.asStateFlow()
 
     /** One upload at a time. Taken before [lock], which is never held while the server is asked. */
     private val backupRun = ReentrantLock()
@@ -258,7 +262,15 @@ class CryptoEngine private constructor(
 
     private fun readSnapshotLocked(): CryptoSnapshot = withStorageLock {
         if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
-        cachedSnapshot?.takeIf(storage::isCurrent) ?: storage.load().also { cachedSnapshot = it }
+        cachedSnapshot?.takeIf(storage::isCurrent) ?: storage.load().also {
+            cachedSnapshot = it
+            showBackupState(it)
+        }
+    }
+
+    private fun showBackupState(snap: CryptoSnapshot?) {
+        _backupFull.value = snap?.backupRefused?.isNotEmpty() == true
+        _restoreUnfinished.value = snap?.backupRereading?.restoring == true
     }
 
     private fun loadMutableSnapshotLocked(): CryptoSnapshot = withStorageLock {
@@ -274,7 +286,7 @@ class CryptoEngine private constructor(
             takenOffId(snap)?.let { snap.takenOff = it }
             storage.save(snap)
             cachedSnapshot = snap
-            _backupFull.value = snap.backupRefused.isNotEmpty()
+            showBackupState(snap)
         }
     }
 
@@ -283,7 +295,7 @@ class CryptoEngine private constructor(
             if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
             cachedSnapshot = null
             storage.clear()
-            _backupFull.value = false
+            showBackupState(null)
         }
     }
 
@@ -833,15 +845,28 @@ class CryptoEngine private constructor(
         val now = clockMs()
         val answered = snap.restoreAtMs != 0L && now - snap.restoreAtMs in -DAY_MS..DAY_MS
         val restored = restore != snap.restoreSeen && !answered
+        val restoring = snap.backupRereading?.restoring == true
+        val otherBackup = restoring && snap.backupRereading?.restore != restore
         if (restored) {
             snap.outboundSessions.clear()
             snap.backupRefill += verifiedKeys(snap)
-            snap.backupRereading = BackupRereading(local.version, notBeforeMs = now + random.nextInt(RESTORE_SPREAD_MS))
+            snap.backupRereading = BackupRereading(
+                version = local.version,
+                notBeforeMs = now + random.nextInt(RESTORE_SPREAD_MS),
+                restoring = restoring,
+                generation = m.backupGeneration,
+                restore = restore,
+            )
             snap.restoreSeen = restore
             snap.restoreAtMs = now
+        } else if (otherBackup) {
+            snap.backupRereading = startOfRestore(local.version, m.backupGeneration, restore)
         }
-        if (restored || snap.keptIdentity != before) saveSnapshotLocked(snap)
+        if (restored || otherBackup || snap.keptIdentity != before) saveSnapshotLocked(snap)
     }
+
+    private fun startOfRestore(version: Long, generation: Long, restore: Long) =
+        BackupRereading(version, notBeforeMs = 0L, restoring = true, generation = generation, restore = restore)
 
     /** The identity is signed for exactly [expected]; another number is never stored. */
     private fun requireVersion(answered: Long, expected: Long) {
@@ -1440,19 +1465,22 @@ class CryptoEngine private constructor(
         if (!again) {
             takenOffId(held, identity, shown.deviceList)?.let { noteTakenOff(held, it) }
             if (isOff(held)) throw NotVerifiedException()
-            return adoptAs(held, remote, shown, identity, masterSeed, backupPriv)
+            return adoptAs(held, remote, shown, identity, masterSeed)
         }
-        return whileVerifying { adoptAs(withUsableId(held, identity, shown.deviceList), remote, shown, identity, masterSeed, backupPriv) }
+        return whileVerifying { adoptAs(withUsableId(held, identity, shown.deviceList), remote, shown, identity, masterSeed) }
     }
 
-    /** The rest of [adoptIdentityAndRestore], once this device may be listed under its present ID. */
+    /**
+     * The rest of [adoptIdentityAndRestore], once this device may be listed under its present ID. The identity is
+     * stored before the key backup is read, and the backup page by page: if the server can't be reached meanwhile,
+     * this device is verified and [flushBackup] reads the rest.
+     */
     private fun adoptAs(
         snap: CryptoSnapshot,
         remote: GetMasterResponse,
         shown: ServerMasterIdentity,
         identity: LocalMasterIdentity,
         masterSeed: ByteArray,
-        backupPriv: XWing.PrivateKey,
     ): RestoreResult {
         val tenantId = identity.tenantId
         val masterPriv = E2eeId.masterFromSeed(masterSeed)
@@ -1484,7 +1512,14 @@ class CryptoEngine private constructor(
         val previousLocal = snap.localIdentity
         snap.localIdentity = local.copy(pinsCounter = syncedCounter)
         keepRecord(snap, tenantId, record(tenantId, shown))
+        val start = startOfRestore(local.version, local.backupGeneration, remote.restore)
+        val begun = snap.backupRereading?.takeIf {
+            it.copy(afterRoom = "", afterSender = "", afterSession = "") == start &&
+                previousLocal?.masterKeyBase64 == local.masterKeyBase64 &&
+                previousLocal.backupPublicKeyBase64 == local.backupPublicKeyBase64
+        }
         startAfterRestore(snap, remote.restore)
+        snap.backupRereading = begun ?: start
         snap.trustState.pinnedMasters[userId] = fp
         if (previousLocal == null || previousLocal.version != local.version || previousLocal.fingerprintHex != fp ||
             previousLocal.backupGeneration != local.backupGeneration
@@ -1492,21 +1527,8 @@ class CryptoEngine private constructor(
             requeueVerifiedHistoryForBackup(snap)
         }
 
-        // Restore key backup pages.
-        var restored = 0
-        var afterRoom = ""
-        var afterSender = ""
-        var afterSession = ""
-        while (true) {
-            val page = server.getBackup(local.version, afterRoom, afterSender, afterSession)
-            restored += takeBackupPage(snap, backupPriv, masterSeed, page.sessions)
-            if (!page.more || page.sessions.isEmpty()) break
-            val last = page.sessions.last()
-            afterRoom = last.roomId
-            afterSender = last.senderKey
-            afterSession = last.sessionId
-        }
         saveSnapshotLocked(snap)
+        val restored = rereadBackup().restored
         return RestoreResult(fingerprintHex = fp, version = local.version, restoredSessions = restored)
     }
 
@@ -2227,50 +2249,89 @@ class CryptoEngine private constructor(
             identityStatus()
             identityCheckedAtMs = now
         }
-        rereadBackup()
-        null
+        rereadBackup().failure
     } catch (e: Exception) {
         e
     }
 
-    private fun rereadBackup() {
+    /** How many keys [rereadBackup] took over, and what stopped the server's answers, if anything did. */
+    private class BackupReading(val restored: Int, val failure: Exception?)
+
+    /** Some pages of the key backup, and where the next ones begin: null after the last page. */
+    private class BackupPages(val sessions: List<BackupEntryPayload>, val next: BackupRereading?, val failure: Exception?)
+
+    /**
+     * Reads the key backup from where [CryptoSnapshot.backupRereading] says, and stores what it took over together
+     * with the place to go on from.
+     */
+    private fun rereadBackup(): BackupReading {
+        var restored = 0
+        var startedAgain = false
         while (true) {
             val (at, local) = lock.withLock {
                 val snap = readSnapshotLocked()
-                val at = snap.backupRereading ?: return
+                val at = snap.backupRereading ?: return BackupReading(restored, null)
                 val local = snap.localIdentity
                 if (local == null || local.version != at.version) {
                     saveSnapshotLocked(loadMutableSnapshotLocked().also(::endRereading))
-                    return
+                    return BackupReading(restored, null)
                 }
-                if (at.notBeforeMs - clockMs() in 1L..RESTORE_SPREAD_MS) return
+                if (at.notBeforeMs - clockMs() in 1L..RESTORE_SPREAD_MS) return BackupReading(restored, null)
                 at to local
             }
-            val page = server.getBackup(at.version, at.afterRoom, at.afterSender, at.afterSession)
-            var next = at.copy(notBeforeMs = 0L)
-            for (entry in page.sessions) {
-                val here = at.copy(notBeforeMs = 0L, afterRoom = entry.roomId, afterSender = entry.senderKey, afterSession = entry.sessionId)
-                if (compareValuesBy(here, next, { it.afterRoom }, { it.afterSender }, { it.afterSession }) <= 0) {
-                    throw IOException("The key backup did not page forward.")
+            val pages = readBackupPages(at)
+            val again = pages.next != null && pages.next.generation != at.generation
+            if (again || pages.next == null || pages.sessions.isNotEmpty()) {
+                lock.withLock {
+                    val snap = loadMutableSnapshotLocked()
+                    // Something else may have ended it or begun it anew meanwhile.
+                    if (snap.backupRereading != at || snap.localIdentity?.masterKeyBase64 != local.masterKeyBase64) return@withLock
+                    val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
+                    val backupSeed = E2eeId.decodeBase64(local.backupSeedBase64)
+                    val taken = try {
+                        takeBackupPage(snap, XWing.fromSeed(backupSeed), masterSeed, pages.sessions)
+                    } finally {
+                        masterSeed.fill(0)
+                        backupSeed.fill(0)
+                    }
+                    if (pages.next != null) snap.backupRereading = pages.next else endRereading(snap)
+                    saveSnapshotLocked(snap)
+                    restored += taken
                 }
-                next = here
             }
-            lock.withLock {
-                val snap = loadMutableSnapshotLocked()
-                // Something else may have ended it or begun it anew meanwhile.
-                if (snap.backupRereading != at || snap.localIdentity?.masterKeyBase64 != local.masterKeyBase64) return@withLock
-                val masterSeed = E2eeId.decodeBase64(local.masterSeedBase64)
-                val backupSeed = E2eeId.decodeBase64(local.backupSeedBase64)
-                try {
-                    takeBackupPage(snap, XWing.fromSeed(backupSeed), masterSeed, page.sessions)
-                } finally {
-                    masterSeed.fill(0)
-                    backupSeed.fill(0)
-                }
-                if (page.more && page.sessions.isNotEmpty()) snap.backupRereading = next else endRereading(snap)
-                saveSnapshotLocked(snap)
-            }
+            if (pages.failure != null) return BackupReading(restored, pages.failure)
+            if (again && startedAgain) return BackupReading(restored, IOException("The key backup changed again while it was read."))
+            startedAgain = startedAgain || again
         }
+    }
+
+    /** At most [PAGES_PER_SAVE] pages. A failure keeps the ones before it. */
+    private fun readBackupPages(at: BackupRereading): BackupPages {
+        val sessions = ArrayList<BackupEntryPayload>()
+        var next = at.copy(notBeforeMs = 0L)
+        try {
+            repeat(PAGES_PER_SAVE) {
+                val page = server.getBackup(at.version, next.afterRoom, next.afterSender, next.afterSession)
+                if (page.version != at.version) throw IOException("The server answered with the key backup of another identity.")
+                if (at.restoring && page.generation != at.generation) {
+                    return BackupPages(sessions, startOfRestore(at.version, page.generation, at.restore), null)
+                }
+                var end = next
+                for (entry in page.sessions) {
+                    val here = next.copy(afterRoom = entry.roomId, afterSender = entry.senderKey, afterSession = entry.sessionId)
+                    if (compareValuesBy(here, end, { it.afterRoom }, { it.afterSender }, { it.afterSession }) <= 0) {
+                        throw IOException("The key backup did not page forward.")
+                    }
+                    end = here
+                }
+                sessions += page.sessions
+                next = end
+                if (!page.more || page.sessions.isEmpty()) return BackupPages(sessions, null, null)
+            }
+        } catch (e: Exception) {
+            return BackupPages(sessions, next, e)
+        }
+        return BackupPages(sessions, next, null)
     }
 
     /** What the backup didn't have goes up again. */
@@ -3465,6 +3526,9 @@ class CryptoEngine private constructor(
 
         /** How often one upload starts over because the backup was deleted meanwhile. */
         private const val MAX_BACKUP_GENERATIONS = 3
+
+        /** Each save seals up to all parts of the store again, so pages are stored a few at a time. */
+        private const val PAGES_PER_SAVE = 10
 
         /** Numbers only the server names, and that were never used, leave gaps, but never one this wide. */
         private const val MAX_COUNT_STEP = 1_000_000L

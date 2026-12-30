@@ -111,13 +111,21 @@ data class KeptIdentity(
 /** The number of the device list [device] was about to publish with itself in it, and whose list. */
 data class Enlisting(val list: String, val epoch: Long, val device: String)
 
-/** Where reading the key backup of identity [version] again goes on, and from when on it may start. */
+/**
+ * Where reading the key backup of identity [version] goes on, and from when on it may start.
+ *
+ * [restoring] on a device that still takes the backup over for the first time. That goes on only in the same
+ * backup, told by its [generation] and by the server's [restore] number, else it starts again.
+ */
 data class BackupRereading(
     val version: Long,
     val notBeforeMs: Long,
     val afterRoom: String = "",
     val afterSender: String = "",
     val afterSession: String = "",
+    val restoring: Boolean = false,
+    val generation: Long = 0L,
+    val restore: Long = 0L,
 )
 
 /**
@@ -320,7 +328,10 @@ class CryptoSnapshot(
                     .put("not_before", b.notBeforeMs)
                     .put("after_room", b.afterRoom)
                     .put("after_sender", b.afterSender)
-                    .put("after_session", b.afterSession),
+                    .put("after_session", b.afterSession)
+                    .put("restoring", b.restoring)
+                    .put("generation", b.generation)
+                    .put("restore", b.restore),
             )
         }
         root.put("signed_again_for", signedAgainFor)
@@ -518,6 +529,9 @@ class CryptoSnapshot(
                     afterRoom = b.optString("after_room", ""),
                     afterSender = b.optString("after_sender", ""),
                     afterSession = b.optString("after_session", ""),
+                    restoring = b.optBoolean("restoring", false),
+                    generation = b.optLong("generation", 0L),
+                    restore = b.optLong("restore", 0L),
                 )
             }
             snap.signedAgainFor = root.optString("signed_again_for", "")
