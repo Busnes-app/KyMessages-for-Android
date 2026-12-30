@@ -25,10 +25,12 @@ object SenderIdentityFormat {
     /** The same words as on the web. */
     const val UNKNOWN_SENDER = "Unknown sender"
 
-    /** Without a [senderId], as for a message nothing of which was opened, [senderName] is the name this app knows, if any. */
+    /** A name out of the directory ([CachedMessage.nameFromDirectory]) stands alone; without one the sender is unknown. */
+    fun format(m: CachedMessage): FormattedSender =
+        if (m.nameFromDirectory) FormattedSender(m.senderName.trim().ifEmpty { UNKNOWN_SENDER }, null) else format(m.senderId, m.senderName)
+
     fun format(senderId: String, senderName: String): FormattedSender {
         val verified = senderId.trim()
-        if (verified.isEmpty()) return FormattedSender(senderName.trim().ifEmpty { UNKNOWN_SENDER }, null)
         val unverified = senderName.trim().takeIf { it.isNotEmpty() && it != verified }
         return FormattedSender(verifiedId = verified, unverifiedDisplayName = unverified)
     }

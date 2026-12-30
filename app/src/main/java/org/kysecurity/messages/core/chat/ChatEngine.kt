@@ -411,6 +411,7 @@ class ChatEngine(
         m.copy(
             senderId = "",
             senderName = directoryNames[m.senderId].orEmpty(),
+            nameFromDirectory = true,
             errorReason = REFUSED.takeIf { isRefused(m) },
             authenticated = false,
         )

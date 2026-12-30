@@ -106,6 +106,31 @@ class RoomKeySenderTest {
     }
 
     @Test
+    fun theSameHoldsForAKeyFromADeviceNobodyVouchesFor() {
+        val dave = Person("usr_dave").apply { engine.setupIdentity() }
+        val identity = server.masterFor(dave.id)!!
+        fun Person.toBob(body: String) = SealedRoomMessage("msg_$body", ROOM, id, engine.encryptRoomMessage(ROOM, listOf("usr_bob"), RoomMessageInner(ROOM, "text", body)))
+        members("usr_dave", "usr_bob")
+        val m = dave.toBob("before leaving")
+        server.loseMaster(dave.id)
+        members("usr_bob")
+        assertEquals("before leaving", bob.receiveAndRead(m))
+        bob.held().single().let { assertEquals(false to true, it.verified to it.outside) }
+        assertTrue(bob.isQueueEmpty())
+        assertTrue("a sign-out has to warn", bob.storage.load().hasKeysOnlyHere)
+
+        members("usr_dave", "usr_bob")
+        server.setMasterFor(dave.id, identity)
+        dave.edit { snap -> snap.outboundSessions[ROOM]!!.shared.clear() }
+        val again = dave.toBob("back again")
+        server.loseMaster(dave.id)
+        assertEquals("back again", bob.receiveAndRead(again))
+        bob.held().single().let { assertEquals(Triple(false, false, 0L), Triple(it.verified, it.outside, it.firstIndex)) }
+        assertTrue("still not for the backup", bob.isQueueEmpty())
+        assertTrue(bob.storage.load().hasKeysOnlyHere)
+    }
+
+    @Test
     fun aKeyForARoomThisPersonIsNotInIsNeitherKeptNorBackedUp() {
         members("usr_alice", "usr_bob")
         val m = alice.send("not your room")

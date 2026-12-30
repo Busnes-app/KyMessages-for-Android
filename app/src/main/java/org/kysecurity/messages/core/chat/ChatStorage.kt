@@ -55,6 +55,8 @@ data class CachedMessage(
     val version: MessageVersion = MessageVersion.ORIGINAL,
     /** The server lost the message when it was restored from a backup; this copy stays ([MessageFreshness.lost]). */
     val lost: Boolean = false,
+    /** Whether [senderName] is only what the directory calls the sender, or empty. Set on what is shown, never stored. */
+    val nameFromDirectory: Boolean = false,
 ) {
     /** Whether the sender was checked, or the key came from this user's own backup. */
     val proven: Boolean get() = authenticated || restoredFromBackup

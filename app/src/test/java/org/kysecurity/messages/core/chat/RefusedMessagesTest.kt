@@ -99,7 +99,7 @@ class RefusedMessagesTest {
         assertTrue(m.toString(), m.refused)
         assertEquals("This message was not end-to-end encrypted, so it is not shown.", m.errorReason)
         assertEquals(Triple("", "", ""), Triple(m.body, m.senderId, m.senderName))
-        assertEquals("Unknown sender", SenderIdentityFormat.format(m.senderId, m.senderName).inlineLabel())
+        assertEquals("Unknown sender", SenderIdentityFormat.format(m).inlineLabel())
         assertNull(m.replyToId)
         assertNothingHostile(m)
     }
@@ -145,7 +145,7 @@ class RefusedMessagesTest {
         val engine = engine()
         engine.listDirectoryUsers()
         for (m in engine.syncRoom(ROOM)) {
-            assertEquals("Bob", SenderIdentityFormat.format(m.senderId, m.senderName).inlineLabel())
+            assertEquals("Bob", SenderIdentityFormat.format(m).inlineLabel())
         }
     }
 
@@ -237,6 +237,15 @@ class RefusedMessagesTest {
     }
 
     @Test
+    fun aServersNameWithoutAnIdNeverStandsInThePlaceOfTheId() {
+        hostile("sealed", encoding = "e2ee_room_v1") { put("sender_id", "") }
+        hostile("plain") { put("sender_id", "") }
+        for (hosted in listOf(true, false)) for (m in engine(hosted, InMemoryChatStorage()).syncRoom(ROOM)) {
+            assertFalse(m.toString(), SenderIdentityFormat.format(m).verifiedId.contains("HOSTILE"))
+        }
+    }
+
+    @Test
     fun aSelfHostedServerIsTreatedAsBefore() {
         hostile("plain")
         hostile("gone", encoding = "e2ee_room_v1") { put("deleted", true) }
@@ -245,6 +254,7 @@ class RefusedMessagesTest {
         assertEquals("Unsupported unencrypted message format.", plain.errorReason)
         assertEquals("usr_HOSTILE" to "HOSTILE name", plain.senderId to plain.senderName)
         assertEquals("usr_HOSTILE" to "HOSTILE name", gone.senderId to gone.senderName)
+        assertEquals("usr_HOSTILE (HOSTILE name)", SenderIdentityFormat.format(gone).inlineLabel())
         assertEquals("", plain.body)
     }
 

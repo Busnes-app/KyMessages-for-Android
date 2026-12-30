@@ -3520,6 +3520,8 @@ class CryptoEngine private constructor(
                 if (candidate.worthBackup) snap.backupQueue += key
             } else if (candidate.firstIndex < existing.firstIndex) {
                 snap.inboundSessions[key] = candidate
+            } else if (existing.outside == true && outside == false) {
+                snap.inboundSessions[key] = existing.copy(outside = false)
             }
             return sessionId to preKey
         } finally {

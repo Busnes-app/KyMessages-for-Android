@@ -46,6 +46,9 @@ data class InboundRoomSession(
     /** Whether the key backup may have this key. The only place that decides it; [senderChecked] comes first. */
     val worthBackup: Boolean get() = verified && outside != true
 
+    /** Whether this key is on this device and never goes into the backup as it is. */
+    val onlyHere: Boolean get() = !worthBackup && !fromBackup
+
     /** What this user's own backup gave back was in it already. */
     val senderChecked: Boolean get() = outside != null || fromBackup
 }
@@ -192,7 +195,8 @@ class CryptoSnapshot(
 
     /** Whether some room keys are stored nowhere but on this device: also those that never go into the backup. */
     val hasKeysOnlyHere: Boolean
-        get() = hasBackupWork || inboundSessions.values.any { it.verified && it.outside == true }
+        get() = hasBackupWork || (inboundSessions as? RoomKeyMap)?.hasKeysOnlyHere
+            ?: inboundSessions.values.any { it.onlyHere }
 
     /** All of it as one text, as earlier versions stored it. */
     fun toJsonString(): String = stateJson()

@@ -75,6 +75,8 @@ internal class PartedCryptoStore(
         val inbound: Int,
         val covers: Int,
         val content: String,
+        /** How many of [inbound] are [InboundRoomSession.onlyHere]. Null in a root of an earlier version, until the part is read. */
+        @Volatile var onlyHere: Int?,
     )
 
     private class Bucket(val inbound: Map<String, InboundRoomSession>, val covers: Map<String, InboundRoomSession>) {
@@ -132,6 +134,17 @@ internal class PartedCryptoStore(
         override fun isEmpty(bucket: Int) = (generation.parts[bucket]?.let(count) ?: 0) == 0
 
         override fun read(bucket: Int) = if (isEmpty(bucket)) emptyMap() else pick(generation.read(bucket))
+
+        override fun hasKeysOnlyHere(bucket: Int): Boolean {
+            if (isEmpty(bucket)) return false
+            val ref = generation.parts.getValue(bucket)
+            val known = ref.onlyHere ?: try {
+                onlyHere(read(bucket)).also { ref.onlyHere = it }
+            } catch (_: CryptoStoreUnreadableException) {
+                return true // Nobody can say that nothing would be lost.
+            }
+            return known > 0
+        }
     }
 
     /** A root that is sealed but not in place yet, and what it names. */
@@ -266,7 +279,7 @@ internal class PartedCryptoStore(
                 .put("inbound", CryptoSnapshot.encodeRoomKeys(bucket.inbound))
                 .put("covers", CryptoSnapshot.encodeRoomKeys(bucket.covers))
                 .toString().toByteArray()
-            parts[number] = writePart("b$number", content, bucket.inbound.size, bucket.covers.size)
+            parts[number] = writePart("b$number", content, bucket.inbound.size, bucket.covers.size, onlyHere = onlyHere(bucket.inbound))
                 .also { kept[it.name] = bucket }
         }
         val listsRef = if (lists == null) null else sameLists ?: writePart("lists", lists, content = listsContent)
@@ -275,7 +288,7 @@ internal class PartedCryptoStore(
         return Written(sealRoot(snapshot.stateJson(), salt, parts, listsRef), salt, parts, listsRef)
     }
 
-    private fun writePart(kind: String, plain: ByteArray, inbound: Int = 0, covers: Int = 0, content: String = ""): Ref {
+    private fun writePart(kind: String, plain: ByteArray, inbound: Int = 0, covers: Int = 0, content: String = "", onlyHere: Int = 0): Ref {
         val name = "$kind.${hex(ByteArray(12).also(random::nextBytes))}"
         val sealed = try {
             seal(plain, partAad(name))
@@ -283,7 +296,7 @@ internal class PartedCryptoStore(
             plain.fill(0)
         }
         files.create(partFile(name), sealed)
-        return Ref(name, sealed.size.toLong(), digest(sealed), inbound, covers, content)
+        return Ref(name, sealed.size.toLong(), digest(sealed), inbound, covers, content, onlyHere)
     }
 
     private fun sealRoot(state: JSONObject, salt: String, parts: Map<Int, Ref>, lists: Ref?): ByteArray {
@@ -454,6 +467,7 @@ internal class PartedCryptoStore(
         .put("inbound", ref.inbound)
         .put("covers", ref.covers)
         .put("content", ref.content)
+        .putOpt("onlyHere", ref.onlyHere)
 
     private fun decode(json: JSONObject) = Ref(
         name = json.getString("name"),
@@ -462,6 +476,7 @@ internal class PartedCryptoStore(
         inbound = json.getInt("inbound"),
         covers = json.getInt("covers"),
         content = json.getString("content"),
+        onlyHere = if (json.has("onlyHere")) json.getInt("onlyHere") else null,
     )
 
     companion object {
@@ -480,6 +495,8 @@ internal class PartedCryptoStore(
 
         private fun named(parts: Map<Int, Ref>, lists: Ref?) =
             (parts.values + listOfNotNull(lists)).mapTo(HashSet()) { it.name }
+
+        private fun onlyHere(keys: Map<String, InboundRoomSession>) = keys.values.count { it.onlyHere }
 
         private fun isParted(sealed: ByteArray) = sealed.firstOrNull() == PARTED
 

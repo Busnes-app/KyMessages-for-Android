@@ -789,7 +789,7 @@ private fun RoomConversationScreen(
             if (replyId != null) {
                 val replySender = composerDraft.replyToSenderName
                     ?: messages.firstOrNull { it.id == replyId }?.let {
-                        SenderIdentityFormat.format(it.senderId, it.senderName).inlineLabel()
+                        SenderIdentityFormat.format(it).inlineLabel()
                     }
                     ?: ""
                 Row(
@@ -912,7 +912,7 @@ private fun MessageBubble(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            val formattedSender = SenderIdentityFormat.format(message.senderId, message.senderName)
+            val formattedSender = SenderIdentityFormat.format(message)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
