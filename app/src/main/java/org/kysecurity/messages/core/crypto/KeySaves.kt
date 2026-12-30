@@ -66,7 +66,7 @@ internal class KeySaves {
             val left = end - System.nanoTime()
             if (left <= 0) return
             try {
-                changed.awaitNanos(left)
+                if (changed.awaitNanos(left) <= 0) return
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return

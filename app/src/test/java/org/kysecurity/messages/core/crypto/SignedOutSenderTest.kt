@@ -37,6 +37,27 @@ class SignedOutSenderTest : TwoPeople() {
     }
 
     @Test
+    fun aBetterCopyThatComesDuringTheUploadHasItsOwnTurn() {
+        val m = alice.send("hello")
+        bob.engine.receiveToDevice()
+        bob.change { it.copy(verified = false, vouched = true) }
+        val before = server.backupPuts
+        server.onBackupPut = { n, _ ->
+            if (n == before + 1) {
+                val snap = bob.storage.load()
+                val (k, r) = snap.inboundSessions.entries.single { it.value.senderUser == alice.id }
+                snap.inboundSessions[k] = r.copy(verified = true, vouched = false)
+                bob.storage.save(snap)
+            }
+            null
+        }
+        bob.engine.flushBackup()
+        assertEquals("the better copy goes up too, and only once", before + 2, server.backupPuts)
+        assertTrue(bob.storage.load().backupQueue.isEmpty())
+        assertTrue(bob.opened(m).authenticated)
+    }
+
+    @Test
     fun anEarlierPartGoesThereTooBesideThePartFromAListedDevice() {
         val first = alice.send("hello")
         bob.engine.receiveToDevice()

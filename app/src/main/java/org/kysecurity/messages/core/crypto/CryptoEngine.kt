@@ -2538,7 +2538,8 @@ class CryptoEngine private constructor(
         if (!isStill(batch.local, snap.localIdentity)) throw IdentityMismatchException("The identity changed during the key backup.")
         batch.items.forEachIndexed { i, item ->
             // A better copy that came meanwhile still has to go up.
-            if (backupRecord(snap, item.key)?.firstIndex != item.rec.firstIndex) return@forEachIndexed
+            val now = backupRecord(snap, item.key)
+            if (now?.firstIndex != item.rec.firstIndex || now.vouched != item.rec.vouched) return@forEachIndexed
             snap.backupQueue -= item.key
             if (i in refused) snap.backupRefused += item.key else snap.backupRefused -= item.key
         }
