@@ -2391,7 +2391,7 @@ class CryptoEngine private constructor(
     }
 
     /** Records for [unchecked] keys (key to room) whether their sender is in the room, as far as that was [found]. */
-    private fun storeSenderChecks(unchecked: Map<String, String>, found: Map<String, Set<String>>) = lock.withLock {
+    private fun storeSenderChecks(unchecked: Map<String, String>, found: Map<String, Set<String>>): Unit = lock.withLock {
         if (found.isEmpty()) return
         val snap = loadMutableSnapshotLocked()
         for ((key, room) in unchecked) {
@@ -2720,9 +2720,13 @@ class CryptoEngine private constructor(
             val snap = loadMutableSnapshotLocked()
             val members = roomMembers.Run()
             var after = 0L
+            var newest = Long.MIN_VALUE
             while (true) {
                 val mail = server.fetchToDevice(deviceId, after)
-                if (mail.isEmpty()) break
+                // Mail comes in the order of its IDs: a page without a newer one is the page before.
+                val last = mail.maxOfOrNull { it.id } ?: break
+                if (last <= newest) break
+                newest = last
                 val senderUsers = mail.map { it.senderUserId }.filter { it.isNotBlank() }.distinct()
                 // Without an identity this device can check nobody: it keeps the keys unverified and pins nothing.
                 val local = snap.localIdentity
@@ -2786,7 +2790,7 @@ class CryptoEngine private constructor(
                     server.ackToDevice(deviceId, ackIds)
                 }
                 if (mail.size < MAILBOX_PAGE) break
-                if (waits != null) after = mail.maxOf { it.id }
+                if (waits != null) after = last
             }
         }
         if (spentPreKey) {

@@ -186,9 +186,13 @@ class CryptoSnapshot(
     var signedAgainFor: String = "",
     val trustState: TrustState = TrustState(),
 ) {
-    /** Whether some room keys are stored nowhere but on this device. */
-    val hasKeysOnlyHere: Boolean
+    /** Whether room keys wait for the backup, or for a comparison with it. */
+    internal val hasBackupWork: Boolean
         get() = backupQueue.isNotEmpty() || backupRefused.isNotEmpty() || backupRefill.isNotEmpty()
+
+    /** Whether some room keys are stored nowhere but on this device: also those that never go into the backup. */
+    val hasKeysOnlyHere: Boolean
+        get() = hasBackupWork || inboundSessions.values.any { it.verified && it.outside == true }
 
     /** All of it as one text, as earlier versions stored it. */
     fun toJsonString(): String = stateJson()
@@ -205,7 +209,7 @@ class CryptoSnapshot(
         .put("seen_indices", JSONObject(seenIndices))
 
     internal val hasLists: Boolean
-        get() = hasKeysOnlyHere || seenIndices.isNotEmpty()
+        get() = hasBackupWork || seenIndices.isNotEmpty()
 
     /** Everything but the room keys and [listsJson]. */
     internal fun stateJson(): JSONObject {

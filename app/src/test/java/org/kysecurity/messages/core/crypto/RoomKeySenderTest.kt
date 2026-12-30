@@ -52,7 +52,7 @@ class RoomKeySenderTest {
 
     private fun waiting(p: Person) = server.mailboxSize(p.id, p.engine.deviceId)
     private fun members(vararg ids: String, room: String = ROOM) = run { server.rooms[room] = ids.toSet() }
-    private fun Person.isQueueEmpty() = !storage.load().hasKeysOnlyHere
+    private fun Person.isQueueEmpty() = !storage.load().hasBackupWork
     private fun backedUp() = server.backedUp("usr_bob")
 
     @Test
@@ -72,7 +72,9 @@ class RoomKeySenderTest {
         bob.held().single().let { assertEquals(Triple(true, true, 0L), Triple(it.verified, it.outside, it.firstIndex)) }
         assertTrue(bob.isQueueEmpty())
 
-        // Nor does anything that is queued some other way, and it doesn't hold up a sign-out.
+        assertTrue("a sign-out has to warn", bob.storage.load().hasKeysOnlyHere)
+
+        // Nor does anything that is queued some other way.
         bob.edit { snap -> snap.backupQueue += snap.inboundSessions.keys }
         assertEquals(0, bob.engine.flushBackup())
         assertTrue(bob.isQueueEmpty())
@@ -156,6 +158,29 @@ class RoomKeySenderTest {
         now += 5_000
         assertEquals("first", bob.receiveAndRead(first))
         assertEquals(0, waiting(bob))
+    }
+
+    @Test
+    fun aPageThatComesAgainEndsTheRun() {
+        server.brokenRooms += ROOM
+        alice.send("first")
+        repeat(101) { alice.sendAgain("again $it") }
+        for (broken in listOf(true, false)) {
+            if (!broken) {
+                server.brokenRooms.clear()
+                now += 5_000
+            }
+            var pages = 0
+            val real = server.clientFor("usr_bob")
+            val page = real.fetchToDevice(bob.engine.deviceId, 0)
+            assertEquals(100, page.size)
+            val same = object : KeyServerClient by real {
+                override fun fetchToDevice(deviceId: String, after: Long) = page.also { check(++pages < 5) { "no end" } }
+            }
+            val engine = CryptoEngine.open("usr_bob", same, bob.storage, clockMs = { now })
+            if (broken) assertThrows(RoomMembersUnknownException::class.java) { engine.receiveToDevice() } else engine.receiveToDevice()
+            assertEquals(2, pages)
+        }
     }
 
     @Test

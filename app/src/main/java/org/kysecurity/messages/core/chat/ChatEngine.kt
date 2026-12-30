@@ -504,6 +504,7 @@ class ChatEngine(
                 }
             }
             if (stateFetchOk) {
+                var refusedLeft = MAX_REFUSED_RELOADS_PER_SYNC
                 for (cached in toReconcile) {
                     // One that is left out wasn't named deleted: it goes with its room, or stays.
                     val fresh = stateById[cached.id] ?: continue
@@ -517,8 +518,10 @@ class ChatEngine(
                         madeFrom[cached.id] = cached
                     } else if (fresh.lost) {
                         continue
-                    } else if (!fresh.isSameEditAs(cached) || isBehind(cached)) {
+                    } else if (!fresh.isSameEditAs(cached) || isBehind(cached) || isRefused(cached)) {
                         if (askedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
+                        // The server's times don't say whether there is an encrypted version by now: asked for again, a few at a time.
+                        if (isRefused(cached) && refusedLeft-- <= 0) continue
                         reload(cached)?.takeUnless { isRefused(it) && !isRefused(cached) }
                             ?.let { updates[cached.id] = it.keepingFilesOf(cached) }
                     }
@@ -1193,7 +1196,7 @@ class ChatEngine(
                 }
             }
         }
-        val merged = if (hosted && existing != null && incoming.state == DecryptState.DELETED && !isRefused(existing)) {
+        val merged = if (hosted && existing != null && incoming.state == DecryptState.DELETED) {
             // A deletion does not say anew who sent the message.
             incoming.copy(senderId = existing.senderId)
         } else if (existing == null || existing == madeFrom || incoming.state == DecryptState.DELETED) {
@@ -1374,7 +1377,7 @@ class ChatEngine(
      */
     private fun CachedMessage.keepingFilesOf(earlier: CachedMessage): CachedMessage {
         // Files belong to the sender's own message, whatever another sender's envelope names.
-        if (senderId != earlier.senderId) return this
+        if (senderId != earlier.senderId || isRefused(this)) return this
         // Before any edit the message's own envelope is the first one.
         val unedited = earlier.rawEnvelope.takeIf { earlier.editedAtMs == null }
         val first = earlier.rawOriginal ?: unedited
@@ -1408,6 +1411,7 @@ class ChatEngine(
         private const val STATE_BATCH_SIZE = 100
         internal const val MAX_RECONCILE_PER_SYNC = 100
         internal const val MAX_FILES_REFETCH_PER_SYNC = 5
+        internal const val MAX_REFUSED_RELOADS_PER_SYNC = 5
 
         /** How long a message whose files are still unavailable isn't asked for again. */
         internal const val FILES_REFETCH_MS = 5 * 60_000L

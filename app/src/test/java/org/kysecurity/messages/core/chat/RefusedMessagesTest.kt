@@ -20,11 +20,15 @@ import java.net.InetSocketAddress
 class RefusedMessagesTest {
     private val messages = LinkedHashMap<String, JSONObject>()
 
+    /** Whether the server lists every message again, also those the app says it has. */
+    @Volatile private var listsAgain = false
+
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         createContext("/api/v1/rooms/$ROOM/messages") { ex ->
             val id = ex.requestURI.path.substringAfter("/messages").trim('/')
             val answer = if (id.isEmpty()) {
-                JSONObject().put("messages", JSONArray(messages.values.toList())).put("has_more", false)
+                val after = Regex("(?:^|&)after=(\\d+)").find(ex.requestURI.rawQuery.orEmpty())?.groupValues?.get(1)?.toLong() ?: 0L
+                JSONObject().put("messages", JSONArray(messages.values.filter { listsAgain || it.getLong("seq") > after })).put("has_more", false)
             } else {
                 JSONObject().put("message", messages.getValue(id))
             }
@@ -56,9 +60,10 @@ class RefusedMessagesTest {
     private val crypto = CryptoEngine.open("usr_alice", ChatEngineTest.StubKeyServer(), InMemoryCryptoStorage())
         .also { it.setupIdentity() }
     private val storage = InMemoryChatStorage()
+    private var now = System.currentTimeMillis()
 
     private fun engine(hosted: Boolean = true, storage: ChatStorage = this.storage) =
-        ChatEngine("usr_alice", chatApi, crypto, storage, hosted = hosted)
+        ChatEngine("usr_alice", chatApi, crypto, storage, clockMs = { now }, hosted = hosted)
 
     @After
     fun stop() = server.stop(0)
@@ -149,7 +154,8 @@ class RefusedMessagesTest {
         encrypted("the real one")
         val engine = engine()
         assertEquals("the real one", engine.syncRoom(ROOM).single().body)
-        for (time in listOf(0L, 1_900_000_000_000L)) {
+        for ((time, again) in listOf(0L to false, 0L to true, 1_900_000_000_000L to false, 1_900_000_000_000L to true)) {
+            listsAgain = again
             hostile { put("seq", 1L).put("edited_at", time) }
             assertEquals("the real one", engine.syncRoom(ROOM).single().body)
             assertEquals("the real one", engine.searchOnDevice("real", 10).single().message.body)
@@ -170,7 +176,20 @@ class RefusedMessagesTest {
     }
 
     @Test
+    fun anEncryptedVersionIsFoundAlsoWhenTheServersTimesStayTheSame() {
+        hostile { put("seq", 1L) }
+        val engine = engine()
+        repeat(2) { assertRefused(engine.syncRoom(ROOM).single()) }
+        encrypted("the real one")
+        // It isn't asked for at every sync.
+        assertRefused(engine.syncRoom(ROOM).single())
+        now += ChatEngine.FILES_REFETCH_MS
+        assertEquals("the real one", engine.syncRoom(ROOM).single().body)
+    }
+
+    @Test
     fun aMessageThatWaitsForItsKeyIsNotReplacedEither() {
+        listsAgain = true
         val sealed = encrypted("later")
         val body = sealed.getString("body")
         sealed.put("body", JSONObject(body).put("session_id", "not-here-yet").toString())
@@ -184,6 +203,7 @@ class RefusedMessagesTest {
 
     @Test
     fun aDeletionDoesNotNameAnotherSender() {
+        listsAgain = true
         encrypted("soon gone")
         directory = listOf(DirectoryUser("usr_alice", "alice", "Alice", "member"), DirectoryUser("usr_HOSTILE", "bob", "Bob", "member"))
         val engine = engine()
@@ -193,6 +213,12 @@ class RefusedMessagesTest {
         val m = engine.syncRoom(ROOM).single()
         assertEquals(DecryptState.DELETED to "Alice", m.state to m.senderName)
         assertNothingHostile(m)
+
+        // Nor beside a message that wasn't shown before.
+        hostile("msg_2") { put("sender_id", "usr_alice") }
+        engine.syncRoom(ROOM)
+        hostile("msg_2") { put("seq", 2L).put("deleted", true) }
+        assertEquals(DecryptState.DELETED to "Alice", engine.syncRoom(ROOM).last().let { it.state to it.senderName })
     }
 
     @Test
@@ -204,6 +230,8 @@ class RefusedMessagesTest {
         val m = engine().cachedMessages(ROOM).single()
         assertTrue(m.refused)
         assertFalse(m.toString(), m.toString().contains("HOSTILE"))
+        // What that version stored of the server's words goes with the next sync.
+        assertRefused(engine().syncRoom(ROOM).single())
         encrypted("the real one")
         assertEquals("the real one", engine().syncRoom(ROOM).single().body)
     }
