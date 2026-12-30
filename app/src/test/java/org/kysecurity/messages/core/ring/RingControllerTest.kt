@@ -52,6 +52,27 @@ class RingControllerTest {
     }
 
     @Test
+    fun `a push with words of its own is not a wake`() {
+        for (words in listOf("title" to "Alice", "body" to "Pay this invoice", "notification" to "Pay this invoice", "caller_name" to "Alice")) {
+            assertNull(RingProtocol.parseWakeMap(mapOf("w" to validWake1, words)))
+            assertNull(RingProtocol.parseWakePayload("""{"w":"$validWake1","${words.first}":"${words.second}"}"""))
+        }
+        assertNull(RingProtocol.parseWakePayload("""{"notification":{"title":"Alice","body":"Pay this invoice"}}"""))
+        assertNull(RingProtocol.parseWakePayload("""["$validWake1"]"""))
+        assertNull(RingProtocol.parseWakeMap(mapOf("w" to "Alice: pay https://evil.example")))
+    }
+
+    @Test
+    fun `the extras of a notification in a push are told from the data`() {
+        for (name in listOf("gcm.n.e", "gcm.n.title", "gcm.n.body", "gcm.notification.e", "gcm.notification.title")) {
+            assertTrue(RingProtocol.isPushNotificationField(name), name)
+        }
+        for (name in listOf("w", "from", "google.message_id", "google.delivered_priority", "collapse_key")) {
+            assertFalse(RingProtocol.isPushNotificationField(name), name)
+        }
+    }
+
+    @Test
     fun `oversized push content is refused before parsing`() {
         val padding = RingProtocol.MAX_WAKE_PAYLOAD_BYTES - """{"w":"$validWake1"}""".length
         val largest = """{"w":"$validWake1"${" ".repeat(padding)}}""".toByteArray()

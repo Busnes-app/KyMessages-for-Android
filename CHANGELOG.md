@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- With Krotri Account sign-in, Chat shows only end-to-end encrypted messages. In place of any other message it says that it is not shown.
+- A message key that arrives is kept only for a chat you are in. It goes into your key backup once its sender is known to be a member of that chat. If the members can't be loaded, the key stays on the server and the app asks again by itself.
+- With Krotri Account sign-in, notifications about messages always read "New message", and a call that rings or was missed shows as "Incoming call" or "Missed call", without a name.
 - Message keys are stored in many small encrypted files instead of one, so saving and opening stay quick with a long history. The app moves them over by itself the first time it opens them. An earlier version of the app can't open them afterwards.
 - When you verify a new phone, your older messages' keys are stored as they arrive. If the connection breaks, the app keeps what it has, says that the restore isn't finished, and goes on by itself.
 - The sender's name shows with a message, below the ID that was checked. Before, only the ID showed.

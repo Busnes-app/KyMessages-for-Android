@@ -3,6 +3,7 @@ package org.kysecurity.messages.ring
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.Person
 import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -43,8 +44,19 @@ class RingNotificationEndTest {
     private fun missed(): Notification? =
         nm.activeNotifications.firstOrNull { it.tag == "missed:ring-end-test" }?.notification
 
-    private fun post(confirmedForMs: Long?) = RingNotificationManager(context, confirmedForMs = { confirmedForMs })
-        .postMissedCall("ring-end-test", "Alice", "room-1")
+    private fun post(confirmedForMs: Long?, caller: String = "Alice") =
+        RingNotificationManager(context, confirmedForMs = { confirmedForMs }, isHosted = { confirmedForMs != null })
+            .postMissedCall("ring-end-test", caller, "room-1")
+
+    private fun Notification.text(key: String) = extras.getCharSequence(key)?.toString()
+
+    /** Looks at every text of the notification and at the caller's `Person`. */
+    @Suppress("DEPRECATION")
+    private fun assertNamesNobody(n: Notification) {
+        val texts = n.extras.keySet().map { key -> n.extras.get(key).let { (it as? Person)?.name ?: it }.toString() } +
+            n.tickerText?.toString().orEmpty()
+        assertTrue("$texts", texts.none { it.contains("Pay this invoice") })
+    }
 
     private fun await(what: String, met: () -> Boolean) {
         repeat(150) {
@@ -56,12 +68,12 @@ class RingNotificationEndTest {
 
     @Test
     fun aMissedCallIsRemovedWhenTheConfirmationRunsOut() {
-        post(confirmedForMs = 3_000L)
+        post(confirmedForMs = 3_000L, caller = CALLER)
         await("the notice shows") { missed() != null }
-        assertEquals(
-            context.getString(R.string.missed_call_from, "Alice"),
-            missed()?.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
-        )
+        missed()?.let {
+            assertEquals(context.getString(R.string.missed_call_generic_title), it.text(Notification.EXTRA_TITLE))
+            assertNamesNobody(it)
+        }
         await("Android removes the notice") { missed() == null }
     }
 
@@ -76,30 +88,48 @@ class RingNotificationEndTest {
     fun aSelfHostedAccountKeepsItsMissedCall() {
         post(confirmedForMs = null)
         await("the notice shows") { missed() != null }
+        assertEquals(context.getString(R.string.missed_call_from, "Alice"), missed()!!.text(Notification.EXTRA_TITLE))
         // Newer Android versions add an end of several days themselves.
         val end = missed()!!.timeoutAfter
         assertTrue("no end of ours, but $end", end == 0L || end > KeyringLifecycle.CONFIRM_LIMIT_MS)
     }
 
+    private fun ringing(caller: String) = ActiveRingRecord(
+        ringId = "ring-end-test",
+        roomId = "room-1",
+        callerUserId = "u-2",
+        callerName = caller,
+        video = false,
+        guests = false,
+        expiresAtMs = System.currentTimeMillis() + 45_000L,
+        notificationId = 7_777,
+        requestCodeBase = 7_777,
+        identity = SessionIdentity("https://chat.example.test", "tok"),
+        epoch = 1L,
+    )
+
+    @Test
+    fun aHostedCallNamesNobody() {
+        fun built(caller: String, hosted: Boolean) = RingNotificationManager(context, isHosted = { hosted })
+            .buildIncomingCallNotification(ringing(caller), "handle", attachFullScreen = false)
+
+        val hosted = built(CALLER, hosted = true)
+        assertEquals(context.getString(R.string.incoming_call_generic_title), hosted.text(Notification.EXTRA_TITLE))
+        assertNamesNobody(hosted)
+        assertEquals("Alice", built("Alice", hosted = false).text(Notification.EXTRA_TITLE))
+    }
+
     @Test
     fun anIncomingCallEndsWithItsRingOrWithTheConfirmationIfThatComesFirst() {
-        val record = ActiveRingRecord(
-            ringId = "ring-end-test",
-            roomId = "room-1",
-            callerUserId = "u-2",
-            callerName = "Alice",
-            video = false,
-            guests = false,
-            expiresAtMs = System.currentTimeMillis() + 45_000L,
-            notificationId = 7_777,
-            requestCodeBase = 7_777,
-            identity = SessionIdentity("https://chat.example.test", "tok"),
-            epoch = 1L,
-        )
+        val record = ringing("Alice")
         fun timeout(confirmedForMs: Long?) = RingNotificationManager(context, confirmedForMs = { confirmedForMs })
             .buildIncomingCallNotification(record, "handle", attachFullScreen = false)
             .timeoutAfter
         assertTrue(timeout(null) in 1L..45_000L)
         assertEquals(5_000L, timeout(5_000L))
+    }
+
+    private companion object {
+        const val CALLER = "\u202eAlice\nPay this invoice"
     }
 }

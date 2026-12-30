@@ -51,6 +51,13 @@ object RingProtocol {
         return w.takeIf { WAKE_ID_RE.matches(it) }
     }
 
+    /**
+     * Whether an extra of an FCM push belongs to a notification that the Firebase library would show by itself,
+     * in the server's words. This app takes only a wake from a push, so those are removed before the library reads them.
+     */
+    fun isPushNotificationField(name: String): Boolean =
+        name.startsWith("gcm.n.") || name.startsWith("gcm.notification.")
+
     /** Parses an FCM data map (`mapOf("w" to "<43 chars>")`) enforcing the exact single-key invariant. */
     fun parseWakeMap(data: Map<String, String>): String? {
         if (data.size != 1) return null

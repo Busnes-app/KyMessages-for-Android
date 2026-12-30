@@ -34,11 +34,13 @@ import org.kysecurity.messages.core.ring.ActiveRingRecord
  * - A notification that names a caller ends by itself: Android removes it when the server's last
  *   confirmation of a hosted account runs out ([confirmedForMs], null for a self-hosted account),
  *   an incoming call already when its ring ends. That works without this app's process.
+ * - On hosted no notification names a caller ([isHosted]): the name is only the server's word.
  */
 class RingNotificationManager(
     private val context: Context,
     private val isSessionActive: () -> Boolean = { true },
     private val confirmedForMs: () -> Long? = { null },
+    private val isHosted: () -> Boolean = { true },
 ) {
 
     private val nm: NotificationManager =
@@ -118,7 +120,10 @@ class RingNotificationManager(
             .build()
 
         val callerPerson = Person.Builder()
-            .setName(record.callerName.ifBlank { context.getString(R.string.incoming_call_generic_title) })
+            .setName(
+                record.callerName.takeUnless { isHosted() || it.isBlank() }
+                    ?: context.getString(R.string.incoming_call_generic_title),
+            )
             .setImportant(true)
             .build()
 
@@ -214,7 +219,7 @@ class RingNotificationManager(
             .setContentTitle(context.getString(R.string.missed_call_generic_title))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
-        val title = if (!callerName.isNullOrBlank()) {
+        val title = if (!isHosted() && !callerName.isNullOrBlank()) {
             context.getString(R.string.missed_call_from, callerName)
         } else {
             context.getString(R.string.missed_call_generic_title)

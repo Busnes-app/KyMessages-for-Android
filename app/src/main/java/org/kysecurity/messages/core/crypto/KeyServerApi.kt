@@ -147,6 +147,9 @@ interface KeyServerClient {
     fun ackToDevice(deviceId: String, ids: List<Long>)
     fun deleteDevice(deviceId: String)
 
+    /** The users in a room now, or null if this user is not in it or there is no such room. Throws if that isn't certain. */
+    fun roomMembers(roomId: String): Set<String>?
+
     fun getMaster(): GetMasterResponse
     fun putMaster(
         expectedVersion: Long,
@@ -370,6 +373,26 @@ class HttpKeyServerClient(
             )
         }
         return out
+    }
+
+    override fun roomMembers(roomId: String): Set<String>? {
+        // The server has no such ID, and in a path these would name something else.
+        if (roomId.isBlank() || roomId == "." || roomId == "..") return null
+        val json = try {
+            callObject("GET", "/api/v1/rooms/${enc(roomId)}", null, maxBytes = ROOM_MAX_BYTES)
+        } catch (e: AuthApiException) {
+            // Only the server's own answer counts, not a 404 from something in front of it.
+            if (e.statusCode == 404 && e.message == NO_SUCH_ROOM) return null
+            throw e
+        }
+        val members = json.optJSONArray("members")
+        if (json.optJSONObject("room")?.optString("id") != roomId || members == null || members.length() == 0) {
+            throw IOException("The server's answer about a room is incomplete.")
+        }
+        return (0 until members.length()).mapTo(LinkedHashSet()) { i ->
+            members.optJSONObject(i)?.optString("user_id")?.takeIf { it.isNotBlank() }
+                ?: throw IOException("The server's answer about a room is incomplete.")
+        }
     }
 
     override fun ackToDevice(deviceId: String, ids: List<Long>) {
@@ -722,6 +745,8 @@ class HttpKeyServerClient(
     companion object {
         private const val QUERY_KEYS_MAX_BYTES = 8 * 1024 * 1024
         private const val TO_DEVICE_MAX_BYTES = 4 * 1024 * 1024
+        private const val ROOM_MAX_BYTES = 4 * 1024 * 1024
+        private const val NO_SUCH_ROOM = "Room not found"
         private const val CLAIM_KEYS_MAX_BYTES = 2 * 1024 * 1024
         private const val MASTER_MAX_BYTES = 2 * 1024 * 1024
     }

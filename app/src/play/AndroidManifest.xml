@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
+        <!-- Google Play services must not show a push by themselves either: only this app decides what is shown. -->
+        <meta-data
+            android:name="firebase_messaging_notification_delegation_enabled"
+            android:value="false" />
         <service
             android:name="org.kysecurity.messages.ring.KyFirebaseMessagingService"
             android:directBootAware="false"

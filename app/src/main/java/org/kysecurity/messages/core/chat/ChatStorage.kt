@@ -59,6 +59,9 @@ data class CachedMessage(
     /** Whether the sender was checked, or the key came from this user's own backup. */
     val proven: Boolean get() = authenticated || restoredFromBackup
 
+    /** Whether the message was not taken because it was not end-to-end encrypted (hosted only). */
+    val refused: Boolean get() = state == DecryptState.FAILED && errorReason == ChatEngine.REFUSED
+
     /** Whether this opened copy takes the place of [held], an opened copy of the same message (`replaces` on the web). */
     fun replaces(held: CachedMessage): Boolean = when {
         proven != held.proven -> proven

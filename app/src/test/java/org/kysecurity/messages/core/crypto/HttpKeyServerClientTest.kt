@@ -11,12 +11,17 @@ import java.net.InetSocketAddress
 
 class HttpKeyServerClientTest {
     private var asked = ""
+    private var askedPath = ""
 
     private fun claim(status: Int, body: String) = ask("claim", status, body) { it.claimKeys(listOf("u" to "d")) }
 
-    private fun <T> ask(path: String, status: Int, body: String, request: (HttpKeyServerClient) -> T): Result<T> {
+    private fun <T> ask(path: String, status: Int, body: String, request: (HttpKeyServerClient) -> T): Result<T> =
+        askAt("/api/v1/keys/$path", status, body, request)
+
+    private fun <T> askAt(path: String, status: Int, body: String, request: (HttpKeyServerClient) -> T): Result<T> {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/api/v1/keys/$path") { ex ->
+        server.createContext(path) { ex ->
+            askedPath = ex.requestURI.rawPath
             asked = ex.requestBody.readBytes().decodeToString()
             val bytes = body.toByteArray()
             ex.sendResponseHeaders(status, bytes.size.toLong().takeIf { it > 0 } ?: -1)
@@ -51,6 +56,38 @@ class HttpKeyServerClientTest {
         for ((status, body) in listOf(200 to "", 200 to "{}", 200 to """{"keys":null}""", 200 to "<html>", 500 to "{}")) {
             assertTrue("$status $body must fail the claim", claim(status, body).isFailure)
         }
+    }
+
+    @Test
+    fun onlyACompleteAnswerSaysWhoIsInARoom() {
+        fun members(status: Int, body: String, room: String = "rm_1") =
+            askAt("/api/v1/rooms/", status, body) { it.roomMembers(room) }
+
+        val good = """{"room":{"id":"rm_1"},"member":{},"members":[{"user_id":"a"},{"user_id":"b"}]}"""
+        assertEquals(setOf("a", "b"), members(200, good).getOrThrow())
+        // Only these words say that this person isn't in the room, or that there is none.
+        assertEquals(null, members(404, """{"error":"Room not found"}""").getOrThrow())
+        for ((status, body) in listOf(
+            404 to "", 404 to "<html>Not found</html>", 404 to """{"error":"Not found"}""", 401 to """{"error":"Room not found"}""",
+            403 to """{"error":"Room not found"}""", 429 to "{}", 500 to "{}", 503 to """{"error":"Room not found"}""",
+            200 to "", 200 to "{}", 200 to "<html>", 200 to good.replace("rm_1", "rm_2"),
+            200 to """{"room":{"id":"rm_1"}}""", 200 to """{"room":{"id":"rm_1"},"members":[]}""",
+            200 to """{"room":{"id":"rm_1"},"members":[{"user_id":"a"},{"user_id":""}]}""",
+            200 to """{"room":{"id":"rm_1"},"members":[{"user_id":"a"},"b"]}""",
+        )) {
+            assertTrue("$status $body says nothing about the members", members(status, body).isFailure)
+        }
+    }
+
+    @Test
+    fun aRoomIdCannotLeadToAnotherAddress() {
+        for (room in listOf("", " ", ".", "..")) {
+            askedPath = ""
+            assertEquals(null, askAt("/", 200, "{}") { it.roomMembers(room) }.getOrThrow())
+            assertEquals("not asked", "", askedPath)
+        }
+        askAt("/", 404, """{"error":"Room not found"}""") { it.roomMembers("../users?x=1#y") }.getOrThrow()
+        assertEquals("/api/v1/rooms/..%2Fusers%3Fx%3D1%23y", askedPath)
     }
 
     @Test

@@ -292,9 +292,9 @@ class RealKyMessagesServerCryptoTest {
             // So does the tablet, and both sides go on writing to each other.
             val tabletAgain = CryptoEngine.open(user, api, tablet)
             assertEquals(IdentityState.VERIFIED, tabletAgain.identityStatus().state)
-            val next = again.encryptRoomMessage("rm_before", listOf(user), RoomMessageInner("rm_before", "text", "after"))
+            val next = again.encryptRoomMessage(room, listOf(user), RoomMessageInner(room, "text", "after"))
             tabletAgain.receiveToDevice()
-            val nextRead = tabletAgain.decryptRoomMessage(SealedRoomMessage("msg_after", "rm_before", user, next))
+            val nextRead = tabletAgain.decryptRoomMessage(SealedRoomMessage("msg_after", room, user, next))
             assertTrue("$nextRead", nextRead is DecryptedMessageResult.Decrypted && nextRead.authenticated)
         } finally {
             proc?.destroyForcibly()?.waitFor()

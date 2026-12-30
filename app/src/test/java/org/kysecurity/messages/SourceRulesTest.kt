@@ -289,6 +289,16 @@ class SourceRulesTest {
         val push = File("src/main/java/org/kysecurity/messages/ring/KyMessagesUnifiedPushService.kt").readText()
         assertTrue(push.contains("RingProtocol.parseWakePayload(message.content)"))
         assertFalse("content must not be decoded outside the size check", push.contains("String(message.content"))
+
+        // The Firebase library shows a notification in a push by itself, unless its fields are gone before it looks.
+        val fcm = File("src/play/java/org/kysecurity/messages/ring/KyFirebaseMessagingService.kt").readText()
+        val received = fcm.substringAfter("override fun handleIntent(").substringBefore("\n    }\n")
+        assertTrue(received.substringBefore("super.handleIntent(intent)").contains("filter(RingProtocol::isPushNotificationField).forEach(intent::removeExtra)"))
+        assertTrue(fcm.contains("RingProtocol.parseWakeMap("))
+        assertTrue(
+            Regex("""firebase_messaging_notification_delegation_enabled"\s+android:value="false""")
+                .containsMatchIn(File("src/play/AndroidManifest.xml").readText()),
+        )
     }
 
     @Test

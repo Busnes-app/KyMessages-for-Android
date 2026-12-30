@@ -49,10 +49,11 @@ import kotlin.concurrent.withLock
 
 class ChatEngineTest {
 
-    private open class StubKeyServer : KeyServerClient {
+    internal open class StubKeyServer : KeyServerClient {
         private var master: ServerMasterIdentity? = null
         private val devices = LinkedHashMap<String, DeviceKeyRecord>()
 
+        override fun roomMembers(roomId: String): Set<String>? = null
         override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
             request.deviceKeys?.let { dk ->
                 val prev = devices[request.deviceId]
@@ -192,7 +193,7 @@ class ChatEngineTest {
         override fun deletePairing(pairingId: String, unsealedOnly: Boolean) = Unit
     }
 
-    private open class FakeChatServer : ChatServerClient {
+    internal open class FakeChatServer : ChatServerClient {
         var messageReads = 0
         val rooms = LinkedHashMap<String, RoomSummary>()
         val roomMembers = LinkedHashMap<String, List<String>>()
@@ -766,6 +767,32 @@ class ChatEngineTest {
             release.countDown()
         }
         waitUntil("the backup goes on") { keyServer.backedUp("usr_alice") == 1 }
+        reader.close()
+    }
+
+    @Test
+    fun aMessageOpensByItselfOnceTheMembersOfItsRoomAreKnown() {
+        val keyServer = CryptoEngineInteropTest.FakeKeyServer()
+        val now = java.util.concurrent.atomic.AtomicLong(1_700_000_000_000L)
+        val (alice, bob) = backupUsers.map { user ->
+            CryptoEngine.open(user, keyServer.clientFor(user), InMemoryCryptoStorage(), clockMs = now::get).also { it.setupIdentity() }
+        }
+        val chatApi = FakeChatServer()
+        val reader = ChatEngine("usr_alice", chatApi, alice, InMemoryChatStorage(), backupPauseMs = { 10L })
+        val room = chatApi.createChannel("room").id
+        keyServer.rooms[room] = backupUsers.toMutableSet()
+        keyServer.brokenRooms += room
+        chatApi.messagesByRoom[room] = mutableListOf(
+            WireMessage(
+                id = "msg_1", roomId = room, seq = 1L, senderId = "usr_bob", senderName = "Bob", encoding = "e2ee_room_v1",
+                body = bob.encryptRoomMessage(room, backupUsers, RoomMessageInner(room, "text", "hello")), replyToId = null,
+                createdAtMs = 1L, editedAtMs = null, deleted = false, attachmentIds = emptyList(), reactions = emptyList(),
+            ),
+        )
+        assertEquals(DecryptState.WAITING_FOR_KEY, reader.syncRoomPage(room).messages.single().state)
+        keyServer.brokenRooms.clear()
+        now.addAndGet(60_000L)
+        waitUntil("the message opens") { reader.cachedMessages(room).single().body == "hello" }
         reader.close()
     }
 

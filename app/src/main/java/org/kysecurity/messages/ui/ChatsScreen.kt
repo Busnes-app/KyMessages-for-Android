@@ -969,7 +969,11 @@ private fun MessageBubble(
                     shape = MaterialTheme.shapes.extraSmall,
                 ) {
                     Text(
-                        text = "$parentSender: ${parentMessage.body.take(80)}",
+                        text = if (parentMessage.refused) {
+                            stringResource(R.string.chat_quote_not_shown)
+                        } else {
+                            "$parentSender: ${parentMessage.body.take(80)}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth().padding(6.dp),

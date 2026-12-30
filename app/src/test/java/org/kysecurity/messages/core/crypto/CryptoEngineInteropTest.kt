@@ -132,7 +132,20 @@ class CryptoEngineInteropTest {
         fun mailboxSize(userId: String, deviceId: String): Int =
             mailboxes["$userId\n$deviceId"]?.size ?: 0
 
+        /** Who is in a room; every known user where nothing is set. */
+        val rooms = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
+
+        /** Rooms that can't be looked up now. */
+        val brokenRooms: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        val roomLookups: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
+
         fun clientFor(userId: String): KeyServerClient = object : KeyServerClient {
+            override fun roomMembers(roomId: String): Set<String>? {
+                roomLookups += roomId
+                if (roomId in brokenRooms) throw java.io.IOException("offline")
+                return (rooms[roomId] ?: (devices.keys + masters.keys + userId)).takeIf { userId in it }
+            }
+
             override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
                 val userDevs = devices.getOrPut(userId) { LinkedHashMap() }
                 val existing = userDevs[request.deviceId]
@@ -235,7 +248,7 @@ class CryptoEngineInteropTest {
             }
 
             override fun fetchToDevice(deviceId: String, after: Long): List<InboundToDeviceMessage> =
-                mailboxes["$userId\n$deviceId"].orEmpty().filter { it.id > after }.toList()
+                mailboxes["$userId\n$deviceId"].orEmpty().filter { it.id > after }.take(100)
 
             override fun ackToDevice(deviceId: String, ids: List<Long>) {
                 val idSet = ids.toSet()

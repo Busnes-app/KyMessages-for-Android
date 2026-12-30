@@ -37,7 +37,18 @@ data class InboundRoomSession(
     val firstIndex: Long,
     val verified: Boolean,
     val fromBackup: Boolean = false,
-)
+    /**
+     * Whether the sender was not in the room when the key came. It still opens their messages, but stays
+     * out of the key backup. Null if nobody checked yet, as for a key kept by an earlier version.
+     */
+    val outside: Boolean? = null,
+) {
+    /** Whether the key backup may have this key. The only place that decides it; [senderChecked] comes first. */
+    val worthBackup: Boolean get() = verified && outside != true
+
+    /** What this user's own backup gave back was in it already. */
+    val senderChecked: Boolean get() = outside != null || fromBackup
+}
 
 data class LocalMasterIdentity(
     val tenantId: String,
@@ -569,8 +580,17 @@ class CryptoSnapshot(
                             .put("sender_device", v.senderDevice)
                             .put("sender_key", v.senderKey)
                             .put("first_index", v.firstIndex)
-                            .put("verified", v.verified)
-                            .put("from_backup", v.fromBackup),
+                            // An earlier version of the app, which doesn't know "outside", keeps such a key
+                            // out of the backup because it takes it for an unverified one.
+                            .put("verified", v.verified && v.outside != true)
+                            .put("from_backup", v.fromBackup)
+                            .apply {
+                                when (v.outside) {
+                                    true -> put("outside", true).put("outside_verified", v.verified)
+                                    false -> put("sender_in_room", true)
+                                    null -> Unit
+                                }
+                            },
                     )
                 }
             }
@@ -581,6 +601,7 @@ class CryptoSnapshot(
             while (keys.hasNext()) {
                 val k = keys.next()
                 val v = obj.optJSONObject(k) ?: continue
+                val outside = v.optBoolean("outside", false)
                 dst[k] = InboundRoomSession(
                     pickle = v.optString("pickle", ""),
                     roomId = v.optString("room_id", ""),
@@ -588,8 +609,9 @@ class CryptoSnapshot(
                     senderDevice = v.optString("sender_device", ""),
                     senderKey = v.optString("sender_key", ""),
                     firstIndex = v.optLong("first_index", 0L),
-                    verified = v.optBoolean("verified", false),
+                    verified = v.optBoolean("verified", false) || (outside && v.optBoolean("outside_verified", false)),
                     fromBackup = v.optBoolean("from_backup", false),
+                    outside = if (outside) true else false.takeIf { v.optBoolean("sender_in_room", false) },
                 )
             }
         }

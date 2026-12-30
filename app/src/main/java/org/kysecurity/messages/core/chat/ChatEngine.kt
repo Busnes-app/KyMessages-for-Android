@@ -10,6 +10,7 @@ import org.kysecurity.messages.core.crypto.DecryptedMessageResult
 import org.kysecurity.messages.core.crypto.FileAttachmentDescriptor
 import org.kysecurity.messages.core.crypto.MessageVersion
 import org.kysecurity.messages.core.crypto.NoReachableDeviceException
+import org.kysecurity.messages.core.crypto.RoomMembersUnknownException
 import org.kysecurity.messages.core.crypto.RoomMessageInner
 import org.kysecurity.messages.core.crypto.SealedRoomMessage
 import java.util.UUID
@@ -56,6 +57,8 @@ class ChatEngine(
     private val cacheLock: ReentrantLock = ReentrantLock(),
     private val clockMs: () -> Long = System::currentTimeMillis,
     backupPauseMs: (failures: Int) -> Long = KeyBackupJob::growingPause,
+    /** On hosted, only end-to-end encrypted messages are taken ([isRefused]). */
+    private val hosted: Boolean = false,
 ) : ChatSession {
     private val closed = AtomicBoolean(false)
     private var cachedSnapshot: ChatSnapshot? = null
@@ -86,6 +89,12 @@ class ChatEngine(
 
     private val keyBackup = KeyBackupJob(backupPauseMs) { crypto.flushBackup() }
 
+    /** Only for keys that wait on the server because the members of their room couldn't be loaded. */
+    private val keyReceipt = KeyBackupJob(backupPauseMs) {
+        crypto.receiveToDevice()
+        openWaiting()
+    }
+
     init {
         crypto.backupRooms = { withCacheRead { it.rooms.keys.toSet() } }
     }
@@ -99,6 +108,7 @@ class ChatEngine(
      */
     fun close() {
         keyBackup.close()
+        keyReceipt.close()
         crypto.close()
         cacheLock.withLock {
             closed.set(true)
@@ -174,8 +184,16 @@ class ChatEngine(
      * only reads can restore those messages too. Neither ever stops a sync.
      */
     private fun receiveKeys() {
-        runCatching { crypto.receiveToDevice() }
+        runCatching { crypto.receiveToDevice() }.onFailure { if (it is RoomMembersUnknownException) keyReceipt.ask() }
         keyBackup.ask()
+    }
+
+    /** Opens what waited for keys that have come in meanwhile. */
+    private fun openWaiting() {
+        val rooms = withCacheRead { snap ->
+            snap.messagesByRoom.filterValues { room -> room.values.any { it.state == DecryptState.WAITING_FOR_KEY } }.keys.toList()
+        }
+        for (room in rooms) runCatching { syncRoomPage(room, markRead = false) }
     }
 
     override fun syncBootstrap(): List<RoomSummary> {
@@ -346,7 +364,7 @@ class ChatEngine(
     override fun cachedMessages(roomId: String): List<CachedMessage> = withCacheRead { snap ->
         ensureRoomReadableLocked(snap, roomId)
         snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
-    }.map(::withoutOlderText)
+    }.map(::asShown)
 
     override fun cachedRoomPage(roomId: String): RoomSyncPage = withCacheRead { snap ->
         ensureRoomReadableLocked(snap, roomId)
@@ -359,7 +377,7 @@ class ChatEngine(
             hasMore = moreOlder,
             syncedSeq = snap.syncedSeqByRoom[roomId] ?: 0L,
         )
-    }.let { page -> page.copy(messages = page.messages.map(::withoutOlderText)) }
+    }.let { page -> page.copy(messages = page.messages.map(::asShown)) }
 
     /** Whether the kept text of [m] is an older version than one this device already showed. */
     private fun isOlder(m: CachedMessage): Boolean =
@@ -372,11 +390,30 @@ class ChatEngine(
 
     /** Whether this version from the server is known to go before [held], the readable one on this phone. */
     private fun CachedMessage.isOlderThan(held: CachedMessage): Boolean =
-        errorReason == MessageVersion.OLDER || (state == DecryptState.DECRYPTED && !replaces(held))
+        errorReason == MessageVersion.OLDER || isRefused(this) || (state == DecryptState.DECRYPTED && !replaces(held))
 
     /** [m] as it may be shown: the version record and the text are stored one after the other, so a text can be behind. */
-    private fun withoutOlderText(m: CachedMessage): CachedMessage = if (isOlder(m)) {
+    private fun asShown(m: CachedMessage): CachedMessage = if (isOlder(m)) {
         m.copy(body = "", replyToId = null, state = DecryptState.FAILED, errorReason = MessageVersion.OLDER, filesJson = null, plainIds = null)
+    } else {
+        withKnownNameOnly(m)
+    }
+
+    /** Whether [m] is a hosted message that was not end-to-end encrypted. Nothing of its content is kept. */
+    private fun isRefused(m: CachedMessage): Boolean =
+        hosted && m.state == DecryptState.FAILED && (m.errorReason == REFUSED || m.errorReason == UNENCRYPTED)
+
+    /** Whether only the server says who sent [m]: nothing in it was opened. */
+    private fun isUnsigned(m: CachedMessage): Boolean = hosted && (m.state == DecryptState.DELETED || isRefused(m))
+
+    /** [m] as it may be shown: without the sender the server names beside one that [isUnsigned], only with a name from the directory. */
+    private fun withKnownNameOnly(m: CachedMessage): CachedMessage = if (isUnsigned(m)) {
+        m.copy(
+            senderId = "",
+            senderName = directoryNames[m.senderId].orEmpty(),
+            errorReason = REFUSED.takeIf { isRefused(m) },
+            authenticated = false,
+        )
     } else {
         m
     }
@@ -482,7 +519,8 @@ class ChatEngine(
                         continue
                     } else if (!fresh.isSameEditAs(cached) || isBehind(cached)) {
                         if (askedJustNow(cached, fresh.editedAtMs ?: 0L)) continue
-                        reload(cached)?.let { updates[cached.id] = it.keepingFilesOf(cached) }
+                        reload(cached)?.takeUnless { isRefused(it) && !isRefused(cached) }
+                            ?.let { updates[cached.id] = it.keepingFilesOf(cached) }
                     }
                 }
             }
@@ -571,7 +609,7 @@ class ChatEngine(
             )
         }
         RoomSyncPage(
-            messages = writeResult.messages.map(::withoutOlderText),
+            messages = writeResult.messages.map(::asShown),
             hasMore = writeResult.hasMore,
             syncedSeq = writeResult.syncedSeq,
         )
@@ -705,7 +743,7 @@ class ChatEngine(
                     val msgs = snap.messagesByRoom[roomId]?.values?.sortedBy { it.seq }.orEmpty()
                     msgs to (snap.syncedSeqByRoom[roomId] ?: 0L)
                 }
-                return@withLock RoomSyncPage(messages = existing.map(::withoutOlderText), hasMore = false, syncedSeq = synced)
+                return@withLock RoomSyncPage(messages = existing.map(::asShown), hasMore = false, syncedSeq = synced)
             }
             receiveKeys()
             val page = chatApi.listMessages(roomId = roomId, beforeSeq = cursor, limit = limit)
@@ -732,7 +770,7 @@ class ChatEngine(
                 }
                 snap.hasMoreByRoom[roomId] = page.hasMore
                 RoomSyncPage(map.values.sortedBy { it.seq }, page.hasMore, snap.syncedSeqByRoom[roomId] ?: 0L) to true
-            }.let { it.copy(messages = it.messages.map(::withoutOlderText)) }
+            }.let { it.copy(messages = it.messages.map(::asShown)) }
         }
 
     fun sendTextMessage(
@@ -769,7 +807,7 @@ class ChatEngine(
             Unit to (map != null && applyCachedUpdate(roomId, map, wire.id, cached))
         }
         keyBackup.ask()
-        return cached
+        return withKnownNameOnly(cached)
     }
 
     fun sendEncryptedAttachment(
@@ -820,7 +858,7 @@ class ChatEngine(
             Unit to (map != null && applyCachedUpdate(roomId, map, wire.id, cached))
         }
         keyBackup.ask()
-        return cached
+        return withKnownNameOnly(cached)
     }
 
     fun downloadAndDecryptAttachment(descriptor: FileAttachmentDescriptor): ByteArray {
@@ -891,7 +929,7 @@ class ChatEngine(
             val map = roomMessagesLocked(snap, opened.roomId) ?: return@withConditionalCacheWrite opened to false
             val changed = applyCachedUpdate(opened.roomId, map, opened.id, opened)
             (map[opened.id] ?: opened) to changed
-        }
+        }.let(::withKnownNameOnly)
 
     /** [CryptoEngine.encryptRoomMessage], saying in plain words when nobody else could read the message. */
     private fun encryptForRoom(roomId: String, members: List<String>, inner: RoomMessageInner): String = try {
@@ -919,7 +957,7 @@ class ChatEngine(
             userIds.map { id ->
                 directory[id]?.takeIf { it.isNotBlank() }
                     ?: snap.messagesByRoom.values.asSequence().flatMap { it.values }
-                        .filter { it.senderId == id && it.senderName.isNotBlank() && it.senderName != id }
+                        .filter { it.senderId == id && it.senderName.isNotBlank() && it.senderName != id && !isUnsigned(it) }
                         .maxByOrNull { it.createdAtMs }?.senderName
             }
         }
@@ -1133,6 +1171,12 @@ class ChatEngine(
             }
             return false
         }
+        if (existing != null && isRefused(existing) != isRefused(incoming) && incoming.state != DecryptState.DELETED) {
+            // A refused version never takes the place of an encrypted one, nor holds one back: not by its time or its sender.
+            if (isRefused(incoming)) return false
+            map[id] = incoming
+            return true
+        }
         if (existing != null && incoming.state != DecryptState.DELETED) {
             if (incoming.senderId != existing.senderId) return false
             if (existing.state == DecryptState.DECRYPTED && incoming.state == DecryptState.DECRYPTED) {
@@ -1149,7 +1193,10 @@ class ChatEngine(
                 }
             }
         }
-        val merged = if (existing == null || existing == madeFrom || incoming.state == DecryptState.DELETED) {
+        val merged = if (hosted && existing != null && incoming.state == DecryptState.DELETED && !isRefused(existing)) {
+            // A deletion does not say anew who sent the message.
+            incoming.copy(senderId = existing.senderId)
+        } else if (existing == null || existing == madeFrom || incoming.state == DecryptState.DELETED) {
             incoming
         } else {
             // The same version of the message, and this time it opens worse.
@@ -1166,8 +1213,9 @@ class ChatEngine(
             "Server returned a message for room ${w.roomId}, expected $expectedRoomId."
         }
         // Refused before it is opened, so that it takes no ratchet index: applyCachedUpdate doesn't take it either.
-        val known = withCacheRead { snap -> snap.messagesByRoom[expectedRoomId]?.get(w.id)?.senderId }
-        if (!w.deleted && known != null && known != w.senderId) {
+        val known = withCacheRead { snap -> snap.messagesByRoom[expectedRoomId]?.get(w.id)?.takeUnless(::isRefused)?.senderId }
+        val refused = hosted && w.encoding != "e2ee_room_v1"
+        if (!w.deleted && !refused && known != null && known != w.senderId) {
             return CachedMessage(
                 id = w.id,
                 roomId = expectedRoomId,
@@ -1187,7 +1235,7 @@ class ChatEngine(
                 roomId = expectedRoomId,
                 seq = w.seq,
                 senderId = w.senderId,
-                senderName = w.senderName,
+                senderName = if (hosted) "" else w.senderName,
                 body = "",
                 replyToId = null,
                 createdAtMs = w.createdAtMs,
@@ -1201,13 +1249,13 @@ class ChatEngine(
                 roomId = expectedRoomId,
                 seq = w.seq,
                 senderId = w.senderId,
-                senderName = w.senderName,
+                senderName = if (hosted) "" else w.senderName,
                 body = "",
                 replyToId = null,
                 createdAtMs = w.createdAtMs,
                 editedAtMs = w.editedAtMs,
                 state = DecryptState.FAILED,
-                errorReason = UNENCRYPTED,
+                errorReason = if (hosted) REFUSED else UNENCRYPTED,
             )
         }
         return openEnvelope(
@@ -1352,6 +1400,9 @@ class ChatEngine(
 
     companion object {
         private const val UNENCRYPTED = "Unsupported unencrypted message format."
+
+        /** The same words as on the web. */
+        internal const val REFUSED = "This message was not end-to-end encrypted, so it is not shown."
         private val NEVER_REPLACES = setOf(UNENCRYPTED, MessageVersion.OLDER)
         private const val MAX_CATCHUP_PAGES = 20
         private const val STATE_BATCH_SIZE = 100
