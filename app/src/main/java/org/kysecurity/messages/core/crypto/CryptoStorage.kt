@@ -195,8 +195,10 @@ class CryptoSnapshot(
 
     /** Whether some room keys are stored nowhere but on this device: also those that never go into the backup. */
     val hasKeysOnlyHere: Boolean
-        get() = hasBackupWork || (inboundSessions as? RoomKeyMap)?.hasKeysOnlyHere
-            ?: inboundSessions.values.any { it.onlyHere }
+        get() = hasBackupWork || anyOnlyHere(inboundSessions) || anyOnlyHere(backupCovers)
+
+    private fun anyOnlyHere(keys: Map<String, InboundRoomSession>) =
+        (keys as? RoomKeyMap)?.hasKeysOnlyHere ?: keys.values.any { it.onlyHere }
 
     /** All of it as one text, as earlier versions stored it. */
     fun toJsonString(): String = stateJson()

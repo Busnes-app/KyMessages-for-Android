@@ -9,6 +9,7 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.reflect.KMutableProperty1
 
 /** Keys that are in the store can't be read now. Never to be taken for "no keys". */
 open class CryptoStoreUnreadableException(message: String, cause: Throwable? = null) : IOException(message, cause)
@@ -76,7 +77,9 @@ internal class PartedCryptoStore(
         val covers: Int,
         val content: String,
         /** How many of [inbound] are [InboundRoomSession.onlyHere]. Null in a root of an earlier version, until the part is read. */
-        @Volatile var onlyHere: Int?,
+        @Volatile var inboundOnlyHere: Int?,
+        /** The same for [covers]. */
+        @Volatile var coversOnlyHere: Int?,
     )
 
     private class Bucket(val inbound: Map<String, InboundRoomSession>, val covers: Map<String, InboundRoomSession>) {
@@ -110,8 +113,8 @@ internal class PartedCryptoStore(
         val lists: Ref?,
         val kept: Kept,
     ) {
-        val inbound = View(this, { it.inbound }, { it.inbound })
-        val covers = View(this, { it.covers }, { it.covers })
+        val inbound = View(this, { it.inbound }, Ref::inboundOnlyHere, { it.inbound })
+        val covers = View(this, { it.covers }, Ref::coversOnlyHere, { it.covers })
         val names get() = named(parts, lists)
 
         fun read(bucket: Int): Bucket = synchronized(lock) {
@@ -125,6 +128,7 @@ internal class PartedCryptoStore(
     private inner class View(
         val generation: Generation,
         val count: (Ref) -> Int,
+        val onlyHereCount: KMutableProperty1<Ref, Int?>,
         val pick: (Bucket) -> Map<String, InboundRoomSession>,
     ) : RoomKeyBuckets {
         override val size get() = BUCKETS
@@ -138,8 +142,8 @@ internal class PartedCryptoStore(
         override fun hasKeysOnlyHere(bucket: Int): Boolean {
             if (isEmpty(bucket)) return false
             val ref = generation.parts.getValue(bucket)
-            val known = ref.onlyHere ?: try {
-                onlyHere(read(bucket)).also { ref.onlyHere = it }
+            val known = onlyHereCount.get(ref) ?: try {
+                onlyHere(read(bucket)).also { onlyHereCount.set(ref, it) }
             } catch (_: CryptoStoreUnreadableException) {
                 return true // Nobody can say that nothing would be lost.
             }
@@ -279,16 +283,16 @@ internal class PartedCryptoStore(
                 .put("inbound", CryptoSnapshot.encodeRoomKeys(bucket.inbound))
                 .put("covers", CryptoSnapshot.encodeRoomKeys(bucket.covers))
                 .toString().toByteArray()
-            parts[number] = writePart("b$number", content, bucket.inbound.size, bucket.covers.size, onlyHere = onlyHere(bucket.inbound))
+            parts[number] = writePart("b$number", content, bucket)
                 .also { kept[it.name] = bucket }
         }
-        val listsRef = if (lists == null) null else sameLists ?: writePart("lists", lists, content = listsContent)
+        val listsRef = if (lists == null) null else sameLists ?: writePart("lists", lists, NOTHING, listsContent)
         // A part has to be there before a root names it.
         if (newParts) files.syncDir(root)
         return Written(sealRoot(snapshot.stateJson(), salt, parts, listsRef), salt, parts, listsRef)
     }
 
-    private fun writePart(kind: String, plain: ByteArray, inbound: Int = 0, covers: Int = 0, content: String = "", onlyHere: Int = 0): Ref {
+    private fun writePart(kind: String, plain: ByteArray, bucket: Bucket, content: String = ""): Ref {
         val name = "$kind.${hex(ByteArray(12).also(random::nextBytes))}"
         val sealed = try {
             seal(plain, partAad(name))
@@ -296,7 +300,10 @@ internal class PartedCryptoStore(
             plain.fill(0)
         }
         files.create(partFile(name), sealed)
-        return Ref(name, sealed.size.toLong(), digest(sealed), inbound, covers, content, onlyHere)
+        return Ref(
+            name, sealed.size.toLong(), digest(sealed), bucket.inbound.size, bucket.covers.size, content,
+            onlyHere(bucket.inbound), onlyHere(bucket.covers),
+        )
     }
 
     private fun sealRoot(state: JSONObject, salt: String, parts: Map<Int, Ref>, lists: Ref?): ByteArray {
@@ -467,7 +474,8 @@ internal class PartedCryptoStore(
         .put("inbound", ref.inbound)
         .put("covers", ref.covers)
         .put("content", ref.content)
-        .putOpt("onlyHere", ref.onlyHere)
+        .putOpt("onlyHere", ref.inboundOnlyHere)
+        .putOpt("coversOnlyHere", ref.coversOnlyHere)
 
     private fun decode(json: JSONObject) = Ref(
         name = json.getString("name"),
@@ -476,7 +484,8 @@ internal class PartedCryptoStore(
         inbound = json.getInt("inbound"),
         covers = json.getInt("covers"),
         content = json.getString("content"),
-        onlyHere = if (json.has("onlyHere")) json.getInt("onlyHere") else null,
+        inboundOnlyHere = if (json.has("onlyHere")) json.getInt("onlyHere") else null,
+        coversOnlyHere = if (json.has("coversOnlyHere")) json.getInt("coversOnlyHere") else null,
     )
 
     companion object {
