@@ -19,7 +19,7 @@ import org.kysecurity.messages.storage.StoredAccount
 import org.kysecurity.messages.ui.KeyringLockScreen
 import java.util.concurrent.atomic.AtomicInteger
 
-/** A suspended organization says so and offers to try again, never a sign-in that ends the kept session. */
+/** A suspended organization says so and offers to try again, never a sign-in that ends the kept session. Also what the screen says while it waits. */
 @RunWith(AndroidJUnit4::class)
 class OrgInactiveScreenTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -122,6 +122,36 @@ class OrgInactiveScreenTest {
             show(hosted, reason, AtomicInteger()) {
                 await(text)
                 assertNull(reason, find(app.getString(R.string.session_org_inactive_title)))
+            }
+        }
+    }
+
+    @Test
+    fun aRunningRestoreSaysSoInPlaceOfTheUnlockText() {
+        val restore = app.getString(R.string.restore_running)
+        val unlock = app.getString(R.string.keyring_unlocking_body)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            for ((restoring, shown, hidden) in listOf(Triple(false, unlock, restore), Triple(true, restore, unlock))) {
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        KeyringLockScreen(
+                            account = account(hosted = true, reason = null),
+                            gate = SessionShellGate.KEYRING_UNLOCKING,
+                            keyringState = KeyringUiState.Unlocking,
+                            hasCachedSubkey = true,
+                            restoring = restoring,
+                            onUnlockWithDeviceLock = {},
+                            onReauthenticate = {},
+                            onPickBrowser = {},
+                            onOpenInstallUrl = {},
+                            onOpenAppLinkSettings = {},
+                            onOpenSettings = {},
+                            onSignOut = {},
+                        )
+                    }
+                }
+                await(shown)
+                assertNull(find(hidden))
             }
         }
     }

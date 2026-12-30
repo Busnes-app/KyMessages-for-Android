@@ -422,6 +422,7 @@ class MainActivity : ComponentActivity() {
                 BackHandler(enabled = active != null && showSettings) {
                     showSettings = false
                 }
+                val signInRestoring by app.signInRestoring.collectAsState(initial = false)
                 val firstUse by app.firstUseQuestion.pending.collectAsState()
                 firstUse?.let { question -> FirstUseDialog(onAnswer = question::answer, account = question.account) }
                 when {
@@ -509,6 +510,7 @@ class MainActivity : ComponentActivity() {
                             app.signInController.enterDemo()
                         },
                         keyringState = keyringState,
+                        restoring = signInRestoring,
                         onStartKeyringSignIn = { origin, settings, fresh ->
                             startKeyringSignIn(origin, settings, fresh)
                         },
@@ -788,6 +790,7 @@ class MainActivity : ComponentActivity() {
                                     account = active,
                                     gate = shellGate,
                                     keyringState = keyringState,
+                                    restoring = signInRestoring,
                                     hasCachedSubkey = hasCachedSubkey,
                                     hasUnsentDrafts = lockRoomDrafts.isNotEmpty(),
                                     onRetryPausedConnection = {

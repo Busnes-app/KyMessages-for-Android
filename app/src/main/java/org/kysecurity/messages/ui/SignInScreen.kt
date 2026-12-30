@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -88,6 +89,7 @@ fun SignInScreen(
     onEnterDemo: () -> Unit,
     accountEnded: Boolean = false,
     keyringState: KeyringUiState = KeyringUiState.Idle,
+    restoring: Boolean = false,
     onStartKeyringSignIn: (origin: String, settings: ServerSettings?, fresh: Boolean) -> Boolean = { _, _, _ -> false },
     onRetryKeyringSignIn: (origin: String, fresh: Boolean) -> Unit = { origin, fresh ->
         onStartKeyringSignIn(origin, null, fresh)
@@ -885,6 +887,14 @@ fun SignInScreen(
                         if (busy) {
                             Spacer(modifier = Modifier.height(4.dp))
                             CircularProgressIndicator(modifier = Modifier.align(Alignment.CenterHorizontally))
+                            if (restoring) {
+                                Text(
+                                    text = stringResource(R.string.restore_running),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                 }

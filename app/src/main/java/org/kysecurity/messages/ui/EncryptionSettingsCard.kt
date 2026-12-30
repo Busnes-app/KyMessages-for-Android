@@ -127,6 +127,7 @@ fun EncryptionSettingsCard(
     }
 
     val restoreUnfinished by crypto.restoreUnfinished.collectAsState()
+    val restoring by crypto.restoring.collectAsState()
 
     fun refresh() {
         busy = true
@@ -191,9 +192,9 @@ fun EncryptionSettingsCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                if (restoreUnfinished) {
+                if (restoring || restoreUnfinished) {
                     Text(
-                        text = stringResource(R.string.restore_unfinished),
+                        text = stringResource(if (restoring) R.string.restore_running else R.string.restore_unfinished),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

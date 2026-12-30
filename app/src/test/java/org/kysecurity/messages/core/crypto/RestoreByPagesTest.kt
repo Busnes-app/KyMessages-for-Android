@@ -86,6 +86,34 @@ class RestoreByPagesTest {
     }
 
     @Test
+    fun aRestoreShowsAsRunningOnlyWhileItTakesInKeys() {
+        lateinit var engine: CryptoEngine
+        val shown = ArrayList<Boolean>()
+        fun watching(stop: Int = Int.MAX_VALUE) = Pages { n, answer ->
+            shown += engine.restoring.value
+            if (n >= stop) throw IOException("offline") else answer
+        }
+        engine = open(watching(stop = 4))
+        engine.restoreWithRecoveryKey(recovery)
+        assertEquals("from the first keys on", listOf(false, true, true, true), shown)
+        assertFalse("not once it stopped", engine.restoring.value)
+        assertTrue(engine.restoreUnfinished.value)
+
+        shown.clear()
+        engine = open(watching())
+        engine.flushBackup()
+        assertEquals("not in the background", setOf(false), shown.toSet())
+        assertComplete(engine)
+
+        shown.clear()
+        fresh.clear()
+        engine = open(Pages { _, answer -> answer.copy(sessions = emptyList(), more = false).also { shown += engine.restoring.value } })
+        engine.restoreWithRecoveryKey(recovery)
+        assertEquals("not for an empty backup", listOf(false), shown)
+        assertFalse(engine.restoring.value)
+    }
+
+    @Test
     fun aStoppedRestoreKeepsItsPagesAndGoesOn() {
         for (stop in 1..rooms.size) {
             fresh.clear()
