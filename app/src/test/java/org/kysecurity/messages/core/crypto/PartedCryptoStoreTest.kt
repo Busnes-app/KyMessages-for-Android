@@ -183,6 +183,88 @@ class PartedCryptoStoreTest {
     }
 
     @Test
+    fun whetherAKeyIsOnlyHereIsKnownWithoutReadingTheKeys() {
+        fun saved(index: Int) = session(index).copy(verified = true)
+        store().save(CryptoSnapshot().apply {
+            for (i in 0 until 600) inboundSessions[keyOf(i)] = saved(i)
+            for (i in 0 until 600 step 50) backupCovers[keyOf(i)] = saved(i)
+        })
+        var opened = 0
+        val store = PartedCryptoStore(dir, NAME, NAME, ::seal, { sealed, aad -> opened++; open(sealed, aad) })
+
+        val snapshot = store.load()
+        val before = opened
+        assertFalse(snapshot.hasKeysOnlyHere)
+        assertEquals("no part was read", before, opened)
+
+        snapshot.inboundSessions[keyOf(3)] = saved(3).copy(outside = true)
+        assertTrue(snapshot.hasKeysOnlyHere)
+        store.save(snapshot)
+        assertTrue(snapshot.hasKeysOnlyHere)
+        val again = store.load()
+        val afterLoad = opened
+        assertTrue(again.hasKeysOnlyHere)
+        assertEquals(afterLoad, opened)
+
+        again.inboundSessions[keyOf(3)] = saved(3).copy(outside = false)
+        assertFalse(again.hasKeysOnlyHere)
+        assertEquals("the one part that changed", afterLoad + 1, opened)
+        store.save(again)
+        assertFalse(store.load().hasKeysOnlyHere)
+
+        val covered = store.load()
+        covered.backupCovers[keyOf(50)] = saved(50).copy(verified = false)
+        assertTrue(covered.hasKeysOnlyHere)
+        store.save(covered)
+        val beforeCover = opened
+        val withCover = store.load()
+        assertTrue("also a key kept beside another one", withCover.hasKeysOnlyHere)
+        assertEquals("only the root", beforeCover + 1, opened)
+        withCover.backupCovers.remove(keyOf(50))
+        store.save(withCover)
+        assertFalse(store.load().hasKeysOnlyHere)
+    }
+
+    @Test
+    fun aStoreThatDoesNotSayWhetherAKeyIsOnlyHereIsRead() {
+        val count = Regex(",\"(onlyHere|coversOnlyHere)\":\\d+|\"(onlyHere|coversOnlyHere)\":\\d+,")
+        var left = 0
+        val earlier = PartedCryptoStore(dir, NAME, NAME, { plain, aad ->
+            val text = String(plain)
+            left += count.findAll(text).count()
+            seal(text.replace(count, "").toByteArray(), aad)
+        }, ::open)
+        fun keys(outside: Boolean) = CryptoSnapshot().apply {
+            for (i in 0 until 20) inboundSessions[keyOf(i)] = session(i).copy(verified = true, outside = outside && i == 7)
+        }
+        earlier.save(keys(outside = false))
+        assertEquals("both left out for each part", 2 * parts().size, left)
+        assertFalse(store().load().hasKeysOnlyHere)
+        store().clear()
+        earlier.save(keys(outside = true))
+        var opened = 0
+        val store = PartedCryptoStore(dir, NAME, NAME, ::seal, { sealed, aad -> opened++; open(sealed, aad) })
+        val snapshot = store.load()
+        assertTrue(snapshot.hasKeysOnlyHere)
+        snapshot.inboundSessions[keyOf(7)] = session(7).copy(verified = true, outside = false)
+        assertFalse(snapshot.hasKeysOnlyHere)
+        store.save(snapshot)
+        opened = 0
+        assertFalse(store.load().hasKeysOnlyHere)
+        assertEquals("the next save has noted it", 1, opened)
+
+        store().clear()
+        earlier.save(keys(outside = false).apply { backupCovers[keyOf(7)] = session(7).copy(verified = false) })
+        assertTrue("also a key kept beside another one", store().load().hasKeysOnlyHere)
+
+        store().clear()
+        earlier.save(keys(outside = false))
+        val damaged = store().load()
+        parts().forEach { it.writeBytes(ByteArray(it.length().toInt())) }
+        assertTrue("what can't be read may be only here", damaged.hasKeysOnlyHere)
+    }
+
+    @Test
     fun aSaveStoppedAnywhereLeavesTheOldStateOrTheNewOne() {
         store().save(example())
         val old = contentOf(example())

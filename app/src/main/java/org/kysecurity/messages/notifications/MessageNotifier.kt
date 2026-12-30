@@ -18,11 +18,13 @@ import org.kysecurity.messages.R
  * Displays unread-message notifications containing strictly zero message plaintext,
  * zero sender names, and zero room names — safe on lock screens and compatible across
  * Play, GitHub, and F-Droid builds with no Google Play Services dependency.
+ * On hosted the text is fixed, without the server's count.
  */
 class MessageNotifier(
     private val context: Context,
     private val isEpochActive: (Long) -> Boolean = { true },
     private val isSessionActive: () -> Boolean = { true },
+    private val isHosted: () -> Boolean = { true },
 ) {
     private val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private var lastShownUnreadCount: Int = 0
@@ -64,11 +66,11 @@ class MessageNotifier(
             if (!granted) return
         }
         ensureChannel()
-        val body = context.resources.getQuantityString(
-            R.plurals.notification_new_messages,
-            unreadCount,
-            unreadCount,
-        )
+        val body = if (isHosted()) {
+            context.getString(R.string.notification_new_message)
+        } else {
+            context.resources.getQuantityString(R.plurals.notification_new_messages, unreadCount, unreadCount)
+        }
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }

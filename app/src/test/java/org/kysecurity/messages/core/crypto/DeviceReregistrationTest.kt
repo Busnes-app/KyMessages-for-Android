@@ -22,6 +22,7 @@ class DeviceReregistrationTest {
         val uploads = ArrayList<KeyUploadRequest>()
         var failNextWith: AuthApiException? = null
 
+        override fun roomMembers(roomId: String): Set<String>? = null
         override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
             uploads += request
             failNextWith?.let { err ->

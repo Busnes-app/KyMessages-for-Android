@@ -21,6 +21,12 @@
 - Keep your recovery key or backup secret outside the server; the server only stores ciphertext it cannot decrypt.
 - A new device takes the backup over a few pages at a time and keeps each of them. If the connection breaks, the device stays verified, the app shows that older messages are not all restored yet, and it goes on by itself.
 
+## Message keys that arrive
+
+- The app keeps a message key only for a chat you are in.
+- Your key backup takes a key once its sender is known to be a member of that chat. A key from somebody who has left still opens their messages on this device, but isn't put into the backup. Before you sign out, the app warns you that such keys are only on this device.
+- If the members of a chat can't be loaded, its keys stay on the server. The app asks again by itself, and the messages open then.
+
 ## After the server was restored from a backup
 
 The app gives the server back what this device has kept: your encryption identity, your device list, your list of verified contacts and message keys. If **Settings → Encryption & device verification** says that the server needs your keys back, confirm it's you there, or sign out and sign in again. A device that was removed stays removed. If you verify it again, it is listed as a new device.

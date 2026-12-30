@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Backs up room keys beside everything else, one [upload] at a time. After an error it tries
- * again by itself, and waits longer each time.
+ * again by itself, and waits longer each time. Also fetches keys that had to wait on the server.
  */
 internal class KeyBackupJob(
     private val pauseMs: (failures: Int) -> Long,

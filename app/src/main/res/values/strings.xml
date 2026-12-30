@@ -93,6 +93,7 @@
     <string name="chat_load_older">Load older messages</string>
     <string name="chat_encrypted_verified">End-to-end encrypted and verified</string>
     <string name="chat_message_deleted">Message deleted</string>
+    <string name="chat_quote_not_shown">Message not shown</string>
     <string name="chat_message_lost">The server no longer has this message since it was restored from a backup. This phone kept its copy.</string>
     <string name="chat_waiting_key">Waiting for decryption key…</string>
     <string name="chat_decrypt_failed">Could not decrypt message</string>
@@ -279,6 +280,7 @@
     <string name="settings_calls_no_push_note">Incoming calls ring only when push is available. Without it, you\'ll see calls when you open Chat.</string>
     <string name="settings_calls_unifiedpush_action">Connect UnifiedPush distributor</string>
     <string name="settings_calls_unifiedpush_install_hint">Install a UnifiedPush distributor (see unifiedpush.org/users/distributors/) to receive call rings without Google Play Services.</string>
+    <string name="notification_new_message">New message</string>
     <plurals name="notification_new_messages">
         <item quantity="one">%1$d new encrypted message</item>
         <item quantity="other">%1$d new encrypted messages</item>

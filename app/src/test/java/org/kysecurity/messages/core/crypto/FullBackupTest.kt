@@ -105,6 +105,7 @@ class FullBackupTest {
         val pickleKey = storage.pickleKey()
         val snap = storage.load()
         repeat(n) { i ->
+            server.rooms["rm_$i"] = setOf("usr_alice", "usr_bob")
             VodozemacGroupSession.create().use { out ->
                 VodozemacInboundGroupSession.fromSessionKey(out.sessionKey).use { inbound ->
                     val key = "sender\n${inbound.sessionId}"

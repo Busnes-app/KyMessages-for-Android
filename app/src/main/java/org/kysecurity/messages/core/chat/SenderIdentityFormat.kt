@@ -22,7 +22,14 @@ data class FormattedSender(
 }
 
 object SenderIdentityFormat {
-    fun format(senderId: String, senderName: String): FormattedSender {
+    /** The same words as on the web. */
+    const val UNKNOWN_SENDER = "Unknown sender"
+
+    /** A name out of the directory ([CachedMessage.nameFromDirectory]) stands alone; without one the sender is unknown. */
+    fun format(m: CachedMessage): FormattedSender =
+        if (m.nameFromDirectory) FormattedSender(m.senderName.trim().ifEmpty { UNKNOWN_SENDER }, null) else format(m.senderId, m.senderName)
+
+    private fun format(senderId: String, senderName: String): FormattedSender {
         val verified = senderId.trim()
         val unverified = senderName.trim().takeIf { it.isNotEmpty() && it != verified }
         return FormattedSender(verifiedId = verified, unverifiedDisplayName = unverified)

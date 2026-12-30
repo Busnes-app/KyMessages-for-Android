@@ -237,6 +237,8 @@ class CryptoEngine private constructor(
     /** When [flushBackup] last compared what the server shows with what this device keeps. */
     private var identityCheckedAtMs: Long? = null
 
+    private val roomMembers = RoomMembers(clockMs, server::roomMembers)
+
     /** The rooms this person is in. Received keys of other rooms wait; null backs up all. */
     @Volatile
     var backupRooms: (() -> Set<String>)? = null
@@ -784,7 +786,7 @@ class CryptoEngine private constructor(
     private fun verifiedKeys(snap: CryptoSnapshot): List<String> =
         buildList {
             // One at a time: the store hands them out in parts, so that they are never all in memory.
-            for (keys in listOf(snap.inboundSessions, snap.backupCovers)) for ((key, record) in keys) if (record.verified) add(key)
+            for (keys in listOf(snap.inboundSessions, snap.backupCovers)) for ((key, record) in keys) if (record.worthBackup) add(key)
         }
 
     /**
@@ -2349,8 +2351,28 @@ class CryptoEngine private constructor(
         val withRefused = retryRefused || !refusedOffered
         var uploaded = 0
         var generations = 0
+        val members = roomMembers.Run()
+        val unknown = HashSet<String>()
+        var waits: RoomMembersUnknownException? = null
         while (true) {
-            val batch = takeBackupBatch(rooms, withRefused) ?: break
+            val unchecked = LinkedHashMap<String, String>()
+            val batch = takeBackupBatch(rooms, withRefused, unknown, unchecked)
+            if (unchecked.isNotEmpty()) {
+                // Kept by an earlier version. Looked up without the lock; then the queue is read again.
+                val found = HashMap<String, Set<String>>()
+                for (room in unchecked.values.toSet()) {
+                    try {
+                        // Of a room this user isn't in the server says nothing, so its keys wait like those of a room left.
+                        members.of(room).let { if (userId in it) found[room] = it else unknown += room }
+                    } catch (e: RoomMembersUnknownException) {
+                        unknown += room
+                        waits = waits ?: e
+                    }
+                }
+                storeSenderChecks(unchecked, found)
+                continue
+            }
+            if (batch == null) break
             val answer = try {
                 putBackup(batch)
             } catch (e: KeyServerConflictException) {
@@ -2363,18 +2385,41 @@ class CryptoEngine private constructor(
             uploaded += answer.stored
             if (answer.refused.isNotEmpty()) break
         }
+        waits?.let { throw it }
         if (withRefused && lock.withLock { readSnapshotLocked().run { localIdentity != null && !isOff(this) } }) refusedOffered = true
         return uploaded
     }
 
+    /** Records for [unchecked] keys (key to room) whether their sender is in the room, as far as that was [found]. */
+    private fun storeSenderChecks(unchecked: Map<String, String>, found: Map<String, Set<String>>): Unit = lock.withLock {
+        if (found.isEmpty()) return
+        val snap = loadMutableSnapshotLocked()
+        for ((key, room) in unchecked) {
+            val inRoom = found[room] ?: continue
+            for (keys in listOf(snap.inboundSessions, snap.backupCovers)) {
+                val rec = keys[key]?.takeIf { it.roomId == room && !it.senderChecked } ?: continue
+                keys[key] = rec.copy(outside = rec.senderUser !in inRoom)
+            }
+        }
+        saveSnapshotLocked(snap)
+    }
+
     private fun backupRecord(snap: CryptoSnapshot, key: String): InboundRoomSession? =
-        listOfNotNull(snap.inboundSessions[key], snap.backupCovers[key]).filter { it.verified }.minByOrNull { it.firstIndex }
+        listOfNotNull(snap.inboundSessions[key], snap.backupCovers[key]).filter { it.worthBackup }.minByOrNull { it.firstIndex }
 
     private fun belongsInBackup(rec: InboundRoomSession, rooms: Set<String>?): Boolean =
         rooms == null || rec.roomId in rooms || rec.senderUser == userId
 
-    /** The next keys to upload, or null. Drops what can't be uploaded at all. */
-    private fun takeBackupBatch(rooms: Set<String>?, withRefused: Boolean): BackupBatch? = lock.withLock {
+    /**
+     * The next keys to upload, or null. Drops what can't be uploaded at all. Keys whose sender nobody
+     * checked yet go into [unchecked] with their room instead, except those of the [unknown] rooms.
+     */
+    private fun takeBackupBatch(
+        rooms: Set<String>?,
+        withRefused: Boolean,
+        unknown: Set<String>,
+        unchecked: MutableMap<String, String>,
+    ): BackupBatch? = lock.withLock {
         val snap = readSnapshotLocked()
         val local = snap.localIdentity ?: return null
         if (isOff(snap)) return null
@@ -2382,11 +2427,13 @@ class CryptoEngine private constructor(
         val gone = ArrayList<String>()
         val otherRooms = ArrayList<String>()
         for (key in if (withRefused) snap.backupQueue + snap.backupRefused else snap.backupQueue) {
-            if (items.size == BACKUP_BATCH) break
+            if (items.size == BACKUP_BATCH || unchecked.size == BACKUP_BATCH) break
             val rec = backupRecord(snap, key)
             when {
                 rec == null -> gone += key
                 !belongsInBackup(rec, rooms) -> if (key in snap.backupRefused) otherRooms += key
+                !rec.senderChecked -> if (rec.roomId !in unknown) unchecked[key] = rec.roomId
+                unchecked.isNotEmpty() -> Unit
                 else -> try {
                     items += backupItem(key, rec)
                 } catch (e: Exception) {
@@ -2592,6 +2639,7 @@ class CryptoEngine private constructor(
                         firstIndex = own.firstKnownIndex,
                         verified = true,
                         fromBackup = false,
+                        outside = false,
                     )
                 } finally {
                     own.close()
@@ -2658,15 +2706,27 @@ class CryptoEngine private constructor(
     /**
      * Drains this device's to-device mailbox, verifies senders and Olm/X-Wing payloads,
      * stores inbound Megolm room sessions, acknowledges processed mail, and replenishes OTKs.
+     *
+     * A key for a room whose members can't be loaded just now stays on the server, unused, and so does
+     * what the same device sent after it. Everything else is taken in; then this throws
+     * [RoomMembersUnknownException], so that the caller tries again later.
      */
     fun receiveToDevice(): List<String> {
         val arrived = ArrayList<String>()
         var spentPreKey = false
+        var waits: RoomMembersUnknownException? = null
+        val waitingSenders = HashSet<String>()
         lock.withLock {
             val snap = loadMutableSnapshotLocked()
+            val members = roomMembers.Run()
+            var after = 0L
+            var newest = Long.MIN_VALUE
             while (true) {
-                val mail = server.fetchToDevice(deviceId)
-                if (mail.isEmpty()) break
+                val mail = server.fetchToDevice(deviceId, after)
+                // Mail comes in the order of its IDs: a page without a newer one is the page before.
+                val last = mail.maxOfOrNull { it.id } ?: break
+                if (last <= newest) break
+                newest = last
                 val senderUsers = mail.map { it.senderUserId }.filter { it.isNotBlank() }.distinct()
                 // Without an identity this device can check nobody: it keeps the keys unverified and pins nothing.
                 val local = snap.localIdentity
@@ -2698,8 +2758,13 @@ class CryptoEngine private constructor(
                     .toSet()
                 val ackIds = ArrayList<Long>(mail.size)
                 for (m in mail) {
+                    val curve = m.senderKeys.curve25519
+                    // Olm messages are read in the order they were sent.
+                    if (curve in waitingSenders) continue
+                    val olmBefore = snap.olmSessions.filterKeys { it.startsWith(olmPrefix(curve)) }
+                    val accountBefore = snap.accountPickle
                     try {
-                        val res = handleMail(snap, m, activeTrusted)
+                        val res = handleMail(snap, m, activeTrusted, members)
                         if (res != null) {
                             arrived += res.first
                             if (res.second) spentPreKey = true
@@ -2707,6 +2772,14 @@ class CryptoEngine private constructor(
                     } catch (e: CryptoStoreUnreadableException) {
                         // Nothing is wrong with the mail: the server keeps it until the store can be read.
                         throw e
+                    } catch (e: RoomMembersUnknownException) {
+                        // Nor here. The Olm state goes back, so that the mail opens again.
+                        snap.olmSessions.keys.removeAll { it.startsWith(olmPrefix(curve)) }
+                        snap.olmSessions += olmBefore
+                        snap.accountPickle = accountBefore
+                        waitingSenders += curve
+                        waits = waits ?: e
+                        continue
                     } catch (_: Exception) {
                         // Malformed or untrusted mail is dropped and acknowledged.
                     }
@@ -2717,6 +2790,7 @@ class CryptoEngine private constructor(
                     server.ackToDevice(deviceId, ackIds)
                 }
                 if (mail.size < MAILBOX_PAGE) break
+                if (waits != null) after = last
             }
         }
         if (spentPreKey) {
@@ -2726,6 +2800,7 @@ class CryptoEngine private constructor(
                 // Next sync will replenish OTKs.
             }
         }
+        waits?.let { throw it }
         return arrived
     }
 
@@ -3277,8 +3352,10 @@ class CryptoEngine private constructor(
         return best.key to VodozemacSession.fromPickle(best.value.pickle, pickleKey)
     }
 
+    private fun olmPrefix(curve: String) = "olm:$curve:"
+
     private fun olmDecrypt(snap: CryptoSnapshot, curve: String, type: Int, body: String): Pair<String, Boolean> {
-        val prefix = "olm:$curve:"
+        val prefix = olmPrefix(curve)
         for ((k, entry) in snap.olmSessions.entries.filter { it.key.startsWith(prefix) }) {
             val s = VodozemacSession.fromPickle(entry.pickle, pickleKey)
             try {
@@ -3312,6 +3389,7 @@ class CryptoEngine private constructor(
         snap: CryptoSnapshot,
         m: InboundToDeviceMessage,
         activeTrusted: Set<String>,
+        members: RoomMembers.Run,
     ): Pair<String, Boolean>? {
         if (m.type != ROOM_KEY_TYPE) return null
         val c = JSONObject(m.content)
@@ -3355,6 +3433,11 @@ class CryptoEngine private constructor(
             return null
         }
 
+        // A valid device is no reason to take a key for just any room: this user has to be in it. The sender
+        // may have left since; then the key opens their messages but stays out of the key backup.
+        val inRoom = members.of(roomId)
+        if (userId !in inRoom) return null
+
         val sessionKey = if (pType == ROOM_KEY_TYPE_V2) {
             val sealed = content.optString("sealed_session_key", "")
             if (sealed.isEmpty()) return null
@@ -3383,6 +3466,17 @@ class CryptoEngine private constructor(
             // Only now that everything opened, and only for keys the identity signed.
             if (verified) pinVouchedDevice(snap, m.senderUserId, sk.deviceId, sk.curve25519, sk.ed25519)
             val key = inboundKey(sk.curve25519, sessionId)
+            val existing = snap.inboundSessions[key]
+            val same = existing != null && existing.senderKey == sk.curve25519 &&
+                existing.senderUser == m.senderUserId &&
+                existing.senderDevice == sk.deviceId &&
+                existing.roomId == roomId
+            val outside = when {
+                m.senderUserId in inRoom -> false
+                // A key once taken from somebody in the room stays one, whoever sends it again later.
+                same && existing!!.outside != true -> if (existing.fromBackup) false else existing.outside
+                else -> true
+            }
             val candidate = InboundRoomSession(
                 pickle = inbound.pickle(pickleKey),
                 roomId = roomId,
@@ -3392,23 +3486,22 @@ class CryptoEngine private constructor(
                 firstIndex = inbound.firstKnownIndex,
                 verified = verified,
                 fromBackup = false,
+                outside = outside,
             )
-            val existing = snap.inboundSessions[key]
             if (existing == null) {
                 snap.inboundSessions[key] = candidate
-                if (verified) snap.backupQueue += key
+                if (candidate.worthBackup) snap.backupQueue += key
                 return sessionId to preKey
             }
-            val same = existing.senderKey == candidate.senderKey &&
-                existing.senderUser == candidate.senderUser &&
-                existing.senderDevice == candidate.senderDevice &&
-                existing.roomId == candidate.roomId
             if (!same) return null
 
             val existingAuth = existing.verified && !existing.fromBackup
             if (existingAuth) {
                 if (verified && candidate.firstIndex < existing.firstIndex) {
                     snap.inboundSessions[key] = candidate
+                    if (candidate.worthBackup) snap.backupQueue += key
+                } else if (verified && existing.outside != false && outside == false) {
+                    snap.inboundSessions[key] = existing.copy(outside = false)
                     snap.backupQueue += key
                 } else if (!verified && candidate.firstIndex < existing.firstIndex) {
                     val curCover = snap.backupCovers[key]
@@ -3424,9 +3517,11 @@ class CryptoEngine private constructor(
                     }
                 }
                 snap.inboundSessions[key] = candidate
-                snap.backupQueue += key
+                if (candidate.worthBackup) snap.backupQueue += key
             } else if (candidate.firstIndex < existing.firstIndex) {
                 snap.inboundSessions[key] = candidate
+            } else if (existing.outside == true && outside == false) {
+                snap.inboundSessions[key] = existing.copy(outside = false)
             }
             return sessionId to preKey
         } finally {

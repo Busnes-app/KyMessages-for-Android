@@ -11,6 +11,9 @@ internal interface RoomKeyBuckets {
 
     /** Whether [bucket] certainly holds nothing, without reading it. */
     fun isEmpty(bucket: Int): Boolean
+
+    /** Whether [bucket] has a key that is [InboundRoomSession.onlyHere], if possible without reading it. */
+    fun hasKeysOnlyHere(bucket: Int): Boolean
 }
 
 /**
@@ -33,6 +36,13 @@ internal class RoomKeyMap(stored: RoomKeyBuckets) : AbstractMutableMap<String, I
         for ((key, record) in mine) if (record == null) merged.remove(key) else merged[key] = record
         return merged
     }
+
+    /** Asked at every load and save, so it reads no more than the changed buckets that need it. */
+    val hasKeysOnlyHere: Boolean
+        get() = changes.values.any { mine -> mine.values.any { it?.onlyHere == true } } ||
+            (0 until stored.size).any { bucket ->
+                stored.hasKeysOnlyHere(bucket) && (bucket !in changes || current(bucket).values.any { it.onlyHere })
+            }
 
     /** [items] in the order of the buckets their keys belong to, so going through them reads each bucket once. */
     fun <T> byBucket(items: List<T>, key: (T) -> String): List<T> =

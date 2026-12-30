@@ -19,4 +19,8 @@
 ## Unread notifications
 
 - `UnreadPollJobService` (unexported `JobScheduler` service, 15-minute periodic poll while signed in) checks for unread counts without Google Play Services or Firebase.
-- `MessageNotifier` posts `VISIBILITY_PRIVATE` notifications showing unread counts only — never message plaintext, sender names, or room names.
+- `MessageNotifier` posts `VISIBILITY_PRIVATE` notifications without message plaintext, sender names, or room names. With Krotri Account sign-in they always read "New message"; with a server of your own they show the number of unread messages.
+
+## Messages that are not shown
+
+With Krotri Account sign-in, Chat takes only end-to-end encrypted messages. For any other message the app keeps no text, files, or sender name, and shows "This message was not end-to-end encrypted, so it is not shown." instead. Beside it stands the name from your organization's directory, or "Unknown sender".

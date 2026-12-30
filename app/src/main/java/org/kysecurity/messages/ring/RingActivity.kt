@@ -124,7 +124,8 @@ class RingActivity : ComponentActivity() {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Spacer(modifier = Modifier.height(48.dp))
                         // Content-free while locked (§5.5): never show caller name or guest notice.
-                        val title = if (unlocked && current.callerName.isNotBlank()) {
+                        // On hosted never: the name is only the server's word.
+                        val title = if (unlocked && !app.isHostedAccount() && current.callerName.isNotBlank()) {
                             current.callerName
                         } else {
                             stringResource(R.string.incoming_call_generic_title)

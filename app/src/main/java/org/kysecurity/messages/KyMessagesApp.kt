@@ -631,12 +631,14 @@ class KyMessagesApp : Application() {
             context = this,
             isEpochActive = { epoch -> !appReset.owed && sessionOwner.isActive(epoch) },
             isSessionActive = { !appReset.owed && sessionOwner.current().isActive },
+            isHosted = ::isHostedAccount,
         )
         ringStore = SqliteRingStore(this)
         ringNotificationManager = RingNotificationManager(
             context = this,
             isSessionActive = { !appReset.owed && sessionOwner.current().isActive },
             confirmedForMs = ::hostedConfirmedForMs,
+            isHosted = ::isHostedAccount,
         )
         ringTelecomAdapter = RingTelecomAdapter(
             context = this,
@@ -1215,6 +1217,9 @@ class KyMessagesApp : Application() {
             port = port,
         )
     }
+
+    /** Also while no account is known: then nothing the server says is shown beyond this app's own words. */
+    fun isHostedAccount(): Boolean = sessionOwner.current().account?.hostedKeyring != false
 
     /** How long the server's last confirmation still counts, null for a self-hosted account. */
     private fun hostedConfirmedForMs(): Long? =
@@ -2032,6 +2037,7 @@ class KyMessagesApp : Application() {
             crypto = crypto,
             storage = AndroidChatStorage(this, account.origin, account.userId, account.storageNamespace),
             cacheLock = locks.cacheLock,
+            hosted = account.hostedKeyring,
         )
     }
 

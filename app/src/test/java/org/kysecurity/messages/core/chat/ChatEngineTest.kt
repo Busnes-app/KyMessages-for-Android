@@ -49,10 +49,11 @@ import kotlin.concurrent.withLock
 
 class ChatEngineTest {
 
-    private open class StubKeyServer : KeyServerClient {
+    internal open class StubKeyServer : KeyServerClient {
         private var master: ServerMasterIdentity? = null
         private val devices = LinkedHashMap<String, DeviceKeyRecord>()
 
+        override fun roomMembers(roomId: String): Set<String>? = null
         override fun uploadKeys(request: KeyUploadRequest): KeyUploadResponse {
             request.deviceKeys?.let { dk ->
                 val prev = devices[request.deviceId]
@@ -192,7 +193,7 @@ class ChatEngineTest {
         override fun deletePairing(pairingId: String, unsealedOnly: Boolean) = Unit
     }
 
-    private open class FakeChatServer : ChatServerClient {
+    internal open class FakeChatServer : ChatServerClient {
         var messageReads = 0
         val rooms = LinkedHashMap<String, RoomSummary>()
         val roomMembers = LinkedHashMap<String, List<String>>()
@@ -770,6 +771,32 @@ class ChatEngineTest {
     }
 
     @Test
+    fun aMessageOpensByItselfOnceTheMembersOfItsRoomAreKnown() {
+        val keyServer = CryptoEngineInteropTest.FakeKeyServer()
+        val now = java.util.concurrent.atomic.AtomicLong(1_700_000_000_000L)
+        val (alice, bob) = backupUsers.map { user ->
+            CryptoEngine.open(user, keyServer.clientFor(user), InMemoryCryptoStorage(), clockMs = now::get).also { it.setupIdentity() }
+        }
+        val chatApi = FakeChatServer()
+        val reader = ChatEngine("usr_alice", chatApi, alice, InMemoryChatStorage(), backupPauseMs = { 10L })
+        val room = chatApi.createChannel("room").id
+        keyServer.rooms[room] = backupUsers.toMutableSet()
+        keyServer.brokenRooms += room
+        chatApi.messagesByRoom[room] = mutableListOf(
+            WireMessage(
+                id = "msg_1", roomId = room, seq = 1L, senderId = "usr_bob", senderName = "Bob", encoding = "e2ee_room_v1",
+                body = bob.encryptRoomMessage(room, backupUsers, RoomMessageInner(room, "text", "hello")), replyToId = null,
+                createdAtMs = 1L, editedAtMs = null, deleted = false, attachmentIds = emptyList(), reactions = emptyList(),
+            ),
+        )
+        assertEquals(DecryptState.WAITING_FOR_KEY, reader.syncRoomPage(room).messages.single().state)
+        keyServer.brokenRooms.clear()
+        now.addAndGet(60_000L)
+        waitUntil("the message opens") { reader.cachedMessages(room).single().body == "hello" }
+        reader.close()
+    }
+
+    @Test
     fun searchOnDeviceRetainsAndRefreshesEditedMessageInsteadOfDroppingFromCache() {
         val crypto = CryptoEngine.open("usr_alice", StubKeyServer(), InMemoryCryptoStorage())
         crypto.setupIdentity()
@@ -1290,6 +1317,12 @@ class ChatEngineTest {
         }
         engine.syncRoom(both.id)
         assertEquals("The encryption keys of Bob, Dora changed. Check them in Settings before you send.", refusal(both))
+        // On hosted only the directory names anybody.
+        val hosted = ChatEngine("usr_alice", chatApi, crypto, InMemoryChatStorage(), hosted = true)
+        hosted.syncBootstrap()
+        hosted.syncRoom(both.id)
+        hosted.listDirectoryUsers()
+        assertEquals(unnamed, assertThrows(IllegalStateException::class.java) { hosted.sendTextMessage(both.id, "lost") }.message)
     }
 
     /** `opens` of `edit_versions.json`: whole messages, opened one after the other on one device. */
@@ -2813,17 +2846,18 @@ class ChatEngineTest {
 
     @Test
     fun senderIdentityFormatBindsVerifiedIdAndKeepsServerDisplayNameSecondary() {
-        val spoofed = SenderIdentityFormat.format(senderId = "usr_mallory", senderName = "Alice")
+        val example = CachedMessage("m", "rm", 1, senderId = "", senderName = "", body = "")
+        val spoofed = SenderIdentityFormat.format(example.copy(senderId = "usr_mallory", senderName = "Alice"))
         assertEquals("usr_mallory", spoofed.verifiedId)
         assertEquals("Alice", spoofed.unverifiedDisplayName)
         assertEquals("usr_mallory (Alice)", spoofed.inlineLabel())
 
-        val identical = SenderIdentityFormat.format(senderId = "usr_alice", senderName = "usr_alice")
+        val identical = SenderIdentityFormat.format(example.copy(senderId = "usr_alice", senderName = "usr_alice"))
         assertEquals("usr_alice", identical.verifiedId)
         assertNull(identical.unverifiedDisplayName)
         assertEquals("usr_alice", identical.inlineLabel())
 
-        val blank = SenderIdentityFormat.format(senderId = "usr_bob", senderName = "   ")
+        val blank = SenderIdentityFormat.format(example.copy(senderId = "usr_bob", senderName = "   "))
         assertEquals("usr_bob", blank.verifiedId)
         assertNull(blank.unverifiedDisplayName)
         assertEquals("usr_bob", blank.inlineLabel())

@@ -760,7 +760,7 @@ private fun RoomConversationScreen(
                                 composerDraft.copy(
                                     replyToId = msg.id,
                                     replyToSenderName = SenderIdentityFormat
-                                        .format(msg.senderId, msg.senderName)
+                                        .format(msg)
                                         .inlineLabel(),
                                     pendingRef = null,
                                 ),
@@ -789,7 +789,7 @@ private fun RoomConversationScreen(
             if (replyId != null) {
                 val replySender = composerDraft.replyToSenderName
                     ?: messages.firstOrNull { it.id == replyId }?.let {
-                        SenderIdentityFormat.format(it.senderId, it.senderName).inlineLabel()
+                        SenderIdentityFormat.format(it).inlineLabel()
                     }
                     ?: ""
                 Row(
@@ -912,7 +912,7 @@ private fun MessageBubble(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            val formattedSender = SenderIdentityFormat.format(message.senderId, message.senderName)
+            val formattedSender = SenderIdentityFormat.format(message)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
@@ -962,14 +962,18 @@ private fun MessageBubble(
 
             if (parentMessage != null) {
                 val parentSender = SenderIdentityFormat
-                    .format(parentMessage.senderId, parentMessage.senderName)
+                    .format(parentMessage)
                     .inlineLabel()
                 Surface(
                     color = MaterialTheme.colorScheme.background.copy(alpha = 0.5f),
                     shape = MaterialTheme.shapes.extraSmall,
                 ) {
                     Text(
-                        text = "$parentSender: ${parentMessage.body.take(80)}",
+                        text = if (parentMessage.refused) {
+                            stringResource(R.string.chat_quote_not_shown)
+                        } else {
+                            "$parentSender: ${parentMessage.body.take(80)}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth().padding(6.dp),
