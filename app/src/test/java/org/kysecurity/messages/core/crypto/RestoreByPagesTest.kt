@@ -109,6 +109,26 @@ class RestoreByPagesTest {
     }
 
     @Test
+    fun aLaterCopyReceivedMeanwhileDoesNotReplaceTheOneInTheBackup() {
+        val room = rooms.last()
+        val engine = open(offlineAt(3))
+        assertFalse(engine.restoreWithRecoveryKey(recovery).finished)
+        // Bob goes on in the same session, so the new device gets it from the second message on.
+        val second = bobSends(room)
+        assertEquals(1, engine.receiveToDevice().size)
+        assertEquals(listOf(1L), fresh.load().inboundSessions.values.filter { it.roomId == room }.map { it.firstIndex.toLong() })
+        assertThrows(IOException::class.java) { engine.flushBackup() }
+        assertTrue(fresh.load().backupQueue.isEmpty())
+        assertEquals(listOf(0L), server.backupStartsAt("usr_alice", room))
+
+        val later = open()
+        later.flushBackup()
+        assertComplete(later)
+        assertTrue(later.decryptRoomMessage(SealedRoomMessage("m_2", room, "usr_bob", second)) is DecryptedMessageResult.Decrypted)
+        assertEquals(listOf(0L), server.backupStartsAt("usr_alice", room))
+    }
+
+    @Test
     fun aRestoreThatEndsAtAnySaveCanBeFinished() {
         var stop = 0
         var stopped = true

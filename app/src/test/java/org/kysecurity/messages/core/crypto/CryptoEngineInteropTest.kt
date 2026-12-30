@@ -98,6 +98,8 @@ class CryptoEngineInteropTest {
         @Volatile
         var onBackupPut: ((put: Int, sent: Int) -> BackupPutResponse?)? = null
         fun backedUp(userId: String): Int = backups[userId]?.size ?: 0
+        fun backupStartsAt(userId: String, room: String): List<Long> =
+            backups[userId]?.values.orEmpty().filter { it.roomId == room }.map { it.firstIndex.toLong() }
         var failSends = false
         val claimedDevices = ArrayList<String>()
 
@@ -442,11 +444,18 @@ class CryptoEngineInteropTest {
                 )
                 val map = backups.getOrPut(userId) { LinkedHashMap() }
                 val refused = ArrayList<Int>()
+                var kept = 0
                 for ((i, s) in sessions.withIndex()) {
                     val key = "${s.roomId}\n${s.senderKey}\n${s.sessionId}"
-                    if (key !in map && map.size >= backupCap) refused += i else map[key] = s
+                    val stored = map[key]
+                    when {
+                        // Like the real server: only a copy that reaches further back replaces one.
+                        stored != null && s.firstIndex >= stored.firstIndex -> kept++
+                        stored == null && map.size >= backupCap -> refused += i
+                        else -> map[key] = s
+                    }
                 }
-                return BackupPutResponse(sessions.size - refused.size, 0, refused.isNotEmpty(), refused)
+                return BackupPutResponse(sessions.size - refused.size - kept, kept, refused.isNotEmpty(), refused)
             }
 
             override fun deleteBackup(version: Long): Long {
