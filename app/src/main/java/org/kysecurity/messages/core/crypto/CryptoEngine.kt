@@ -1546,10 +1546,11 @@ class CryptoEngine private constructor(
         masterSeed: ByteArray,
         sessions: List<BackupEntryPayload>,
     ): Int {
+        val found = sessions.mapNotNull { entry ->
+            openBackupEntry(backupPriv, masterSeed, entry)?.let { inboundKey(it.senderKey, entry.sessionId) to it }
+        }
         var restored = 0
-        for (entry in sessions) {
-            val opened = openBackupEntry(backupPriv, masterSeed, entry) ?: continue
-            val key = inboundKey(opened.senderKey, entry.sessionId)
+        for ((key, opened) in (snap.inboundSessions as? RoomKeyMap)?.byBucket(found) { it.first } ?: found) {
             val existing = snap.inboundSessions[key]
             val best = backupRecord(snap, key)
             if (best != null && best.sameSource(opened) && opened.firstIndex <= best.firstIndex) snap.backupRefill -= key
@@ -3522,8 +3523,8 @@ class CryptoEngine private constructor(
         /** How often one upload starts over because the backup was deleted meanwhile. */
         private const val MAX_BACKUP_GENERATIONS = 3
 
-        /** Each save seals up to all parts of the store again, so pages are stored a few at a time. */
-        private const val PAGES_PER_SAVE = 10
+        /** Each save opens and seals up to all parts of the store again, so pages are stored a few at a time. */
+        private const val PAGES_PER_SAVE = 25
 
         /** Numbers only the server names, and that were never used, leave gaps, but never one this wide. */
         private const val MAX_COUNT_STEP = 1_000_000L

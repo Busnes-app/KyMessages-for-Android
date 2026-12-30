@@ -80,7 +80,7 @@ class RestoreByPagesTest {
         }
         val engine = open(storage = counting)
         assertEquals(rooms.size, engine.restoreWithRecoveryKey(recovery).restoredSessions)
-        assertEquals(listOf(10, 20, 30, 35), saved.filter { it > 0 }.distinct())
+        assertEquals(listOf(25, 35), saved.filter { it > 0 }.distinct())
         assertComplete(engine)
     }
 

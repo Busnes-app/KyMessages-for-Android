@@ -16,6 +16,7 @@ class CryptoEngineKeyPartsTest {
     private val server = CryptoEngineInteropTest.FakeKeyServer()
     private var failing = false
     private var keyPartsOpened = 0
+    private val opened = ArrayList<Int>()
 
     @Before fun setUp() { dir = tmp.newFolder("e2ee") }
 
@@ -24,6 +25,7 @@ class CryptoEngineKeyPartsTest {
         private val store = PartedCryptoStore(dir, "bob", "bob", { plain, _ -> byteArrayOf(12) + plain }, { sealed, aad ->
             if ("e2ee-part/v1/bob/b" in String(aad)) {
                 keyPartsOpened++
+                opened += String(aad).substringAfter("e2ee-part/v1/bob/b").substringBefore('.').toInt()
                 check(!failing) { "The key can't be used now." }
             }
             sealed.copyOfRange(1, sealed.size)
@@ -94,6 +96,23 @@ class CryptoEngineKeyPartsTest {
         assertEquals("sending on", 0, keyPartsOpened)
         again.read("room_1", envelopes[1])
         assertEquals("reading one message", 1, keyPartsOpened)
+    }
+
+    @Test
+    fun aRestoreGoesThroughThePartsInOrder() {
+        val recovery = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), Parted(rest)).setupIdentity().recoveryKey
+        val alice = alice()
+        repeat(200) { alice.send("room_$it") }
+        assertEquals(200, bob().receiveToDevice().size)
+        assertEquals(200, bob().flushBackup())
+        // Two saves; the second one meets the parts of the first.
+        server.backupPageSize = 4
+        dir = tmp.newFolder("new")
+        opened.clear()
+        val fresh = CryptoEngine.open("usr_bob", server.clientFor("usr_bob"), Parted(InMemoryCryptoStorage()))
+        assertEquals(200, fresh.restoreWithRecoveryKey(recovery).restoredSessions)
+        assertTrue("${opened.size} opened", opened.size > 5)
+        assertEquals(opened.distinct().sorted(), opened)
     }
 
     @Test
