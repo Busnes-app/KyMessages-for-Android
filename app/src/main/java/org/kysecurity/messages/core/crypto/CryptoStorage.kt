@@ -169,7 +169,25 @@ class CryptoSnapshot(
     val hasKeysOnlyHere: Boolean
         get() = backupQueue.isNotEmpty() || backupRefused.isNotEmpty() || backupRefill.isNotEmpty()
 
-    fun toJsonString(): String {
+    /** All of it as one text, as earlier versions stored it. */
+    fun toJsonString(): String = stateJson()
+        .put("inbound_sessions", encodeRoomKeys(inboundSessions))
+        .put("backup_covers", encodeRoomKeys(backupCovers))
+        .apply { listsJson().let { lists -> for (name in lists.keys()) put(name, lists.get(name)) } }
+        .toString()
+
+    /** What grows with the number of room keys, but is no key itself. */
+    internal fun listsJson(): JSONObject = JSONObject()
+        .put("backup_queue", JSONArray(backupQueue.toList()))
+        .put("backup_refused", JSONArray(backupRefused.toList()))
+        .put("backup_refill", JSONArray(backupRefill.toList()))
+        .put("seen_indices", JSONObject(seenIndices))
+
+    internal val hasLists: Boolean
+        get() = hasKeysOnlyHere || seenIndices.isNotEmpty()
+
+    /** Everything but the room keys and [listsJson]. */
+    internal fun stateJson(): JSONObject {
         val root = JSONObject()
             .put("v", 1)
             .put("device_id", deviceId)
@@ -241,11 +259,6 @@ class CryptoSnapshot(
                 }
             },
         )
-        root.put("inbound_sessions", encodeInboundMap(inboundSessions))
-        root.put("backup_covers", encodeInboundMap(backupCovers))
-        root.put("backup_queue", JSONArray(backupQueue.toList()))
-        root.put("backup_refused", JSONArray(backupRefused.toList()))
-        root.put("seen_indices", JSONObject(seenIndices))
         root.put(
             "device_pins",
             JSONObject().apply {
@@ -308,7 +321,6 @@ class CryptoSnapshot(
                     .put("after_session", b.afterSession),
             )
         }
-        root.put("backup_refill", JSONArray(backupRefill.toList()))
         root.put("signed_again_for", signedAgainFor)
         root.put(
             "trust",
@@ -333,26 +345,8 @@ class CryptoSnapshot(
                 .put("bot_list_marks", encodeMarks(trustState.botListMarks))
                 .put("pq_keys", JSONObject(trustState.pqKeys)),
         )
-        return root.toString()
+        return root
     }
-
-    private fun encodeInboundMap(map: Map<String, InboundRoomSession>): JSONObject =
-        JSONObject().apply {
-            for ((k, v) in map) {
-                put(
-                    k,
-                    JSONObject()
-                        .put("pickle", v.pickle)
-                        .put("room_id", v.roomId)
-                        .put("sender_user", v.senderUser)
-                        .put("sender_device", v.senderDevice)
-                        .put("sender_key", v.senderKey)
-                        .put("first_index", v.firstIndex)
-                        .put("verified", v.verified)
-                        .put("from_backup", v.fromBackup),
-                )
-            }
-        }
 
     private fun encodeMarks(map: Map<String, ListHighWaterMark>): JSONObject =
         JSONObject().apply {
@@ -365,9 +359,31 @@ class CryptoSnapshot(
         }
 
     companion object {
-        fun fromJsonString(text: String): CryptoSnapshot {
-            val root = JSONObject(text)
+        fun fromJsonString(text: String): CryptoSnapshot = JSONObject(text).let { root ->
+            read(root).also {
+                decodeRoomKeys(root.optJSONObject("inbound_sessions"), it.inboundSessions)
+                decodeRoomKeys(root.optJSONObject("backup_covers"), it.backupCovers)
+                readLists(root, it)
+            }
+        }
+
+        /** Reads [CryptoSnapshot.listsJson] into [snap]. */
+        internal fun readLists(root: JSONObject, snap: CryptoSnapshot) {
+            snap.backupQueue += strings(root.optJSONArray("backup_queue")).orEmpty()
+            snap.backupRefused += strings(root.optJSONArray("backup_refused")).orEmpty()
+            snap.backupRefill += strings(root.optJSONArray("backup_refill")).orEmpty()
+            copyStringMap(root.optJSONObject("seen_indices"), snap.seenIndices)
+        }
+
+        /** Reads [CryptoSnapshot.stateJson]; the room keys are [inbound] and [covers]. */
+        internal fun read(
+            root: JSONObject,
+            inbound: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
+            covers: MutableMap<String, InboundRoomSession> = LinkedHashMap(),
+        ): CryptoSnapshot {
             val snap = CryptoSnapshot(
+                inboundSessions = inbound,
+                backupCovers = covers,
                 deviceId = root.optString("device_id", ""),
                 registered = root.optBoolean("registered", false),
                 fallbackGenerated = root.optBoolean("fallback_generated", false),
@@ -436,21 +452,6 @@ class CryptoSnapshot(
                     )
                 }
             }
-            decodeInboundMap(root.optJSONObject("inbound_sessions"), snap.inboundSessions)
-            decodeInboundMap(root.optJSONObject("backup_covers"), snap.backupCovers)
-            root.optJSONArray("backup_queue")?.let { arr ->
-                for (i in 0 until arr.length()) snap.backupQueue += arr.optString(i, "")
-            }
-            root.optJSONArray("backup_refused")?.let { arr ->
-                for (i in 0 until arr.length()) snap.backupRefused += arr.optString(i, "")
-            }
-            root.optJSONObject("seen_indices")?.let { obj ->
-                val keys = obj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    snap.seenIndices[k] = obj.optString(k, "")
-                }
-            }
             root.optJSONObject("device_pins")?.let { obj ->
                 val keys = obj.keys()
                 while (keys.hasNext()) {
@@ -517,7 +518,6 @@ class CryptoSnapshot(
                     afterSession = b.optString("after_session", ""),
                 )
             }
-            snap.backupRefill += strings(root.optJSONArray("backup_refill")).orEmpty()
             snap.signedAgainFor = root.optString("signed_again_for", "")
             root.optJSONObject("trust")?.let { t ->
                 copyStringMap(t.optJSONObject("pinned_masters"), snap.trustState.pinnedMasters)
@@ -541,7 +541,25 @@ class CryptoSnapshot(
             return snap
         }
 
-        private fun decodeInboundMap(obj: JSONObject?, dst: MutableMap<String, InboundRoomSession>) {
+        internal fun encodeRoomKeys(map: Map<String, InboundRoomSession>): JSONObject =
+            JSONObject().apply {
+                for ((k, v) in map) {
+                    put(
+                        k,
+                        JSONObject()
+                            .put("pickle", v.pickle)
+                            .put("room_id", v.roomId)
+                            .put("sender_user", v.senderUser)
+                            .put("sender_device", v.senderDevice)
+                            .put("sender_key", v.senderKey)
+                            .put("first_index", v.firstIndex)
+                            .put("verified", v.verified)
+                            .put("from_backup", v.fromBackup),
+                    )
+                }
+            }
+
+        internal fun decodeRoomKeys(obj: JSONObject?, dst: MutableMap<String, InboundRoomSession>) {
             if (obj == null) return
             val keys = obj.keys()
             while (keys.hasNext()) {

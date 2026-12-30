@@ -761,7 +761,10 @@ class CryptoEngine private constructor(
 
     /** What belongs in the key backup. Keys that came out of it count too: a restored server may lack them. */
     private fun verifiedKeys(snap: CryptoSnapshot): List<String> =
-        listOf(snap.inboundSessions, snap.backupCovers).flatMap { keys -> keys.filterValues { it.verified }.keys }
+        buildList {
+            // One at a time: the store hands them out in parts, so that they are never all in memory.
+            for (keys in listOf(snap.inboundSessions, snap.backupCovers)) for ((key, record) in keys) if (record.verified) add(key)
+        }
 
     /**
      * Keeps [m], which the caller has checked, as what the server gets back if it loses it. Only an identity
@@ -871,7 +874,7 @@ class CryptoEngine private constructor(
         trust.pqKeys.clear()
         for ((k, pin) in snap.devicePins.toList()) snap.devicePins[k] = pin.copy(vouched = false)
         for (keys in listOf(snap.inboundSessions, snap.backupCovers)) {
-            for ((k, rec) in keys.toList()) if (rec.verified && !rec.fromBackup) keys[k] = rec.copy(verified = false)
+            for (entry in keys.entries) entry.value.let { if (it.verified && !it.fromBackup) entry.setValue(it.copy(verified = false)) }
         }
         snap.backupQueue.clear()
     }
@@ -2637,6 +2640,9 @@ class CryptoEngine private constructor(
                             arrived += res.first
                             if (res.second) spentPreKey = true
                         }
+                    } catch (e: CryptoStoreUnreadableException) {
+                        // Nothing is wrong with the mail: the server keeps it until the store can be read.
+                        throw e
                     } catch (_: Exception) {
                         // Malformed or untrusted mail is dropped and acknowledged.
                     }

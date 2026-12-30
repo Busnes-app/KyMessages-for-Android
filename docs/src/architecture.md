@@ -4,7 +4,7 @@
 
 - `app/src/main/java/org/kysecurity/messages/core/` — pure Kotlin/Java protocol, TLS (`Tls.kt`, `TlsPin.kt`), pairing (`PairPayload.kt`, `ReviewPairing.kt`), authentication (`AuthApi.kt`, `PowSolver.kt`), E2EE crypto (`core/crypto/`), chat sync and on-device search (`core/chat/`), and call state/signaling (`core/calls/`). Zero `android.*`, `androidx.*`, or `com.google.*` imports (`SourceRulesTest`).
 - `native/kymessages-crypto/` — pinned Rust JNI wrapper around `vodozemac = "=0.11.2"` (`edition = "2024"`, zero `unsafe` blocks outside `#[unsafe(no_mangle)]` FFI export attributes).
-- `app/src/main/java/org/kysecurity/messages/storage/` — Android Keystore AES-256-GCM wrappers (`KeystoreCipher`, `SessionStore`, `AndroidCryptoStorage`, `AndroidChatStorage`).
+- `app/src/main/java/org/kysecurity/messages/storage/` — Android Keystore AES-256-GCM wrappers (`KeystoreCipher`, `SessionStore`, `AndroidCryptoStorage`, `AndroidChatStorage`). The E2EE state is one sealed root file and up to 256 sealed files of room keys that it names (`core/crypto/PartedCryptoStore`).
 - `app/src/main/java/org/kysecurity/messages/calls/` & `notifications/` — LiveKit/WebRTC media backend, foreground call service, and `JobScheduler` unread poller.
 - `app/src/main/java/org/kysecurity/messages/ui/` — Material 3 Jetpack Compose screens and `ky-ui` theme pairs.
 
