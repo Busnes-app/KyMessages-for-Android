@@ -197,7 +197,7 @@ class StoredStateChecksTest {
         val old = JSONObject(snap.toJsonString()).apply { remove("pins_marks_checked") }.toString()
         val read = CryptoSnapshot.fromJsonString(old)
         assertTrue(read.pinsMarks.isEmpty())
-        aliceStorage.save(read)
+        aliceStorage.replace(read)
         alice.send("two")
 
         val now = aliceStorage.load()

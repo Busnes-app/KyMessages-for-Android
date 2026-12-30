@@ -35,7 +35,7 @@ class KeysOnlyHereDeviceTest {
         assertTrue(storage.load().hasKeysOnlyHere)
         assertTrue(marked())
 
-        storage.save(CryptoSnapshot())
+        storage.save(storage.load().apply { backupQueue.clear() })
         assertFalse(marked())
     }
 

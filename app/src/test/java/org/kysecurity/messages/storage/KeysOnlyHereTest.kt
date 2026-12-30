@@ -36,6 +36,25 @@ class KeysOnlyHereTest {
         assertFalse(asks())
     }
 
+    @Test
+    fun aWipeTakesEveryPartAndLeftoverOfOneStoreOnly() {
+        val names = listOf(".state.sealed", ".state.sealed.tmp", ".part.b7.00ff", ".part.lists.00aa", ".picklekey.sealed", ".seen.log", ".only-here")
+        val others = listOf(file(".part.b7.00ff", user = "usr_b"), file(".part.b7.00ff", ns = ""))
+        others.forEach { it.writeText("another store") }
+        names.forEach { file(it).writeText("x") }
+        assertTrue(AndroidCryptoStorage.wipeVerifiedAt(tmp.root, origin, "usr_a", "hosted", {}, { false }))
+        assertEquals(others.map { it.name }.toSet(), dir.list().orEmpty().toSet())
+
+        file(".part.b7.00ff").writeText("left alone")
+        assertTrue("a part alone is stored data", AndroidCryptoStorage.hasStoredData(tmp.root, origin, "usr_a", "hosted"))
+    }
+
+    @Test
+    fun aWipeThatCouldNotDeleteAPartSaysSo() {
+        file(".part.b7.00ff").apply { mkdirs() }.resolve("in the way").writeText("x")
+        assertFalse(AndroidCryptoStorage.wipeVerifiedAt(tmp.root, origin, "usr_a", "hosted", {}, { false }))
+    }
+
     /** It can't be read while the keys are locked, so nobody knows. */
     @Test
     fun aStoreOfAnEarlierVersionAsksUntilItWasRead() {

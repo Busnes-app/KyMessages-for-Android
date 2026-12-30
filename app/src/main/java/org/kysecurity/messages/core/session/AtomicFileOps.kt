@@ -92,10 +92,11 @@ object AtomicFileOps {
     }
 
     fun syncParentDir(target: File) {
-        val dir = target.parentFile ?: return
-        if (!dir.isDirectory) return
-        runCatching {
-            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
-        }
+        if (target.parentFile?.isDirectory == true) runCatching { syncParentDirOrThrow(target) }
+    }
+
+    /** Like [syncParentDir], for a caller that must know whether a move or a new file is on disk. */
+    fun syncParentDirOrThrow(target: File) {
+        FileChannel.open(checkNotNull(target.parentFile).toPath(), StandardOpenOption.READ).use { it.force(true) }
     }
 }

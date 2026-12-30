@@ -6,6 +6,7 @@ import androidx.core.util.AtomicFile
 import org.kysecurity.messages.core.crypto.CryptoSnapshot
 import org.kysecurity.messages.core.crypto.CryptoStorage
 import org.kysecurity.messages.core.crypto.MessageVersion
+import org.kysecurity.messages.core.crypto.PartedCryptoStore
 import org.kysecurity.messages.core.crypto.SealedReplayJournal
 import org.kysecurity.messages.core.session.AtomicFileOps
 import java.io.File
@@ -19,8 +20,8 @@ import java.security.SecureRandom
 /**
  * Android Keystore AES-256-GCM backed storage for one `(origin, userId)` E2EE state.
  * Reuses [KeystoreCipher] (StrongBox when available, TEE otherwise) to seal the 32-byte
- * vodozemac pickle key, the serialized E2EE state snapshot, and an incremental encrypted
- * replay-index journal under `filesDir/e2ee/`.
+ * vodozemac pickle key, the E2EE state with its room keys in parts ([PartedCryptoStore]), and an
+ * incremental encrypted replay-index journal under `filesDir/e2ee/`.
  */
 class AndroidCryptoStorage(
     context: Context,
@@ -28,19 +29,19 @@ class AndroidCryptoStorage(
     userId: String,
     storageNamespace: String = "",
 ) : CryptoStorage {
-    private val dir = File(context.applicationContext.filesDir, "e2ee").apply { mkdirs() }
+    private val dir = File(context.applicationContext.filesDir, "e2ee").apply { if (mkdirs()) AtomicFileOps.syncParentDir(this) }
     private val accountHash = accountHash(origin, userId)
     private val filePrefix = filePrefix(origin, userId, storageNamespace)
-    private val stateFile = File(dir, "$filePrefix.state.sealed")
+    private val stateFile = File(dir, "$filePrefix${PartedCryptoStore.ROOT}")
     private val keyFile = File(dir, "$filePrefix.picklekey.sealed")
     private val seenFile = File(dir, "$filePrefix.seen.log")
     private val onlyHereFile = File(dir, "$filePrefix$ONLY_HERE_SUFFIX")
     private val cipher = KeystoreCipher(keyAlias(origin, userId, storageNamespace))
     private val aadScope = if (storageNamespace.isBlank()) accountHash else "$storageNamespace/$accountHash"
-    private val stateAad = "org.kysecurity.messages/e2ee-state/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
     private val keyAad = "org.kysecurity.messages/e2ee-pickle-key/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
     private val seenAad = "org.kysecurity.messages/e2ee-seen/v1/$aadScope".toByteArray(StandardCharsets.UTF_8)
     private val random = SecureRandom()
+    private val store = PartedCryptoStore(dir, filePrefix, aadScope, cipher::seal, cipher::open)
     private val seenJournal = SealedReplayJournal(
         file = seenFile,
         seal = { cipher.seal(it, seenAad) },
@@ -64,34 +65,20 @@ class AndroidCryptoStorage(
     }
 
     @Synchronized
-    override fun load(): CryptoSnapshot {
-        val sealed = try {
-            AtomicFile(stateFile).readFully()
-        } catch (_: FileNotFoundException) {
-            return CryptoSnapshot()
-        }
-        val raw = cipher.open(sealed, stateAad)
-        return try {
-            CryptoSnapshot.fromJsonString(String(raw, StandardCharsets.UTF_8)).also {
-                // None yet from an earlier version, or one an interrupted save left.
-                runCatching { setKeysOnlyHere(onlyHereFile, it.hasKeysOnlyHere) }
-            }
-        } finally {
-            raw.fill(0)
-        }
+    override fun load(): CryptoSnapshot = store.load().also {
+        // None yet from an earlier version, or one an interrupted save left.
+        if (stateFile.exists()) runCatching { setKeysOnlyHere(onlyHereFile, it.hasKeysOnlyHere) }
     }
 
     @Synchronized
-    override fun save(snapshot: CryptoSnapshot) {
-        val plaintext = snapshot.toJsonString().toByteArray(StandardCharsets.UTF_8)
-        try {
-            markKeysOnlyHere(onlyHereFile, snapshot.hasKeysOnlyHere) {
-                writeAtomic(stateFile, cipher.seal(plaintext, stateAad))
-            }
-        } finally {
-            plaintext.fill(0)
-        }
-    }
+    override fun save(snapshot: CryptoSnapshot) =
+        markKeysOnlyHere(onlyHereFile, snapshot.hasKeysOnlyHere) { store.save(snapshot) }
+
+    @Synchronized
+    override fun saveBeside(snapshot: CryptoSnapshot, change: (CryptoSnapshot) -> Unit) = store.saveBeside(snapshot, change)
+
+    @Synchronized
+    override fun isCurrent(snapshot: CryptoSnapshot): Boolean = store.isCurrent(snapshot)
 
     @Synchronized
     override fun seenOwner(slot: String): String? = seenJournal.ownerOf(slot)
@@ -106,10 +93,11 @@ class AndroidCryptoStorage(
 
     @Synchronized
     override fun clear() {
-        AtomicFile(stateFile).delete()
+        // The state first: without its pickle key it couldn't be opened any more.
+        store.clear()
         AtomicFile(keyFile).delete()
+        File("${keyFile.path}.tmp").delete()
         onlyHereFile.delete()
-        listOf(stateFile, keyFile).forEach { File("${it.path}.tmp").delete() }
         seenJournal.clear()
     }
 
@@ -189,8 +177,9 @@ class AndroidCryptoStorage(
         ): Boolean {
             val prefix = filePrefix(origin, userId, storageNamespace)
             val dir = File(filesDir, "e2ee")
-            return File(dir, "$prefix.state.sealed").exists() ||
-                File(dir, "$prefix.picklekey.sealed").exists()
+            return File(dir, "$prefix${PartedCryptoStore.ROOT}").exists() ||
+                File(dir, "$prefix.picklekey.sealed").exists() ||
+                dir.list().orEmpty().any { it.startsWith("$prefix${PartedCryptoStore.PART}") }
         }
 
         @CheckResult
@@ -204,19 +193,10 @@ class AndroidCryptoStorage(
         ): Boolean {
             val prefix = filePrefix(origin, userId, storageNamespace)
             val dir = File(filesDir, "e2ee")
-            val targets = listOf(
-                "$prefix.state.sealed",
-                "$prefix.state.sealed.tmp",
-                "$prefix.state.sealed.new",
-                "$prefix.state.sealed.bak",
-                "$prefix.picklekey.sealed",
-                "$prefix.picklekey.sealed.tmp",
-                "$prefix.picklekey.sealed.new",
-                "$prefix.picklekey.sealed.bak",
-                "$prefix.seen.log",
-                "$prefix$ONLY_HERE_SUFFIX",
-            ).map { File(dir, it) }
-            var ok = true
+            // By name, so that parts and leftovers of a stopped write go as well.
+            val listed = dir.listFiles { f -> f.name.startsWith("$prefix.") }
+            var ok = listed != null || !dir.exists()
+            val targets = listed.orEmpty()
             for (f in targets) {
                 if (f.exists()) {
                     val deleted = runCatching { f.delete() }.getOrDefault(false)
