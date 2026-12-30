@@ -617,6 +617,12 @@ interface CryptoStorage {
     /** Throws, and stores nothing, if anything else was saved since [snapshot] was read. */
     fun save(snapshot: CryptoSnapshot)
 
+    /**
+     * Stores [change] on its own, without what else was changed in [snapshot] so far, and makes it in [snapshot]
+     * too, which can still be saved afterwards. Throws, and changes nothing, where [save] would.
+     */
+    fun saveBeside(snapshot: CryptoSnapshot, change: (CryptoSnapshot) -> Unit)
+
     /** Whether nothing else was saved since [snapshot] was read or saved. */
     fun isCurrent(snapshot: CryptoSnapshot): Boolean
     fun seenOwner(slot: String): String?
@@ -652,8 +658,19 @@ class InMemoryCryptoStorage(
     }
 
     override fun save(snapshot: CryptoSnapshot) {
-        if (serialized != null && !isCurrent(snapshot)) throw IOException("The key store has changed since it was read.")
+        requireCurrent(snapshot)
         replace(snapshot)
+    }
+
+    override fun saveBeside(snapshot: CryptoSnapshot, change: (CryptoSnapshot) -> Unit) {
+        requireCurrent(snapshot)
+        replace(load().also(change))
+        change(snapshot)
+        current += WeakReference(snapshot)
+    }
+
+    private fun requireCurrent(snapshot: CryptoSnapshot) {
+        if (serialized != null && !isCurrent(snapshot)) throw IOException("The key store has changed since it was read.")
     }
 
     /** Puts [snapshot] in place of whatever is stored, as a test does that goes back to an earlier state. */

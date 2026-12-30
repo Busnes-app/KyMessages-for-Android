@@ -40,6 +40,15 @@ internal class RoomKeyMap(stored: RoomKeyBuckets) : AbstractMutableMap<String, I
         changes.clear()
     }
 
+    /** Something else was saved: [now] is what the changes in this map differ from. */
+    fun follow(now: RoomKeyBuckets) {
+        val mine = changes.values.flatMap { it.entries }
+        stored = now
+        changes.clear()
+        // The buckets may be other ones now.
+        for ((key, record) in mine) change(key, record)
+    }
+
     override fun get(key: String): InboundRoomSession? {
         val bucket = stored.bucketOf(key)
         changes[bucket]?.let { if (key in it) return it[key] }

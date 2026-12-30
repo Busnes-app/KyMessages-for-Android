@@ -3,7 +3,6 @@ package org.kysecurity.messages.core.crypto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -350,11 +349,51 @@ class PartedCryptoStoreTest {
     }
 
     @Test
+    fun aChangeStoredBesideOthersLeavesThemForTheNextSave() {
+        val store = store()
+        // The first time there is no store yet, and so no buckets.
+        for (round in 0..1) {
+            val mine = store.load()
+            mine.inboundSessions[keyOf(50 + round)] = session(50 + round, 1)
+            mine.takenOff = "mine$round"
+            store.saveBeside(mine) { it.signedAgainFor = "beside$round" }
+
+            val between = store().load()
+            assertEquals("beside$round", between.signedAgainFor)
+            assertFalse(keyOf(50 + round) in between.inboundSessions)
+            assertNotEquals("mine$round", between.takenOff)
+            assertEquals("beside$round", mine.signedAgainFor)
+            assertTrue(store.isCurrent(mine))
+
+            store.save(mine)
+            val after = store().load()
+            assertEquals("beside$round", after.signedAgainFor)
+            assertEquals("mine$round", after.takenOff)
+            assertEquals(session(50 + round, 1), after.inboundSessions[keyOf(50 + round)])
+            assertEquals(1 + round, after.inboundSessions.size)
+        }
+    }
+
+    @Test
+    fun aChangeBesideAnOldSnapshotIsRefused() {
+        val store = store()
+        store.save(example())
+        val old = store.load()
+        store.save(store.load().apply { takenOff = "newer" })
+        assertThrows(IOException::class.java) { store.saveBeside(old) { it.signedAgainFor = "beside" } }
+        assertNotEquals("beside", old.signedAgainFor)
+        assertNotEquals("beside", store().load().signedAgainFor)
+        assertThrows(IOException::class.java) { store.save(old) }
+    }
+
+    @Test
     fun thePartsOfAnotherAccountAreRefused() {
         store().save(example())
         store(name = "other").save(example())
         val foreign = dir.listFiles().orEmpty().filter { it.name.startsWith("other.part.b") }.associateBy { it.name.split('.')[2] }
-        for (part in parts().filter { ".part.b" in it.name }) foreign.getValue(part.name.split('.')[2]).copyTo(part, overwrite = true)
+        val swapped = parts().filter { it.name.split('.')[2] in foreign }
+        assertTrue(swapped.isNotEmpty())
+        for (part in swapped) foreign.getValue(part.name.split('.')[2]).copyTo(part, overwrite = true)
         assertRefused { contentOf(store().load()) }
         File(dir, "other.state.sealed").copyTo(root, overwrite = true)
         assertThrows(GeneralSecurityException::class.java) { store().load() }

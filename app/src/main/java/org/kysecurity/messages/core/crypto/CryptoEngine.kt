@@ -278,6 +278,18 @@ class CryptoEngine private constructor(
         }
     }
 
+    /** Stores [change] on its own: what the caller has changed in [snap] so far isn't stored with it. */
+    private fun saveBesideLocked(snap: CryptoSnapshot, change: (CryptoSnapshot) -> Unit) {
+        withStorageLock {
+            if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
+            cachedSnapshot = null
+            storage.saveBeside(snap) { s ->
+                change(s)
+                if (s !== snap) takenOffId(s)?.let { s.takenOff = it }
+            }
+        }
+    }
+
     private fun clearSnapshotLocked() {
         withStorageLock {
             if (closed.get()) throw IllegalStateException("CryptoEngine is closed.")
@@ -649,13 +661,8 @@ class CryptoEngine private constructor(
         return queryInBatches(ids)
     }
 
-    /** Stores the note on its own: what the caller has changed in [snap] so far isn't stored with it. */
     private fun noteSignedAgain(snap: CryptoSnapshot, keys: String) {
-        if (snap.signedAgainFor == keys) return
-        val stored = loadMutableSnapshotLocked()
-        stored.signedAgainFor = keys
-        saveSnapshotLocked(stored)
-        snap.signedAgainFor = keys
+        if (snap.signedAgainFor != keys) saveBesideLocked(snap) { it.signedAgainFor = keys }
     }
 
     private enum class PutBack { NOTHING, DONE, SIGN_IN }
@@ -2058,13 +2065,8 @@ class CryptoEngine private constructor(
         }
     }
 
-    /** Stored on its own, like [noteSignedAgain]. */
     private fun noteTakenOff(snap: CryptoSnapshot, id: String) {
-        if (snap.takenOff == id) return
-        val stored = loadMutableSnapshotLocked()
-        stored.takenOff = id
-        saveSnapshotLocked(stored)
-        snap.takenOff = id
+        if (snap.takenOff != id) saveBesideLocked(snap) { it.takenOff = id }
     }
 
     /**
@@ -2084,20 +2086,14 @@ class CryptoEngine private constructor(
         return loadMutableSnapshotLocked()
     }
 
-    /** Stored on its own, like [noteSignedAgain]. */
     private fun noteEnlisting(snap: CryptoSnapshot, enlisting: Enlisting?) {
-        if (snap.enlisting == enlisting) return
-        val stored = loadMutableSnapshotLocked()
-        stored.enlisting = enlisting
-        saveSnapshotLocked(stored)
-        snap.enlisting = enlisting
+        if (snap.enlisting != enlisting) saveBesideLocked(snap) { it.enlisting = enlisting }
     }
 
     /** This device is on the list as the server has it now. Stored at once, so that nothing asks for it again. */
     private fun noteListed(snap: CryptoSnapshot, local: LocalMasterIdentity) {
         val markKey = listMarkKey(local)
-        val stored = loadMutableSnapshotLocked()
-        for (s in listOf(stored, snap)) {
+        saveBesideLocked(snap) { s ->
             snap.trustState.listMarks[markKey]?.let { s.trustState.listMarks[markKey] = it }
             s.trustState.pqKeys["$userId\n$deviceId"] = xwingPublicBase64
             s.takenOff = null
@@ -2105,7 +2101,6 @@ class CryptoEngine private constructor(
             s.formerDevices.clear()
             s.pendingEnlistment = false
         }
-        saveSnapshotLocked(stored)
     }
 
     /** False if this device was taken off the list, which is noted then. It isn't signed or listed. */

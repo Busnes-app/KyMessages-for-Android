@@ -569,7 +569,7 @@ class AfterServerRestoreTest {
             unlock(restart())
             assertEquals(shown, master())
             assertEquals(off to off, stored().run { deviceId to takenOff })
-            aliceStorage.save(before)
+            aliceStorage.replace(before)
             serve { listed }
         }
     }
@@ -600,7 +600,7 @@ class AfterServerRestoreTest {
         val first = master().deviceList!!
         val start = aliceStorage.load()
         for (step in listOf(999L, 1_000L, 100_000L)) {
-            aliceStorage.save(start)
+            aliceStorage.replace(start)
             serve { it.copy(deviceList = signedList("usr_alice", aliceStorage, first.epoch + 1, (first.deviceIds + "zz_tablet").sorted())) }
             val phone = restart()
             assertEquals(IdentityState.VERIFIED, phone.identityStatus().state)

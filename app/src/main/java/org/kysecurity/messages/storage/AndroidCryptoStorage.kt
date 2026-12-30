@@ -75,6 +75,9 @@ class AndroidCryptoStorage(
         markKeysOnlyHere(onlyHereFile, snapshot.hasKeysOnlyHere) { store.save(snapshot) }
 
     @Synchronized
+    override fun saveBeside(snapshot: CryptoSnapshot, change: (CryptoSnapshot) -> Unit) = store.saveBeside(snapshot, change)
+
+    @Synchronized
     override fun isCurrent(snapshot: CryptoSnapshot): Boolean = store.isCurrent(snapshot)
 
     @Synchronized

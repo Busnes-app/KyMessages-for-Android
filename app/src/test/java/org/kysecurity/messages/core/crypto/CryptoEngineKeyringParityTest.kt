@@ -22,6 +22,10 @@ class CryptoEngineKeyringParityTest {
         override fun pickleKey(): ByteArray = key.copyOf()
         override fun load(): CryptoSnapshot = snap
         override fun save(snapshot: CryptoSnapshot) { snap = snapshot }
+        override fun saveBeside(snapshot: CryptoSnapshot, change: (CryptoSnapshot) -> Unit) {
+            change(snap)
+            if (snap !== snapshot) change(snapshot)
+        }
         override fun isCurrent(snapshot: CryptoSnapshot) = true
         override fun seenOwner(slot: String): String? = seen[slot]
         override fun shownVersion(key: String): MessageVersion? = null
