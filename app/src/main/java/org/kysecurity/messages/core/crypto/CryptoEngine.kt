@@ -119,6 +119,8 @@ data class RestoreResult(
     val fingerprintHex: String,
     val version: Long,
     val restoredSessions: Int,
+    /** False while older messages are still missing: the device is verified, and the key backup job goes on. */
+    val finished: Boolean,
 )
 
 data class QrVerificationOffer(
@@ -1536,7 +1538,12 @@ class CryptoEngine private constructor(
 
         saveSnapshotLocked(snap)
         val restored = rereadBackup().restored
-        return RestoreResult(fingerprintHex = fp, version = local.version, restoredSessions = restored)
+        return RestoreResult(
+            fingerprintHex = fp,
+            version = local.version,
+            restoredSessions = restored,
+            finished = readSnapshotLocked().backupRereading?.restoring != true,
+        )
     }
 
     /** Takes over what is new or better in a page of the key backup, and says how many keys that were. */

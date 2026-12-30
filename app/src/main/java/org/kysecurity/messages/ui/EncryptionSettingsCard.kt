@@ -442,7 +442,7 @@ fun EncryptionSettingsCard(
                                 try {
                                     val res = withContext(Dispatchers.IO) { crypto.restoreWithRecoveryKey(text) }
                                     recoveryInput = ""
-                                    message = "Device verified (${res.restoredSessions} sessions restored)."
+                                    message = verifiedMessage(res)
                                     check()
                                 } catch (e: Exception) {
                                     error = e.message ?: "Recovery failed."
@@ -510,7 +510,7 @@ fun EncryptionSettingsCard(
                                             message = "Waiting for your other device to confirm."
                                         } else {
                                             qrInput = ""
-                                            message = "Device verified (${res.restoredSessions} sessions restored)."
+                                            message = verifiedMessage(res)
                                             check()
                                         }
                                     } catch (e: Exception) {
@@ -761,3 +761,10 @@ private fun copySensitiveText(context: Context, label: String, text: String) {
     }
     cm.setPrimaryClip(clip)
 }
+
+internal fun verifiedMessage(result: RestoreResult): String =
+    if (result.finished) {
+        "Device verified (${result.restoredSessions} sessions restored)."
+    } else {
+        "Device verified. Restoring your older messages is not finished (${result.restoredSessions} sessions so far)."
+    }

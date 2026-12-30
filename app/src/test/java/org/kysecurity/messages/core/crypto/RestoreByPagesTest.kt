@@ -79,7 +79,8 @@ class RestoreByPagesTest {
             }
         }
         val engine = open(storage = counting)
-        assertEquals(rooms.size, engine.restoreWithRecoveryKey(recovery).restoredSessions)
+        val result = engine.restoreWithRecoveryKey(recovery)
+        assertEquals(rooms.size to true, result.restoredSessions to result.finished)
         assertEquals(listOf(25, 35), saved.filter { it > 0 }.distinct())
         assertComplete(engine)
     }
@@ -90,7 +91,8 @@ class RestoreByPagesTest {
             fresh.clear()
             readsFrom()
             val engine = open(offlineAt(stop))
-            assertEquals("stopped at $stop", stop - 1, engine.restoreWithRecoveryKey(recovery).restoredSessions)
+            val result = engine.restoreWithRecoveryKey(recovery)
+            assertEquals("stopped at $stop", stop - 1 to false, result.restoredSessions to result.finished)
             assertTrue(engine.restoreUnfinished.value)
             assertEquals(stop - 1, kept())
             assertThrows(IOException::class.java) { engine.flushBackup() }
@@ -174,7 +176,7 @@ class RestoreByPagesTest {
         var next = 100L
         val changing = Pages { _, answer -> answer.copy(generation = next++) }
         val engine = open(changing)
-        engine.restoreWithRecoveryKey(recovery)
+        assertFalse(engine.restoreWithRecoveryKey(recovery).finished)
         assertEquals(2, readsFrom().size)
         assertTrue(engine.restoreUnfinished.value)
         assertEquals("" to 101L, marker()!!.run { afterRoom to generation })
@@ -253,7 +255,8 @@ class RestoreByPagesTest {
         for (change in bad) {
             fresh.clear()
             val engine = open(Pages { n, answer -> if (n == 13) change(answer) else answer })
-            assertEquals(12, engine.restoreWithRecoveryKey(recovery).restoredSessions)
+            val result = engine.restoreWithRecoveryKey(recovery)
+            assertEquals(12 to false, result.restoredSessions to result.finished)
             assertEquals(rooms[11], marker()!!.afterRoom)
             assertTrue(engine.restoreUnfinished.value)
         }
