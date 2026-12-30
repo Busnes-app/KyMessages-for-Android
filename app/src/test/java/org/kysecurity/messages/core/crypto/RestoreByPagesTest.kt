@@ -218,6 +218,24 @@ class RestoreByPagesTest {
     }
 
     @Test
+    fun aPlaceKeptWithOtherKeysIsNotUsed() {
+        for (other in listOf<(LocalMasterIdentity) -> LocalMasterIdentity>(
+            { it.copy(masterKeyBase64 = "other") },
+            { it.copy(backupPublicKeyBase64 = "other") },
+        )) {
+            fresh.clear()
+            open(offlineAt(16)).restoreWithRecoveryKey(recovery)
+            assertEquals(rooms[14], marker()!!.afterRoom)
+            fresh.save(fresh.load().apply { localIdentity = other(localIdentity!!) })
+            readsFrom()
+            val engine = open()
+            engine.restoreWithRecoveryKey(recovery)
+            assertEquals("", readsFrom().first())
+            assertComplete(engine)
+        }
+    }
+
+    @Test
     fun onlyEntriesThatOpenAreKept() {
         val swapped = Pages { _, answer ->
             answer.copy(sessions = answer.sessions.map { if (it.roomId == rooms[3]) it.copy(firstIndex = it.firstIndex + 1) else it })
